@@ -1,4 +1,13 @@
 {
+  "PromptRewrite": {
+    "label": "プロンプトを書き直す",
+    "running": "プロンプトを書き直しています…",
+    "invalidResult": "書き直し結果が空か、参照が変更されました。下書きは保持されています。",
+    "failed": "プロンプトを書き直せませんでした。{message}",
+    "minimumThinking": "使用できる最低の思考レベルで書き直しました。",
+    "uncontrolledThinking": "エージェントは書き直し時の思考設定を確認できませんでした。",
+    "uncontrolledTurns": "このエージェントには内部ターン数の上限設定がありません。"
+  },
   "HtmlCodePreview": {
     "code": "コード",
     "preview": "プレビュー",
@@ -1534,6 +1543,9 @@
       "baseUrlHint": "CODEBUDDY_BASE_URL として保存され、CodeBuddy をプライベートエンドポイントに向けます。セルフホストではネットワーク環境（CODEBUDDY_INTERNET_ENVIRONMENT）は設定しません。",
       "baseUrlInvalid": "有効な http(s) URL を入力してください。",
       "loginHint": "API キーがない場合は、ターミナルで「codebuddy」を実行して Tencent アカウントでサインインすることもできます。"
+    },
+    "workbuddy": {
+      "loginHint": "Codeg と同じ Windows ユーザーで WorkBuddy にログインしてください。必要に応じて Codeg が WorkBuddy を起動します。"
     },
     "minimaxCode": {
       "title": "MiniMax Code の設定",

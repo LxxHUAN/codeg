@@ -1,4 +1,13 @@
 {
+  "PromptRewrite": {
+    "label": "إعادة صياغة الموجّه",
+    "running": "جارٍ إعادة صياغة الموجّه…",
+    "invalidResult": "النتيجة فارغة أو تغيّر أحد المراجع. تم الاحتفاظ بالمسودة.",
+    "failed": "تعذّرت إعادة صياغة الموجّه. {message}",
+    "minimumThinking": "استُخدم أقل مستوى تفكير متاح.",
+    "uncontrolledThinking": "لم يؤكد الوكيل إعداد التفكير لإعادة الصياغة.",
+    "uncontrolledTurns": "لا يتيح الوكيل تحديد حد للجولات الداخلية."
+  },
   "HtmlCodePreview": {
     "code": "الكود",
     "preview": "معاينة",
@@ -1534,6 +1543,9 @@
       "baseUrlHint": "يُحفظ باسم CODEBUDDY_BASE_URL ويوجّه CodeBuddy إلى نقطة النهاية الخاصة بك. في الاستضافة الذاتية يبقى إعداد الشبكة (CODEBUDDY_INTERNET_ENVIRONMENT) غير مضبوط.",
       "baseUrlInvalid": "أدخل عنوان URL صالحًا بصيغة http(s).",
       "loginHint": "لا تملك مفتاح API؟ شغّل «codebuddy» في الطرفية لتسجيل الدخول بحساب Tencent بدلاً من ذلك."
+    },
+    "workbuddy": {
+      "loginHint": "سجّل الدخول إلى WorkBuddy بحساب Windows نفسه الذي تستخدمه مع Codeg. يشغّل Codeg تطبيق WorkBuddy عند الحاجة."
     },
     "minimaxCode": {
       "title": "إعداد MiniMax Code",

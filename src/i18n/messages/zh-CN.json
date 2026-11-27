@@ -1,4 +1,13 @@
 {
+  "PromptRewrite": {
+    "label": "改写提示词",
+    "running": "正在改写提示词…",
+    "invalidResult": "改写结果为空或引用发生了变化，草稿已保留。",
+    "failed": "提示词改写失败。{message}",
+    "minimumThinking": "本次改写使用了最低可用思考档。",
+    "uncontrolledThinking": "当前智能体未确认改写使用的思考档。",
+    "uncontrolledTurns": "当前智能体未开放内部轮次上限。"
+  },
   "HtmlCodePreview": {
     "code": "代码",
     "preview": "预览",
@@ -1534,6 +1543,9 @@
       "baseUrlHint": "保存为 CODEBUDDY_BASE_URL，将 CodeBuddy 指向你的私有端点。私有化部署不设置网络环境（CODEBUDDY_INTERNET_ENVIRONMENT）。",
       "baseUrlInvalid": "请输入合法的 http(s) 地址。",
       "loginHint": "没有 API Key？也可以在终端运行 “codebuddy” 用腾讯云账号登录。"
+    },
+    "workbuddy": {
+      "loginHint": "请使用与 Codeg 相同的 Windows 用户登录 WorkBuddy。首次调用时，Codeg 会按需启动 WorkBuddy。"
     },
     "minimaxCode": {
       "title": "MiniMax Code 设置",

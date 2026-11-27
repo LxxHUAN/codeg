@@ -10,6 +10,7 @@ import {
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { toast } from "sonner"
+import { rewritePrompt } from "@/lib/api"
 import type { ComponentProps } from "react"
 import type { Editor } from "@tiptap/core"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -127,6 +128,7 @@ vi.mock("@/hooks/use-open-file-target", () => ({
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/api")>()),
   quickMessagesList: vi.fn(async () => []),
+  rewritePrompt: vi.fn(),
   // jsdom runs in web mode, where a dropped image is uploaded: keep that
   // upload pending instead of letting a real fetch fail and drop the image.
   uploadAttachment: vi.fn(() => new Promise(() => {})),
@@ -265,6 +267,177 @@ const nextFrame = () =>
   act(async () => {
     await new Promise((resolve) => requestAnimationFrame(() => resolve(null)))
   })
+
+describe("prompt rewriting", () => {
+  beforeEach(() => {
+    vi.mocked(rewritePrompt).mockReset()
+  })
+  afterEach(() => {
+    attachmentsOverride.current = null
+    cleanup()
+  })
+
+  it("rewrites in place with the selected model and keeps the original reference undoable", async () => {
+    const onSend = vi.fn()
+    const imageBlock = {
+      type: "image" as const,
+      data: "aGk=",
+      mime_type: "image/png",
+    }
+    attachmentsOverride.current = {
+      attachments: [
+        {
+          type: "image",
+          id: "draft-image",
+          uri: null,
+          name: "draft.png",
+          data: imageBlock.data,
+          mimeType: imageBlock.mime_type,
+        },
+      ],
+      imagePromptBlocks: () => [imageBlock],
+    }
+    const reference = {
+      type: "reference",
+      attrs: {
+        refType: "agent",
+        id: "claude_code",
+        label: "Claude Code",
+        uri: null,
+        meta: { agentType: "claude_code" },
+      },
+    }
+    vi.mocked(rewritePrompt).mockImplementation(async ({ text }) => ({
+      text: text.replace("review this", "Review this and report any issues."),
+      thinking: "minimum",
+      maxTurns: null,
+    }))
+    renderInput({
+      enablePromptRewrite: true,
+      agentType: "codex",
+      onSend,
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          description: null,
+          kind: {
+            type: "select",
+            current_value: "selected-model",
+            options: [],
+            groups: [],
+          },
+        },
+      ],
+    })
+    const button = await screen.findByRole("button", { name: "Rewrite prompt" })
+    expect(button).toBeDisabled()
+    await waitFor(() =>
+      expect(composerHandle.current?.getEditor()).toBeTruthy()
+    )
+    act(() => {
+      composerHandle.current?.setDoc({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [reference, { type: "text", text: " review this" }],
+          },
+        ],
+      })
+    })
+    const original = composerHandle.current?.getJSON()
+
+    fireEvent.click(button)
+
+    await waitFor(() =>
+      expect(composerHandle.current?.getText()).toContain("report any issues.")
+    )
+    expect(rewritePrompt).toHaveBeenCalledTimes(1)
+    expect(button).toHaveAttribute(
+      "title",
+      expect.stringContaining("does not expose an internal turn limit")
+    )
+    expect(rewritePrompt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentType: "codex",
+        model: { id: "model", value: "selected-model" },
+      })
+    )
+    expect(vi.mocked(rewritePrompt).mock.calls[0][0].text).not.toContain(
+      imageBlock.data
+    )
+    expect(composerHandle.current?.getJSON().content?.[0].content?.[0]).toEqual(
+      reference
+    )
+    expect(onSend).not.toHaveBeenCalled()
+    const editor = composerHandle.current?.getEditor()
+    const rewritten = composerHandle.current?.getJSON()
+    act(() => {
+      editor?.commands.insertContent(" My own note")
+      editor?.commands.undo()
+    })
+    expect(composerHandle.current?.getJSON()).toEqual(rewritten)
+    act(() => {
+      editor?.commands.undo()
+    })
+    expect(composerHandle.current?.getJSON()).toEqual(original)
+    act(() => {
+      editor?.commands.redo()
+    })
+    fireEvent.click(screen.getByTitle(enMessages.Folder.chat.messageInput.send))
+    expect(onSend).toHaveBeenCalledWith(
+      expect.objectContaining({ blocks: expect.arrayContaining([imageBlock]) }),
+      null
+    )
+  })
+
+  it("runs once per click and discards a result after the draft changes", async () => {
+    let finish!: (value: Awaited<ReturnType<typeof rewritePrompt>>) => void
+    vi.mocked(rewritePrompt).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    renderInput({ enablePromptRewrite: true, agentType: "codex" })
+    const button = await screen.findByRole("button", { name: "Rewrite prompt" })
+    await waitFor(() =>
+      expect(composerHandle.current?.getEditor()).toBeTruthy()
+    )
+    act(() => composerHandle.current?.setText("original"))
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(button).toBeDisabled()
+    expect(rewritePrompt).toHaveBeenCalledTimes(1)
+
+    act(() => composerHandle.current?.setText("user edited"))
+    await act(async () =>
+      finish({ text: "late result", thinking: "off", maxTurns: 2 })
+    )
+    expect(composerHandle.current?.getText()).toBe("user edited")
+    expect(button).toBeEnabled()
+  })
+
+  it("keeps the draft when the backend fails", async () => {
+    vi.mocked(rewritePrompt).mockRejectedValueOnce(
+      new Error("model unavailable")
+    )
+    renderInput({ enablePromptRewrite: true, agentType: "codex" })
+    await waitFor(() =>
+      expect(composerHandle.current?.getEditor()).toBeTruthy()
+    )
+    act(() => composerHandle.current?.setText("review my draft"))
+    fireEvent.click(screen.getByRole("button", { name: "Rewrite prompt" }))
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringContaining("model unavailable")
+      )
+    )
+    expect(composerHandle.current?.getText()).toBe("review my draft")
+  })
+})
 
 describe("MessageInput (RichComposer integration)", () => {
   afterEach(() => cleanup())

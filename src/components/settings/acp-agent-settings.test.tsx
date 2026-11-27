@@ -2907,20 +2907,20 @@ describe("ZCode runtime configuration", () => {
   })
 })
 
-describe("MiniMax Code native configuration", () => {
-  it("does not offer generic API fields or write keys to codeg settings", () => {
-    expect(importantEnvKeysByAgent("minimax_code")).toEqual({
+describe("Agent-owned authentication configuration", () => {
+  it.each(["minimax_code", "workbuddy"] as const)("%s has no generic API settings", (agentType) => {
+    expect(importantEnvKeysByAgent(agentType)).toEqual({
       apiBaseUrl: [],
       apiKey: [],
       model: [],
     })
-    expect(importantFieldsFor("minimax_code")).toEqual({
+    expect(importantFieldsFor(agentType)).toEqual({
       apiBaseUrl: false,
       apiKey: false,
       model: false,
     })
     expect(
-      patchEnvByImportantKey("minimax_code", "KEEP=value", "apiKey", "secret")
+      patchEnvByImportantKey(agentType, "KEEP=value", "apiKey", "secret")
     ).toBe("KEEP=value")
   })
 })

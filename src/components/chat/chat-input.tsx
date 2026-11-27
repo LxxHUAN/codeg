@@ -204,6 +204,7 @@ export const ChatInput = memo(function ChatInput({
           />
         )}
       <MessageInput
+        enablePromptRewrite
         onSend={onSend}
         promptCapabilities={promptCapabilities}
         onFocus={onFocus}

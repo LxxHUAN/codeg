@@ -41,10 +41,36 @@ use crate::models::agent::AgentType;
 use crate::parsers::normalize_path_for_matching;
 use crate::web::event_bridge::EventEmitter;
 
+pub mod rewrite;
+
 /// Owner label of every one-shot connection. Not a window, so closing one
 /// never takes a run with it. The connection reads it to leave out MCP
 /// servers and to give Claude [`session_meta`].
 pub const OWNER_LABEL: &str = "one_shot";
+const REWRITE_OWNER_LABEL: &str = "prompt_rewrite";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OneShotKind {
+    Standard,
+    Rewrite,
+}
+
+impl OneShotKind {
+    pub(crate) fn from_owner(label: &str) -> Option<Self> {
+        match label {
+            OWNER_LABEL => Some(Self::Standard),
+            REWRITE_OWNER_LABEL => Some(Self::Rewrite),
+            _ => None,
+        }
+    }
+
+    fn owner_label(self) -> &'static str {
+        match self {
+            Self::Standard => OWNER_LABEL,
+            Self::Rewrite => REWRITE_OWNER_LABEL,
+        }
+    }
+}
 
 /// How long a run waits on its event stream before it looks at the connection
 /// itself. The stream outlives the connection (the run holds its state), so a
@@ -66,7 +92,7 @@ const SESSION_TITLE: &str = "Codeg text generation";
 
 /// Whether a connection was started by [`run`].
 pub fn is_one_shot_owner(owner_window_label: &str) -> bool {
-    owner_window_label == OWNER_LABEL
+    OneShotKind::from_owner(owner_window_label).is_some()
 }
 
 /// The `session/new` `_meta` a one-shot Claude session is created with:
@@ -84,6 +110,7 @@ pub fn is_one_shot_owner(owner_window_label: &str) -> bool {
 /// `None` for every other agent: none of them takes such options.
 pub(crate) fn session_meta(
     agent_type: AgentType,
+    kind: OneShotKind,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let mut meta = crate::acp::connection::claude_raw_sdk_session_meta(
         agent_type,
@@ -98,6 +125,14 @@ pub(crate) fn session_meta(
             options.insert("tools".to_string(), serde_json::json!([]));
             options.insert("strictMcpConfig".to_string(), true.into());
             options.insert("title".to_string(), SESSION_TITLE.into());
+            if kind == OneShotKind::Rewrite {
+                options.insert("maxTurns".to_string(), rewrite::MAX_TURNS.into());
+                options.insert(
+                    "thinking".to_string(),
+                    serde_json::json!({ "type": "disabled" }),
+                );
+                options.insert("allowDangerouslySkipPermissions".to_string(), false.into());
+            }
         }
     }
     meta.insert("systemPrompt".to_string(), SYSTEM_PROMPT.into());
@@ -171,16 +206,39 @@ pub async fn run(
     request: OneShotRequest,
     cancel: &CancellationToken,
 ) -> Result<String, OneShotError> {
+    run_inner(manager, db, data_dir, request, cancel, OneShotKind::Standard)
+        .await
+        .map(|(text, _)| text)
+}
+
+async fn run_inner(
+    manager: &ConnectionManager,
+    db: &AppDatabase,
+    data_dir: &Path,
+    request: OneShotRequest,
+    cancel: &CancellationToken,
+    kind: OneShotKind,
+) -> Result<(String, rewrite::Thinking), OneShotError> {
     let OneShotRequest {
         agent_type,
         mode_id,
-        config_values,
+        mut config_values,
         prompt,
     } = request;
-    let runtime_env =
+    // Choose the rewrite model against the temporary session's advertised
+    // model selector. The request cannot inject other launch preferences.
+    let rewrite_model = if kind == OneShotKind::Rewrite {
+        std::mem::take(&mut config_values).into_iter().next()
+    } else {
+        None
+    };
+    let mut runtime_env =
         crate::commands::acp::build_session_runtime_env(db, agent_type, None, data_dir)
             .await
             .map_err(|e| OneShotError::Unavailable(e.to_string()))?;
+    if kind == OneShotKind::Rewrite {
+        rewrite::restrict_runtime(agent_type, &mut runtime_env)?;
+    }
     crate::commands::acp::verify_agent_installed(agent_type)
         .await
         .map_err(|e| OneShotError::Unavailable(e.to_string()))?;
@@ -198,7 +256,7 @@ pub async fn run(
             Some(cwd.to_string_lossy().into_owned()),
             None,
             runtime_env,
-            OWNER_LABEL.to_string(),
+            kind.owner_label().to_string(),
             EventEmitter::Noop,
             mode_id,
             config_values,
@@ -217,6 +275,11 @@ pub async fn run(
         return Err(OneShotError::Failed(
             "the agent process ended while it was starting".to_string(),
         ));
+    };
+    let thinking = if kind == OneShotKind::Rewrite {
+        rewrite::configure(manager, &connection_id, rewrite_model).await?
+    } else {
+        rewrite::Thinking::Uncontrolled
     };
     // Subscribed under the read lock, so no event can slip between reading the
     // turn count and registering (see `ConnectionEventStream::subscribe`).
@@ -240,6 +303,11 @@ pub async fn run(
         };
         let step = match next {
             Ok(Ok(envelope)) => {
+                if kind == OneShotKind::Rewrite && rewrite::needs_interaction(&envelope.payload) {
+                    return Err(OneShotError::Failed(
+                        rewrite::INTERACTION_ERROR.to_string(),
+                    ));
+                }
                 on_event(manager, &connection_id, &envelope.payload, &mut last_error).await
             }
             // Fell behind, or heard nothing for a while: the state says whether
@@ -251,6 +319,7 @@ pub async fn run(
                     &state,
                     turns_before,
                     &mut last_error,
+                    kind,
                 )
                 .await
                 {
@@ -263,15 +332,27 @@ pub async fn run(
         match step {
             Step::Continue => {}
             Step::TurnEnded(stop_reason) => {
-                return answer(&state, &stop_reason, last_error).await;
+                if kind == OneShotKind::Rewrite && stop_reason != "end_turn" {
+                    return Err(OneShotError::Failed(last_error.unwrap_or_else(|| {
+                        format!("The agent did not finish rewriting ({stop_reason}).")
+                    })));
+                }
+                return answer(&state, &stop_reason, last_error)
+                    .await
+                    .map(|text| (text, thinking));
             }
             Step::Ended => {
                 // The connection can end right after the turn did, with the
                 // `TurnComplete` still unread behind its `Disconnected`.
                 let s = state.read().await;
                 if s.turns_completed > turns_before && !s.turn_in_flight {
+                    let completed = !s.last_turn_ended_abnormally;
                     drop(s);
-                    return answer(&state, "end_turn", last_error).await;
+                    if kind != OneShotKind::Rewrite || (completed && last_error.is_none()) {
+                        return answer(&state, "end_turn", last_error)
+                            .await
+                            .map(|text| (text, thinking));
+                    }
                 }
                 return Err(OneShotError::Failed(last_error.unwrap_or_else(|| {
                     "the agent process ended before it answered".to_string()
@@ -400,11 +481,22 @@ async fn check_state(
     state: &Arc<RwLock<SessionState>>,
     turns_before: u64,
     last_error: &mut Option<String>,
+    kind: OneShotKind,
 ) -> Option<Step> {
-    let (ended, permission, question, plan) = {
+    let (ended, abnormal, permission, question, plan) = {
         let s = state.read().await;
+        if kind == OneShotKind::Rewrite
+            && (!s.active_tool_calls.is_empty()
+                || s.pending_permission.is_some()
+                || s.pending_question.is_some()
+                || s.pending_plan_approval.is_some())
+        {
+            *last_error = Some(rewrite::INTERACTION_ERROR.to_string());
+            return Some(Step::Ended);
+        }
         (
             s.turns_completed > turns_before && !s.turn_in_flight,
+            s.last_turn_ended_abnormally,
             s.pending_permission
                 .as_ref()
                 .map(|p| AcpEvent::PermissionRequest {
@@ -429,7 +521,12 @@ async fn check_state(
         )
     };
     if ended {
-        return Some(Step::TurnEnded("end_turn".to_string()));
+        let reason = if kind == OneShotKind::Rewrite && abnormal {
+            "incomplete"
+        } else {
+            "end_turn"
+        };
+        return Some(Step::TurnEnded(reason.to_string()));
     }
     if manager.get_state(connection_id).await.is_none() {
         return Some(Step::Ended);
@@ -496,7 +593,8 @@ mod tests {
 
     #[test]
     fn claude_sessions_get_no_tools_no_history_and_their_own_prompt() {
-        let meta = session_meta(AgentType::ClaudeCode).expect("claude takes the meta");
+        let meta = session_meta(AgentType::ClaudeCode, OneShotKind::Standard)
+            .expect("claude takes the meta");
         let options = &meta["claudeCode"]["options"];
         assert_eq!(options["persistSession"], serde_json::json!(false));
         assert_eq!(options["tools"], serde_json::json!([]));
@@ -512,13 +610,14 @@ mod tests {
 
     #[test]
     fn other_agents_get_no_meta() {
-        assert!(session_meta(AgentType::Codex).is_none());
-        assert!(session_meta(AgentType::OpenCode).is_none());
+        assert!(session_meta(AgentType::Codex, OneShotKind::Standard).is_none());
+        assert!(session_meta(AgentType::OpenCode, OneShotKind::Standard).is_none());
     }
 
     #[test]
-    fn only_the_one_shot_label_is_one_shot() {
+    fn only_generation_labels_are_one_shot() {
         assert!(is_one_shot_owner(OWNER_LABEL));
+        assert!(is_one_shot_owner(REWRITE_OWNER_LABEL));
         assert!(!is_one_shot_owner("main"));
         assert!(!is_one_shot_owner("automation"));
     }

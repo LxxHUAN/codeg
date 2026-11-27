@@ -4034,6 +4034,25 @@ export async function gitGenerateCommitMessageCancel(
   })
 }
 
+export interface PromptRewriteModel {
+  id: string
+  value: string
+}
+
+export interface PromptRewriteResult {
+  text: string
+  thinking: "off" | "minimum" | "uncontrolled"
+  maxTurns: number | null
+}
+
+export function rewritePrompt(request: {
+  agentType: AgentType
+  model: PromptRewriteModel | null
+  text: string
+}): Promise<PromptRewriteResult> {
+  return getTransport().call("rewrite_prompt", { request })
+}
+
 /** A project folder's own settings — `null` while it follows the global ones
  *  — or with `folderId` null the global settings. */
 export async function getCommitMessageSettings(

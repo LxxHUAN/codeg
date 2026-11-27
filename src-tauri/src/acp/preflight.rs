@@ -108,6 +108,34 @@ pub async fn run_preflight_with_env(
         } => check_uv_environment(*uv_required, *system_cmd).await,
         AgentDistribution::System {
             cmd, install_url, ..
+        } if agent_type == AgentType::WorkBuddy => {
+            let resolved = tokio::task::spawn_blocking(crate::acp::workbuddy::installed_executable)
+                .await
+                .ok()
+                .flatten();
+            let mut install_check = build_system_cli_check(cmd, install_url, resolved.as_deref());
+            if resolved.is_none() {
+                install_check.message = if cfg!(windows) {
+                    "Install WorkBuddy desktop, then open it and sign in as the current Windows user."
+                } else {
+                    "This WorkBuddy integration is available on Windows."
+                }
+                .into();
+            }
+            let mut checks = vec![install_check];
+            if resolved.is_some() {
+                checks.push(CheckItem {
+                    check_id: "workbuddy_login".into(),
+                    label: "WorkBuddy account".into(),
+                    status: CheckStatus::Warn,
+                    message: "Sign in to WorkBuddy with the same Windows user. Codeg starts WorkBuddy on demand and checks authorization when it opens a session.".into(),
+                    fixes: vec![],
+                });
+            }
+            checks
+        }
+        AgentDistribution::System {
+            cmd, install_url, ..
         } => vec![build_system_cli_check(
             cmd,
             install_url,

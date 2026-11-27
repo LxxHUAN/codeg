@@ -8,6 +8,7 @@ export type BuiltinAgentType =
   | "cline"
   | "hermes"
   | "code_buddy"
+  | "workbuddy"
   | "kimi_code"
   | "minimax_code"
   | "pi"
@@ -1153,6 +1154,7 @@ export const AGENT_DISPLAY_ORDER: BuiltinAgentType[] = [
   "code_buddy",
   "kimi_code",
   "minimax_code",
+  "workbuddy",
   "pi",
   "grok",
   "cursor",
@@ -1192,6 +1194,7 @@ export const ALL_AGENT_TYPES: BuiltinAgentType[] = [
   "code_buddy",
   "kimi_code",
   "minimax_code",
+  "workbuddy",
   "pi",
   "grok",
   "cursor",
@@ -1508,6 +1511,7 @@ export const AGENT_LABELS: Record<BuiltinAgentType, string> = {
   code_buddy: "CodeBuddy",
   kimi_code: "Kimi Code",
   minimax_code: "MiniMax Code",
+  workbuddy: "WorkBuddy",
   pi: "Pi",
   grok: "Grok",
   cursor: "Cursor",
@@ -1531,6 +1535,7 @@ export const AGENT_COLORS: Record<BuiltinAgentType, string> = {
   code_buddy: "bg-[#0052D9]",
   kimi_code: "bg-[#1783FF]",
   minimax_code: "bg-[#F23F5D]",
+  workbuddy: "bg-sky-600",
   pi: "bg-[#0D9488]",
   grok: "bg-neutral-900",
   cursor: "bg-zinc-800",

@@ -1,4 +1,13 @@
 {
+  "PromptRewrite": {
+    "label": "改寫提示詞",
+    "running": "正在改寫提示詞…",
+    "invalidResult": "改寫結果為空白或引用已變更，已保留草稿。",
+    "failed": "提示詞改寫失敗。{message}",
+    "minimumThinking": "本次改寫使用了最低可用思考層級。",
+    "uncontrolledThinking": "目前的智慧體未確認改寫使用的思考層級。",
+    "uncontrolledTurns": "目前的智慧體未提供內部輪次上限。"
+  },
   "HtmlCodePreview": {
     "code": "程式碼",
     "preview": "預覽",
@@ -1534,6 +1543,9 @@
       "baseUrlHint": "儲存為 CODEBUDDY_BASE_URL，將 CodeBuddy 指向你的私有端點。私有化部署不設定網路環境（CODEBUDDY_INTERNET_ENVIRONMENT）。",
       "baseUrlInvalid": "請輸入合法的 http(s) 位址。",
       "loginHint": "沒有 API Key？也可以在終端機執行「codebuddy」用騰訊雲帳號登入。"
+    },
+    "workbuddy": {
+      "loginHint": "請使用與 Codeg 相同的 Windows 使用者登入 WorkBuddy。首次呼叫時，Codeg 會視需要啟動 WorkBuddy。"
     },
     "minimaxCode": {
       "title": "MiniMax Code 設定",

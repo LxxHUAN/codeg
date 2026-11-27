@@ -149,6 +149,7 @@ import { ComposerAddMenu } from "@/components/chat/composer/composer-add-menu"
 import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
 import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
 import { useComposerShortcuts } from "@/components/chat/composer/use-composer-shortcuts"
+import { PromptRewriteButton } from "@/components/chat/composer/prompt-rewrite-button"
 
 /**
  * Payload pushed into the composer from outside (e.g. a welcome-page quick
@@ -186,6 +187,7 @@ export type ComposerInjectContent =
     }
 
 interface MessageInputProps {
+  enablePromptRewrite?: boolean
   onSend: (draft: PromptDraft, modeId?: string | null) => void
   placeholder?: string
   defaultPath?: string
@@ -342,6 +344,7 @@ function SelectorLoadingChip({ label }: { label: string }) {
 }
 
 export function MessageInput({
+  enablePromptRewrite = false,
   onSend,
   placeholder,
   defaultPath,
@@ -466,6 +469,7 @@ export function MessageInput({
   // The editor owns the content now; this mirror of its empty state drives the
   // send button and `hasSendableContent`.
   const [composerEmpty, setComposerEmpty] = useState(true)
+  const [hasRewriteText, setHasRewriteText] = useState(false)
   // Flips true once the RichComposer's async (immediatelyRender:false) editor has
   // mounted, so the hydration effect can use the imperative handle.
   const [composerReady, setComposerReady] = useState(false)
@@ -473,7 +477,10 @@ export function MessageInput({
   const syncComposerEmpty = useCallback(() => {
     const ed = editorRef.current?.getEditor()
     setComposerEmpty(ed ? isComposerEmpty(ed) : true)
-  }, [])
+    if (enablePromptRewrite) {
+      setHasRewriteText(Boolean(ed?.state.doc.textContent.trim()))
+    }
+  }, [enablePromptRewrite])
 
   // What this composer holds that its saved draft may not show yet — typing
   // inside the save debounce, image attachments (never saved), a file still
@@ -953,6 +960,17 @@ export function MessageInput({
     [configOptions, vocabulary]
   )
   const hasConfigOptions = availableConfigOptions.length > 0
+  const rewriteModelOption = configOptions?.find(
+    (option) => option.category === "model" || option.id === "model"
+  )
+  const rewriteModel =
+    rewriteModelOption?.kind.type === "select" &&
+    rewriteModelOption.kind.current_value
+      ? {
+          id: rewriteModelOption.id,
+          value: rewriteModelOption.kind.current_value,
+        }
+      : null
   const hasModes = availableModes.length > 0
 
   const effectiveModeId = useMemo(() => {
@@ -2281,7 +2299,24 @@ export function MessageInput({
                     />
                   )}
                 </div>
-                <div className="shrink-0">{actionButtons}</div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {enablePromptRewrite && !isEditingQueueItem && (
+                    <PromptRewriteButton
+                      key={JSON.stringify([
+                        effectiveDraftStorageKey,
+                        attachmentTabId,
+                        isActive,
+                        agentType,
+                        rewriteModel,
+                      ])}
+                      editorRef={editorRef}
+                      agentType={agentType ?? null}
+                      model={rewriteModel}
+                      disabled={disabled || isPrompting || !hasRewriteText}
+                    />
+                  )}
+                  {actionButtons}
+                </div>
               </div>
               {showDragActive && (
                 <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center rounded-md border border-dashed border-primary/50 bg-background/80 text-xs text-muted-foreground">

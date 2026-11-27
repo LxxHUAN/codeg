@@ -1,4 +1,13 @@
 {
+  "PromptRewrite": {
+    "label": "Prompt umformulieren",
+    "running": "Prompt wird umformuliert…",
+    "invalidResult": "Das Ergebnis ist leer oder hat einen Verweis verändert. Der Entwurf bleibt erhalten.",
+    "failed": "Der Prompt konnte nicht umformuliert werden. {message}",
+    "minimumThinking": "Die niedrigste verfügbare Denkstufe wurde verwendet.",
+    "uncontrolledThinking": "Der Agent hat die Denkstufe für die Umformulierung nicht bestätigt.",
+    "uncontrolledTurns": "Der Agent bietet keine Begrenzung interner Schritte."
+  },
   "HtmlCodePreview": {
     "code": "Code",
     "preview": "Vorschau",
@@ -1534,6 +1543,9 @@
       "baseUrlHint": "Wird als CODEBUDDY_BASE_URL gespeichert und richtet CodeBuddy auf deinen privaten Endpunkt. Bei Selbsthosting bleibt die Netzwerkumgebung (CODEBUDDY_INTERNET_ENVIRONMENT) ungesetzt.",
       "baseUrlInvalid": "Gib eine gültige http(s)-URL ein.",
       "loginHint": "Kein API-Schlüssel? Führe „codebuddy“ im Terminal aus, um dich stattdessen mit deinem Tencent-Konto anzumelden."
+    },
+    "workbuddy": {
+      "loginHint": "Melde dich bei WorkBuddy mit demselben Windows-Benutzer wie bei Codeg an. Codeg startet WorkBuddy bei Bedarf."
     },
     "minimaxCode": {
       "title": "MiniMax Code einrichten",

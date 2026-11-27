@@ -242,6 +242,9 @@ pub(crate) fn resolve_system_agent_binary(cmd: &str) -> Option<PathBuf> {
 /// app launched from Finder or the Dock. Ordered last, so a codeg-managed copy
 /// and anything genuinely on PATH still win.
 pub(crate) fn resolve_system_agent_binary_for(agent_type: AgentType, cmd: &str) -> Option<PathBuf> {
+    if agent_type == AgentType::WorkBuddy {
+        return crate::acp::workbuddy::installed_executable();
+    }
     if let Some(path) = resolve_system_agent_binary(cmd) {
         return Some(path);
     }
@@ -2431,6 +2434,13 @@ pub(crate) async fn system_probed_version(
     resolved_bin: &std::path::Path,
     npm_package: Option<&str>,
 ) -> Option<String> {
+    if agent_type == AgentType::WorkBuddy {
+        let binary = resolved_bin.to_owned();
+        return tokio::task::spawn_blocking(move || crate::acp::workbuddy::installed_version(&binary))
+            .await
+            .ok()
+            .flatten();
+    }
     let declared_probe = agent_type
         .custom_id()
         .and_then(crate::acp::custom_registry::version_probe_of);
@@ -9538,6 +9548,7 @@ pub(crate) fn agent_system_instructions_path(agent_type: AgentType) -> Option<Pa
         AgentType::Hermes
         | AgentType::Cursor
         | AgentType::MiniMaxCode
+        | AgentType::WorkBuddy
         | AgentType::OpenClaw
         | AgentType::Custom(_) => None,
     }
@@ -10170,7 +10181,7 @@ pub(crate) fn skill_storage_spec(agent_type: AgentType) -> Option<SkillStorageSp
         // MiniMax Code's native profile roots and external skill discovery are
         // CLI-owned; do not install into a different profile than the launch
         // env selects.
-        AgentType::MiniMaxCode => None,
+        AgentType::MiniMaxCode | AgentType::WorkBuddy => None,
         // codeg cannot detect where an arbitrary ACP agent loads skills from,
         // so custom agents are gated on the user's own declaration: that the
         // agent reads the shared `.agents/skills` store (the cross-agent
@@ -11912,7 +11923,7 @@ fn cascade_update_agent_config(
             // `KIRO_API_KEY` in the agent's env) and accepts no custom base
             // URL, so it stays off the model-provider credential cascade.
         }
-        AgentType::ZCode | AgentType::MiniMaxCode => {
+        AgentType::ZCode | AgentType::MiniMaxCode | AgentType::WorkBuddy => {
             // Authentication and providers belong to the official agent runtime.
         }
         AgentType::Trae => {
@@ -13234,7 +13245,7 @@ pub(crate) async fn acp_get_agent_status_core(
                 Some(bin) => system_probed_version(agent_type, &bin, None).await,
                 None => None,
             };
-            (true, version)
+            (agent_type != AgentType::WorkBuddy || cfg!(windows), version)
         }
     };
 
@@ -13341,7 +13352,7 @@ pub(crate) async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgen
                     Some(bin) => system_probed_version(agent_type, &bin, None).await,
                     None => None,
                 };
-                (true, "system", version)
+                (agent_type != AgentType::WorkBuddy || cfg!(windows), "system", version)
             }
         };
 
@@ -13364,7 +13375,7 @@ pub(crate) async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgen
                     }
                     env.insert(key, trimmed.to_string());
                 }
-                if agent_type != AgentType::MiniMaxCode {
+                if !matches!(agent_type, AgentType::MiniMaxCode | AgentType::WorkBuddy) {
                     let (api_base_url_key, api_key_key, model_key) = agent_env_keys(agent_type);
                     if let Some(value) = trim_non_empty(local_cfg.api_base_url) {
                         env.insert(api_base_url_key.to_string(), value);
@@ -15114,6 +15125,14 @@ pub(crate) async fn acp_prepare_npx_agent_core(
                 .await
                 .map_err(|e| annotate_npm_bootstrap_failure(&install_spec, e))?;
 
+            // npm may exit successfully after extraction warnings even though
+            // the old launcher was retired and no replacement was installed.
+            let launcher = resolve_npx_command_for(agent_type, cmd).await.ok_or_else(|| {
+                AcpError::protocol(format!(
+                    "npm finished installing {install_spec}, but Codeg cannot find the {cmd} launcher. Check the npm installation log and retry."
+                ))
+            })?;
+
             // For a bootstrap-wrapper package (hermes-agent), npm metadata
             // existing does NOT mean the agent can run: a skipped or broken
             // postinstall leaves a shim that exits "runtime is not ready".
@@ -15123,19 +15142,16 @@ pub(crate) async fn acp_prepare_npx_agent_core(
             // `~/.local/bin`) legitimately satisfies the check. Without this,
             // a broken install is recorded as installed and only fails at
             // connect time with an opaque error.
-            if npm_package_bootstraps_runtime(&install_spec) {
+            if agent_type == AgentType::ClaudeCode || npm_package_bootstraps_runtime(&install_spec) {
                 emit_agent_install_event(
                     emitter,
                     &task_id,
                     AgentInstallEventKind::Log,
                     format!("Verifying the {} runtime...", meta.name),
                 );
-                let runtime_ok = match resolve_npx_command_for(agent_type, cmd).await {
-                    Some(bin) => system_probed_version(agent_type, &bin, None)
-                        .await
-                        .is_some(),
-                    None => false,
-                };
+                let runtime_ok = probe_cli_version_token(&launcher, &["--version".to_string()])
+                    .await
+                    .is_some();
                 if !runtime_ok {
                     return Err(AcpError::protocol(format!(
                         "{} installed, but its runtime did not bootstrap (`{cmd} --version` \

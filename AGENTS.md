@@ -18,6 +18,13 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
 
 ## 代码检查与测试（任务完成后进行必要的检查）
 
+### Windows 桌面版升级验收
+
+升级沿用 `app.codeg` 应用标识、当前用户数据目录和已有 Agent 配置。在旧版运行时执行
+`node scripts/check-agent-upgrade.mjs before "<已安装 codeg-cli.exe 的绝对路径>" "<本次快照路径>"`。
+原位安装新版并正常启动后，用相同路径将 `before` 换成 `after` 再执行一次。
+比较原来所有 Agent 的启用状态和已安装适配器，再打开一条已有会话，用原账号验证能继续对话。
+
 ### 前端
 
 ```bash

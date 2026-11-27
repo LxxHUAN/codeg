@@ -1,4 +1,13 @@
 {
+  "PromptRewrite": {
+    "label": "Rewrite prompt",
+    "running": "Rewriting prompt…",
+    "invalidResult": "The rewrite was empty or changed a reference. Your draft is intact.",
+    "failed": "The prompt could not be rewritten. {message}",
+    "minimumThinking": "The rewrite used the lowest available thinking level.",
+    "uncontrolledThinking": "This agent did not confirm a thinking setting for the rewrite.",
+    "uncontrolledTurns": "This agent does not expose an internal turn limit."
+  },
   "HtmlCodePreview": {
     "code": "Code",
     "preview": "Preview",
@@ -1534,6 +1543,9 @@
       "baseUrlHint": "Saved as CODEBUDDY_BASE_URL and points CodeBuddy at your private endpoint. The region setting is left unset for self-hosted deployments.",
       "baseUrlInvalid": "Enter a valid http(s) URL.",
       "loginHint": "No API key? Run “codebuddy” in a terminal to sign in with your Tencent account instead."
+    },
+    "workbuddy": {
+      "loginHint": "Sign in to WorkBuddy with the same Windows user as Codeg. Codeg starts WorkBuddy when needed."
     },
     "minimaxCode": {
       "title": "MiniMax Code setup",

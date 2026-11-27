@@ -1,4 +1,13 @@
 {
+  "PromptRewrite": {
+    "label": "Réécrire le prompt",
+    "running": "Réécriture du prompt…",
+    "invalidResult": "Le résultat est vide ou a modifié une référence. Le brouillon est conservé.",
+    "failed": "Impossible de réécrire le prompt. {message}",
+    "minimumThinking": "La réécriture a utilisé le niveau de réflexion le plus bas disponible.",
+    "uncontrolledThinking": "L’agent n’a pas confirmé le réglage de réflexion pour la réécriture.",
+    "uncontrolledTurns": "L’agent ne propose pas de limite de tours internes."
+  },
   "HtmlCodePreview": {
     "code": "Code",
     "preview": "Aperçu",
@@ -1534,6 +1543,9 @@
       "baseUrlHint": "Enregistré comme CODEBUDDY_BASE_URL et dirige CodeBuddy vers votre point de terminaison privé. En auto-hébergement, l’environnement réseau (CODEBUDDY_INTERNET_ENVIRONMENT) reste non défini.",
       "baseUrlInvalid": "Saisissez une URL http(s) valide.",
       "loginHint": "Pas de clé API ? Exécutez « codebuddy » dans un terminal pour vous connecter avec votre compte Tencent."
+    },
+    "workbuddy": {
+      "loginHint": "Connectez-vous à WorkBuddy avec le même compte Windows que Codeg. Codeg lance WorkBuddy si nécessaire."
     },
     "minimaxCode": {
       "title": "Configuration de MiniMax Code",

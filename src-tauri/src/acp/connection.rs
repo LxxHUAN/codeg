@@ -2797,6 +2797,11 @@ async fn build_agent(
                 .map_err(|e| AcpError::SpawnFailed(e.to_string()))
         }
         AgentDistribution::System { cmd, args, env, .. } => {
+            if agent_type == AgentType::WorkBuddy && !cfg!(windows) {
+                return Err(AcpError::SpawnFailed(
+                    "This WorkBuddy integration is available on Windows.".into(),
+                ));
+            }
             // Nothing is ever cached for a system agent, so the user's own
             // install is the only candidate — resolved the same way the Binary
             // branch's fallback resolves one (PATH, `~/.local/bin`, the
@@ -2818,6 +2823,14 @@ async fn build_agent(
                     })?;
             let binary_str = binary_path.to_string_lossy().to_string();
             let mut cmd_args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            if agent_type == AgentType::WorkBuddy {
+                let script = crate::acp::workbuddy::bridge_script().ok_or_else(|| {
+                    AcpError::SpawnFailed(
+                        "The WorkBuddy bridge is missing from this Codeg installation.".into(),
+                    )
+                })?;
+                cmd_args.insert(0, script.to_string_lossy().into_owned());
+            }
             // Kiro's permission mode: `acp --trust-all-tools` auto-approves
             // every tool call instead of sending each one to the permission
             // card. Sourced from the Kiro panel's permission-mode control
@@ -2835,6 +2848,10 @@ async fn build_agent(
                 server = server.args(cmd_args.clone());
             }
             let mut merged_env = merge_agent_env(env, runtime_env, scratch);
+            if agent_type == AgentType::WorkBuddy {
+                merged_env.retain(|(key, _)| key != "ELECTRON_RUN_AS_NODE");
+                merged_env.push(("ELECTRON_RUN_AS_NODE".into(), "1".into()));
+            }
             prepend_agent_install_dirs_path(&mut merged_env, agent_type);
             let env_key_list: Vec<&str> = merged_env.iter().map(|(k, _)| k.as_str()).collect();
             // Same spawn-time dump as the Binary branch: which binary, which
@@ -3007,7 +3024,10 @@ pub async fn spawn_agent_connection(
     // Align ~/.hermes/.env's base-URL var with config.yaml's model.base_url so
     // Hermes' auxiliary tasks (title generation, compression, …) resolve the
     // same endpoint as the main conversation. Best-effort; never blocks launch.
-    if agent_type == AgentType::Hermes {
+    if agent_type == AgentType::Hermes
+        && crate::acp::one_shot::OneShotKind::from_owner(&owner_window_label)
+            != Some(crate::acp::one_shot::OneShotKind::Rewrite)
+    {
         crate::commands::acp::reconcile_hermes_runtime_env(&runtime_env);
     }
     // A codex that has not loaded the catalog codeg published (an upgrade, a
@@ -7903,13 +7923,10 @@ fn new_session_request_for(
     cwd: &Path,
     mcp_servers: Vec<McpServer>,
     claude: &ClaudeSessionOptions,
-    one_shot: bool,
+    one_shot: Option<crate::acp::one_shot::OneShotKind>,
 ) -> NewSessionRequest {
     let req = build_new_session_request(agent_type, cwd, mcp_servers, claude);
-    match one_shot
-        .then(|| crate::acp::one_shot::session_meta(agent_type))
-        .flatten()
-    {
+    match one_shot.and_then(|kind| crate::acp::one_shot::session_meta(agent_type, kind)) {
         Some(meta) => req.meta(meta),
         None => req,
     }
@@ -8754,6 +8771,9 @@ fn delegate_target_args(disabled_wire_slugs: &[String]) -> (Vec<String>, Vec<Str
         .filter(|slug| !slug.starts_with(crate::models::agent::CUSTOM_AGENT_WIRE_PREFIX))
         .cloned()
         .collect();
+    if !cfg!(windows) {
+        disabled_builtins.push(AgentType::WorkBuddy.as_wire().into_owned());
+    }
     disabled_builtins.sort();
     disabled_builtins.dedup();
     (custom_slugs, disabled_builtins)
@@ -9619,9 +9639,10 @@ async fn run_connection(
             // without tools, and every server is one more process to start
             // before it can. Also what gives its Claude session the one-shot
             // `_meta` at `session/new` below.
-            let one_shot =
-                crate::acp::one_shot::is_one_shot_owner(&state.read().await.owner_window_label);
-            let offer_mcp = agent_supports_mcp && !one_shot;
+            let one_shot = crate::acp::one_shot::OneShotKind::from_owner(
+                &state.read().await.owner_window_label,
+            );
+            let offer_mcp = agent_supports_mcp && one_shot.is_none();
 
             // Load MCP servers configured for this agent and filter by the
             // capabilities the agent just declared. Stdio is mandatory per
@@ -9665,7 +9686,7 @@ async fn run_connection(
                     })
                     .collect()
             } else {
-                if !one_shot {
+                if one_shot.is_none() {
                     tracing::info!(
                         "[ACP][{}] supports_mcp=false: skipping all MCP wire forwarding (user servers + codeg-mcp companion)",
                         agent_type
@@ -14297,6 +14318,13 @@ async fn wait_out_codebuddy_cancel(held: &mut HeldPrompt) {
 /// from the Stop. Such an answer carries `_meta["codebuddy.ai/finishReason"]:
 /// "stop"`, which a cancelled run never has. A prompt codeg cancelled never
 /// gets here, as the Cancel arm ends that turn itself, so this one finished.
+/// WorkBuddy runs WorkBuddy desktop's bundled `codebuddy --serve` CLI and
+/// emits the exact same `codebuddy.ai/*` metadata, `DeferExecuteTool` wrapper,
+/// and stop-reason quirks as `AgentType::CodeBuddy`.
+fn is_codebuddy_family(agent_type: AgentType) -> bool {
+    matches!(agent_type, AgentType::CodeBuddy | AgentType::WorkBuddy)
+}
+
 fn codebuddy_stop_reason(
     agent_type: AgentType,
     reason: StopReason,
@@ -14306,7 +14334,7 @@ fn codebuddy_stop_reason(
         .and_then(|meta| meta.get("codebuddy.ai/finishReason"))
         .and_then(serde_json::Value::as_str)
         == Some("stop");
-    if agent_type == AgentType::CodeBuddy && reason == StopReason::Cancelled && finished {
+    if is_codebuddy_family(agent_type) && reason == StopReason::Cancelled && finished {
         StopReason::EndTurn
     } else {
         reason
@@ -16810,7 +16838,7 @@ async fn run_conversation_loop(
                                     // CodeBuddy the answer also times the hold
                                     // on the next prompt (see
                                     // `CODEBUDDY_CANCEL_BARRIER`).
-                                    let answered = (agent_type == AgentType::CodeBuddy).then(|| {
+                                    let answered = is_codebuddy_family(agent_type).then(|| {
                                         let (answered, answer) = oneshot::channel();
                                         codebuddy_cancel = Some(CodeBuddyCancel {
                                             cancelled_at,
@@ -19586,7 +19614,7 @@ fn cursor_companion_title_from_content(content: Option<&str>) -> Option<&'static
 /// identify a sub-agent invocation in practice. Other agents stay excluded to
 /// avoid any cross-agent collision a generic `subagent_type` field could cause.
 fn is_subagent_invocation(agent_type: AgentType, raw_input: &Option<String>) -> bool {
-    if !matches!(agent_type, AgentType::OpenCode | AgentType::CodeBuddy) {
+    if !(agent_type == AgentType::OpenCode || is_codebuddy_family(agent_type)) {
         return false;
     }
     let Some(text) = raw_input.as_deref() else {
@@ -19616,7 +19644,7 @@ fn is_subagent_invocation(agent_type: AgentType, raw_input: &Option<String>) -> 
 /// (the cards peel `params` themselves, and that keeps `inferFromInput` from
 /// misclassifying `cancel_delegation`'s `{task_id}` as a generic task).
 fn codebuddy_deferred_tool_name(agent_type: AgentType, raw_input: &Option<String>) -> Option<String> {
-    if agent_type != AgentType::CodeBuddy {
+    if !is_codebuddy_family(agent_type) {
         return None;
     }
     let text = raw_input.as_deref()?;
@@ -19645,7 +19673,7 @@ fn codebuddy_deferred_tool_name(agent_type: AgentType, raw_input: &Option<String
 /// those pass through untouched. Unlike the title rewrite, this needs no
 /// `raw_input`, so it also normalizes a result-only `ToolCallUpdate` that omits it.
 fn unwrap_codebuddy_deferred_output(agent_type: AgentType, text: &str) -> Option<String> {
-    if agent_type != AgentType::CodeBuddy {
+    if !is_codebuddy_family(agent_type) {
         return None;
     }
     // Cheap substring guard before parsing a potentially large payload.
@@ -19666,7 +19694,7 @@ fn unwrap_codebuddy_deferred_output(agent_type: AgentType, text: &str) -> Option
 /// ([`crate::parsers::codebuddy::strip_read_range_hint`], which history applies
 /// to the same results). Any other agent's text passes through untouched.
 fn codebuddy_live_tool_text(agent_type: AgentType, text: String) -> String {
-    if agent_type != AgentType::CodeBuddy {
+    if !is_codebuddy_family(agent_type) {
         return text;
     }
     let text = unwrap_codebuddy_deferred_output(agent_type, &text).unwrap_or(text);
@@ -19692,7 +19720,7 @@ fn codebuddy_meta_marks_subagent(
     agent_type: AgentType,
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> bool {
-    if agent_type != AgentType::CodeBuddy {
+    if !is_codebuddy_family(agent_type) {
         return false;
     }
     let Some(meta) = meta else {
@@ -21084,7 +21112,7 @@ fn codebuddy_meta_marks_background(
     agent_type: AgentType,
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> bool {
-    if agent_type != AgentType::CodeBuddy {
+    if !is_codebuddy_family(agent_type) {
         return false;
     }
     meta.and_then(|m| m.get("codebuddy.ai/isBackground"))
@@ -21102,7 +21130,7 @@ fn codebuddy_chunk_marks_subagent(
     agent_type: AgentType,
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> bool {
-    if agent_type != AgentType::CodeBuddy {
+    if !is_codebuddy_family(agent_type) {
         return false;
     }
     let Some(meta) = meta else {
@@ -21140,7 +21168,7 @@ fn should_suppress_subagent_chunk(
     window_open: bool,
     chunk_meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> bool {
-    if agent_type != AgentType::CodeBuddy {
+    if !is_codebuddy_family(agent_type) {
         return false;
     }
     window_open || codebuddy_chunk_marks_subagent(agent_type, chunk_meta)
@@ -21397,7 +21425,7 @@ fn track_subagent_window(
     open: &mut HashSet<String>,
     closed: &mut HashSet<String>,
 ) {
-    if agent_type != AgentType::CodeBuddy || !is_agent {
+    if !is_codebuddy_family(agent_type) || !is_agent {
         return;
     }
     let is_final = matches!(status, Some("completed") | Some("failed"));
@@ -37944,13 +37972,14 @@ mod tests {
 
     #[test]
     fn a_one_shot_session_new_carries_the_one_shot_meta_for_claude_only() {
+        use crate::acp::one_shot::OneShotKind;
         let cwd = std::path::PathBuf::from("/tmp/codeg");
         let req = new_session_request_for(
             AgentType::ClaudeCode,
             &cwd,
             Vec::new(),
             &ClaudeSessionOptions::new(false),
-            true,
+            Some(OneShotKind::Standard),
         );
         let meta = req.meta.expect("claude gets a meta");
         assert_eq!(
@@ -37958,6 +37987,19 @@ mod tests {
             serde_json::json!([])
         );
         assert!(meta.contains_key("systemPrompt"));
+        assert!(meta["claudeCode"]["options"].get("maxTurns").is_none());
+
+        let req = new_session_request_for(
+            AgentType::ClaudeCode,
+            &cwd,
+            Vec::new(),
+            &ClaudeSessionOptions::new(false),
+            Some(OneShotKind::Rewrite),
+        );
+        let meta = req.meta.expect("Claude rewrite gets its SDK options");
+        let options = &meta["claudeCode"]["options"];
+        assert_eq!(options["maxTurns"], serde_json::json!(2));
+        assert_eq!(options["thinking"], serde_json::json!({ "type": "disabled" }));
 
         // A connection that is not one-shot keeps the usual meta.
         let req = new_session_request_for(
@@ -37965,7 +38007,7 @@ mod tests {
             &cwd,
             Vec::new(),
             &ClaudeSessionOptions::new(true),
-            false,
+            None,
         );
         let meta = req.meta.expect("claude gets a meta");
         assert!(!meta.contains_key("systemPrompt"));
@@ -37977,7 +38019,7 @@ mod tests {
             &cwd,
             Vec::new(),
             &ClaudeSessionOptions::new(false),
-            true,
+            Some(OneShotKind::Rewrite),
         );
         assert!(req.meta.is_none());
     }
@@ -48286,13 +48328,17 @@ mod tests {
         ];
         let (custom_slugs, disabled_builtins) = delegate_target_args(&disabled);
         assert_eq!(custom_slugs, vec!["custom:delegate-on".to_string()]);
+        let mut expected = vec!["codex".to_string(), "grok".to_string()];
+        if !cfg!(windows) {
+            expected.push("workbuddy".to_string());
+        }
         assert_eq!(
             disabled_builtins,
-            vec!["codex".to_string(), "grok".to_string()],
+            expected,
             "builtins only, sorted for a deterministic arg string"
         );
 
-        // Nothing disabled → both flags stay omitted (customs all advertised).
+        // With no user-disabled agents, only platform exclusions apply.
         let (custom_slugs, disabled_builtins) = delegate_target_args(&[]);
         assert_eq!(
             custom_slugs,
@@ -48301,7 +48347,11 @@ mod tests {
                 "custom:delegate-on".to_string()
             ]
         );
-        assert!(disabled_builtins.is_empty());
+        if cfg!(windows) {
+            assert!(disabled_builtins.is_empty());
+        } else {
+            assert_eq!(disabled_builtins, vec!["workbuddy".to_string()]);
+        }
 
         hydrate(&[]);
     }
@@ -54786,6 +54836,38 @@ mod wire_mcp_gate_tests {
     // `session/new` would replace the config entry of the same name with a
     // copy missing its codemode, timeout and OAuth settings: the file's servers
     // stay off the wire, the companion rides it.
+    #[test]
+    fn workbuddy_takes_codeg_mcp_and_unwraps_deferred_tools() {
+        assert!(agent_takes_codeg_mcp(AgentType::WorkBuddy));
+        assert!(agent_delivers_wire_mcp(AgentType::WorkBuddy));
+
+        let deferred = Some(
+            r#"{"toolName":"mcp__codeg-mcp__delegate_to_agent","params":{"agent_type":"workbuddy","task":"hi"}}"#
+                .to_string(),
+        );
+        assert_eq!(
+            codebuddy_deferred_tool_name(AgentType::WorkBuddy, &deferred).as_deref(),
+            Some("mcp__codeg-mcp__delegate_to_agent")
+        );
+
+        let wrapped = r#"{"type":"text","text":"{"tasks":[{"status":"completed"}]}"}"#;
+        assert_eq!(
+            unwrap_codebuddy_deferred_output(AgentType::WorkBuddy, wrapped).as_deref(),
+            Some(r#"{"tasks":[{"status":"completed"}]}"#)
+        );
+
+        let mut finish_meta = serde_json::Map::new();
+        finish_meta.insert("codebuddy.ai/finishReason".into(), serde_json::json!("stop"));
+        assert_eq!(
+            codebuddy_stop_reason(
+                AgentType::WorkBuddy,
+                StopReason::Cancelled,
+                Some(&finish_meta)
+            ),
+            StopReason::EndTurn
+        );
+    }
+
     #[test]
     fn opencode_takes_user_servers_from_its_config_and_the_companion_from_the_wire() {
         assert!(agent_delivers_wire_mcp(AgentType::OpenCode));

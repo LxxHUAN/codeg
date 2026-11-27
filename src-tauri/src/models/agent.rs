@@ -8,9 +8,9 @@ pub const CUSTOM_AGENT_WIRE_PREFIX: &str = "custom:";
 
 /// Which agent backs a conversation.
 ///
-/// The twenty named variants are compile-time built-ins with hand-written
+/// The named variants are compile-time built-ins with hand-written
 /// launch metadata (`acp::registry`). Most use a dedicated transcript parser;
-/// ZCode, TRAE CLI, Command Code and MiniMax Code use the Codeg-owned ACP transcript.
+/// ZCode, TRAE CLI, Command Code, MiniMax Code and WorkBuddy use the Codeg-owned ACP transcript.
 /// [`AgentType::Custom`] is the open end: a user-registered
 /// ACP agent whose launch metadata lives in the database
 /// (`acp::custom_registry`) and whose history comes from codeg's own ACP
@@ -42,12 +42,13 @@ pub enum AgentType {
     Trae,
     CommandCode,
     MiniMaxCode,
+    WorkBuddy,
     /// A user-registered ACP agent, identified by its ACP-registry id
     /// (interned). Ordered last so built-ins keep their relative order.
     Custom(&'static str),
 }
 
-/// The twenty compile-time agents, in declaration order. Does NOT include
+/// Compile-time agents in declaration order. Does NOT include
 /// custom agents — use [`crate::acp::registry::all_acp_agents`] for the live
 /// set that includes them.
 pub const BUILTIN_AGENT_TYPES: &[AgentType] = &[
@@ -71,6 +72,7 @@ pub const BUILTIN_AGENT_TYPES: &[AgentType] = &[
     AgentType::Trae,
     AgentType::CommandCode,
     AgentType::MiniMaxCode,
+    AgentType::WorkBuddy,
 ];
 
 impl AgentType {
@@ -88,6 +90,7 @@ impl AgentType {
                 | AgentType::Trae
                 | AgentType::CommandCode
                 | AgentType::MiniMaxCode
+                | AgentType::WorkBuddy
         )
     }
 
@@ -135,6 +138,7 @@ impl AgentType {
             AgentType::Trae => Cow::Borrowed("trae"),
             AgentType::CommandCode => Cow::Borrowed("command_code"),
             AgentType::MiniMaxCode => Cow::Borrowed("minimax_code"),
+            AgentType::WorkBuddy => Cow::Borrowed("workbuddy"),
             AgentType::Custom(id) => Cow::Owned(format!("{CUSTOM_AGENT_WIRE_PREFIX}{id}")),
         }
     }
@@ -163,6 +167,7 @@ impl AgentType {
             "trae" => Some(AgentType::Trae),
             "command_code" => Some(AgentType::CommandCode),
             "minimax_code" => Some(AgentType::MiniMaxCode),
+            "workbuddy" => Some(AgentType::WorkBuddy),
             other => other
                 .strip_prefix(CUSTOM_AGENT_WIRE_PREFIX)
                 .and_then(AgentType::custom),
@@ -255,6 +260,7 @@ impl fmt::Display for AgentType {
             AgentType::Trae => write!(f, "TRAE CLI"),
             AgentType::CommandCode => write!(f, "Command Code"),
             AgentType::MiniMaxCode => write!(f, "MiniMax Code"),
+            AgentType::WorkBuddy => write!(f, "WorkBuddy"),
             // Prefer the registered display name; fall back to the raw id when
             // the registry has not been hydrated (or the agent was deleted
             // while conversations still reference it).
@@ -295,6 +301,7 @@ mod tests {
             (AgentType::Trae, "trae"),
             (AgentType::CommandCode, "command_code"),
             (AgentType::MiniMaxCode, "minimax_code"),
+            (AgentType::WorkBuddy, "workbuddy"),
         ];
         for (agent, wire) in expected {
             assert_eq!(agent.as_wire(), wire);

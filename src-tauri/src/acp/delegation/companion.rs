@@ -5028,6 +5028,7 @@ mod tests {
         assert_eq!(agents[17], "trae");
         assert_eq!(agents[18], "command_code");
         assert_eq!(agents[19], "minimax_code");
+        assert_eq!(agents[20], "workbuddy");
     }
 
     #[tokio::test]

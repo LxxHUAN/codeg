@@ -27,7 +27,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../out": "web/"
+      "../out": "web/",
+      "resources/workbuddy-acp": "workbuddy-acp/"
     },
     "externalBin": [
       "binaries/codeg-mcp",

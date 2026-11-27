@@ -256,7 +256,7 @@ pub fn current_platform() -> &'static str {
     }
 }
 
-/// The twenty built-in agents. Excludes user-registered custom agents — use
+/// The built-in agents. Excludes user-registered custom agents — use
 /// [`all_acp_agents`] for the live set.
 pub fn builtin_acp_agents() -> Vec<AgentType> {
     vec![
@@ -280,10 +280,11 @@ pub fn builtin_acp_agents() -> Vec<AgentType> {
         AgentType::Trae,
         AgentType::CommandCode,
         AgentType::MiniMaxCode,
+        AgentType::WorkBuddy,
     ]
 }
 
-/// Every agent codeg can currently drive: the twenty built-ins followed by
+/// Every agent codeg can currently drive: the built-ins followed by
 /// the user's registered custom ACP agents (sorted by id).
 pub fn all_acp_agents() -> Vec<AgentType> {
     let mut agents = builtin_acp_agents();
@@ -324,6 +325,7 @@ pub fn registry_id_for(agent_type: AgentType) -> &'static str {
         AgentType::CommandCode => "codeg-command-code",
         // Preserve pre-existing hand-registered mcode / minimax-code agents.
         AgentType::MiniMaxCode => "codeg-minimax-code",
+        AgentType::WorkBuddy => "codeg-workbuddy",
         // A custom agent's registry id IS its identity.
         AgentType::Custom(id) => id,
     }
@@ -351,6 +353,7 @@ pub fn from_registry_id(id: &str) -> Option<AgentType> {
         "codeg-trae-cli" => Some(AgentType::Trae),
         "codeg-command-code" => Some(AgentType::CommandCode),
         "codeg-minimax-code" => Some(AgentType::MiniMaxCode),
+        "codeg-workbuddy" => Some(AgentType::WorkBuddy),
         // Only ids the user has actually registered resolve. An unregistered
         // id must stay `None` so the ACP-registry picker still offers it as
         // "addable" rather than treating it as already supported.
@@ -9902,6 +9905,22 @@ pub fn get_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
                 update_args: None,
             },
         },
+        AgentType::WorkBuddy => AcpAgentMeta {
+            agent_type,
+            // Verified against WorkBuddy 5.11.3: its bundled codebuddy --serve
+            // accepts ACP session/new mcpServers, spawns wire stdio MCP servers,
+            // and invokes tools via ToolSearch + DeferExecuteTool (like CodeBuddy).
+            supports_mcp: true,
+            name: "WorkBuddy",
+            description: "Use the current Windows user's signed-in WorkBuddy desktop app",
+            distribution: AgentDistribution::System {
+                cmd: "WorkBuddy",
+                args: &[],
+                env: &[],
+                install_url: crate::acp::workbuddy::INSTALL_URL,
+                update_args: None,
+            },
+        },
         // Handled by the early return above; keep this match exhaustive.
         AgentType::Custom(_) => unreachable!("custom agents resolve via custom_registry"),
     }
@@ -10162,12 +10181,11 @@ mod tests {
             }
             other => panic!("expected system distribution for Kiro, got {other:?}"),
         }
-        // Kiro, TRAE CLI and MiniMax Code use the system distribution; every other
-        // built-in has a pinned version codeg installs itself.
+        // System agents use the vendor's installation. The rest have a codeg pin.
         for agent_type in builtin_acp_agents() {
             if !matches!(
                 agent_type,
-                AgentType::Kiro | AgentType::Trae | AgentType::MiniMaxCode
+                AgentType::Kiro | AgentType::Trae | AgentType::MiniMaxCode | AgentType::WorkBuddy
             ) {
                 assert!(
                     get_agent_meta(agent_type).registry_version().is_some(),

@@ -49,7 +49,7 @@ import {
 } from "@/lib/custom-agents"
 import { AgentIcon } from "@/components/agent-icon"
 import { AddCustomAgentDialog } from "@/components/settings/add-custom-agent-dialog"
-import { SettingCard, SettingRow } from "@/components/shared/setting-card"
+import { SettingCard, SettingNote, SettingRow } from "@/components/shared/setting-card"
 import { CustomAgentMcpToggle } from "@/components/settings/custom-agent-mcp-toggle"
 import { CustomAgentSkillsToggle } from "@/components/settings/custom-agent-skills-toggle"
 import {
@@ -1088,9 +1088,8 @@ export function importantEnvKeysByAgent(
       model: [],
     }
   }
-  if (agentType === "minimax_code") {
-    // Reuse mcode's own configuration and authentication. Do not offer
-    // generic OpenAI fields that the native CLI does not consume.
+  if (agentType === "minimax_code" || agentType === "workbuddy") {
+    // These agents use authentication and provider settings from their own runtimes.
     return { apiBaseUrl: [], apiKey: [], model: [] }
   }
   if (agentType === "command_code") {
@@ -11990,6 +11989,8 @@ base_url = "https://api.openai.com/v1"`}
                   />
                 ) : selectedAgent.agent_type === "minimax_code" ? (
                   <MiniMaxCodeConfigPanel />
+                ) : selectedAgent.agent_type === "workbuddy" ? (
+                  <SettingNote>{t("workbuddy.loginHint")}</SettingNote>
                 ) : selectedAgent.agent_type === "kimi_code" ? (
                   <KimiCodeConfigPanel
                     agent={selectedAgent}

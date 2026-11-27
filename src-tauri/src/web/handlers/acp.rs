@@ -6,6 +6,7 @@ use axum::{extract::Extension, Json};
 use serde::Deserialize;
 
 use crate::acp::error::AcpError;
+use crate::acp::one_shot::rewrite::{self, RewriteRequest, RewriteResult};
 use crate::acp::opencode_plugins::PluginList;
 use crate::acp::preflight::PreflightResult;
 use crate::acp::types::{
@@ -23,6 +24,25 @@ use crate::models::agent::AgentType;
 #[serde(rename_all = "camelCase")]
 pub struct AgentTypeParams {
     pub agent_type: AgentType,
+}
+
+#[derive(Deserialize)]
+pub struct RewritePromptParams {
+    request: RewriteRequest,
+}
+
+pub async fn rewrite_prompt(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<RewritePromptParams>,
+) -> Result<Json<RewriteResult>, AppCommandError> {
+    rewrite::run(
+        &state.connection_manager,
+        &state.db,
+        &state.data_dir,
+        params.request,
+    )
+    .await
+    .map(Json)
 }
 
 pub async fn acp_get_agent_status(

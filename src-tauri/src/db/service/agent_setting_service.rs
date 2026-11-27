@@ -50,6 +50,7 @@ fn default_enabled(agent_type: AgentType) -> bool {
             | AgentType::Trae
             | AgentType::CommandCode
             | AgentType::MiniMaxCode
+            | AgentType::WorkBuddy
             // A user who just registered a custom agent wants to use it.
             | AgentType::Custom(_)
     )
