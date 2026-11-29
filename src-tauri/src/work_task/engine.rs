@@ -1914,6 +1914,7 @@ impl TaskEngine {
                 Some(conversation_id),
                 None,
                 None,
+                Some(false),
             )
             .await
         {
@@ -2603,6 +2604,7 @@ impl TaskEngine {
                 Some(conversation_id),
                 None,
                 None,
+                Some(false),
             )
             .await;
         if let Err(e) = sent {

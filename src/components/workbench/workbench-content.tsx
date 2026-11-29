@@ -25,6 +25,11 @@ import {
 import { TasksChromeActions } from "@/components/tasks/tasks-chrome-actions"
 import { TasksPage, TasksPageTitle } from "@/components/tasks/tasks-page"
 import {
+  TodoPage,
+  TodoPageTitle,
+  TodoChromeActions,
+} from "@/components/todo/todo-page"
+import {
   TokenUsagePage,
   TokenUsagePageTitle,
 } from "@/components/token-usage/token-usage-page"
@@ -40,6 +45,7 @@ const WORKBENCH_ROUTES: Partial<Record<WorkbenchRouteId, ComponentType>> = {
   personalAgent: PersonalAgentPage,
   automations: AutomationsPage,
   tasks: TasksPage,
+  todo: TodoPage,
   forge: ForgePage,
   tokenUsage: TokenUsagePage,
   canvas: CanvasPage,
@@ -53,6 +59,7 @@ const WORKBENCH_ROUTE_STRIPS: Partial<Record<WorkbenchRouteId, ComponentType>> =
     personalAgent: PersonalAgentPageTitle,
     automations: AutomationsPageTitle,
     tasks: TasksPageTitle,
+    todo: TodoPageTitle,
     forge: ForgePageTitle,
     tokenUsage: TokenUsagePageTitle,
     canvas: CanvasPageTitle,
@@ -77,6 +84,7 @@ const WORKBENCH_ROUTE_CHROME_ACTIONS: Partial<
   personalAgent: PersonalAgentChromeActions,
   forge: ForgeChromeActions,
   tasks: TasksChromeActions,
+  todo: TodoChromeActions,
   harness: HarnessChromeActions,
 }
 

@@ -5,6 +5,7 @@ import {
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { isRegularTodoCandidate } from "@/components/todo/todo-eligibility"
 import {
   AlertCircle,
   Check,
@@ -66,6 +67,11 @@ import {
 } from "@/components/message/goal-control-context"
 import { useAdvertisedGoalActions } from "@/hooks/use-goal-actions"
 import { ConversationShell } from "@/components/chat/conversation-shell"
+import {
+  ConversationTodoBar,
+  ConversationTodoToggle,
+} from "@/components/todo/conversation-todo-bar"
+import { useConversationTodo } from "@/components/todo/use-conversation-todo"
 import { SessionConfigStaleBanner } from "@/components/chat/session-config-stale-banner"
 import { PiProjectTrustBanner } from "@/components/chat/pi-project-trust-banner"
 import { FeedbackNotesDisplay } from "@/components/chat/feedback-notes-display"
@@ -368,6 +374,34 @@ const ConversationTabView = memo(function ConversationTabView({
     number | null
   >(null)
   const dbConversationId = conversationId ?? createdConversationId
+  const todoSummary = useAppWorkspaceStore((state) =>
+    dbConversationId != null
+      ? state.conversations.find((item) => item.id === dbConversationId)
+      : undefined
+  )
+  const isTodoEligible = isRegularTodoCandidate(dbConversationId, todoSummary)
+  const todo = useConversationTodo({
+    conversationId: dbConversationId,
+    enabled: isTodoEligible,
+  })
+  const trackTodoGoal = todo.eligible ? todo.trackingEnabled : undefined
+  const todoToggle = useMemo(
+    () =>
+      todo.eligible && !todo.loading ? (
+        <ConversationTodoToggle
+          enabled={todo.trackingEnabled}
+          onToggle={todo.toggleTracking}
+          disabled={todo.mutating}
+        />
+      ) : undefined,
+    [
+      todo.eligible,
+      todo.loading,
+      todo.trackingEnabled,
+      todo.toggleTracking,
+      todo.mutating,
+    ]
+  )
   const [draftAgentType, setDraftAgentType] = useState<AgentType>(agentType)
   const selectedAgent = conversationId != null ? agentType : draftAgentType
   // Seed from localStorage so the React state reflects the user's saved
@@ -1346,6 +1380,7 @@ const ConversationTabView = memo(function ConversationTabView({
         // conversation_id pinned so the backend reuses our row instead of
         // creating a duplicate.
         return lifecycleSend(draft, selectedModeIdArg, {
+          trackTodoGoal,
           folderId,
           conversationId: persistedId,
           // The backend echoes this as the broadcast UserMessage's message_id,
@@ -1491,6 +1526,7 @@ const ConversationTabView = memo(function ConversationTabView({
           // conversation_id pinned so the backend adopts our row instead of
           // creating a duplicate one.
           await lifecycleSend(draft, selectedModeIdArg, {
+            trackTodoGoal,
             folderId: sendFolderId,
             conversationId: newConversationId,
             clientMessageId: optimisticTurn.id,
@@ -1544,6 +1580,7 @@ const ConversationTabView = memo(function ConversationTabView({
       folderId,
       hasPersistedConversation,
       lifecycleSend,
+      trackTodoGoal,
       pinTab,
       refreshConversations,
       selectedAgent,
@@ -1992,6 +2029,7 @@ const ConversationTabView = memo(function ConversationTabView({
       setSendSignal((prev) => prev + 1)
       setSyncState(effectiveConversationId, "awaiting_persist")
       lifecycleSend(draft, null, {
+        trackTodoGoal,
         clientMessageId: optimisticTurn.id,
         // Rejected because a turn was already in flight — roll back the
         // optimistic turn and re-queue so it isn't stranded or lost.
@@ -2022,6 +2060,7 @@ const ConversationTabView = memo(function ConversationTabView({
       connStatus,
       effectiveConversationId,
       lifecycleSend,
+      trackTodoGoal,
       setSyncState,
     ]
   )
@@ -2074,6 +2113,7 @@ const ConversationTabView = memo(function ConversationTabView({
         setSendSignal((prev) => prev + 1)
         setSyncState(effectiveConversationId, "awaiting_persist")
         lifecycleSend(draft, null, {
+          trackTodoGoal,
           clientMessageId: optimisticTurn.id,
           // Rejected because the keep-planning turn was still in flight — roll
           // back the optimistic turn and re-queue at the tail so it isn't lost.
@@ -2104,6 +2144,7 @@ const ConversationTabView = memo(function ConversationTabView({
       mqEnqueue,
       effectiveConversationId,
       lifecycleSend,
+      trackTodoGoal,
       setSyncState,
     ]
   )
@@ -2702,6 +2743,20 @@ const ConversationTabView = memo(function ConversationTabView({
   return (
     <ConversationShell
       resizableWidth
+      composerExtraLeft={todoToggle}
+      todoBanner={
+        todo.eligible ? (
+          <ConversationTodoBar
+            context={todo.context}
+            mutating={todo.mutating}
+            onSetActiveGoal={todo.setActiveGoal}
+            onLinkGoal={todo.linkGoal}
+            onUnlinkGoal={todo.unlinkGoal}
+            onUndoEvent={todo.undoEvent}
+            onRebindEvent={todo.rebindEvent}
+          />
+        ) : undefined
+      }
       getSentHistory={getSentHistory}
       topBanner={
         <>

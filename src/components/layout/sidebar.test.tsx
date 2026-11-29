@@ -606,6 +606,7 @@ describe("Sidebar — Harness row", () => {
     "New chat",
     "Automations",
     "To-dos",
+    "TODO",
     "Repository panel",
     "Infinite Canvas",
     "Harness Engineering",
@@ -690,6 +691,7 @@ describe("Sidebar — Harness row", () => {
     expect(toggles.map((el) => el.textContent)).toEqual([
       "Automations",
       "To-dos",
+      "TODO",
       "Repository panel",
       "Infinite Canvas",
       "Harness Engineering",

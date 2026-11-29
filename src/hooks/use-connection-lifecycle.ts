@@ -75,6 +75,7 @@ export interface UseConnectionLifecycleReturn {
       clientMessageId?: string | null
       /** An edited message's rewind, done with the send (`acpPrompt`). */
       rewind?: PromptRewindTarget | null
+      trackTodoGoal?: boolean | null
       /**
        * Called instead of the error toast when the agent declined the
        * `rewind`: nothing changed and nothing was sent.
@@ -538,6 +539,7 @@ export function useConnectionLifecycle({
         conversationId?: number | null
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
+        trackTodoGoal?: boolean | null
         onRewindRefused?: (reason: string) => void
         onNotSent?: () => void
         onTurnInProgress?: () => void

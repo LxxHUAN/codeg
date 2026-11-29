@@ -34,6 +34,7 @@ export const AUX_PANEL_TABS = [
   "git_log",
   "automations",
   "tasks",
+  "todo",
   "issues",
   "pull_requests",
 ] as const

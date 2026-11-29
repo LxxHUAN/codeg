@@ -14,6 +14,11 @@ vi.mock("@/components/tasks/tasks-page", () => ({
 vi.mock("@/components/tasks/tasks-chrome-actions", () => ({
   TasksChromeActions: () => <div>ACTIONS tasks</div>,
 }))
+vi.mock("@/components/todo/todo-page", () => ({
+  TodoPage: () => <div>PAGE todo</div>,
+  TodoPageTitle: () => <div>TITLE todo</div>,
+  TodoChromeActions: () => <div>ACTIONS todo</div>,
+}))
 vi.mock("@/components/forge/forge-page", () => ({
   ForgePage: () => <div>PAGE forge</div>,
   ForgePageTitle: () => <div>TITLE forge</div>,
@@ -59,6 +64,7 @@ const FULL_PAGE_ROUTES: WorkbenchRouteId[] = [
   "personalAgent",
   "automations",
   "tasks",
+  "todo",
   "forge",
   "tokenUsage",
   "canvas",

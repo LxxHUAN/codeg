@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react"
 import {
+  CheckSquare,
   CircleDot,
   Folder,
   FolderPen,
@@ -38,6 +39,7 @@ import { GitChangesTab } from "./aux-panel-git-changes-tab"
 import { GitLogTab } from "./aux-panel-git-log-tab"
 import { AutomationsAuxTab } from "./aux-panel-automations-tab"
 import { TasksAuxTab } from "./aux-panel-tasks-tab"
+import { AuxPanelTodoTab } from "./aux-panel-todo-tab"
 import { ForgeAuxTab } from "./aux-panel-forge-tab"
 
 const LAZY_TABS: AuxPanelTab[] = [
@@ -46,6 +48,7 @@ const LAZY_TABS: AuxPanelTab[] = [
   "git_log",
   "automations",
   "tasks",
+  "todo",
   "issues",
   "pull_requests",
 ]
@@ -63,6 +66,7 @@ const TAB_ICONS: Record<AuxPanelTab, LucideIcon> = {
   git_log: GitCommit,
   automations: Zap,
   tasks: ListTodo,
+  todo: CheckSquare,
   issues: CircleDot,
   pull_requests: GitPullRequestArrow,
 }
@@ -109,6 +113,7 @@ export function AuxPanel() {
   const tDetails = useTranslations("Folder.sessionDetails")
   const tAutomations = useTranslations("Automations")
   const tTasks = useTranslations("Tasks")
+  const tTodo = useTranslations("Todo")
   const tForge = useTranslations("Forge")
   const { isOpen, activeTab, setActiveTab, setOpen } = useAuxPanelContext()
   const { activeFolderId } = useActiveFolder()
@@ -179,6 +184,8 @@ export function AuxPanel() {
           return tAutomations("title")
         case "tasks":
           return tTasks("title")
+        case "todo":
+          return tTodo("title")
         case "issues":
           return tForge("tabIssues")
         case "pull_requests":
@@ -191,7 +198,7 @@ export function AuxPanel() {
           return t(FOLDER_TAB_LABEL_KEY[tab])
       }
     },
-    [t, tDetails, tAutomations, tTasks, tForge, forgeProvider]
+    [t, tDetails, tAutomations, tTasks, tTodo, tForge, forgeProvider]
   )
 
   const shownTabs = showFolderTabs ? tabOrder : SESSION_DETAILS_ONLY
@@ -241,6 +248,13 @@ export function AuxPanel() {
         className="mt-0 flex-1 min-h-0 overflow-hidden"
       >
         {mountedTabs.has("tasks") ? <TasksAuxTab /> : null}
+      </TabsContent>
+      <TabsContent
+        value="todo"
+        forceMount
+        className="mt-0 flex-1 min-h-0 overflow-hidden"
+      >
+        {mountedTabs.has("todo") ? <AuxPanelTodoTab /> : null}
       </TabsContent>
       <TabsContent
         value="issues"

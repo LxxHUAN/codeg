@@ -18,6 +18,7 @@ pub mod quick_message;
 pub mod remote_workspace_connection;
 pub mod system;
 pub mod token_usage;
+pub mod todo;
 pub mod work_task;
 
 pub use agent::AgentType;

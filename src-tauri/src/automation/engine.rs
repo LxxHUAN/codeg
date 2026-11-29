@@ -616,6 +616,7 @@ impl AutomationEngine {
                 Some(conversation_id),
                 None,
                 None,
+                Some(false),
             )
             .await
         {

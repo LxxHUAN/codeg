@@ -36,6 +36,8 @@ import { PlanApprovalCard } from "@/components/chat/plan-approval-card"
 import { MarkdownImageProvider } from "@/components/ai-elements/markdown-local-image"
 
 interface ConversationShellProps {
+  composerExtraLeft?: ReactNode
+  todoBanner?: ReactNode
   status: ConnectionStatus | null
   promptCapabilities: PromptCapabilitiesInfo
   defaultPath?: string
@@ -161,6 +163,8 @@ interface ConversationShellProps {
 }
 
 export function ConversationShell({
+  composerExtraLeft,
+  todoBanner,
   status,
   promptCapabilities,
   defaultPath,
@@ -231,6 +235,7 @@ export function ConversationShell({
       style={resizableWidth ? chatGutterStyle : undefined}
     >
       {topBanner}
+      {todoBanner}
 
       {/* Above the transcript, not down in the composer dock: Remote Control
           is the session's standing state, and pinning it here keeps it still
@@ -307,6 +312,7 @@ export function ConversationShell({
         {!hideInput && (
           <div className="mx-auto w-full chat-content-w">
             <ChatInput
+              composerExtraLeft={composerExtraLeft}
               status={status}
               promptCapabilities={promptCapabilities}
               defaultPath={defaultPath}

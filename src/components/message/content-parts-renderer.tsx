@@ -33,6 +33,7 @@ import { GeneratedImagesBlock } from "./generated-images-block"
 import { HtmlFilePreviews } from "./html-file-previews"
 import { PlainTextWithBadges } from "./plain-text-with-badges"
 import { PlanMarkdownCard } from "./plan-mode-card"
+import { stripCodegTodoBlocks } from "@/components/todo/todo-block-strip"
 import { TurnErrorPart } from "./turn-error-part"
 
 /**
@@ -86,21 +87,32 @@ function AssistantText({
   isStreaming: boolean
   live: boolean
 }) {
+  const { cleanText, hadTodoBlock, hasPendingTag } = useMemo(
+    () => stripCodegTodoBlocks(text, isStreaming),
+    [text, isStreaming]
+  )
   const segments = useMemo(
-    () => (hasCodexVisualizeRef(text) ? splitCodexVisualizeRefs(text) : null),
-    [text]
+    () =>
+      hasCodexVisualizeRef(cleanText)
+        ? splitCodexVisualizeRefs(cleanText)
+        : null,
+    [cleanText]
   )
   const mentions = useMemo(() => {
     if (isStreaming) return []
     const shown =
       segments?.flatMap((s) => (s.kind === "visualize" ? [s.ref.path] : [])) ??
       []
-    return findHtmlFileMentions(text, { exclude: shown })
-  }, [text, segments, isStreaming])
+    return findHtmlFileMentions(cleanText, { exclude: shown })
+  }, [cleanText, segments, isStreaming])
 
   const hasInline = segments?.some((s) => s.kind === "visualize") ?? false
+  if (cleanText.length === 0 && (hadTodoBlock || hasPendingTag)) return null
+  if (!cleanText.trim() && (hadTodoBlock || hasPendingTag)) return null
   if (!hasInline && mentions.length === 0) {
-    return <MarkdownText text={text} isStreaming={isStreaming} live={live} />
+    return (
+      <MarkdownText text={cleanText} isStreaming={isStreaming} live={live} />
+    )
   }
   return (
     <div className="space-y-2">
@@ -122,7 +134,7 @@ function AssistantText({
           )
         )
       ) : (
-        <MarkdownText text={text} isStreaming={isStreaming} live={live} />
+        <MarkdownText text={cleanText} isStreaming={isStreaming} live={live} />
       )}
       {mentions.length > 0 ? <HtmlFilePreviews paths={mentions} /> : null}
     </div>

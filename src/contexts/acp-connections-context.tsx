@@ -3810,6 +3810,7 @@ export interface AcpActionsValue {
       conversationId?: number | null
       clientMessageId?: string | null
       rewind?: PromptRewindTarget | null
+      trackTodoGoal?: boolean | null
     }
   ): Promise<boolean>
   setMode(contextKey: string, modeId: string): Promise<void>
@@ -8816,6 +8817,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         conversationId?: number | null
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
+        trackTodoGoal?: boolean | null
       }
     ) => {
       // Cut-off taken synchronously: only the setters already in flight.
@@ -8842,7 +8844,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           opts?.folderId ?? null,
           opts?.conversationId ?? null,
           opts?.clientMessageId ?? null,
-          opts?.rewind ?? null
+          opts?.rewind ?? null,
+          opts?.trackTodoGoal ?? null
         )
       } catch (e) {
         // Same reasoning as `cancel`: the backend disowning this id proves the

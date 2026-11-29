@@ -1,7 +1,7 @@
 "use client"
 
 import type { ConversationFolderPickerOverride } from "@/components/chat/conversation-context-bar"
-import { memo } from "react"
+import { memo, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
 import type {
   AgentType,
@@ -22,6 +22,7 @@ import { MessageQueueDisplay } from "@/components/chat/message-queue-display"
 import { cn } from "@/lib/utils"
 
 interface ChatInputProps {
+  composerExtraLeft?: ReactNode
   status: ConnectionStatus | null
   promptCapabilities: PromptCapabilitiesInfo
   defaultPath?: string
@@ -103,6 +104,7 @@ interface ChatInputProps {
 }
 
 export const ChatInput = memo(function ChatInput({
+  composerExtraLeft,
   status,
   promptCapabilities,
   defaultPath,
@@ -204,6 +206,7 @@ export const ChatInput = memo(function ChatInput({
           />
         )}
       <MessageInput
+        composerExtraLeft={composerExtraLeft}
         enablePromptRewrite
         onSend={onSend}
         promptCapabilities={promptCapabilities}

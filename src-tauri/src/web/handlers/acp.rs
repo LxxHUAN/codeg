@@ -222,6 +222,8 @@ pub struct AcpPromptParams {
     pub conversation_id: Option<i32>,
     #[serde(default)]
     pub client_message_id: Option<String>,
+    #[serde(default)]
+    pub track_todo_goal: Option<bool>,
     /// An edited message's rewind (see the Tauri command of the same name).
     #[serde(default)]
     pub rewind: Option<crate::acp::rewind::RewindTarget>,
@@ -243,6 +245,7 @@ pub async fn acp_prompt(
                     params.conversation_id,
                     params.client_message_id,
                     rewind,
+                    params.track_todo_goal,
                 )
                 .await
         }
@@ -256,6 +259,7 @@ pub async fn acp_prompt(
                     params.conversation_id,
                     None,
                     params.client_message_id,
+                    params.track_todo_goal,
                 )
                 .await
         }

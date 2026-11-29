@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core"
 import { getCurrentEffectiveAppLocale } from "./i18n"
+import type { PromptRewindTarget } from "./api"
 import type {
   AgentType,
   ConversationSummary,
@@ -122,9 +123,22 @@ export async function acpConnect(
 
 export async function acpPrompt(
   connectionId: string,
-  blocks: PromptInputBlock[]
+  blocks: PromptInputBlock[],
+  folderId: number | null = null,
+  conversationId: number | null = null,
+  clientMessageId: string | null = null,
+  rewind: PromptRewindTarget | null = null,
+  trackTodoGoal?: boolean | null
 ): Promise<void> {
-  return invoke("acp_prompt", { connectionId, blocks })
+  return invoke("acp_prompt", {
+    connectionId,
+    blocks,
+    folderId,
+    conversationId,
+    clientMessageId,
+    rewind,
+    trackTodoGoal: trackTodoGoal ?? null,
+  })
 }
 
 export async function acpSetMode(

@@ -5254,6 +5254,213 @@ export interface WorkTaskDraft {
   config: WorkTaskConfig
 }
 
+// Independent TODO panel DTOs. These use the backend's camelCase serde contract.
+export interface TodoAttachmentInfo {
+  id: string
+  goalId: string
+  kind: "file" | "folder"
+  storageMode: "ref" | "copy"
+  displayName: string
+  originalPath: string
+  storedPath: string | null
+  sizeBytes: number | null
+  includeInDispatch: boolean
+  createdAt: string
+  updatedAt: string
+  exists: boolean
+}
+
+export interface TodoGoalDetail {
+  id: string
+  title: string
+  origin?: string
+  lockedFields?: string[]
+  rev?: number
+  linkedConversationIds?: number[]
+  descriptionMd: string
+  subgoalsMd: string
+  status: string
+  priority: string
+  folderId: number | null
+  folderName: string | null
+  color: string
+  dueDate: string | null
+  pinned: boolean
+  tags: string[]
+  mdSyncEnabled: boolean
+  mdSyncPath: string | null
+  mdLastSyncedAt: string | null
+  sortOrder: number
+  createdAt: string
+  updatedAt: string
+  attachments: TodoAttachmentInfo[]
+}
+
+export interface TodoAttachmentTreeNode {
+  name: string
+  relativePath: string
+  fullPath: string
+  kind: "file" | "folder"
+  sizeBytes: number | null
+  children: TodoAttachmentTreeNode[]
+}
+
+export interface TodoAttachmentPreview {
+  name: string
+  path: string
+  kind: "text" | "image" | "binary"
+  content: string | null
+  dataUrl: string | null
+  sizeBytes: number | null
+  truncated: boolean
+}
+
+export interface CreateTodoGoalRequest {
+  title: string
+  descriptionMd?: string
+  subgoalsMd?: string
+  status?: string | null
+  priority?: string | null
+  folderId?: number | null
+  color?: string | null
+  dueDate?: string | null
+  pinned?: boolean
+  tags?: string[]
+  mdSyncEnabled?: boolean
+  mdSyncPath?: string | null
+  sortOrder?: number
+}
+
+export interface UpdateTodoGoalRequest {
+  title?: string
+  descriptionMd?: string
+  subgoalsMd?: string
+  status?: string
+  priority?: string
+  folderId?: number | null
+  color?: string
+  dueDate?: string | null
+  pinned?: boolean
+  tags?: string[]
+  mdSyncEnabled?: boolean
+  mdSyncPath?: string | null
+  sortOrder?: number
+  lockedFields?: string[]
+}
+
+export interface TodoGoalListQuery {
+  conversationId?: number
+}
+
+export interface TodoGoalSummary {
+  id: string
+  title: string
+  descriptionMd: string
+  subgoalsMd: string
+  status: string
+  folderId: number | null
+  origin: string
+  lockedFields: string[]
+  rev: number
+  linkedConversationIds: number[]
+}
+
+export interface TodoTurnOpSummary {
+  op: string
+  goalId: string | null
+  goalTitle: string | null
+  detail: string
+}
+
+export interface TodoConversationTurnEventItem {
+  id: string
+  conversationId: number
+  turnKey: string
+  goalId: string | null
+  goalTitle: string | null
+  relation: string
+  source: string
+  summary: string
+  ops: TodoTurnOpSummary[]
+  skippedLocked: string[]
+  revertedAt: string | null
+  createdAt: string
+}
+
+export interface TodoConversationContext {
+  conversationId: number
+  eligible: boolean
+  trackingEnabled: boolean
+  activeGoalId: string | null
+  linkedGoals: TodoGoalSummary[]
+  recentEvents: TodoConversationTurnEventItem[]
+}
+
+export interface UpdateConversationTodoStateRequest {
+  conversationId: number
+  trackingEnabled?: boolean
+  activeGoalId?: string | null
+}
+
+export interface LinkConversationGoalRequest {
+  conversationId: number
+  goalId: string
+  setActive?: boolean
+}
+
+export interface UnlinkConversationGoalRequest {
+  conversationId: number
+  goalId: string
+}
+
+export interface UndoConversationTurnEventRequest {
+  eventId: string
+}
+
+export interface RebindConversationTurnEventRequest {
+  eventId: string
+  targetGoalId: string
+}
+
+export interface TodoConversationSyncEventPayload {
+  conversationId: number
+  activeGoalId: string | null
+  eventId: string | null
+  reason: string | null
+}
+
+export const TODO_CONVERSATION_SYNC_EVENT = "todo://conversation-sync"
+
+export interface AddTodoAttachmentPathsRequest {
+  paths: string[]
+  storageMode: "ref" | "copy"
+}
+export interface TodoUploadFile {
+  relativePath: string
+  contentBase64: string
+}
+export interface UploadTodoAttachmentsRequest {
+  files: TodoUploadFile[]
+  rootFolderName: string | null
+}
+export interface UpdateTodoAttachmentRequest {
+  storageMode?: "ref" | "copy"
+  displayName?: string
+  includeInDispatch?: boolean
+}
+export interface ReadTodoAttachmentPreviewRequest {
+  attachmentId: string
+  relativePath: string | null
+}
+export interface ImportTodoMarkdownRequest {
+  markdown: string
+  folderId: number | null
+  mdSyncPath: string | null
+}
+export interface SyncTodoMarkdownRequest {
+  mdSyncPath: string | null
+}
+
 /** A saved task blueprint (global; the folder is picked at creation time).
  *  Saving under an existing name replaces that template. */
 export interface WorkTaskTemplate {

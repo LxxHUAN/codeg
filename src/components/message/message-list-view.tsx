@@ -123,6 +123,7 @@ import {
   type DelegationBinding,
 } from "@/contexts/delegation-context"
 import { cn, copyTextToClipboard } from "@/lib/utils"
+import { stripCodegTodoBlocks } from "@/components/todo/todo-block-strip"
 import {
   VirtualizedMessageThread,
   type ViewportTop,
@@ -1503,7 +1504,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   const forkPointUnnamed = isForkPointUnnamed(forkPoint, isThreadTail)
   const replyText =
     group.role === "assistant" && isResponseComplete
-      ? extractTextFromParts(group.parts)
+      ? stripCodegTodoBlocks(extractTextFromParts(group.parts), false).cleanText
       : ""
   const askedOf = () =>
     previousUserGroup ? askedTextOf(previousUserGroup) : null

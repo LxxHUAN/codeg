@@ -2172,6 +2172,46 @@ pub fn build_router_with_srn(
             "/token_usage_sync",
             post(handlers::token_usage::token_usage_sync),
         )
+        // ─── TODO panel ───
+        .route("/todo_list_goals", post(handlers::todo::todo_list_goals))
+        .route("/todo_get_conversation_context", post(handlers::todo::todo_get_conversation_context))
+        .route("/todo_update_conversation_state", post(handlers::todo::todo_update_conversation_state))
+        .route("/todo_link_conversation_goal", post(handlers::todo::todo_link_conversation_goal))
+        .route("/todo_unlink_conversation_goal", post(handlers::todo::todo_unlink_conversation_goal))
+        .route("/todo_undo_conversation_turn_event", post(handlers::todo::todo_undo_conversation_turn_event))
+        .route("/todo_rebind_conversation_turn_event", post(handlers::todo::todo_rebind_conversation_turn_event))
+        .route("/todo_get_goal", post(handlers::todo::todo_get_goal))
+        .route("/todo_create_goal", post(handlers::todo::todo_create_goal))
+        .route("/todo_update_goal", post(handlers::todo::todo_update_goal))
+        .route("/todo_delete_goal", post(handlers::todo::todo_delete_goal))
+        .route(
+            "/todo_add_attachment_paths",
+            post(handlers::todo::todo_add_attachment_paths),
+        )
+        .route(
+            "/todo_upload_attachment_files",
+            post(handlers::todo::todo_upload_attachment_files)
+                .layer(DefaultBodyLimit::max(140 * 1024 * 1024)),
+        )
+        .route(
+            "/todo_update_attachment",
+            post(handlers::todo::todo_update_attachment),
+        )
+        .route("/todo_delete_attachment", post(handlers::todo::todo_delete_attachment))
+        .route(
+            "/todo_read_attachment_tree",
+            post(handlers::todo::todo_read_attachment_tree),
+        )
+        .route(
+            "/todo_read_attachment_preview",
+            post(handlers::todo::todo_read_attachment_preview),
+        )
+        .route("/todo_export_markdown", post(handlers::todo::todo_export_markdown))
+        .route("/todo_import_markdown", post(handlers::todo::todo_import_markdown))
+        .route(
+            "/todo_sync_markdown_now",
+            post(handlers::todo::todo_sync_markdown_now),
+        )
         // ─── Work tasks ───
         .route("/work_task_list", post(handlers::work_task::work_task_list))
         .route("/work_task_get", post(handlers::work_task::work_task_get))

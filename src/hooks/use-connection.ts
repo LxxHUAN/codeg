@@ -169,6 +169,7 @@ export interface UseConnectionReturn {
       conversationId?: number | null
       clientMessageId?: string | null
       rewind?: PromptRewindTarget | null
+      trackTodoGoal?: boolean | null
     }
   ) => Promise<boolean>
   setMode: (modeId: string) => Promise<void>
@@ -387,6 +388,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
         conversationId?: number | null
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
+        trackTodoGoal?: boolean | null
       }
     ) => actions.sendPrompt(contextKey, blocks, opts),
     [actions, contextKey]

@@ -52,6 +52,8 @@ pub mod intern;
 pub mod keyring_store;
 pub mod logging;
 pub mod models;
+pub mod todo_fs;
+pub mod todo_sync;
 mod network;
 pub mod office_watch;
 pub mod parsers;
@@ -134,6 +136,7 @@ mod tauri_app {
         system_settings, terminal as terminal_commands,
         token_usage as token_usage_commands,
         forge as forge_commands, version_control, windows, work_task as work_task_commands,
+        todo as todo_commands,
         workspace_state as workspace_state_commands, workspace_windows,
     };
     use crate::terminal::manager::TerminalManager;
@@ -2434,6 +2437,26 @@ mod tauri_app {
                 token_usage_commands::token_usage_status,
                 token_usage_commands::token_usage_sync,
                 work_task_commands::work_task_list,
+                todo_commands::todo_list_goals,
+                todo_commands::todo_get_conversation_context,
+                todo_commands::todo_update_conversation_state,
+                todo_commands::todo_link_conversation_goal,
+                todo_commands::todo_unlink_conversation_goal,
+                todo_commands::todo_undo_conversation_turn_event,
+                todo_commands::todo_rebind_conversation_turn_event,
+                todo_commands::todo_get_goal,
+                todo_commands::todo_create_goal,
+                todo_commands::todo_update_goal,
+                todo_commands::todo_delete_goal,
+                todo_commands::todo_add_attachment_paths,
+                todo_commands::todo_upload_attachment_files,
+                todo_commands::todo_update_attachment,
+                todo_commands::todo_delete_attachment,
+                todo_commands::todo_read_attachment_tree,
+                todo_commands::todo_read_attachment_preview,
+                todo_commands::todo_export_markdown,
+                todo_commands::todo_import_markdown,
+                todo_commands::todo_sync_markdown_now,
                 work_task_commands::work_task_get,
                 work_task_commands::work_task_events,
                 work_task_commands::work_task_attention_count,

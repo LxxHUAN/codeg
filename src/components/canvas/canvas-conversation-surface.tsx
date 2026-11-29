@@ -11,6 +11,12 @@ import {
 import { useTranslations } from "next-intl"
 import { AgentSelector } from "@/components/chat/agent-selector"
 import { ConversationShell } from "@/components/chat/conversation-shell"
+import {
+  ConversationTodoBar,
+  ConversationTodoToggle,
+} from "@/components/todo/conversation-todo-bar"
+import { useConversationTodo } from "@/components/todo/use-conversation-todo"
+import { isRegularTodoCandidate } from "@/components/todo/todo-eligibility"
 import type { ConversationFolderPickerOverride } from "@/components/chat/conversation-context-bar"
 import type { ComposerInjectContent } from "@/components/chat/message-input"
 import {
@@ -376,6 +382,33 @@ export function CanvasConversationSurface({
       ? (s.conversations.find((c) => c.id === dbConversationId) ?? null)
       : null
   )
+  const isTodoEligible = isRegularTodoCandidate(
+    dbConversationId,
+    summary,
+    createDraftConversation != null
+  )
+  const todo = useConversationTodo({
+    conversationId: dbConversationId,
+    enabled: isTodoEligible,
+  })
+  const trackTodoGoal = todo.eligible ? todo.trackingEnabled : undefined
+  const todoToggle = useMemo(
+    () =>
+      todo.eligible && !todo.loading ? (
+        <ConversationTodoToggle
+          enabled={todo.trackingEnabled}
+          onToggle={todo.toggleTracking}
+          disabled={todo.mutating}
+        />
+      ) : undefined,
+    [
+      todo.eligible,
+      todo.loading,
+      todo.trackingEnabled,
+      todo.toggleTracking,
+      todo.mutating,
+    ]
+  )
   // A row the workspace list doesn't carry (an ask conversation) still knows
   // its folder through `draftTarget`.
   const boundFolderId =
@@ -723,6 +756,7 @@ export function CanvasConversationSurface({
       const persistedId = dbConversationIdRef.current
       if (persistedId) {
         lifecycleSend(draft, selectedModeIdArg, {
+          trackTodoGoal,
           folderId: boundFolderId ?? undefined,
           conversationId: persistedId,
           clientMessageId: optimisticTurn.id,
@@ -802,6 +836,7 @@ export function CanvasConversationSurface({
           refreshConversations()
           onConversationCreated?.(newId, sendFolderId)
           await lifecycleSend(draft, selectedModeIdArg, {
+            trackTodoGoal,
             folderId: sendFolderId,
             conversationId: newId,
             clientMessageId: optimisticTurn.id,
@@ -846,6 +881,7 @@ export function CanvasConversationSurface({
       draftTarget,
       effectiveConversationId,
       lifecycleSend,
+      trackTodoGoal,
       onConversationCreated,
       refreshConversations,
       removeOptimisticTurn,
@@ -1046,6 +1082,20 @@ export function CanvasConversationSurface({
           added here later. */}
       <div className="nowheel flex min-h-0 flex-1 flex-col">
         <ConversationShell
+          composerExtraLeft={todoToggle}
+          todoBanner={
+            todo.eligible ? (
+              <ConversationTodoBar
+                context={todo.context}
+                mutating={todo.mutating}
+                onSetActiveGoal={todo.setActiveGoal}
+                onLinkGoal={todo.linkGoal}
+                onUnlinkGoal={todo.unlinkGoal}
+                onUndoEvent={todo.undoEvent}
+                onRebindEvent={todo.rebindEvent}
+              />
+            ) : undefined
+          }
           status={composerStatus}
           promptCapabilities={conn.promptCapabilities}
           defaultPath={workingDir}

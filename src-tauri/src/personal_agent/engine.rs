@@ -3087,6 +3087,7 @@ impl PersonalAgentEngine {
                 session.segment.conversation_id,
                 None,
                 None,
+                Some(false),
             )
             .await;
         if let Err(e) = sent {

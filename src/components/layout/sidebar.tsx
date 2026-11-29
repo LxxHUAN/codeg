@@ -17,6 +17,7 @@ import {
   ListChevronsUpDown,
   LayoutTemplate,
   ListTodo,
+  NotebookPen,
   Map as MapIcon,
   Menu,
   MessagesSquare,
@@ -130,6 +131,7 @@ const RECENT_HIDDEN: ReadonlySet<SidebarSectionId> = new Set(["recent"])
 const NAV_ITEM_ICONS: Record<SidebarNavItemId, LucideIcon> = {
   automations: Zap,
   tasks: ListTodo,
+  todo: NotebookPen,
   forge: LayoutTemplate,
   canvas: MapIcon,
   harness: DraftingCompass,
@@ -676,6 +678,17 @@ export function Sidebar() {
                 </span>
               ) : null
             }
+          />
+        )}
+        {isNavItemVisible(navItems, "todo") && (
+          <SidebarNavButton
+            icon={NotebookPen}
+            label={t("todo")}
+            active={routeId === "todo"}
+            onClick={() => {
+              if (isMobile) toggle()
+              setRoute("todo")
+            }}
           />
         )}
         {isNavItemVisible(navItems, "forge") && (

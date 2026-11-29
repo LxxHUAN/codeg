@@ -89,6 +89,7 @@ export interface SidebarSectionCollapsed {
 export const SIDEBAR_NAV_ITEM_IDS = [
   "automations",
   "tasks",
+  "todo",
   "forge",
   "canvas",
   "harness",

@@ -248,6 +248,7 @@ describe("sidebar nav items", () => {
     expect(SIDEBAR_NAV_ITEM_IDS).toEqual([
       "automations",
       "tasks",
+      "todo",
       "forge",
       "canvas",
       "harness",

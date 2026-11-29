@@ -27,6 +27,7 @@ export type WorkbenchRouteId =
   | "personalAgent"
   | "automations"
   | "tasks"
+  | "todo"
   | "forge"
   | "tokenUsage"
   | "canvas"

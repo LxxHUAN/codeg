@@ -7,6 +7,106 @@ import {
   isRemoteDesktopMode,
   notifyRemoteDesktopUnauthorized,
 } from "./transport"
+import type {
+  TodoGoalDetail,
+  TodoAttachmentInfo,
+  TodoAttachmentTreeNode,
+  TodoAttachmentPreview,
+  CreateTodoGoalRequest,
+  UpdateTodoGoalRequest,
+  AddTodoAttachmentPathsRequest,
+  UploadTodoAttachmentsRequest,
+  UpdateTodoAttachmentRequest,
+  ReadTodoAttachmentPreviewRequest,
+  ImportTodoMarkdownRequest,
+  SyncTodoMarkdownRequest,
+  TodoGoalListQuery,
+  TodoConversationContext,
+  UpdateConversationTodoStateRequest,
+  LinkConversationGoalRequest,
+  UnlinkConversationGoalRequest,
+  UndoConversationTurnEventRequest,
+  RebindConversationTurnEventRequest,
+} from "./types"
+
+// The same transport selects Tauri, Web, or Remote Desktop for every TODO RPC.
+export const todoListGoals = (
+  query?: TodoGoalListQuery
+): Promise<TodoGoalDetail[]> =>
+  getTransport().call("todo_list_goals", query ? { query } : {})
+export const todoGetConversationContext = (
+  conversationId: number
+): Promise<TodoConversationContext> =>
+  getTransport().call("todo_get_conversation_context", { conversationId })
+export const todoUpdateConversationState = (
+  request: UpdateConversationTodoStateRequest
+): Promise<TodoConversationContext> =>
+  getTransport().call("todo_update_conversation_state", { request })
+export const todoLinkConversationGoal = (
+  request: LinkConversationGoalRequest
+): Promise<TodoConversationContext> =>
+  getTransport().call("todo_link_conversation_goal", { request })
+export const todoUnlinkConversationGoal = (
+  request: UnlinkConversationGoalRequest
+): Promise<TodoConversationContext> =>
+  getTransport().call("todo_unlink_conversation_goal", { request })
+export const todoUndoConversationTurnEvent = (
+  request: UndoConversationTurnEventRequest
+): Promise<TodoConversationContext> =>
+  getTransport().call("todo_undo_conversation_turn_event", { request })
+export const todoRebindConversationTurnEvent = (
+  request: RebindConversationTurnEventRequest
+): Promise<TodoConversationContext> =>
+  getTransport().call("todo_rebind_conversation_turn_event", { request })
+export const todoGetGoal = (id: string): Promise<TodoGoalDetail> =>
+  getTransport().call("todo_get_goal", { id })
+export const todoCreateGoal = (
+  request: CreateTodoGoalRequest
+): Promise<TodoGoalDetail> =>
+  getTransport().call("todo_create_goal", { request })
+export const todoUpdateGoal = (
+  id: string,
+  request: UpdateTodoGoalRequest
+): Promise<TodoGoalDetail> =>
+  getTransport().call("todo_update_goal", { id, request })
+export const todoDeleteGoal = (id: string): Promise<void> =>
+  getTransport().call("todo_delete_goal", { id })
+export const todoAddAttachmentPaths = (
+  goalId: string,
+  request: AddTodoAttachmentPathsRequest
+): Promise<TodoAttachmentInfo[]> =>
+  getTransport().call("todo_add_attachment_paths", { goalId, request })
+export const todoUploadAttachmentFiles = (
+  goalId: string,
+  request: UploadTodoAttachmentsRequest
+): Promise<TodoAttachmentInfo> =>
+  getTransport().call("todo_upload_attachment_files", { goalId, request })
+export const todoUpdateAttachment = (
+  id: string,
+  request: UpdateTodoAttachmentRequest
+): Promise<TodoAttachmentInfo> =>
+  getTransport().call("todo_update_attachment", { id, request })
+export const todoDeleteAttachment = (id: string): Promise<void> =>
+  getTransport().call("todo_delete_attachment", { id })
+export const todoReadAttachmentTree = (
+  id: string
+): Promise<TodoAttachmentTreeNode> =>
+  getTransport().call("todo_read_attachment_tree", { id })
+export const todoReadAttachmentPreview = (
+  request: ReadTodoAttachmentPreviewRequest
+): Promise<TodoAttachmentPreview> =>
+  getTransport().call("todo_read_attachment_preview", { request })
+export const todoExportMarkdown = (id: string): Promise<string> =>
+  getTransport().call("todo_export_markdown", { id })
+export const todoImportMarkdown = (
+  request: ImportTodoMarkdownRequest
+): Promise<TodoGoalDetail> =>
+  getTransport().call("todo_import_markdown", { request })
+export const todoSyncMarkdownNow = (
+  id: string,
+  request: SyncTodoMarkdownRequest
+): Promise<TodoGoalDetail> =>
+  getTransport().call("todo_sync_markdown_now", { id, request })
 import {
   codegAuthHeaders,
   getCodegToken,
@@ -412,7 +512,8 @@ export async function acpPrompt(
   folderId: number | null = null,
   conversationId: number | null = null,
   clientMessageId: string | null = null,
-  rewind: PromptRewindTarget | null = null
+  rewind: PromptRewindTarget | null = null,
+  trackTodoGoal?: boolean | null
 ): Promise<void> {
   try {
     await getTransport().call("acp_prompt", {
@@ -427,6 +528,7 @@ export async function acpPrompt(
       conversationId,
       clientMessageId,
       ...(rewind ? { rewind } : {}),
+      trackTodoGoal: trackTodoGoal ?? null,
     })
   } catch (e) {
     if (isTurnInProgressRejection(e)) throw new TurnBusyError()

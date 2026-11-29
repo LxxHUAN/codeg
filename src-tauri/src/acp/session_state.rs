@@ -303,6 +303,7 @@ pub struct SessionState {
     /// whatever became of the earlier card. Per-turn, like `active_tool_calls`.
     pub permission_matched_calls: BTreeSet<String>,
     pub pending_permission: Option<PendingPermissionState>,
+    pub pending_todo_turn: Option<crate::todo_sync::PendingTodoTurnMeta>,
 
     /// The agent's in-flight `ask_user_question` (one set of multiple-choice
     /// questions awaiting the user's answer). Set by `QuestionRequest`, cleared
@@ -1035,6 +1036,7 @@ impl SessionState {
             qoder_ask_replies: BTreeMap::new(),
             permission_matched_calls: BTreeSet::new(),
             pending_permission: None,
+            pending_todo_turn: None,
             pending_question: None,
             pending_plan_approval: None,
             ask_delegate: None,

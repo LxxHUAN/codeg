@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react"
 import { useTranslations } from "next-intl"
 import { isImeCompositionKey } from "@/lib/ime-composition"
@@ -187,6 +188,7 @@ export type ComposerInjectContent =
     }
 
 interface MessageInputProps {
+  composerExtraLeft?: ReactNode
   enablePromptRewrite?: boolean
   onSend: (draft: PromptDraft, modeId?: string | null) => void
   placeholder?: string
@@ -344,6 +346,7 @@ function SelectorLoadingChip({ label }: { label: string }) {
 }
 
 export function MessageInput({
+  composerExtraLeft,
   enablePromptRewrite = false,
   onSend,
   placeholder,
@@ -2298,6 +2301,7 @@ export function MessageInput({
                       onChange={handleSessionSettingChange}
                     />
                   )}
+                  {composerExtraLeft}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
                   {enablePromptRewrite && !isEditingQueueItem && (

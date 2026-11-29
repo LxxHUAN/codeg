@@ -1569,6 +1569,7 @@ impl ConnectionManager {
             conversation_id,
             delegation,
             None,
+            Some(false),
         )
         .await
     }
@@ -1591,6 +1592,7 @@ impl ConnectionManager {
         conversation_id: Option<i32>,
         delegation: Option<crate::acp::delegation::spawner::DelegationLink>,
         client_message_id: Option<String>,
+        track_todo_goal: Option<bool>,
     ) -> Result<Option<i32>, AcpError> {
         self.send_prompt_linked_full(
             db,
@@ -1604,6 +1606,7 @@ impl ConnectionManager {
             None,
             None,
             None,
+            track_todo_goal,
         )
         .await
     }
@@ -1632,6 +1635,7 @@ impl ConnectionManager {
             reply_token,
             None,
             None,
+            Some(false),
         )
         .await
     }
@@ -1664,6 +1668,7 @@ impl ConnectionManager {
             None,
             Some(receipt),
             None,
+            Some(false),
         )
         .await
     }
@@ -1696,6 +1701,7 @@ impl ConnectionManager {
             None,
             None,
             None,
+            Some(false),
         )
         .await
     }
@@ -1710,12 +1716,13 @@ impl ConnectionManager {
         conversation_id: Option<i32>,
         delegation: Option<crate::acp::delegation::spawner::DelegationLink>,
         client_message_id: Option<String>,
-        internal_suffix: Vec<PromptInputBlock>,
+        mut internal_suffix: Vec<PromptInputBlock>,
         reply_token: Option<String>,
         receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
         // An edited message's rewind, done in the same step as its admission
         // (see `send_prompt_linked_rewinding`).
         rewind: Option<crate::acp::rewind::RewindTarget>,
+        track_todo_goal: Option<bool>,
     ) -> Result<Option<i32>, AcpError> {
         // Reject an empty prompt up front, BEFORE any side effects: linking /
         // creating the conversation row, flipping it to InProgress, or emitting
@@ -2271,6 +2278,26 @@ impl ConnectionManager {
         // for a prompt that never reached the agent, so without this the
         // lifecycle subscriber's PendingReview write also never fires and the
         // row would be stuck until a follow-up `send_prompt_linked` re-flipped it.
+        if delegation.is_none() {
+            if let Some(cid) = conversation_id_for_status {
+                let turn_key = user_message.as_ref().map(|(id, _)| id.clone())
+                    .unwrap_or_else(|| format!("turn-{}-{}", conn_id, chrono::Utc::now().timestamp_millis()));
+                match crate::db::service::todo_service::prepare_conversation_turn_todo_injection(
+                    &db.conn, cid, track_todo_goal, turn_key, first_prompt_title.clone(), user_prompt_preview.clone()
+                ).await {
+                    Ok(Some((suffix, meta))) => {
+                        internal_suffix.push(suffix);
+                        state_arc.write().await.pending_todo_turn = Some(meta);
+                    }
+                    Ok(None) => { state_arc.write().await.pending_todo_turn = None; }
+                    Err(error) => {
+                        tracing::warn!(conversation_id = cid, error = %error, "TODO injection preparation failed");
+                        state_arc.write().await.pending_todo_turn = None;
+                    }
+                }
+            }
+        }
+
         match self
             .send_prompt_inner(
                 conn_id,
@@ -2325,6 +2352,7 @@ impl ConnectionManager {
                 Ok(conversation_id_for_status)
             }
             Err(send_err) => {
+                state_arc.write().await.pending_todo_turn = None;
                 if let Some(cid) = conversation_id_for_status {
                     match conversation_service::update_status(
                         &db.conn,
@@ -2607,6 +2635,7 @@ impl ConnectionManager {
         conversation_id: Option<i32>,
         client_message_id: Option<String>,
         rewind: crate::acp::rewind::RewindTarget,
+        track_todo_goal: Option<bool>,
     ) -> Result<Option<i32>, AcpError> {
         self.send_prompt_linked_full(
             db,
@@ -2620,6 +2649,7 @@ impl ConnectionManager {
             None,
             None,
             Some(rewind),
+            track_todo_goal,
         )
         .await
     }
@@ -7674,6 +7704,7 @@ mod tests {
             None,
             None,
             Some("optimistic-route".into()),
+            None,
         )
         .await
         .unwrap();
@@ -7863,6 +7894,7 @@ mod tests {
             None,
             None,
             Some("optimistic-reserved".into()),
+            None,
         )
         .await
         .expect("an invisible control character must not block the send");
@@ -8642,6 +8674,7 @@ mod tests {
                     agent_message_id: "u2".into(),
                     text: "original".into(),
                 },
+                None,
             )
             .await
             .expect_err("no rewind, no send");
@@ -8680,6 +8713,7 @@ mod tests {
             None,
             None,
             Some("optimistic-abc".to_string()),
+            None,
         )
         .await
         .expect("send");
