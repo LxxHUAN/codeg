@@ -56,13 +56,45 @@ export function serializeSubgoalsMd(blocks: SubgoalBlock[]): string {
 }
 
 export function countSubgoalProgress(md: string) {
-  const tasks = parseSubgoalsMd(md).filter((b) => b.kind === "task")
+  return countSubgoalBlocksProgress(parseSubgoalsMd(md))
+}
+
+export function countSubgoalBlocksProgress(blocks: SubgoalBlock[]) {
+  const tasks = blocks.filter((b) => b.kind === "task")
   const done = tasks.filter((b) => b.checked).length
   return {
     done,
     total: tasks.length,
     pct: tasks.length ? Math.round((done * 100) / tasks.length) : 0,
   }
+}
+
+export function computeSubgoalBlockKeys(blocks: SubgoalBlock[]): string[] {
+  const counts = new Map<string, number>()
+  const parents: string[] = []
+  let heading = ""
+  return blocks.map((block) => {
+    if (block.kind === "task")
+      parents.length = Math.min(parents.length, block.level)
+    else if (block.kind !== "blank") parents.length = 0
+    const parent =
+      block.kind === "task" ? (parents[parents.length - 1] ?? heading) : ""
+    const name = block.kind === "task" ? block.text : block.raw
+    const path =
+      parent +
+      "/" +
+      JSON.stringify([
+        block.kind,
+        block.kind === "task" ? block.level : 0,
+        name,
+      ])
+    const occurrence = counts.get(path) ?? 0
+    counts.set(path, occurrence + 1)
+    const key = path + ":" + occurrence
+    if (block.kind === "task") parents[block.level] = key
+    if (block.kind === "heading") heading = key
+    return key
+  })
 }
 
 function subtreeEnd(blocks: SubgoalBlock[], idx: number): number {

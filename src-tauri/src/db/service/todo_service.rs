@@ -1,10 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use chrono::Utc;
 use sea_orm::{sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, TransactionTrait};
 
-use crate::db::entities::{folder, todo_attachment as attachment, todo_goal as goal};
+use crate::db::entities::{folder, todo_attachment as attachment, todo_goal as goal, todo_goal_conversation as link};
 use crate::db::error::DbError;
 use crate::db::AppDatabase;
 use crate::models::todo::*;
@@ -23,30 +24,50 @@ fn validate_goal(title: &str, status: &str, priority: &str, due: Option<&str>) -
     Ok(())
 }
 
-async fn detail(db: &AppDatabase, row: goal::Model) -> Result<TodoGoalDetail, DbError> {
-    let linked_conversation_ids = crate::db::entities::todo_goal_conversation::Entity::find()
-        .filter(crate::db::entities::todo_goal_conversation::Column::GoalId.eq(row.id.clone()))
-        .all(&db.conn).await?.into_iter().map(|link| link.conversation_id).collect();
-    let folder_name = if let Some(id) = row.folder_id {
-        folder::Entity::find_by_id(id).one(&db.conn).await?.map(|f| f.name)
-    } else { None };
-    let attachments = attachment::Entity::find().filter(attachment::Column::GoalId.eq(row.id.clone()))
-        .order_by_asc(attachment::Column::CreatedAt).all(&db.conn).await?
-        .into_iter().map(attachment_info).collect();
-    Ok(TodoGoalDetail {
-        id: row.id, title: row.title, description_md: row.description_md, subgoals_md: row.subgoals_md,
-        status: row.status, origin: row.origin, locked_fields: sync::parse_locked_fields(&row.locked_fields_json), rev: row.rev, linked_conversation_ids,
-        priority: row.priority, folder_id: row.folder_id, folder_name,
-        color: row.color, due_date: row.due_date, pinned: row.pinned,
-        tags: serde_json::from_str(&row.tags_json).unwrap_or_default(), md_sync_enabled: row.md_sync_enabled,
-        md_sync_path: row.md_sync_path, md_last_synced_at: row.md_last_synced_at,
-        sort_order: row.sort_order, created_at: row.created_at, updated_at: row.updated_at, attachments,
-    })
+async fn goal_details(db: &AppDatabase, rows: Vec<goal::Model>) -> Result<Vec<TodoGoalDetail>, DbError> {
+    if rows.is_empty() { return Ok(Vec::new()); }
+    let goal_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let mut linked = sync::conversation_ids_by_goal(&db.conn, &goal_ids).await?;
+    let folder_ids: HashSet<_> = rows.iter().filter_map(|r| r.folder_id).collect();
+    let folders = if folder_ids.is_empty() { HashMap::new() } else {
+        folder::Entity::find().filter(folder::Column::Id.is_in(folder_ids))
+            .all(&db.conn).await?.into_iter().map(|f| (f.id, f.name)).collect()
+    };
+    let mut by_goal: HashMap<String, Vec<_>> = HashMap::new();
+    let mut exists_cache = HashMap::new();
+    for row in attachment::Entity::find().filter(attachment::Column::GoalId.is_in(goal_ids))
+        .order_by_asc(attachment::Column::CreatedAt).all(&db.conn).await? {
+        let active = attachment_path(&row);
+        let exists = *exists_cache.entry(active.to_owned()).or_insert_with(|| !active.is_empty() && Path::new(active).exists());
+        by_goal.entry(row.goal_id.clone()).or_default().push(attachment_with_exists(row, exists));
+    }
+    Ok(rows.into_iter().map(|row| {
+        let attachments = by_goal.remove(&row.id).unwrap_or_default();
+        let linked_conversation_ids = linked.remove(&row.id).unwrap_or_default();
+        let folder_name = row.folder_id.and_then(|id| folders.get(&id).cloned());
+        TodoGoalDetail {
+            id: row.id, title: row.title, description_md: row.description_md, subgoals_md: row.subgoals_md,
+            status: row.status, origin: row.origin, locked_fields: sync::parse_locked_fields(&row.locked_fields_json), rev: row.rev, linked_conversation_ids,
+            priority: row.priority, folder_id: row.folder_id, folder_name,
+            color: row.color, due_date: row.due_date, pinned: row.pinned,
+            tags: serde_json::from_str(&row.tags_json).unwrap_or_default(), md_sync_enabled: row.md_sync_enabled,
+            md_sync_path: row.md_sync_path, md_last_synced_at: row.md_last_synced_at,
+            sort_order: row.sort_order, created_at: row.created_at, updated_at: row.updated_at, attachments,
+        }
+    }).collect())
+}
+
+fn attachment_path(row: &attachment::Model) -> &str {
+    if row.storage_mode == "copy" { row.stored_path.as_deref().unwrap_or("") } else { &row.original_path }
 }
 
 fn attachment_info(row: attachment::Model) -> TodoAttachmentInfo {
-    let active = if row.storage_mode == "copy" { row.stored_path.as_deref().unwrap_or("") } else { &row.original_path };
+    let active = attachment_path(&row);
     let exists = !active.is_empty() && Path::new(active).exists();
+    attachment_with_exists(row, exists)
+}
+
+fn attachment_with_exists(row: attachment::Model, exists: bool) -> TodoAttachmentInfo {
     TodoAttachmentInfo {
         id: row.id, goal_id: row.goal_id, kind: row.kind, storage_mode: row.storage_mode,
         display_name: row.display_name, original_path: row.original_path, stored_path: row.stored_path,
@@ -55,26 +76,24 @@ fn attachment_info(row: attachment::Model) -> TodoAttachmentInfo {
     }
 }
 
+// shortcut: goals list is unpaginated; add cursor pagination if >500 goals
 pub async fn list_goals(db: &AppDatabase, query: Option<TodoGoalListQuery>) -> Result<Vec<TodoGoalDetail>, DbError> {
     let mut goals = goal::Entity::find();
     if let Some(cid) = query.and_then(|q| q.conversation_id) {
-        let linked_ids = crate::db::entities::todo_goal_conversation::Entity::find()
-            .filter(crate::db::entities::todo_goal_conversation::Column::ConversationId.eq(cid))
+        let linked_ids = link::Entity::find()
+            .filter(link::Column::ConversationId.eq(cid))
             .all(&db.conn).await?.into_iter().map(|link| link.goal_id).collect::<Vec<_>>();
         if linked_ids.is_empty() { return Ok(Vec::new()); }
         goals = goals.filter(goal::Column::Id.is_in(linked_ids));
     }
     let rows = goals.order_by_desc(goal::Column::Pinned)
         .order_by_asc(goal::Column::SortOrder).order_by_desc(goal::Column::CreatedAt).all(&db.conn).await?;
-    let mut result = Vec::with_capacity(rows.len());
-    for row in rows { result.push(detail(db, row).await?); }
-    Ok(result)
+    goal_details(db, rows).await
 }
 
 pub async fn get_goal(db: &AppDatabase, id: &str) -> Result<TodoGoalDetail, DbError> {
-    let row = goal::Entity::find_by_id(id.to_owned()).one(&db.conn).await?
-        .ok_or_else(|| DbError::NotFound(format!("TODO goal {id}")))?;
-    detail(db, row).await
+    let rows = goal::Entity::find_by_id(id.to_owned()).all(&db.conn).await?;
+    goal_details(db, rows).await?.pop().ok_or_else(|| DbError::NotFound(format!("TODO goal {id}")))
 }
 
 async fn sync_if_enabled(db: &AppDatabase, data_dir: &Path, id: &str) -> Result<TodoGoalDetail, DbError> {
@@ -358,6 +377,49 @@ mod tests {
             status: None, priority: None, folder_id: None, color: None, due_date: None,
             pinned: false, tags: vec![], md_sync_enabled: false, md_sync_path: None, sort_order: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn list_goals_preserves_order_and_groups_related_rows() {
+        use crate::db::test_helpers::{seed_conversation, seed_folder};
+        use crate::models::agent::AgentType;
+        let db = fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = seed_folder(&db, "/tmp/batch-folder").await;
+        let cid = seed_conversation(&db, folder, AgentType::Codex).await;
+        let mut ids = Vec::new();
+        for (i, (title, pinned, position)) in [
+            ("old", false, 1), ("pinned", true, 5), ("first", false, 0), ("new", false, 1),
+        ].into_iter().enumerate() {
+            let req = CreateTodoGoalRequest { pinned, sort_order: position, folder_id: Some(folder), ..draft(title) };
+            let row = create_goal(&db, dir.path(), req).await.unwrap();
+            goal::Entity::update_many().filter(goal::Column::Id.eq(&row.id))
+                .col_expr(goal::Column::CreatedAt, Expr::value(chrono::DateTime::from_timestamp(i as i64, 0).unwrap()))
+                .exec(&db.conn).await.unwrap();
+            ids.push(row.id);
+        }
+        link_conversation_goal(&db.conn, LinkConversationGoalRequest {
+            conversation_id: cid, goal_id: ids[1].clone(), set_active: None,
+        }, None).await.unwrap();
+        let mut attachments = Vec::new();
+        for (i, name) in ["z.txt", "a.txt"].into_iter().enumerate() {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            let req = AddTodoAttachmentPathsRequest { paths: vec![path.to_string_lossy().into_owned()], storage_mode: "ref".into() };
+            let row = add_attachment_paths(&db, dir.path(), &ids[1], req).await.unwrap().pop().unwrap();
+            attachment::Entity::update_many().filter(attachment::Column::Id.eq(&row.id))
+                .col_expr(attachment::Column::CreatedAt, Expr::value(chrono::DateTime::from_timestamp(2 - i as i64, 0).unwrap()))
+                .exec(&db.conn).await.unwrap();
+            attachments.push(row.id);
+        }
+        std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+        let rows = list_goals(&db, None).await.unwrap();
+        assert_eq!(rows.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["pinned", "first", "new", "old"]);
+        assert_eq!(rows[0].folder_name.as_deref(), Some("batch-folder"));
+        assert_eq!(rows[0].linked_conversation_ids, [cid]);
+        assert_eq!(rows[0].attachments.iter().map(|a| (&a.id, a.exists)).collect::<Vec<_>>(),
+            [(&attachments[1], false), (&attachments[0], true)]);
+        assert!(rows[1..].iter().all(|g| g.linked_conversation_ids.is_empty() && g.attachments.is_empty()));
     }
 
     #[tokio::test]

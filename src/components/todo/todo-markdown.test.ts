@@ -3,6 +3,8 @@ import {
   buildDispatchPrompt,
   buildGoalExportFilename,
   collectSubgoalSubtree,
+  computeSubgoalBlockKeys,
+  countSubgoalBlocksProgress,
   countSubgoalProgress,
   getDescendantStats,
   insertChildSubgoal,
@@ -41,6 +43,26 @@ describe("TODO Markdown", () => {
       done: 1,
       total: 4,
       pct: 25,
+    })
+  })
+
+  it("counts parsed tasks and preserves a later task path when splitting an earlier sibling", () => {
+    const blocks = parseSubgoalsMd(
+      "### Group\n- [ ] First\n- [x] Later\n  > Note\n- [ ] Later"
+    )
+    const keys = computeSubgoalBlockKeys(blocks)
+    expect(new Set(keys).size).toBe(keys.length)
+    const split = insertChildSubgoal(blocks, 1, "Later")
+    expect(computeSubgoalBlockKeys(split).slice(3)).toEqual(keys.slice(2))
+    expect(countSubgoalBlocksProgress(split)).toEqual({
+      done: 1,
+      total: 4,
+      pct: 25,
+    })
+    expect(countSubgoalBlocksProgress([])).toEqual({
+      done: 0,
+      total: 0,
+      pct: 0,
     })
   })
 

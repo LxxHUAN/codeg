@@ -249,6 +249,7 @@ describe("sidebar nav items", () => {
       "automations",
       "tasks",
       "todo",
+      "groupChat",
       "forge",
       "canvas",
       "harness",
@@ -262,6 +263,7 @@ describe("sidebar nav items", () => {
     for (const id of SIDEBAR_NAV_ITEM_IDS) {
       expect(typeof labels[id]).toBe("string")
     }
+    expect(enMessages.Folder.sidebar.groupChat).toBe("Group Chat")
     expect(enMessages.Folder.sidebar.harness).toBe("Harness Engineering")
   })
 

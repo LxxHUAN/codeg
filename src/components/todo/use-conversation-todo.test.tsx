@@ -41,6 +41,103 @@ function context(title: string): TodoConversationContext {
 }
 
 describe("useConversationTodo", () => {
+  it("keeps a draft opt-out while the persisted context loads and resets it when returning to draft", async () => {
+    getContext.mockReset()
+    let finishLoad!: (value: TodoConversationContext) => void
+    getContext.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishLoad = resolve
+        })
+    )
+    const { result, rerender } = renderHook(
+      ({ conversationId }) =>
+        useConversationTodo({ conversationId, enabled: true }),
+      { initialProps: { conversationId: null as number | null } }
+    )
+    act(() => result.current.toggleTracking(false))
+    expect(result.current.trackingEnabled).toBe(false)
+
+    act(() => result.current.bindDraftConversation(42, false, true))
+    rerender({ conversationId: 42 })
+    expect(result.current.trackingEnabled).toBe(false)
+    await waitFor(() => expect(getContext).toHaveBeenCalledTimes(1))
+    await act(async () =>
+      finishLoad({
+        ...context("Persisted"),
+        conversationId: 42,
+        trackingEnabled: false,
+      })
+    )
+    expect(result.current.trackingEnabled).toBe(false)
+
+    rerender({ conversationId: null })
+    expect(result.current.trackingEnabled).toBe(true)
+  })
+
+  it("does not leak a draft opt-out to an unrelated conversation", () => {
+    getContext.mockReset()
+    getContext.mockResolvedValue(context("Unrelated"))
+    const { result, rerender } = renderHook(
+      ({ conversationId }) =>
+        useConversationTodo({ conversationId, enabled: true }),
+      { initialProps: { conversationId: null as number | null } }
+    )
+    act(() => result.current.toggleTracking(false))
+    rerender({ conversationId: 99 })
+    expect(result.current.trackingEnabled).toBe(true)
+  })
+
+  it("holds an unpersisted draft opt-out through a stale load until finalized", async () => {
+    getContext.mockReset()
+    let finishLoad!: (value: TodoConversationContext) => void
+    getContext.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishLoad = resolve
+        })
+    )
+    getContext.mockResolvedValueOnce({
+      ...context("Refreshed"),
+      conversationId: 42,
+      trackingEnabled: false,
+    })
+    const { result, rerender } = renderHook(
+      ({ conversationId }) =>
+        useConversationTodo({ conversationId, enabled: true }),
+      { initialProps: { conversationId: null as number | null } }
+    )
+    act(() => result.current.bindDraftConversation(42, false, false))
+    rerender({ conversationId: 42 })
+    await waitFor(() => expect(getContext).toHaveBeenCalledTimes(1))
+    await act(async () =>
+      finishLoad({
+        ...context("Stale"),
+        conversationId: 42,
+        trackingEnabled: true,
+      })
+    )
+    expect(result.current.trackingEnabled).toBe(false)
+    expect(result.current.context?.trackingEnabled).toBe(false)
+
+    act(() => result.current.finalizeDraftOptOut(42))
+    await waitFor(() => expect(getContext).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(result.current.context?.linkedGoals[0].title).toBe("Refreshed")
+    )
+    expect(result.current.trackingEnabled).toBe(false)
+
+    act(() => result.current.bindDraftConversation(42, false, false))
+    updateState.mockReset()
+    updateState.mockResolvedValueOnce({
+      ...context("Explicit"),
+      conversationId: 42,
+      trackingEnabled: true,
+    })
+    act(() => result.current.toggleTracking(true))
+    await waitFor(() => expect(result.current.trackingEnabled).toBe(true))
+  })
+
   it("keeps context and loading stable during a background refresh", async () => {
     getContext.mockReset()
     getContext.mockResolvedValueOnce(context("Before"))

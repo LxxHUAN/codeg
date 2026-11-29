@@ -23,7 +23,7 @@ fn summary(row: &goal::Model, ids: Vec<i32>) -> TodoGoalSummary {
     TodoGoalSummary { id: row.id.clone(), title: row.title.clone(), description_md: row.description_md.clone(), subgoals_md: row.subgoals_md.clone(), status: row.status.clone(), folder_id: row.folder_id, origin: row.origin.clone(), locked_fields: parse_locked_fields(&row.locked_fields_json), rev: row.rev, linked_conversation_ids: ids }
 }
 fn item(row: event::Model, title: Option<String>) -> TodoConversationTurnEventItem {
-    TodoConversationTurnEventItem { id: row.id, conversation_id: row.conversation_id, turn_key: row.turn_key, goal_id: row.goal_id, goal_title: title, relation: row.relation, source: row.source, summary: row.summary, ops: serde_json::from_str(&row.ops_json).unwrap_or_default(), skipped_locked: serde_json::from_str(&row.skipped_locked_json).unwrap_or_default(), reverted_at: row.reverted_at, created_at: row.created_at }
+    TodoConversationTurnEventItem { id: row.id, conversation_id: row.conversation_id, conversation_title: None, turn_key: row.turn_key, goal_id: row.goal_id, goal_title: title, relation: row.relation, source: row.source, summary: row.summary, ops: serde_json::from_str(&row.ops_json).unwrap_or_default(), skipped_locked: serde_json::from_str(&row.skipped_locked_json).unwrap_or_default(), reverted_at: row.reverted_at, created_at: row.created_at }
 }
 fn emit(emitter: Option<&EventEmitter>, cid: i32, active: Option<String>, event_id: Option<String>) {
     if let Some(emitter) = emitter { emit_event(emitter, "todo://conversation-sync", TodoConversationSyncEventPayload { conversation_id: cid, active_goal_id: active, event_id, reason: None }); }
@@ -58,23 +58,71 @@ pub async fn is_conversation_todo_eligible<C: ConnectionTrait>(db: &C, conversat
 }
 async fn linked_rows(db: &DatabaseConnection, cid: i32) -> Result<Vec<goal::Model>, DbError> {
     let links = link::Entity::find().filter(link::Column::ConversationId.eq(cid)).order_by_asc(link::Column::CreatedAt).all(db).await?;
-    let mut rows = Vec::new();
-    for l in links { if let Some(row) = goal::Entity::find_by_id(l.goal_id).one(db).await? { rows.push(row); } }
-    Ok(rows)
+    if links.is_empty() { return Ok(Vec::new()); }
+    let goal_ids: Vec<String> = links.iter().map(|l| l.goal_id.clone()).collect();
+    let mut goals: HashMap<_, _> = goal::Entity::find()
+        .filter(goal::Column::Id.is_in(goal_ids))
+        .all(db).await?.into_iter().map(|row| (row.id.clone(), row)).collect();
+    Ok(links.into_iter().filter_map(|l| goals.remove(&l.goal_id)).collect())
 }
+
+pub(super) async fn conversation_ids_by_goal(db: &DatabaseConnection, ids: &[String]) -> Result<HashMap<String, Vec<i32>>, DbError> {
+    let mut linked: HashMap<_, Vec<_>> = HashMap::new();
+    if ids.is_empty() { return Ok(linked); }
+    for row in link::Entity::find().filter(link::Column::GoalId.is_in(ids.iter().cloned())).all(db).await? {
+        linked.entry(row.goal_id).or_default().push(row.conversation_id);
+    }
+    Ok(linked)
+}
+
+async fn fill_goal_titles(db: &DatabaseConnection, events: &mut [TodoConversationTurnEventItem]) -> Result<(), DbError> {
+    let ids = events.iter().filter_map(|e| e.goal_id.clone()).collect::<HashSet<_>>();
+    if ids.is_empty() { return Ok(()); }
+    let titles: HashMap<String, String> = goal::Entity::find().select_only()
+        .columns([goal::Column::Id, goal::Column::Title]).filter(goal::Column::Id.is_in(ids))
+        .into_tuple().all(db).await?.into_iter().collect();
+    for ev in events { ev.goal_title = ev.goal_id.as_ref().and_then(|id| titles.get(id)).cloned(); }
+    Ok(())
+}
+
+pub async fn list_turn_events(db: &DatabaseConnection, query: Option<TodoTurnEventListQuery>) -> Result<Vec<TodoConversationTurnEventItem>, DbError> {
+    let query = query.unwrap_or_default();
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let mut select = event::Entity::find().order_by_desc(event::Column::CreatedAt).order_by_desc(event::Column::Id);
+    if let (Some(time), Some(id)) = (query.before_created_at, query.before_id) {
+        select = select.filter(sea_orm::Condition::any()
+            .add(event::Column::CreatedAt.lt(time))
+            .add(sea_orm::Condition::all().add(event::Column::CreatedAt.eq(time)).add(event::Column::Id.lt(id))));
+    }
+    if let Some(gid) = query.goal_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        // Guard legacy malformed JSON before asking SQLite to expand the operations.
+        let op_match = sea_orm::sea_query::Expr::cust_with_values(
+            "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(ops_json) THEN ops_json ELSE '[]' END) AS op WHERE CASE WHEN op.type = 'object' THEN json_extract(op.value, '$.goalId') END = ?)",
+            [gid.to_owned()],
+        );
+        select = select.filter(sea_orm::Condition::any().add(event::Column::GoalId.eq(gid)).add(op_match));
+    }
+    let mut events: Vec<_> = select.limit(limit).all(db).await?.into_iter().map(|row| item(row, None)).collect();
+    if events.is_empty() { return Ok(events); }
+    fill_goal_titles(db, &mut events).await?;
+    let ids = events.iter().map(|e| e.conversation_id).collect::<HashSet<_>>();
+    let titles: HashMap<i32, Option<String>> = conversation::Entity::find().select_only()
+        .columns([conversation::Column::Id, conversation::Column::Title]).filter(conversation::Column::Id.is_in(ids))
+        .into_tuple().all(db).await?.into_iter().collect();
+    for ev in &mut events { ev.conversation_title = titles.get(&ev.conversation_id).cloned().flatten(); }
+    Ok(events)
+}
+
 pub async fn get_conversation_context(db: &DatabaseConnection, conversation_id: i32) -> Result<TodoConversationContext, DbError> {
     let eligible = is_conversation_todo_eligible(db, conversation_id).await?;
     let state_row = state::Entity::find_by_id(conversation_id).one(db).await?;
-    let mut linked_goals = Vec::new();
-    for row in linked_rows(db, conversation_id).await? {
-        let ids = link::Entity::find().filter(link::Column::GoalId.eq(row.id.clone())).all(db).await?.into_iter().map(|r| r.conversation_id).collect();
-        linked_goals.push(summary(&row, ids));
-    }
-    let mut recent_events = Vec::new();
-    for row in event::Entity::find().filter(event::Column::ConversationId.eq(conversation_id)).order_by_desc(event::Column::CreatedAt).limit(20).all(db).await? {
-        let title = if let Some(id) = &row.goal_id { goal::Entity::find_by_id(id.clone()).one(db).await?.map(|r| r.title) } else { None };
-        recent_events.push(item(row, title));
-    }
+    let rows = linked_rows(db, conversation_id).await?;
+    let goal_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let mut ids = conversation_ids_by_goal(db, &goal_ids).await?;
+    let linked_goals = rows.iter().map(|row| summary(row, ids.remove(&row.id).unwrap_or_default())).collect();
+    let mut recent_events: Vec<_> = event::Entity::find().filter(event::Column::ConversationId.eq(conversation_id))
+        .order_by_desc(event::Column::CreatedAt).limit(20).all(db).await?.into_iter().map(|r| item(r, None)).collect();
+    fill_goal_titles(db, &mut recent_events).await?;
     Ok(TodoConversationContext { conversation_id, eligible, tracking_enabled: state_row.as_ref().map_or(eligible, |r| r.tracking_enabled), active_goal_id: state_row.and_then(|r| r.active_goal_id), linked_goals, recent_events })
 }
 pub async fn update_conversation_state(db: &DatabaseConnection, req: UpdateConversationTodoStateRequest, emitter: Option<&EventEmitter>) -> Result<TodoConversationContext, DbError> {
@@ -117,16 +165,24 @@ pub async fn unlink_conversation_goal(db: &DatabaseConnection, req: UnlinkConver
     emit(emitter, req.conversation_id, context.active_goal_id.clone(), None);
     Ok(context)
 }
-pub async fn prepare_conversation_turn_todo_injection(db: &DatabaseConnection, cid: i32, track_todo_goal: Option<bool>, turn_key: String, first_prompt_title: Option<String>, user_prompt_preview: Option<String>) -> Result<Option<(PromptInputBlock, PendingTodoTurnMeta)>, DbError> {
+pub async fn prepare_conversation_turn_todo_injection(db: &DatabaseConnection, emitter: Option<&EventEmitter>, cid: i32, track_todo_goal: Option<bool>, turn_key: String, first_prompt_title: Option<String>, user_prompt_preview: Option<String>) -> Result<Option<(PromptInputBlock, PendingTodoTurnMeta)>, DbError> {
     if !is_conversation_todo_eligible(db, cid).await? { return Ok(None); }
     let old = state::Entity::find_by_id(cid).one(db).await?;
     let enabled = track_todo_goal.unwrap_or_else(|| old.as_ref().map_or(true, |r| r.tracking_enabled));
-    if old.is_none() || track_todo_goal.is_some() {
-        let active = old.and_then(|r| r.active_goal_id);
-        if state::Entity::find_by_id(cid).one(db).await?.is_some() {
-            let existing = state::Entity::find_by_id(cid).one(db).await?.unwrap();
-            let mut m: state::ActiveModel = existing.into(); m.tracking_enabled = Set(enabled); m.updated_at = Set(Utc::now()); m.update(db).await?;
-        } else { state::ActiveModel { conversation_id: Set(cid), tracking_enabled: Set(enabled), active_goal_id: Set(active), last_synced_turn_key: Set(None), updated_at: Set(Utc::now()) }.insert(db).await?; }
+    match old {
+        Some(existing) if existing.tracking_enabled != enabled => {
+            let active = existing.active_goal_id.clone();
+            let mut m: state::ActiveModel = existing.into();
+            m.tracking_enabled = Set(enabled);
+            m.updated_at = Set(Utc::now());
+            m.update(db).await?;
+            emit(emitter, cid, active, None);
+        }
+        None => {
+            state::ActiveModel { conversation_id: Set(cid), tracking_enabled: Set(enabled), active_goal_id: Set(None), last_synced_turn_key: Set(None), updated_at: Set(Utc::now()) }.insert(db).await?;
+            if !enabled { emit(emitter, cid, None, None); }
+        }
+        _ => {}
     }
     if !enabled { return Ok(None); }
     let context = get_conversation_context(db, cid).await?;
@@ -241,17 +297,19 @@ pub async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pe
                     let locked = parse_locked_fields(&old.locked_fields_json);
                     let mut row: goal::ActiveModel = old.clone().into();
                     let mut modified = false;
+                    let mut fields = Vec::new();
                     if op.op == "update_goal" {
                         for (field, value) in [("title", op.title), ("description_md", op.description_md), ("status", op.status)] {
                             let Some(value) = value else { continue; };
                             if locked.iter().any(|f| f == field) { skipped_locked.push(format!("{}:{}", id, field)); continue; }
                             match field {
-                                "title" if !value.trim().is_empty() => { let title = value.trim().chars().take(80).collect::<String>(); if old.title != title { row.title = Set(title); modified = true; } }
-                                "description_md" if old.description_md != value => { row.description_md = Set(value); modified = true; }
-                                "status" if ["active", "done", "paused"].contains(&value.as_str()) && old.status != value => { row.status = Set(value); modified = true; }
+                                "title" if !value.trim().is_empty() => { let title = value.trim().chars().take(80).collect::<String>(); if old.title != title { row.title = Set(title); fields.push(field); } }
+                                "description_md" if old.description_md != value => { row.description_md = Set(value); fields.push(field); }
+                                "status" if ["active", "done", "paused"].contains(&value.as_str()) && old.status != value => { row.status = Set(value); fields.push(field); }
                                 _ => {}
                             }
                         }
+                        modified = !fields.is_empty();
                     } else {
                         if locked.iter().any(|f| f == "subgoals_md") { skipped_locked.push(format!("{}:subgoals_md", id)); continue; }
                         let mut blocks = todo_sync::parse_subgoals_md(&old.subgoals_md);
@@ -266,7 +324,7 @@ pub async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pe
                         snapshot_goal(&mut snapshot, &old);
                         row.rev = Set(old.rev + 1); row.updated_at = Set(Utc::now()); row.update(&txn).await?;
                         changed.insert(id.clone());
-                        ops.push(TodoTurnOpSummary { op: op.op.clone(), goal_id: Some(id), goal_title: Some(old.title), detail: op.target_ref.or(op.parent_ref).unwrap_or_default() });
+                        ops.push(TodoTurnOpSummary { op: op.op.clone(), goal_id: Some(id), goal_title: Some(old.title), detail: if fields.is_empty() { op.target_ref.or(op.parent_ref).unwrap_or_default() } else { fields.join(", ") } });
                     }
                 }
                 _ => {}
@@ -377,11 +435,14 @@ async fn settle_turn_mutations<C: sea_orm::ConnectionTrait>(db: &C, row: &event:
     Ok(SettledMutations { changed, remaining_touched_goals, remaining_created_goals, remaining_created_links })
 }
 
-async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event::Model, snapshot: &BeforeSnapshot) -> Result<(), DbError> {
+async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event::Model, snapshot: &BeforeSnapshot, keep: Option<&str>) -> Result<(), DbError> {
+    let cid = row.conversation_id;
     let mut referenced = HashSet::new();
     if let Some(id) = &row.goal_id { referenced.insert(id.clone()); }
+    referenced.extend(snapshot.touched_goals.iter().map(|g| g.id.clone()));
     for (id, _) in &snapshot.created_links { referenced.insert(id.clone()); }
-    let events = event::Entity::find().filter(event::Column::ConversationId.eq(row.conversation_id)).all(db).await?;
+    if let Some(id) = keep { referenced.remove(id); }
+    let events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).all(db).await?;
     for earlier in events.iter().filter(|e| e.reverted_at.is_some() && e.id != row.id) {
         let Ok(before) = serde_json::from_str::<BeforeSnapshot>(&earlier.before_snapshot_json) else { continue; };
         for created in before.created_goals.iter().filter(|g| referenced.contains(&g.goal_id)) {
@@ -389,13 +450,25 @@ async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event:
             let Some(current) = goal::Entity::find_by_id(id.clone()).one(db).await? else { continue; };
             if current.rev != created.final_turn_rev { continue; }
             if todo_attachment::Entity::find().filter(todo_attachment::Column::GoalId.eq(id.clone())).count(db).await? != 0 { continue; }
-            if link::Entity::find().filter(link::Column::GoalId.eq(id.clone())).count(db).await? != 0 { continue; }
+            let links = link::Entity::find().filter(link::Column::GoalId.eq(id.clone()));
+            let other_conv_links = links.clone().filter(link::Column::ConversationId.ne(cid)).count(db).await?;
+            if other_conv_links != 0 { continue; }
             let referenced_by_live_event = events.iter().filter(|e| e.reverted_at.is_none() && e.id != row.id).any(|e| {
                 e.goal_id.as_deref() == Some(id.as_str())
                     || serde_json::from_str::<Vec<TodoTurnOpSummary>>(&e.ops_json).map(|ops| ops.iter().any(|op| op.goal_id.as_deref() == Some(id.as_str()))).unwrap_or(true)
                     || serde_json::from_str::<BeforeSnapshot>(&e.before_snapshot_json).map(|snap| snap.touched_goals.iter().any(|g| &g.id == id) || snap.created_goals.iter().any(|g| &g.goal_id == id) || snap.created_links.iter().any(|(goal_id, _)| goal_id == id)).unwrap_or(true)
             });
-            if !referenced_by_live_event { goal::Entity::delete_by_id(id.clone()).exec(db).await?; }
+            if referenced_by_live_event { continue; }
+            if let Some(existing) = links.filter(link::Column::ConversationId.eq(cid)).one(db).await? {
+                // A later link with the same pair may have been added manually.
+                if existing.created_at > earlier.created_at
+                    || !before.created_links.iter().any(|(gid, link_cid)| gid == id && *link_cid == cid)
+                {
+                    continue;
+                }
+                link::Entity::delete_by_id(existing.id).exec(db).await?;
+            }
+            goal::Entity::delete_by_id(id.clone()).exec(db).await?;
         }
     }
     Ok(())
@@ -410,7 +483,7 @@ pub async fn undo_conversation_turn_event(db: &DatabaseConnection, event_id: &st
     let other_events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).filter(event::Column::Id.ne(row.id.clone())).filter(event::Column::RevertedAt.is_null()).all(&txn).await?;
     let has_newer_active_event = other_events.iter().any(|other| other.created_at > row.created_at || (other.created_at == row.created_at && other.id > row.id));
     let settled = settle_turn_mutations(&txn, &row, &snapshot).await?;
-    delete_deferred_reverted_goals(&txn, &row, &snapshot).await?;
+    delete_deferred_reverted_goals(&txn, &row, &snapshot, None).await?;
     if let Some(current) = state::Entity::find_by_id(cid).one(&txn).await? {
         let current_linked = if let Some(id) = &current.active_goal_id { link::Entity::find().filter(link::Column::ConversationId.eq(cid)).filter(link::Column::GoalId.eq(id.clone())).one(&txn).await?.is_some() } else { false };
         if (!has_newer_active_event && (current.active_goal_id == snapshot.after_active_goal_id || !current_linked)) || (current.active_goal_id.is_some() && !current_linked) {
@@ -447,6 +520,7 @@ pub async fn rebind_conversation_turn_event(db: &DatabaseConnection, req: Rebind
         return Err(DbError::Validation("cannot rebind to a goal created by the same turn".into()));
     }
     let settled = settle_turn_mutations(&txn, &row, &snapshot).await?;
+    delete_deferred_reverted_goals(&txn, &row, &snapshot, Some(&req.target_goal_id)).await?;
     snapshot.touched_goals = settled.remaining_touched_goals;
     snapshot.created_goals = settled.remaining_created_goals;
     snapshot.created_links = settled.remaining_created_links;
@@ -469,6 +543,8 @@ mod tests {
     use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
     use crate::db::entities::{automation_run::AutomationRunStatus, work_task::WorkTaskStatus};
     use crate::models::agent::AgentType;
+    use crate::web::event_bridge::WebEventBroadcaster;
+    use std::sync::Arc;
 
     fn meta(cid: i32, key: &str, refs: HashMap<String, String>) -> PendingTodoTurnMeta {
         PendingTodoTurnMeta { conversation_id: cid, turn_key: key.into(), first_prompt_title: Some("Fallback".into()), user_prompt_preview: None, goal_ref_map: refs, subgoal_ref_map: HashMap::new(), subgoal_title_map: HashMap::new() }
@@ -487,6 +563,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_event_list_filters_primary_or_operation_before_limit_and_resolves_titles() {
+        let (db, cid) = setup().await;
+        conversation::Entity::update_many().filter(conversation::Column::Id.eq(cid))
+            .col_expr(conversation::Column::Title, sea_orm::sea_query::Expr::value("Review chat"))
+            .exec(&db.conn).await.unwrap();
+        let original = turn(&db, meta(cid, "primary", HashMap::new()), "fallback").await;
+        let gid = original.goal_id.unwrap();
+        let mut row = event::Entity::find_by_id(original.id).one(&db.conn).await.unwrap().unwrap();
+        event::Entity::update_many().filter(event::Column::Id.eq(&row.id))
+            .col_expr(event::Column::OpsJson, sea_orm::sea_query::Expr::value("[]")).exec(&db.conn).await.unwrap();
+        row.goal_id = None;
+        row.created_at += chrono::Duration::seconds(1);
+        for id in ["a-related", "z-unrelated"] {
+            row.id = id.into();
+            row.turn_key = id.into();
+            if id == "z-unrelated" { row.ops_json = "invalid".into(); }
+            event::Entity::insert(event::ActiveModel::from(row.clone())).exec(&db.conn).await.unwrap();
+        }
+        let all = list_turn_events(&db.conn, None).await.unwrap();
+        assert_eq!(all.iter().map(|e| e.turn_key.as_str()).collect::<Vec<_>>(), ["z-unrelated", "a-related", "primary"]);
+        assert!(all.iter().all(|e| e.conversation_title.as_deref() == Some("Review chat")));
+        assert_eq!(all[2].goal_title.as_deref(), Some("Fallback"));
+        let filter = |limit| Some(TodoTurnEventListQuery { goal_id: Some(format!(" {gid} ")), limit: Some(limit), ..Default::default() });
+        let matched = list_turn_events(&db.conn, filter(200)).await.unwrap();
+        assert_eq!(matched.iter().map(|e| e.turn_key.as_str()).collect::<Vec<_>>(), ["a-related", "primary"]);
+        let one = list_turn_events(&db.conn, filter(0)).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, "a-related");
+        let context = get_conversation_context(&db.conn, cid).await.unwrap();
+        assert_eq!(context.linked_goals[0].linked_conversation_ids, [cid]);
+        assert_eq!(context.recent_events.last().unwrap().goal_title.as_deref(), Some("Fallback"));
+    }
+
+    #[tokio::test]
+    async fn turn_event_cursor_pages_across_equal_timestamps() {
+        let (db, cid) = setup().await;
+        let first = turn(&db, meta(cid, "oldest", HashMap::new()), "fallback").await;
+        let mut row = event::Entity::find_by_id(first.id).one(&db.conn).await.unwrap().unwrap();
+        row.created_at += chrono::Duration::seconds(1);
+        for id in ["a", "b", "c"] {
+            row.id = id.into();
+            row.turn_key = id.into();
+            event::Entity::insert(event::ActiveModel::from(row.clone())).exec(&db.conn).await.unwrap();
+        }
+        let query = TodoTurnEventListQuery { limit: Some(2), ..Default::default() };
+        let page = list_turn_events(&db.conn, Some(query.clone())).await.unwrap();
+        assert_eq!(page.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["c", "b"]);
+        let cursor = page.last().unwrap();
+        let next = list_turn_events(&db.conn, Some(TodoTurnEventListQuery {
+            before_created_at: Some(cursor.created_at), before_id: Some(cursor.id.clone()), ..query
+        })).await.unwrap();
+        assert_eq!(next.iter().map(|e| e.turn_key.as_str()).collect::<Vec<_>>(), ["a", "oldest"]);
+    }
+
+    #[tokio::test]
     async fn internal_work_task_and_automation_run_never_track_goals() {
         let (db, task_cid) = setup().await;
         let folder = conversation::Entity::find_by_id(task_cid).one(&db.conn).await.unwrap().unwrap().folder_id;
@@ -497,7 +628,7 @@ mod tests {
             ..Default::default()
         }.insert(&db.conn).await.unwrap();
         assert!(!is_conversation_todo_eligible(&db.conn, task_cid).await.unwrap());
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, task_cid, None, "task".into(), None, None).await.unwrap().is_none());
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, None, task_cid, None, "task".into(), None, None).await.unwrap().is_none());
 
         let run_cid = seed_conversation(&db, folder, AgentType::Codex).await;
         let auto = automation::ActiveModel {
@@ -511,7 +642,7 @@ mod tests {
             conversation_id: Set(Some(run_cid)), created_at: Set(Utc::now()), ..Default::default()
         }.insert(&db.conn).await.unwrap();
         assert!(!is_conversation_todo_eligible(&db.conn, run_cid).await.unwrap());
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, run_cid, None, "run".into(), None, None).await.unwrap().is_none());
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, None, run_cid, None, "run".into(), None, None).await.unwrap().is_none());
         let last_run_cid = seed_conversation(&db, folder, AgentType::Codex).await;
         let mut auto_update: automation::ActiveModel = auto.into();
         auto_update.last_run_conversation_id = Set(Some(last_run_cid));
@@ -522,23 +653,46 @@ mod tests {
     #[tokio::test]
     async fn explicit_tracking_opt_out_persists_without_injection() {
         let (db, cid) = setup().await;
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, cid, Some(false), "opt-out".into(), None, None).await.unwrap().is_none());
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut receiver = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, Some(&emitter), cid, Some(false), "opt-out".into(), None, None).await.unwrap().is_none());
         assert!(!state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().tracking_enabled);
+        let sync = receiver.try_recv().expect("tracking change should emit sync");
+        assert_eq!(sync.channel, "todo://conversation-sync");
+        assert_eq!(sync.payload["conversationId"], cid);
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, Some(&emitter), cid, Some(false), "repeat".into(), None, None).await.unwrap().is_none());
+        assert!(receiver.try_recv().is_err(), "unchanged tracking should not emit sync");
+    }
+
+    #[tokio::test]
+    async fn initial_tracking_opt_out_emits_conversation_sync() {
+        let (db, cid) = setup().await;
+        state::Entity::delete_by_id(cid).exec(&db.conn).await.unwrap();
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut receiver = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, Some(&emitter), cid, Some(false), "first".into(), None, None).await.unwrap().is_none());
+        assert!(!state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().tracking_enabled);
+        let sync = receiver.try_recv().expect("initial opt-out should emit sync");
+        assert_eq!(sync.channel, "todo://conversation-sync");
+        assert_eq!(sync.payload["conversationId"], cid);
     }
 
     #[tokio::test]
     async fn skipped_first_turn_does_not_create_fallback_after_tracking_resumes() {
         let (db, cid) = setup().await;
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, cid, Some(false), "turn-1".into(), Some("First request".into()), None).await.unwrap().is_none());
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(false), "turn-1".into(), Some("First request".into()), None).await.unwrap().is_none());
         assert_eq!(state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().last_synced_turn_key, None);
-        let (_, meta) = prepare_conversation_turn_todo_injection(&db.conn, cid, Some(true), "turn-1-retry".into(), Some("First request".into()), None).await.unwrap().unwrap();
+        let (_, meta) = prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(true), "turn-1-retry".into(), Some("First request".into()), None).await.unwrap().unwrap();
         assert_eq!(apply_conversation_turn_todo_sync(&db.conn, meta, Some("No todo block"), &EventEmitter::Noop).await.unwrap().unwrap().source, "fallback");
 
         let (db, cid) = setup().await;
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, cid, Some(false), "turn-1".into(), None, None).await.unwrap().is_none());
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(false), "turn-1".into(), None, None).await.unwrap().is_none());
         mark_conversation_turn_skipped(&db.conn, cid, "turn-1").await.unwrap();
         assert_eq!(state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().last_synced_turn_key.as_deref(), Some("skipped:turn-1"));
-        let (_, meta) = prepare_conversation_turn_todo_injection(&db.conn, cid, Some(true), "turn-2".into(), None, None).await.unwrap().unwrap();
+        let (_, meta) = prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(true), "turn-2".into(), None, None).await.unwrap().unwrap();
         assert!(apply_conversation_turn_todo_sync(&db.conn, meta, Some("No todo block"), &EventEmitter::Noop).await.unwrap().is_none());
         assert!(linked_rows(&db.conn, cid).await.unwrap().is_empty());
     }
@@ -641,6 +795,7 @@ mod tests {
         let first = turn(&db, meta(cid, "one", HashMap::new()), r#"<codeg-todo>{"relation":"create_goal","ops":[{"op":"create_goal","title":"First"}]}</codeg-todo>"#).await;
         let id = first.goal_id.clone().unwrap();
         let second = turn(&db, meta(cid, "two", HashMap::from([("G1".into(), id.clone())])), r#"<codeg-todo>{"relation":"continue","ops":[{"op":"update_goal","goal_ref":"G1","title":"Revised"}]}</codeg-todo>"#).await;
+        assert_eq!(second.ops[0].detail, "title");
         assert_eq!(second.goal_id.as_deref(), Some(id.as_str()));
         undo_conversation_turn_event(&db.conn, &first.id, None).await.unwrap();
         assert_eq!(goal::Entity::find_by_id(id.clone()).one(&db.conn).await.unwrap().unwrap().title, "Revised");
@@ -720,6 +875,23 @@ mod tests {
         undo_conversation_turn_event(&db.conn, &second.id, None).await.unwrap();
         undo_conversation_turn_event(&db.conn, &first.id, None).await.unwrap();
         assert!(goal::Entity::find_by_id(g1).one(&db.conn).await.unwrap().is_none());
+        assert!(goal::Entity::find_by_id(g2).one(&db.conn).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rebinding_away_releases_a_reverted_creation() {
+        let (db, cid) = setup().await;
+        let first = turn(&db, meta(cid, "one", HashMap::new()), "fallback").await;
+        let second = turn(&db, meta(cid, "two", HashMap::new()), r#"<codeg-todo>{"relation":"create_goal","ops":[{"op":"create_goal","title":"G2"}]}</codeg-todo>"#).await;
+        let third = turn(&db, meta(cid, "three", HashMap::new()), r#"<codeg-todo>{"relation":"create_goal","ops":[{"op":"create_goal","title":"G3"}]}</codeg-todo>"#).await;
+        let g2 = second.goal_id.unwrap();
+        let rebind = |id| RebindConversationTurnEventRequest { event_id: first.id.clone(), target_goal_id: id };
+        rebind_conversation_turn_event(&db.conn, rebind(g2.clone()), None).await.unwrap();
+        undo_conversation_turn_event(&db.conn, &second.id, None).await.unwrap();
+        assert!(goal::Entity::find_by_id(g2.clone()).one(&db.conn).await.unwrap().is_some());
+        let g3 = third.goal_id.unwrap();
+        let context = rebind_conversation_turn_event(&db.conn, rebind(g3.clone()), None).await.unwrap();
+        assert_eq!(context.active_goal_id, Some(g3));
         assert!(goal::Entity::find_by_id(g2).one(&db.conn).await.unwrap().is_none());
     }
 

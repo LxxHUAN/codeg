@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,10 +11,12 @@ import {
   Trash2,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
+import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { TodoTextInput, TodoTextarea } from "./todo-field"
 import {
-  countSubgoalProgress,
+  computeSubgoalBlockKeys,
+  countSubgoalBlocksProgress,
   getDescendantStats,
   insertChildSubgoal,
   parseSubgoalsMd,
@@ -22,68 +24,14 @@ import {
   type SubgoalBlock,
 } from "./todo-markdown"
 
-function SourceEditor({
-  md,
-  onCommit,
-}: {
-  md: string
-  onCommit: (md: string) => void
-}) {
-  const [draft, setDraft] = useState(md)
-  const [prevMd, setPrevMd] = useState(md)
-  const [isFocused, setIsFocused] = useState(false)
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const current = useRef(md)
-  const lastSaved = useRef(md)
-  const commit = useRef(onCommit)
-  useEffect(() => {
-    commit.current = onCommit
-  }, [onCommit])
-  if (md !== prevMd) {
-    setPrevMd(md)
-    if (!isFocused) setDraft(md)
-  }
-  useEffect(() => {
-    if (!isFocused) {
-      current.current = draft
-      lastSaved.current = draft
-    }
-  }, [isFocused, draft])
-  const flush = () => {
-    if (timer.current) clearTimeout(timer.current)
-    timer.current = null
-    if (current.current !== lastSaved.current) {
-      lastSaved.current = current.current
-      commit.current(current.current)
-    }
-  }
-  useEffect(
-    () => () => {
-      if (timer.current) clearTimeout(timer.current)
-      if (current.current !== lastSaved.current) commit.current(current.current)
-    },
-    []
-  )
-  return (
-    <textarea
-      aria-label="Markdown source"
-      className="min-h-64 w-full rounded-md border border-border bg-background p-3 font-mono text-xs text-foreground outline-none focus:border-primary"
-      value={draft}
-      onFocus={() => {
-        setIsFocused(true)
-      }}
-      onBlur={() => {
-        flush()
-        setIsFocused(false)
-      }}
-      onChange={(e) => {
-        current.current = e.target.value
-        setDraft(e.target.value)
-        if (timer.current) clearTimeout(timer.current)
-        timer.current = setTimeout(flush, 500)
-      }}
-    />
-  )
+function parseRows(md: string) {
+  const blocks = parseSubgoalsMd(md)
+  const keys = computeSubgoalBlockKeys(blocks)
+  return blocks.map((block, i) => ({
+    ...block,
+    rowKey: keys[i],
+    mountKey: keys[i],
+  }))
 }
 
 function SubgoalRow({
@@ -136,7 +84,6 @@ function SubgoalRow({
           className="size-4 accent-primary"
         />
         <TodoTextInput
-          key={`title-${idx}`}
           autoFocus={focused}
           aria-label={`Subgoal ${idx + 1}`}
           initial={block.text}
@@ -236,7 +183,6 @@ function SubgoalRow({
             </button>
           </div>
           <TodoTextarea
-            key={`desc-${idx}`}
             initial={block.description}
             onCommit={(description) => onChange({ description })}
             className="min-h-20 w-full rounded-md border border-border bg-background p-2 text-xs text-foreground outline-none focus:border-primary"
@@ -251,29 +197,127 @@ export function TodoSubgoalsSection({
   goalId,
   md,
   onSave,
+  onDirtyChange,
   onDispatch,
 }: {
   goalId: string
   md: string
-  onSave: (md: string) => void
+  onSave: (md: string) => void | Promise<void | boolean>
+  onDirtyChange?: (dirty: boolean) => void
   onDispatch: (idx: number) => void
 }) {
   const t = useTranslations("Todo")
-  const [blocks, setBlocks] = useState(() => parseSubgoalsMd(md))
+  const editor = useTranslations("AcpAgentSettings.multiAgent")
+  const style = useTranslations("AppearanceSettings.customStyle")
+  const files = useTranslations("Folder.fileWorkspace")
+  const [blocks, setBlocks] = useState(() => parseRows(md))
+  const [source, setSource] = useState(md)
   const [prevMd, setPrevMd] = useState(md)
+  const draftKey = `codeg:todo:raw-draft:${goalId}`
+  const [draft, setDraft] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem(draftKey)
+    } catch {
+      return null
+    }
+  })
+  const [visualSaving, setVisualSaving] = useState(false)
+  const queue = useRef({ running: false, latest: null as string | null })
+  const [saving, setSaving] = useState(false)
+  const dirty = draft !== null && draft !== source
+  const editDraft = useCallback(
+    (next: string | null) => {
+      setDraft(next)
+      try {
+        if (next !== null) sessionStorage.setItem(draftKey, next)
+        else if (sessionStorage.getItem(draftKey) === draft)
+          sessionStorage.removeItem(draftKey)
+      } catch {
+        /* Keep editing in memory when storage is unavailable. */
+      }
+    },
+    [draft, draftKey]
+  )
+  useEffect(() => {
+    if (draft === source) editDraft(null)
+  }, [draft, source, editDraft])
+  useEffect(() => {
+    onDirtyChange?.(dirty || saving)
+  }, [dirty, saving, onDirtyChange])
   if (md !== prevMd) {
     setPrevMd(md)
-    if (md !== serializeSubgoalsMd(blocks)) setBlocks(parseSubgoalsMd(md))
+    if (!queue.current.running && md !== source) {
+      setSource(md)
+      setBlocks(parseRows(md))
+    }
   }
-  const [mode, setMode] = useState<"visual" | "split" | "markdown">("visual")
-  const [expanded, setExpanded] = useState<number | null>(null)
-  const [focusIdx, setFocusIdx] = useState<number | null>(null)
+  const [mode, setMode] = useState<"visual" | "split" | "markdown">(
+    dirty ? "markdown" : "visual"
+  )
+  const [expandedKey, setExpandedKey] = useState<string | null>(null)
+  const [focusKey, setFocusKey] = useState<string | null>(null)
   const [quick, setQuick] = useState("")
-  const serialized = serializeSubgoalsMd(blocks)
-  const progress = countSubgoalProgress(serialized)
-  const save = (next: SubgoalBlock[]) => {
-    setBlocks(next)
-    onSave(serializeSubgoalsMd(next))
+  const insertion = useRef(0)
+  const progress = useMemo(() => countSubgoalBlocksProgress(blocks), [blocks])
+  const saveLatest = async (value: string) => {
+    const pending = queue.current
+    pending.latest = value
+    if (pending.running) return
+    pending.running = true
+    setVisualSaving(true)
+    let persisted = md
+    try {
+      while (pending.latest !== null) {
+        const next: string = pending.latest
+        pending.latest = null
+        try {
+          if ((await onSave(next)) !== false) persisted = next
+        } catch (error) {
+          toast.error(String(error))
+        }
+        if (pending.latest === null && persisted !== next) {
+          setSource(persisted)
+          setBlocks(parseRows(persisted))
+        }
+      }
+    } finally {
+      pending.running = false
+      setVisualSaving(false)
+    }
+  }
+  const save = (
+    next: (SubgoalBlock & { rowKey?: string; mountKey?: string })[]
+  ) => {
+    const keys = computeSubgoalBlockKeys(next)
+    const rows = next.map((b, i) => ({
+      ...b,
+      rowKey: keys[i],
+      // Preserve the mounted title input through debounced renames.
+      mountKey: b.mountKey ?? `new-${++insertion.current}:${keys[i]}`,
+    }))
+    if (expandedKey !== null) {
+      const idx = next.findIndex((b) => b.rowKey === expandedKey)
+      setExpandedKey(keys[idx] ?? null)
+    }
+    const value = serializeSubgoalsMd(rows)
+    setBlocks(rows)
+    setSource(value)
+    void saveLatest(value)
+    return rows
+  }
+  const applySource = async () => {
+    if (draft === null || saving) return
+    setSaving(true)
+    try {
+      if ((await onSave(draft)) === false) return
+      setSource(draft)
+      setBlocks(parseRows(draft))
+      editDraft(null)
+    } catch (error) {
+      toast.error(String(error))
+    } finally {
+      setSaving(false)
+    }
   }
   const update = (
     idx: number,
@@ -289,39 +333,31 @@ export function TodoSubgoalsSection({
       (b, i) => !(i === blocks.length - 1 && b.kind === "blank")
     )
     const next = [...trimmed, line]
-    save(next)
-    setFocusIdx(next.length - 1)
+    const rows = save(next)
+    setFocusKey(rows[rows.length - 1].mountKey)
   }
   const list = (
     <div className="space-y-1">
       {blocks.map((b, idx) =>
         b.kind === "task" ? (
           <SubgoalRow
-            key={`${goalId}-${idx}`}
+            key={`${goalId}-${b.mountKey}`}
             block={b}
             idx={idx}
             blocks={blocks}
-            expanded={expanded === idx}
-            focused={focusIdx === idx}
-            onOpen={() => setExpanded(idx)}
-            onToggle={() => setExpanded((old) => (old === idx ? null : idx))}
+            expanded={expandedKey === b.rowKey}
+            focused={focusKey === b.mountKey}
+            onOpen={() => setExpandedKey(b.rowKey)}
+            onToggle={() =>
+              setExpandedKey((old) => (old === b.rowKey ? null : b.rowKey))
+            }
             onChange={(part) => update(idx, part)}
             onSplit={() => {
-              let at = idx + 1
-              while (at < blocks.length) {
-                const cur = blocks[at]
-                if (
-                  cur.kind !== "blank" &&
-                  !(cur.kind === "task" && cur.level > b.level)
-                )
-                  break
-                at++
-              }
-              while (at > idx + 1 && blocks[at - 1].kind === "blank") at--
               const next = insertChildSubgoal(blocks, idx, "")
-              save(next)
-              setFocusIdx(at)
-              setExpanded(null)
+              const child = next.findIndex((row) => !("rowKey" in row))
+              const rows = save(next)
+              if (!expandedKey || expandedKey === b.rowKey)
+                setFocusKey(rows[child].mountKey)
             }}
             onIndent={(delta) =>
               update(idx, { level: Math.max(0, Math.min(4, b.level + delta)) })
@@ -334,20 +370,19 @@ export function TodoSubgoalsSection({
                 end++
               }
               save(blocks.filter((_, i) => i < idx || i >= end))
-              setExpanded(null)
             }}
             onDispatch={() => onDispatch(idx)}
           />
         ) : b.kind === "heading" ? (
           <div
-            key={`${goalId}-${idx}`}
+            key={`${goalId}-${b.mountKey}`}
             className="mt-3 px-2 text-xs font-semibold text-muted-foreground"
           >
             {b.raw.slice(4)}
           </div>
         ) : b.kind === "plain" ? (
           <p
-            key={`${goalId}-${idx}`}
+            key={`${goalId}-${b.mountKey}`}
             className="px-2 text-xs text-muted-foreground"
           >
             {b.raw}
@@ -367,6 +402,7 @@ export function TodoSubgoalsSection({
           <button
             key={m}
             type="button"
+            disabled={m === "visual" && (dirty || saving)}
             onClick={() => setMode(m)}
             className={`rounded px-2 py-1 text-xs ${mode === m ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted"}`}
           >
@@ -386,7 +422,7 @@ export function TodoSubgoalsSection({
         }
       >
         {mode !== "markdown" && (
-          <div>
+          <fieldset disabled={dirty || saving} className="min-w-0">
             {list}
             <div className="mt-3 flex gap-1">
               <input
@@ -434,17 +470,38 @@ export function TodoSubgoalsSection({
                 {t("addHeading")}
               </Button>
             </div>
-          </div>
+          </fieldset>
         )}
         {mode !== "visual" && (
-          <SourceEditor
-            key={goalId}
-            md={serialized}
-            onCommit={(value) => {
-              setBlocks(parseSubgoalsMd(value))
-              onSave(value)
-            }}
-          />
+          <div className="space-y-2">
+            <textarea
+              aria-label="Markdown source"
+              className="min-h-64 w-full rounded-md border border-border bg-background p-3 font-mono text-xs text-foreground"
+              value={draft ?? source}
+              disabled={saving || visualSaving}
+              onChange={(e) =>
+                editDraft(e.target.value === source ? null : e.target.value)
+              }
+            />
+            <div className="flex items-center gap-2">
+              {dirty && <span role="status">{editor("unsavedChanges")}</span>}
+              <Button
+                size="sm"
+                disabled={!dirty || saving || visualSaving}
+                onClick={applySource}
+              >
+                {style("apply")}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!dirty || saving || visualSaving}
+                onClick={() => editDraft(null)}
+              >
+                {files("restore")}
+              </Button>
+            </div>
+          </div>
         )}
       </div>
     </section>

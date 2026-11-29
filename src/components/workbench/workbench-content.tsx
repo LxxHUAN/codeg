@@ -1,6 +1,7 @@
 "use client"
 
 import type { ComponentType } from "react"
+import dynamic from "next/dynamic"
 import {
   useWorkbenchRoute,
   type WorkbenchRouteId,
@@ -12,6 +13,11 @@ import {
 import { CanvasPage, CanvasPageTitle } from "@/components/canvas/canvas-page"
 import { ForgeChromeActions } from "@/components/forge/forge-chrome-actions"
 import { ForgePage, ForgePageTitle } from "@/components/forge/forge-page"
+import {
+  GroupChatChromeActions,
+  GroupChatPage,
+  GroupChatPageTitle,
+} from "@/components/group-chat/group-chat-page"
 import {
   PersonalAgentChromeActions,
   PersonalAgentPage,
@@ -25,14 +31,18 @@ import {
 import { TasksChromeActions } from "@/components/tasks/tasks-chrome-actions"
 import { TasksPage, TasksPageTitle } from "@/components/tasks/tasks-page"
 import {
-  TodoPage,
   TodoPageTitle,
   TodoChromeActions,
-} from "@/components/todo/todo-page"
+} from "@/components/todo/todo-chrome"
 import {
   TokenUsagePage,
   TokenUsagePageTitle,
 } from "@/components/token-usage/token-usage-page"
+
+const TodoPage = dynamic(
+  () => import("@/components/todo/todo-page").then((mod) => mod.TodoPage),
+  { ssr: false }
+)
 
 /**
  * Registry of full-page routes that take over the main content region. The
@@ -46,6 +56,7 @@ const WORKBENCH_ROUTES: Partial<Record<WorkbenchRouteId, ComponentType>> = {
   automations: AutomationsPage,
   tasks: TasksPage,
   todo: TodoPage,
+  groupChat: GroupChatPage,
   forge: ForgePage,
   tokenUsage: TokenUsagePage,
   canvas: CanvasPage,
@@ -60,6 +71,7 @@ const WORKBENCH_ROUTE_STRIPS: Partial<Record<WorkbenchRouteId, ComponentType>> =
     automations: AutomationsPageTitle,
     tasks: TasksPageTitle,
     todo: TodoPageTitle,
+    groupChat: GroupChatPageTitle,
     forge: ForgePageTitle,
     tokenUsage: TokenUsagePageTitle,
     canvas: CanvasPageTitle,
@@ -85,6 +97,7 @@ const WORKBENCH_ROUTE_CHROME_ACTIONS: Partial<
   forge: ForgeChromeActions,
   tasks: TasksChromeActions,
   todo: TodoChromeActions,
+  groupChat: GroupChatChromeActions,
   harness: HarnessChromeActions,
 }
 

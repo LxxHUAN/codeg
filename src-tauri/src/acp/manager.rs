@@ -2311,7 +2311,7 @@ impl ConnectionManager {
                 let turn_key = user_message.as_ref().map(|(id, _)| id.clone())
                     .unwrap_or_else(|| format!("turn-{}-{}", conn_id, chrono::Utc::now().timestamp_millis()));
                 match crate::db::service::todo_service::prepare_conversation_turn_todo_injection(
-                    &db.conn, cid, track_todo_goal, turn_key, first_prompt_title.clone(), user_prompt_preview.clone()
+                    &db.conn, Some(&emitter), cid, track_todo_goal, turn_key, first_prompt_title.clone(), user_prompt_preview.clone()
                 ).await {
                     Ok(Some((suffix, meta))) => {
                         internal_suffix.push(suffix);

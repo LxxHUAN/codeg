@@ -50,6 +50,8 @@ pub mod folders;
 pub mod forge;
 /// The `ui-render` skill and the agents it is enabled for (Skill Packs > UI).
 pub mod generative_ui;
+#[cfg(feature = "tauri-runtime")]
+pub mod group_chat;
 /// The Harness browse commands (Discover) and the SpaceRing image proxy
 /// (both runtimes).
 pub mod harness;

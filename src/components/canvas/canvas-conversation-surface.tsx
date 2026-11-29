@@ -35,6 +35,7 @@ import {
   createChatConversation,
   createConversation,
   createChatDir,
+  todoUpdateConversationState,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { notify } from "@/lib/notify"
@@ -391,6 +392,7 @@ export function CanvasConversationSurface({
     conversationId: dbConversationId,
     enabled: isTodoEligible,
   })
+  const { bindDraftConversation, finalizeDraftOptOut } = todo
   const trackTodoGoal = todo.eligible ? todo.trackingEnabled : undefined
   const todoToggle = useMemo(
     () =>
@@ -777,6 +779,7 @@ export function CanvasConversationSurface({
       // survives the card being replaced once the row exists.
       const firstSendLock = connRef.current.beginFirstSend()
       let handOver: Promise<unknown> | null = null
+      let optOutPersisted = true
       void (async () => {
         try {
           const title = promptDraftTitleSeed(
@@ -812,6 +815,20 @@ export function CanvasConversationSurface({
             sendFolderId = draftTarget.folderId
           }
           dbConversationIdRef.current = newId
+          if (trackTodoGoal === false) {
+            optOutPersisted = await todoUpdateConversationState({
+              conversationId: newId,
+              trackingEnabled: false,
+            })
+              .then(() => true)
+              .catch((error) => {
+                console.warn("[TODO] initial tracking opt-out failed:", error)
+                return false
+              })
+          }
+          if (trackTodoGoal === false) {
+            bindDraftConversation(newId, false, optOutPersisted)
+          }
           // Draft → persisted: hand the draft's mode pick to the connection's
           // composer record in the same step that publishes the row id.
           {
@@ -843,6 +860,9 @@ export function CanvasConversationSurface({
             onTurnInProgress,
             onSendFailed,
           })
+          if (!optOutPersisted) {
+            finalizeDraftOptOut(newId)
+          }
         } catch (e) {
           console.error("[canvas] create conversation:", e)
           // Restore the pre-send state whole: no ghost turn stuck in
@@ -881,6 +901,8 @@ export function CanvasConversationSurface({
       draftTarget,
       effectiveConversationId,
       lifecycleSend,
+      bindDraftConversation,
+      finalizeDraftOptOut,
       trackTodoGoal,
       onConversationCreated,
       refreshConversations,

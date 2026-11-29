@@ -50,9 +50,11 @@ import {
   Map as MapIcon,
   Monitor,
   MonitorCloud,
+  NotebookPen,
   PawPrint,
   Rocket,
   Settings,
+  Users,
   Zap,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
@@ -260,6 +262,16 @@ export function QuickActionsItems({ actions }: { actions: QuickActions }) {
           )
         }
         onSelect={() => setRoute("tasks")}
+      />
+      <MenuRow
+        icon={<NotebookPen />}
+        label={tSidebar("todo")}
+        onSelect={() => setRoute("todo")}
+      />
+      <MenuRow
+        icon={<Users />}
+        label={tSidebar("groupChat")}
+        onSelect={() => setRoute("groupChat")}
       />
       <MenuRow
         icon={<LayoutTemplate />}

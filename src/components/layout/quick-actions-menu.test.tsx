@@ -232,6 +232,8 @@ describe("Quick actions, in the status bar's account menu", () => {
       PA_ROW,
       "Automations2",
       "To-dos",
+      "TODO",
+      "Group Chat",
       FORGE_ROW,
       "Infinite Canvas",
       HARNESS_ROW,
@@ -427,6 +429,8 @@ describe("Quick actions, in the status bar's account menu", () => {
       PA_ROW,
       "Automations2",
       "To-dos",
+      "TODO",
+      "Group Chat",
       FORGE_ROW,
       "Infinite Canvas",
       HARNESS_ROW,
@@ -457,6 +461,8 @@ describe("Quick actions, in the status bar's account menu", () => {
       PA_ROW,
       "Automations2",
       "To-dos",
+      "TODO",
+      "Group Chat",
       FORGE_ROW,
       "Infinite Canvas",
       HARNESS_ROW,
@@ -523,6 +529,14 @@ describe("Quick actions, in the status bar's account menu", () => {
     await reopen()
     await clickItem("To-dos")
     expect(mocks.setRoute).toHaveBeenCalledWith("tasks")
+
+    await reopen()
+    await clickItem("TODO")
+    expect(mocks.setRoute).toHaveBeenCalledWith("todo")
+
+    await reopen()
+    await clickItem("Group Chat")
+    expect(mocks.setRoute).toHaveBeenCalledWith("groupChat")
 
     await reopen()
     await clickItem(FORGE_ROW)

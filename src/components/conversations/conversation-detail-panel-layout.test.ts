@@ -58,6 +58,9 @@ describe("ConversationDetailPanel new conversation layout", () => {
 
     const welcomeBranch = source.slice(welcomeBranchStart, nextBranchStart)
     expect(welcomeBranch).toContain("<ChatInput")
+    expect(welcomeBranch).toMatch(
+      /<ChatInput[\s\S]*?composerExtraLeft=\{todoToggle\}/
+    )
     // The welcome page scrolls with the app's shared overlay scrollbar (the
     // sidebar's os-theme-codeg bar), not the platform's native one. `min-h-full`
     // on the inner column preserves the spacer layout the old
@@ -453,6 +456,50 @@ describe("ConversationDetailPanel chat-mode send path", () => {
     // Inline delivery (the fix) — not an mqEnqueue that defers to the queue.
     expect(block).toContain("lifecycleSend(draft, selectedModeIdArg, {")
     expect(block).not.toContain("mqEnqueue")
+  })
+
+  it("persists the TODO opt-out before binding either new conversation branch", () => {
+    const chat = source.indexOf("if (chatSend) {")
+    const ordinary = source.indexOf("} else {", chat)
+    const send = source.indexOf(
+      "await lifecycleSend(draft, selectedModeIdArg, {"
+    )
+    const branches = source.slice(chat, send)
+    expect(chat).toBeGreaterThan(-1)
+    expect(ordinary).toBeGreaterThan(chat)
+    expect(branches.match(/todoUpdateConversationState\(/g) ?? []).toHaveLength(
+      2
+    )
+    for (const branch of [
+      branches.slice(0, ordinary - chat),
+      branches.slice(ordinary - chat),
+    ]) {
+      const optOut = branch.indexOf("todoUpdateConversationState(")
+      const bindDraft = branch.indexOf("bindDraftConversation(")
+      expect(optOut).toBeGreaterThan(-1)
+      expect(bindDraft).toBeGreaterThan(optOut)
+      expect(bindDraft).toBeLessThan(
+        branch.indexOf(
+          "setDbConversationId(effectiveConversationId, newConversationId)"
+        )
+      )
+      expect(bindDraft).toBeLessThan(
+        branch.indexOf("setCreatedConversationId(newConversationId)")
+      )
+    }
+    expect(source).toContain("await lifecycleSend(draft, selectedModeIdArg, {")
+    expect(source).toContain("finalizeDraftOptOut(newConversationId)")
+    const finalize = source.indexOf("finalizeDraftOptOut(newConversationId)")
+    const lifecycle = source.lastIndexOf(
+      "await lifecycleSend(draft, selectedModeIdArg, {",
+      finalize
+    )
+    expect(finalize).toBeGreaterThan(lifecycle)
+    expect(
+      source.match(
+        /lifecycleSend\(draft, selectedModeIdArg, \{\s*trackTodoGoal,/g
+      ) ?? []
+    ).toHaveLength(2)
   })
 
   it("gates the chat-draft composer on a live connection (no offline compose)", () => {

@@ -8,7 +8,7 @@ import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { todoListGoals } from "@/lib/api"
 import type { TodoConversationContext, TodoGoalDetail } from "@/lib/types"
 import { countSubgoalProgress } from "./todo-markdown"
-import { requestSelectTodoGoal } from "./todo-shared"
+import { requestSelectTodoGoal, todoRelationKey } from "./todo-shared"
 
 export function ConversationTodoToggle({
   enabled,
@@ -27,7 +27,7 @@ export function ConversationTodoToggle({
       disabled={disabled}
       title={t("sessionTrackTooltip")}
       onClick={() => onToggle(!enabled)}
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-xs ${enabled ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "border-border text-muted-foreground"}`}
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-1 text-xs cursor-pointer transition-colors hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-50 ${enabled ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "border-border text-muted-foreground"}`}
     >
       <Target className="size-3.5" />
       {t(enabled ? "sessionTrackOn" : "sessionTrackOff")}
@@ -90,35 +90,10 @@ export function ConversationTodoBar({
           ? "sessionOriginSystem"
           : "sessionOriginUser"
     )
-  const relationLabel = (relation: string) => {
-    switch (relation) {
-      case "create_goal":
-        return t("sessionRelationCreate")
-      case "fallback_create":
-        return t("sessionRelationFallbackCreate")
-      case "continue":
-        return t("sessionRelationContinue")
-      case "split":
-        return t("sessionRelationSplit")
-      case "split_subgoal":
-        return t("sessionRelationSplitSubgoal")
-      case "switch_goal":
-        return t("sessionRelationSwitch")
-      case "complete":
-        return t("sessionRelationComplete")
-      case "update_goal":
-        return t("sessionRelationUpdateGoal")
-      case "add_subgoals":
-        return t("sessionRelationAddSubgoals")
-      case "toggle_subgoal":
-        return t("sessionRelationToggleSubgoal")
-      case "rebind":
-        return t("sessionRelationRebind")
-      case "none":
-        return t("sessionRelationNone")
-      default:
-        return relation
-    }
+
+  const relationLabel = (value: string) => {
+    const key = todoRelationKey(value)
+    return key ? t(key) : value
   }
 
   return (

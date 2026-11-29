@@ -28,6 +28,7 @@ export type WorkbenchRouteId =
   | "automations"
   | "tasks"
   | "todo"
+  | "groupChat"
   | "forge"
   | "tokenUsage"
   | "canvas"

@@ -21,6 +21,8 @@ import type {
   ImportTodoMarkdownRequest,
   SyncTodoMarkdownRequest,
   TodoGoalListQuery,
+  TodoTurnEventListQuery,
+  TodoConversationTurnEventItem,
   TodoConversationContext,
   UpdateConversationTodoStateRequest,
   LinkConversationGoalRequest,
@@ -34,6 +36,10 @@ export const todoListGoals = (
   query?: TodoGoalListQuery
 ): Promise<TodoGoalDetail[]> =>
   getTransport().call("todo_list_goals", query ? { query } : {})
+export const todoListTurnEvents = (
+  query?: TodoTurnEventListQuery
+): Promise<TodoConversationTurnEventItem[]> =>
+  getTransport().call("todo_list_turn_events", query ? { query } : {})
 export const todoGetConversationContext = (
   conversationId: number
 ): Promise<TodoConversationContext> =>
@@ -127,6 +133,14 @@ import type { FolderThemeColor } from "./theme-presets"
 import type { FollowUpIntent } from "./task-follow-up"
 import type {
   CardClick,
+  CollabWikiEntry,
+  CollabWikiFilePreview,
+  CreateGroupChatRoomRequest,
+  GroupChatRoom,
+  SyncGroupTaskRequest,
+  SyncGroupTaskResponse,
+  UpdateGroupChatRoomRequest,
+  WorkBuddyExpertTeamTemplate,
   MessageCheck,
   AgentType,
   CliAccessStatus,
@@ -7960,3 +7974,38 @@ export async function forgeAutoScanNow(
 ): Promise<ForgeAutoScanReport> {
   return getTransport().call("forge_auto_scan_now", { folderId })
 }
+
+export const groupChatListRooms = (): Promise<GroupChatRoom[]> =>
+  getTransport().call("group_chat_list_rooms", {})
+
+export const groupChatCreateRoom = (
+  request: CreateGroupChatRoomRequest
+): Promise<GroupChatRoom> =>
+  getTransport().call("group_chat_create_room", { request })
+
+export const groupChatUpdateRoom = (
+  id: string,
+  request: UpdateGroupChatRoomRequest
+): Promise<GroupChatRoom> =>
+  getTransport().call("group_chat_update_room", { id, request })
+
+export const groupChatDeleteRoom = (id: string): Promise<void> =>
+  getTransport().call("group_chat_delete_room", { id })
+
+export const groupChatListWorkbuddyTeams = (): Promise<
+  WorkBuddyExpertTeamTemplate[]
+> => getTransport().call("group_chat_list_workbuddy_teams", {})
+
+export const groupChatSyncTask = (
+  request: SyncGroupTaskRequest
+): Promise<SyncGroupTaskResponse> =>
+  getTransport().call("group_chat_sync_task", { request })
+
+export const groupChatListWiki = (roomId: string): Promise<CollabWikiEntry[]> =>
+  getTransport().call("group_chat_list_wiki", { roomId })
+
+export const groupChatReadWikiFile = (
+  roomId: string,
+  relativePath: string
+): Promise<CollabWikiFilePreview> =>
+  getTransport().call("group_chat_read_wiki_file", { roomId, relativePath })

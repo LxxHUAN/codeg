@@ -72,6 +72,8 @@ export type StatusReport = {
   text: string | null
   /** Wire-stable error code for a failed/canceled report (badge specificity). */
   errorCode: string | null
+  /** Child session named by the broker, including in batched status checks. */
+  childConversationId: number | null
   /** Task execution time in ms — set only for terminal cached results. */
   durationMs: number | null
   /** Set only on a `running` report whose sub-agent is parked on a user
@@ -198,10 +200,8 @@ function num(obj: Record<string, unknown>, key: string): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null
 }
 
-function firstContentText(envelope: Record<string, unknown>): string | null {
-  if (!Array.isArray(envelope.content)) return null
-  const first = asObject(envelope.content[0])
-  return first ? str(first, "text") : null
+function firstContent(envelope: Record<string, unknown>) {
+  return Array.isArray(envelope.content) ? asObject(envelope.content[0]) : null
 }
 
 /** Whether `obj` is already one of the shapes the resolution below reads — a
@@ -278,6 +278,7 @@ const TASK_ID_WRAPPER_KEYS = [
   "params",
   "payload",
   "_meta",
+  "args",
 ] as const
 
 function findTaskId(value: unknown, depth = 0): string | null {
@@ -416,6 +417,7 @@ export function parseStatusReport(
     taskId: null,
     text: null,
     errorCode: null,
+    childConversationId: null,
     durationMs: null,
     blockedOn: null,
     progress: null,
@@ -439,14 +441,18 @@ export function parseStatusReport(
   // Locate the structured report across the shapes it can hide in:
   // structuredContent (trusted) → top-level → inlined in content[0].text. The
   // last two are gated on `task_id` so a child's own JSON output isn't misread.
-  const contentText = firstContentText(obj)
+  const content = firstContent(obj)
+  const contentText = content ? str(content, "text") : null
   const sc = asObject(obj.structuredContent)
+  const contentJson = asObject(content?.json)
   let report: Record<string, unknown> | null = null
   let displayText: string | null = contentText
   if (isReport(sc, true)) {
     report = sc
   } else if (isReport(obj, false)) {
     report = obj
+  } else if (isReport(contentJson, false)) {
+    report = contentJson
   } else if (contentText) {
     const embedded = extractEmbeddedJsonObject(contentText)
     if (isReport(embedded, false)) {
@@ -458,20 +464,12 @@ export function parseStatusReport(
   }
 
   if (report) {
-    const text = displayText ?? str(report, "text") ?? str(report, "message")
+    const parsed = reportFromObject(report)
+    const text = displayText ?? parsed.text
     return {
-      status: validStatus(report),
-      taskId: str(report, "task_id"),
+      ...parsed,
       text,
-      errorCode: str(report, "error_code"),
-      durationMs: num(report, "duration_ms"),
-      // Structured `blocked_on` when the host kept it; otherwise recovered from
-      // the message text, which is all a content-only host leaves behind.
-      blockedOn: parseBlockedOn(
-        report,
-        text ?? str(report, "message") ?? contentText
-      ),
-      progress: progressFromReport(report.progress),
+      blockedOn: parseBlockedOn(report, text ?? contentText),
     }
   }
 
@@ -498,6 +496,7 @@ function reportFromObject(report: Record<string, unknown>): StatusReport {
     taskId: str(report, "task_id"),
     text,
     errorCode: str(report, "error_code"),
+    childConversationId: num(report, "child_conversation_id"),
     durationMs: num(report, "duration_ms"),
     blockedOn: parseBlockedOn(report, text),
     progress: progressFromReport(report.progress),
@@ -518,7 +517,11 @@ function findTasksArray(
   const sc = asObject(obj.structuredContent)
   if (sc && Array.isArray(sc.tasks)) return { tasks: sc.tasks, trusted: true }
   if (Array.isArray(obj.tasks)) return { tasks: obj.tasks, trusted: false }
-  const contentText = firstContentText(obj)
+  const content = firstContent(obj)
+  const contentJson = asObject(content?.json)
+  if (contentJson && Array.isArray(contentJson.tasks))
+    return { tasks: contentJson.tasks, trusted: false }
+  const contentText = content ? str(content, "text") : null
   if (contentText) {
     const embedded = extractEmbeddedJsonObject(contentText)
     if (embedded && Array.isArray(embedded.tasks))
@@ -671,6 +674,7 @@ const EMPTY_STATUS_REPORT: StatusReport = {
   taskId: null,
   text: null,
   errorCode: null,
+  childConversationId: null,
   durationMs: null,
   blockedOn: null,
   progress: null,
