@@ -125,7 +125,11 @@ describe("conversation TODO controls", () => {
   it("toggles tracking before send", () => {
     const onToggle = vi.fn()
     withIntl(<ConversationTodoToggle enabled onToggle={onToggle} />)
-    fireEvent.click(screen.getByRole("button", { name: "Track goal" }))
+    const button = screen.getByRole("button", { name: "Track goal" })
+    expect(button.getAttribute("aria-pressed")).toBe("true")
+    expect(button.classList.contains("shrink-0")).toBe(true)
+    expect(button.classList.contains("whitespace-nowrap")).toBe(true)
+    fireEvent.click(button)
     expect(onToggle).toHaveBeenCalledWith(false)
   })
 

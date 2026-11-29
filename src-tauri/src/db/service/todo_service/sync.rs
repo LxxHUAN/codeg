@@ -117,16 +117,24 @@ pub async fn unlink_conversation_goal(db: &DatabaseConnection, req: UnlinkConver
     emit(emitter, req.conversation_id, context.active_goal_id.clone(), None);
     Ok(context)
 }
-pub async fn prepare_conversation_turn_todo_injection(db: &DatabaseConnection, cid: i32, track_todo_goal: Option<bool>, turn_key: String, first_prompt_title: Option<String>, user_prompt_preview: Option<String>) -> Result<Option<(PromptInputBlock, PendingTodoTurnMeta)>, DbError> {
+pub async fn prepare_conversation_turn_todo_injection(db: &DatabaseConnection, emitter: Option<&EventEmitter>, cid: i32, track_todo_goal: Option<bool>, turn_key: String, first_prompt_title: Option<String>, user_prompt_preview: Option<String>) -> Result<Option<(PromptInputBlock, PendingTodoTurnMeta)>, DbError> {
     if !is_conversation_todo_eligible(db, cid).await? { return Ok(None); }
     let old = state::Entity::find_by_id(cid).one(db).await?;
     let enabled = track_todo_goal.unwrap_or_else(|| old.as_ref().map_or(true, |r| r.tracking_enabled));
-    if old.is_none() || track_todo_goal.is_some() {
-        let active = old.and_then(|r| r.active_goal_id);
-        if state::Entity::find_by_id(cid).one(db).await?.is_some() {
-            let existing = state::Entity::find_by_id(cid).one(db).await?.unwrap();
-            let mut m: state::ActiveModel = existing.into(); m.tracking_enabled = Set(enabled); m.updated_at = Set(Utc::now()); m.update(db).await?;
-        } else { state::ActiveModel { conversation_id: Set(cid), tracking_enabled: Set(enabled), active_goal_id: Set(active), last_synced_turn_key: Set(None), updated_at: Set(Utc::now()) }.insert(db).await?; }
+    match old {
+        Some(existing) if existing.tracking_enabled != enabled => {
+            let active = existing.active_goal_id.clone();
+            let mut m: state::ActiveModel = existing.into();
+            m.tracking_enabled = Set(enabled);
+            m.updated_at = Set(Utc::now());
+            m.update(db).await?;
+            emit(emitter, cid, active, None);
+        }
+        None => {
+            state::ActiveModel { conversation_id: Set(cid), tracking_enabled: Set(enabled), active_goal_id: Set(None), last_synced_turn_key: Set(None), updated_at: Set(Utc::now()) }.insert(db).await?;
+            if !enabled { emit(emitter, cid, None, None); }
+        }
+        _ => {}
     }
     if !enabled { return Ok(None); }
     let context = get_conversation_context(db, cid).await?;
@@ -469,6 +477,8 @@ mod tests {
     use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
     use crate::db::entities::{automation_run::AutomationRunStatus, work_task::WorkTaskStatus};
     use crate::models::agent::AgentType;
+    use crate::web::event_bridge::WebEventBroadcaster;
+    use std::sync::Arc;
 
     fn meta(cid: i32, key: &str, refs: HashMap<String, String>) -> PendingTodoTurnMeta {
         PendingTodoTurnMeta { conversation_id: cid, turn_key: key.into(), first_prompt_title: Some("Fallback".into()), user_prompt_preview: None, goal_ref_map: refs, subgoal_ref_map: HashMap::new(), subgoal_title_map: HashMap::new() }
@@ -497,7 +507,7 @@ mod tests {
             ..Default::default()
         }.insert(&db.conn).await.unwrap();
         assert!(!is_conversation_todo_eligible(&db.conn, task_cid).await.unwrap());
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, task_cid, None, "task".into(), None, None).await.unwrap().is_none());
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, None, task_cid, None, "task".into(), None, None).await.unwrap().is_none());
 
         let run_cid = seed_conversation(&db, folder, AgentType::Codex).await;
         let auto = automation::ActiveModel {
@@ -511,7 +521,7 @@ mod tests {
             conversation_id: Set(Some(run_cid)), created_at: Set(Utc::now()), ..Default::default()
         }.insert(&db.conn).await.unwrap();
         assert!(!is_conversation_todo_eligible(&db.conn, run_cid).await.unwrap());
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, run_cid, None, "run".into(), None, None).await.unwrap().is_none());
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, None, run_cid, None, "run".into(), None, None).await.unwrap().is_none());
         let last_run_cid = seed_conversation(&db, folder, AgentType::Codex).await;
         let mut auto_update: automation::ActiveModel = auto.into();
         auto_update.last_run_conversation_id = Set(Some(last_run_cid));
@@ -522,23 +532,46 @@ mod tests {
     #[tokio::test]
     async fn explicit_tracking_opt_out_persists_without_injection() {
         let (db, cid) = setup().await;
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, cid, Some(false), "opt-out".into(), None, None).await.unwrap().is_none());
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut receiver = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, Some(&emitter), cid, Some(false), "opt-out".into(), None, None).await.unwrap().is_none());
         assert!(!state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().tracking_enabled);
+        let sync = receiver.try_recv().expect("tracking change should emit sync");
+        assert_eq!(sync.channel, "todo://conversation-sync");
+        assert_eq!(sync.payload["conversationId"], cid);
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, Some(&emitter), cid, Some(false), "repeat".into(), None, None).await.unwrap().is_none());
+        assert!(receiver.try_recv().is_err(), "unchanged tracking should not emit sync");
+    }
+
+    #[tokio::test]
+    async fn initial_tracking_opt_out_emits_conversation_sync() {
+        let (db, cid) = setup().await;
+        state::Entity::delete_by_id(cid).exec(&db.conn).await.unwrap();
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut receiver = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, Some(&emitter), cid, Some(false), "first".into(), None, None).await.unwrap().is_none());
+        assert!(!state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().tracking_enabled);
+        let sync = receiver.try_recv().expect("initial opt-out should emit sync");
+        assert_eq!(sync.channel, "todo://conversation-sync");
+        assert_eq!(sync.payload["conversationId"], cid);
     }
 
     #[tokio::test]
     async fn skipped_first_turn_does_not_create_fallback_after_tracking_resumes() {
         let (db, cid) = setup().await;
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, cid, Some(false), "turn-1".into(), Some("First request".into()), None).await.unwrap().is_none());
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(false), "turn-1".into(), Some("First request".into()), None).await.unwrap().is_none());
         assert_eq!(state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().last_synced_turn_key, None);
-        let (_, meta) = prepare_conversation_turn_todo_injection(&db.conn, cid, Some(true), "turn-1-retry".into(), Some("First request".into()), None).await.unwrap().unwrap();
+        let (_, meta) = prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(true), "turn-1-retry".into(), Some("First request".into()), None).await.unwrap().unwrap();
         assert_eq!(apply_conversation_turn_todo_sync(&db.conn, meta, Some("No todo block"), &EventEmitter::Noop).await.unwrap().unwrap().source, "fallback");
 
         let (db, cid) = setup().await;
-        assert!(prepare_conversation_turn_todo_injection(&db.conn, cid, Some(false), "turn-1".into(), None, None).await.unwrap().is_none());
+        assert!(prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(false), "turn-1".into(), None, None).await.unwrap().is_none());
         mark_conversation_turn_skipped(&db.conn, cid, "turn-1").await.unwrap();
         assert_eq!(state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().last_synced_turn_key.as_deref(), Some("skipped:turn-1"));
-        let (_, meta) = prepare_conversation_turn_todo_injection(&db.conn, cid, Some(true), "turn-2".into(), None, None).await.unwrap().unwrap();
+        let (_, meta) = prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(true), "turn-2".into(), None, None).await.unwrap().unwrap();
         assert!(apply_conversation_turn_todo_sync(&db.conn, meta, Some("No todo block"), &EventEmitter::Noop).await.unwrap().is_none());
         assert!(linked_rows(&db.conn, cid).await.unwrap().is_empty());
     }

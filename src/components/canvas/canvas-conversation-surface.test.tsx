@@ -12,9 +12,10 @@
  * The heavy children (shell, transcript, picker) are stubbed; the card's own
  * wiring is real.
  */
-import { act, cleanup, render } from "@testing-library/react"
+import { act, cleanup, render, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AcpAgentInfo, PromptDraft } from "@/lib/types"
+import { TODO_CHANGED_EVENT } from "@/components/todo/todo-shared"
 
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
@@ -110,8 +111,31 @@ const api = vi.hoisted(() => ({
   createChatConversation: vi.fn(),
   createConversation: vi.fn(),
   createChatDir: vi.fn(),
+  todoGetConversationContext: vi.fn(async (conversationId: number) => ({
+    conversationId,
+    eligible: true,
+    trackingEnabled: true,
+    activeGoalId: null,
+    linkedGoals: [],
+    recentEvents: [],
+  })),
+  todoUpdateConversationState: vi.fn(
+    async (req: { conversationId: number; trackingEnabled?: boolean }) => ({
+      conversationId: req.conversationId,
+      eligible: true,
+      trackingEnabled: req.trackingEnabled ?? true,
+      activeGoalId: null,
+      linkedGoals: [],
+      recentEvents: [],
+    })
+  ),
 }))
 vi.mock("@/lib/api", () => api)
+
+vi.mock("@/lib/platform", () => ({
+  subscribe: vi.fn(async () => () => {}),
+  onTransportReconnect: vi.fn(() => () => {}),
+}))
 
 vi.mock("@/lib/notify", () => ({ notify: vi.fn() }))
 
@@ -219,6 +243,8 @@ describe("a draft card whose connection still belongs to the previous agent", ()
     registry.agents = [agent("claude_code", "1.0.0"), agent("codex", "2.0.0")]
     lifecycle.handleSend.mockReset()
     api.createConversation.mockReset()
+    api.todoGetConversationContext.mockClear()
+    api.todoUpdateConversationState.mockClear()
     api.createChatConversation.mockReset()
     prefs.saveModePreference.mockReset()
   })
@@ -298,6 +324,98 @@ describe("a draft card whose connection still belongs to the previous agent", ()
     act(() => onModeChange("plan"))
 
     expect(prefs.saveModePreference).not.toHaveBeenCalled()
+  })
+
+  it("turns off TODO tracking before the draft's first send", async () => {
+    lifecycle.conn = connection("codex", "connected")
+    api.todoGetConversationContext
+      .mockResolvedValueOnce({
+        conversationId: 42,
+        eligible: true,
+        trackingEnabled: true,
+        activeGoalId: null,
+        linkedGoals: [],
+        recentEvents: [],
+      })
+      .mockResolvedValueOnce({
+        conversationId: 42,
+        eligible: true,
+        trackingEnabled: false,
+        activeGoalId: null,
+        linkedGoals: [],
+        recentEvents: [],
+      })
+    api.todoUpdateConversationState.mockRejectedValueOnce(
+      new Error("temporary")
+    )
+    let resolveSend!: () => void
+    let sendResolved = false
+    lifecycle.handleSend.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = () => {
+            sendResolved = true
+            resolve()
+          }
+        })
+    )
+    const todoChanged = vi.fn(() => {
+      expect(sendResolved).toBe(true)
+    })
+    api.createConversation.mockResolvedValue(42)
+    renderDraftCard()
+
+    const toggle = shell.props?.composerExtraLeft as React.ReactElement<{
+      enabled: boolean
+      onToggle: (next: boolean) => void
+    }>
+    expect(toggle).toBeTruthy()
+    await act(async () => toggle.props.onToggle(false))
+
+    const onSend = shell.props?.onSend as (draft: PromptDraft) => void
+    window.addEventListener(TODO_CHANGED_EVENT, todoChanged)
+    act(() => onSend(draft))
+    await waitFor(() => {
+      expect(api.todoGetConversationContext).toHaveBeenCalledTimes(1)
+    })
+    const midFlightToggle = shell.props
+      ?.composerExtraLeft as React.ReactElement<{ enabled: boolean }>
+    expect(midFlightToggle.props.enabled).toBe(false)
+    await waitFor(() => {
+      expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
+    })
+    await act(async () => resolveSend())
+    await waitFor(() => {
+      expect(api.todoGetConversationContext).toHaveBeenCalledTimes(2)
+    })
+
+    expect(api.todoUpdateConversationState).toHaveBeenCalledWith({
+      conversationId: 42,
+      trackingEnabled: false,
+    })
+    expect(lifecycle.handleSend).toHaveBeenCalledWith(
+      expect.anything(),
+      undefined,
+      expect.objectContaining({ trackTodoGoal: false })
+    )
+    expect(todoChanged).toHaveBeenCalledTimes(1)
+    const refreshedToggle = shell.props
+      ?.composerExtraLeft as React.ReactElement<{
+      enabled: boolean
+    }>
+    expect(refreshedToggle.props.enabled).toBe(false)
+
+    const onSendTurn2 = shell.props?.onSend as (draft: PromptDraft) => void
+    lifecycle.handleSend.mockResolvedValueOnce(undefined)
+    await act(async () => onSendTurn2(draft))
+
+    expect(lifecycle.handleSend).toHaveBeenCalledTimes(2)
+    expect(lifecycle.handleSend).toHaveBeenLastCalledWith(
+      expect.anything(),
+      undefined,
+      expect.objectContaining({ conversationId: 42, trackTodoGoal: false })
+    )
+    window.removeEventListener(TODO_CHANGED_EVENT, todoChanged)
   })
 
   it("still sends once the connection is the picked agent's", async () => {

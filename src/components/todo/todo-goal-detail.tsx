@@ -162,17 +162,19 @@ export function TodoGoalDetail({
               value={goal.status}
               onChange={(e) => void update({ status: e.target.value })}
             >
-              {["planning", "active", "done", "archived"].map((v) => (
-                <option key={v} value={v}>
-                  {t(
-                    v === "planning"
-                      ? "notStarted"
-                      : v === "active"
-                        ? "inProgress"
-                        : v
-                  )}
-                </option>
-              ))}
+              {(["planning", "active", "done", "archived"] as const).map(
+                (v) => (
+                  <option key={v} value={v}>
+                    {t(
+                      v === "planning"
+                        ? "notStarted"
+                        : v === "active"
+                          ? "inProgress"
+                          : v
+                    )}
+                  </option>
+                )
+              )}
             </select>
           </label>
           <label className="space-y-1 text-xs">

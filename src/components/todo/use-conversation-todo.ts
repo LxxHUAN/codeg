@@ -37,6 +37,7 @@ export function useConversationTodo({
   const mutatingRef = useRef(false)
   const pendingRefreshRef = useRef(false)
   const reqGenRef = useRef(0)
+  const pendingDraftOptOutRef = useRef<number | null>(null)
   const suppressSelfEventRef = useRef(false)
   const announceOwnChange = useCallback(() => {
     suppressSelfEventRef.current = true
@@ -64,7 +65,17 @@ export function useConversationTodo({
     try {
       const result = await todoGetConversationContext(conversationId)
       if (generation === reqGenRef.current) {
-        setContext(result)
+        if (
+          pendingDraftOptOutRef.current === conversationId &&
+          result.trackingEnabled
+        ) {
+          const effective = { ...result, trackingEnabled: false }
+          setContext(effective)
+          setDraftTracking({ conversationId, enabled: false })
+        } else {
+          setContext(result)
+          setDraftTracking({ conversationId, enabled: result.trackingEnabled })
+        }
         setLoadFailure(null)
       }
     } catch (error) {
@@ -155,8 +166,31 @@ export function useConversationTodo({
     [announceOwnChange, refresh]
   )
 
+  const bindDraftConversation = useCallback(
+    (newConversationId: number, enabled: boolean, optOutPersisted: boolean) => {
+      setDraftTracking({ conversationId: newConversationId, enabled })
+      if (!enabled && !optOutPersisted) {
+        pendingDraftOptOutRef.current = newConversationId
+      } else if (pendingDraftOptOutRef.current === newConversationId) {
+        pendingDraftOptOutRef.current = null
+      }
+    },
+    []
+  )
+  const finalizeDraftOptOut = useCallback((newConversationId: number) => {
+    if (pendingDraftOptOutRef.current === newConversationId) {
+      pendingDraftOptOutRef.current = null
+      announceTodoChanged()
+    }
+  }, [])
   const toggleTracking = useCallback(
     (next: boolean) => {
+      if (
+        conversationId != null &&
+        pendingDraftOptOutRef.current === conversationId
+      ) {
+        pendingDraftOptOutRef.current = null
+      }
       if (conversationId == null) {
         setDraftTracking({ conversationId, enabled: next })
         return
@@ -200,6 +234,8 @@ export function useConversationTodo({
     loadFailed,
     mutating,
     toggleTracking,
+    bindDraftConversation,
+    finalizeDraftOptOut,
     setActiveGoal,
     linkGoal,
     unlinkGoal,

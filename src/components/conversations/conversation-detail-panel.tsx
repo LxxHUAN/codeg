@@ -108,6 +108,7 @@ import {
   createConversation,
   getFolderConversation,
   openSettingsWindow,
+  todoUpdateConversationState,
   type PromptRewindTarget,
 } from "@/lib/api"
 import { isWindowedDetail } from "@/lib/turn-window"
@@ -384,6 +385,7 @@ const ConversationTabView = memo(function ConversationTabView({
     conversationId: dbConversationId,
     enabled: isTodoEligible,
   })
+  const { bindDraftConversation, finalizeDraftOptOut } = todo
   const trackTodoGoal = todo.eligible ? todo.trackingEnabled : undefined
   const todoToggle = useMemo(
     () =>
@@ -1448,6 +1450,7 @@ const ConversationTabView = memo(function ConversationTabView({
       }
 
       void (async () => {
+        let optOutPersisted = true
         try {
           let newConversationId: number
           // The send's folderId defaults to the active folder; a chat send
@@ -1462,6 +1465,20 @@ const ConversationTabView = memo(function ConversationTabView({
             newConversationId = res.conversationId
             sendFolderId = res.folderId
             dbConvIdRef.current = newConversationId
+            if (trackTodoGoal === false) {
+              optOutPersisted = await todoUpdateConversationState({
+                conversationId: newConversationId,
+                trackingEnabled: false,
+              })
+                .then(() => true)
+                .catch((error) => {
+                  console.warn("[TODO] initial tracking opt-out failed:", error)
+                  return false
+                })
+            }
+            if (trackTodoGoal === false) {
+              bindDraftConversation(newConversationId, false, optOutPersisted)
+            }
             handOverDraftMode()
             setExternalId(effectiveConversationId, sessionIdRef.current ?? null)
             // Bind the DB id BEFORE the prompt goes out. The mirror effect
@@ -1495,6 +1512,20 @@ const ConversationTabView = memo(function ConversationTabView({
               title
             )
             dbConvIdRef.current = newConversationId
+            if (trackTodoGoal === false) {
+              optOutPersisted = await todoUpdateConversationState({
+                conversationId: newConversationId,
+                trackingEnabled: false,
+              })
+                .then(() => true)
+                .catch((error) => {
+                  console.warn("[TODO] initial tracking opt-out failed:", error)
+                  return false
+                })
+            }
+            if (trackTodoGoal === false) {
+              bindDraftConversation(newConversationId, false, optOutPersisted)
+            }
             handOverDraftMode()
             // Set external ID on the stable virtual session (no migration needed —
             // effectiveConversationId never changes, so the session stays in place).
@@ -1534,6 +1565,9 @@ const ConversationTabView = memo(function ConversationTabView({
             onTurnInProgress,
             onSendFailed,
           })
+          if (!optOutPersisted) {
+            finalizeDraftOptOut(newConversationId)
+          }
         } catch (e) {
           console.error("[ConversationTabView] create conversation:", e)
           // A failed create (chat OR normal) must fully restore the pre-send
@@ -1580,6 +1614,8 @@ const ConversationTabView = memo(function ConversationTabView({
       folderId,
       hasPersistedConversation,
       lifecycleSend,
+      bindDraftConversation,
+      finalizeDraftOptOut,
       trackTodoGoal,
       pinTab,
       refreshConversations,
@@ -2927,6 +2963,7 @@ const ConversationTabView = memo(function ConversationTabView({
                 // composerConnStatus (not connStatus): a chat draft mid-reconnect
                 // reads "connecting" until the connection's cwd matches, so the
                 // send affordance stays disabled until handleSend would accept it.
+                composerExtraLeft={todoToggle}
                 status={composerConnStatus}
                 promptCapabilities={conn.promptCapabilities}
                 defaultPath={workingDirForConnection}

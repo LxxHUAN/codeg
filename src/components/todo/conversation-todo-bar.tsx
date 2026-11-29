@@ -27,7 +27,7 @@ export function ConversationTodoToggle({
       disabled={disabled}
       title={t("sessionTrackTooltip")}
       onClick={() => onToggle(!enabled)}
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-xs ${enabled ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "border-border text-muted-foreground"}`}
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-1 text-xs cursor-pointer transition-colors hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-50 ${enabled ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "border-border text-muted-foreground"}`}
     >
       <Target className="size-3.5" />
       {t(enabled ? "sessionTrackOn" : "sessionTrackOff")}
