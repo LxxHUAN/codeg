@@ -2452,6 +2452,7 @@ mod tauri_app {
                 group_chat_commands::group_chat_list_wiki,
                 group_chat_commands::group_chat_read_wiki_file,
                 todo_commands::todo_list_goals,
+                todo_commands::todo_list_turn_events,
                 todo_commands::todo_get_conversation_context,
                 todo_commands::todo_update_conversation_state,
                 todo_commands::todo_link_conversation_goal,

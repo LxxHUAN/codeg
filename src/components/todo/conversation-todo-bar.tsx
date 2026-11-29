@@ -8,7 +8,7 @@ import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { todoListGoals } from "@/lib/api"
 import type { TodoConversationContext, TodoGoalDetail } from "@/lib/types"
 import { countSubgoalProgress } from "./todo-markdown"
-import { requestSelectTodoGoal } from "./todo-shared"
+import { requestSelectTodoGoal, todoRelationKey } from "./todo-shared"
 
 export function ConversationTodoToggle({
   enabled,
@@ -90,35 +90,10 @@ export function ConversationTodoBar({
           ? "sessionOriginSystem"
           : "sessionOriginUser"
     )
-  const relationLabel = (relation: string) => {
-    switch (relation) {
-      case "create_goal":
-        return t("sessionRelationCreate")
-      case "fallback_create":
-        return t("sessionRelationFallbackCreate")
-      case "continue":
-        return t("sessionRelationContinue")
-      case "split":
-        return t("sessionRelationSplit")
-      case "split_subgoal":
-        return t("sessionRelationSplitSubgoal")
-      case "switch_goal":
-        return t("sessionRelationSwitch")
-      case "complete":
-        return t("sessionRelationComplete")
-      case "update_goal":
-        return t("sessionRelationUpdateGoal")
-      case "add_subgoals":
-        return t("sessionRelationAddSubgoals")
-      case "toggle_subgoal":
-        return t("sessionRelationToggleSubgoal")
-      case "rebind":
-        return t("sessionRelationRebind")
-      case "none":
-        return t("sessionRelationNone")
-      default:
-        return relation
-    }
+
+  const relationLabel = (value: string) => {
+    const key = todoRelationKey(value)
+    return key ? t(key) : value
   }
 
   return (

@@ -19,6 +19,9 @@ fn data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, DbError> {
 
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
+pub async fn todo_list_turn_events(db: tauri::State<'_, AppDatabase>, query: Option<TodoTurnEventListQuery>) -> Result<Vec<TodoConversationTurnEventItem>, DbError> { service::list_turn_events(&db.conn, query).await }
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
 pub async fn todo_list_goals(db: tauri::State<'_, AppDatabase>, query: Option<TodoGoalListQuery>) -> Result<Vec<TodoGoalDetail>, DbError> { service::list_goals(&db, query).await }
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]

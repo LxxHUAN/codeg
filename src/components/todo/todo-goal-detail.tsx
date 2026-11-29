@@ -1,11 +1,10 @@
 "use client"
 
-import { useState } from "react"
-import ReactMarkdown from "react-markdown"
-import remarkGfm from "remark-gfm"
+import { useEffect, useState } from "react"
+import dynamic from "next/dynamic"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { LockKeyhole, LockKeyholeOpen } from "lucide-react"
+import { LockKeyhole, Star, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -15,6 +14,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import {
+  todoListTurnEvents,
+  todoGetGoal,
   todoDeleteGoal,
   todoExportMarkdown,
   todoSyncMarkdownNow,
@@ -22,41 +23,97 @@ import {
 } from "@/lib/api"
 import { saveTextFile } from "@/lib/save-file"
 import type {
+  TodoConversationTurnEventItem,
   FolderDetail,
   TodoGoalDetail,
   UpdateTodoGoalRequest,
 } from "@/lib/types"
 import { buildGoalExportFilename } from "./todo-markdown"
-import { announceTodoChanged, pickTodoSyncPath } from "./todo-shared"
+import {
+  announceTodoChanged,
+  origins,
+  originOf,
+  todoStatuses,
+  statusLabels,
+  todoPriorities,
+  normalizeTodoPriority,
+  pickTodoSyncPath,
+} from "./todo-shared"
 import { TodoTextInput, TodoTextarea } from "./todo-field"
 import { TodoSubgoalsSection } from "./todo-subgoals-section"
 import { TodoAttachmentsSection } from "./todo-attachments-section"
 import { TodoDispatchDialog } from "./todo-dispatch-dialog"
+
+import { TodoPriorityIcon } from "./todo-icons"
+import { TodoTurnCard } from "./todo-triage-view"
+
+const MarkdownPreview = dynamic(async () => {
+  const [{ default: Markdown }, { default: gfm }] = await Promise.all([
+    import("react-markdown"),
+    import("remark-gfm"),
+  ])
+  return function Preview({ text }: { text: string }) {
+    return <Markdown remarkPlugins={[gfm]}>{text}</Markdown>
+  }
+})
 
 export function TodoGoalDetail({
   goal,
   folders,
   onChanged,
   onDeleted,
+  onDirtyChange,
+  goals,
+  focus,
+  onToggleFocus,
+  onClose,
+  onSelect,
+  onRefresh,
+  eventsVersion,
 }: {
   goal: TodoGoalDetail
-  folders: FolderDetail[]
+  goals: TodoGoalDetail[]
+  focus: boolean
+  onToggleFocus: () => void
+  onClose: () => void
+  onSelect: (id: string) => void
+  onRefresh: () => Promise<void>
+  eventsVersion: number
+  folders: Pick<FolderDetail, "id" | "name">[]
   onChanged: (goal: TodoGoalDetail) => void
   onDeleted: (id: string) => void
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const t = useTranslations("Todo")
+  const titleLabel = useTranslations("Tasks")("titleLabel")
   const [preview, setPreview] = useState(false)
   const [dispatch, setDispatch] = useState(false)
   const [dispatchIndex, setDispatchIndex] = useState<number | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [tag, setTag] = useState("")
+  const [events, setEvents] = useState<TodoConversationTurnEventItem[]>([])
+  useEffect(() => {
+    let active = true
+    void todoListTurnEvents({ goalId: goal.id, limit: 20 })
+      .then((items) => {
+        if (active) setEvents(items)
+      })
+      .catch((error) => {
+        if (active) toast.error(String(error))
+      })
+    return () => {
+      active = false
+    }
+  }, [goal.id, eventsVersion])
   const update = async (part: UpdateTodoGoalRequest) => {
     try {
       const next = await todoUpdateGoal(goal.id, part)
       onChanged(next)
-      announceTodoChanged()
+      announceTodoChanged({ goal: next, source: "todo-page" })
+      return true
     } catch (error) {
       toast.error(String(error))
+      return false
     }
   }
   const isLocked = (field: string) =>
@@ -67,26 +124,8 @@ export function TodoGoalDetail({
     else next.add(field)
     void update({ lockedFields: [...next] })
   }
-  const lockButton = (field: string) => (
-    <button
-      type="button"
-      title={t(isLocked(field) ? "sessionUnlockField" : "sessionLockField")}
-      aria-label={t(
-        isLocked(field) ? "sessionUnlockField" : "sessionLockField"
-      )}
-      onClick={() => toggleLock(field)}
-      className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-    >
-      {isLocked(field) ? (
-        <LockKeyhole className="size-4" />
-      ) : (
-        <LockKeyholeOpen className="size-4" />
-      )}
-    </button>
-  )
   const refresh = async () => {
     try {
-      const { todoGetGoal } = await import("@/lib/api")
       onChanged(await todoGetGoal(goal.id))
     } catch (error) {
       toast.error(String(error))
@@ -107,270 +146,352 @@ export function TodoGoalDetail({
     }
   }
   return (
-    <div className="h-full min-w-0 flex-1 overflow-y-auto p-4">
-      <div className="mx-auto max-w-4xl space-y-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <TodoTextInput
-            key={`${goal.id}-title`}
-            initial={goal.title}
-            onCommit={(title) => void update({ title })}
-            aria-label={t("title")}
-            className="min-w-40 flex-1 bg-transparent text-xl font-semibold outline-none"
+    <section className="@container flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background">
+      <header className="flex items-center gap-2 border-b px-3 py-2 text-xs text-muted-foreground">
+        <span className="min-w-0 flex-1 truncate">
+          {goal.folderName ?? t("noFolder")} / {goal.id.slice(0, 8)} · rev{" "}
+          {goal.rev ?? "—"}
+        </span>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={t("pin")}
+          aria-pressed={goal.pinned}
+          onClick={() => void update({ pinned: !goal.pinned })}
+        >
+          <Star
+            className={goal.pinned ? "fill-amber-400 text-amber-500" : ""}
           />
-          {lockButton("title")}
-          <span className="rounded bg-muted px-2 py-1 text-xs text-muted-foreground">
-            {t(
-              goal.origin === "agent"
-                ? "sessionOriginAgentAuto"
-                : goal.origin === "system"
-                  ? "sessionOriginSystemFallback"
-                  : "sessionOriginManual"
-            )}
-          </span>
-          {(goal.linkedConversationIds?.length ?? 0) > 0 && (
-            <span className="rounded bg-muted px-2 py-1 text-xs text-muted-foreground">
-              {t("sessionLinkedCount", {
-                count: goal.linkedConversationIds?.length ?? 0,
-              })}
-            </span>
-          )}
-          <Button
-            size="sm"
-            onClick={() => {
-              setDispatchIndex(null)
-              setDispatch(true)
-            }}
-          >
-            {t("dispatch")}
-          </Button>
-          <Button size="sm" variant="outline" onClick={() => void exportMd()}>
-            {t("export")}
-          </Button>
-          <Button
-            size="sm"
-            variant="destructive"
-            onClick={() => setConfirmDelete(true)}
-          >
-            {t("delete")}
-          </Button>
-        </div>
-        <div className="grid gap-3 rounded-lg border border-border bg-card p-3 sm:grid-cols-3">
-          <label className="space-y-1 text-xs">
-            {t("status")}
-            <select
-              className="block h-9 w-full rounded border bg-background px-2"
-              value={goal.status}
-              onChange={(e) => void update({ status: e.target.value })}
-            >
-              {(["planning", "active", "done", "archived"] as const).map(
-                (v) => (
-                  <option key={v} value={v}>
-                    {t(
-                      v === "planning"
-                        ? "notStarted"
-                        : v === "active"
-                          ? "inProgress"
-                          : v
-                    )}
-                  </option>
-                )
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => setConfirmDelete(true)}
+        >
+          {t("delete")}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={t("closeDetail")}
+          onClick={onClose}
+        >
+          <X />
+        </Button>
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="flex flex-col gap-4 p-3 @min-[40rem]:flex-row @min-[40rem]:items-start">
+          <div className="min-w-0 flex-1 space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <TodoTextInput
+                key={`${goal.id}-title`}
+                initial={goal.title}
+                onCommit={(title) => void update({ title })}
+                aria-label={titleLabel}
+                className="min-w-40 flex-1 bg-transparent text-xl font-semibold outline-none"
+              />
+              {isLocked("title") && (
+                <LockKeyhole
+                  aria-label={t("sessionLockField")}
+                  className="size-4"
+                />
               )}
-            </select>
-          </label>
-          <label className="space-y-1 text-xs">
-            {t("priority")}
-            <select
-              className="block h-9 w-full rounded border bg-background px-2"
-              value={goal.priority}
-              onChange={(e) => void update({ priority: e.target.value })}
-            >
-              {(["p0", "p1", "p2", "p3"].includes(goal.priority)
-                ? ["p0", "p1", "p2", "p3"]
-                : ["p0", "p1", "p2", "p3", goal.priority]
-              ).map((v) => (
-                <option key={v} value={v}>
-                  {v.toUpperCase()}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="space-y-1 text-xs">
-            {t("folder")}
-            <select
-              className="block h-9 w-full rounded border bg-background px-2"
-              value={goal.folderId ?? ""}
-              onChange={(e) =>
-                void update({
-                  folderId: e.target.value ? Number(e.target.value) : null,
-                })
-              }
-            >
-              <option value="">{t("noFolder")}</option>
-              {folders.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="space-y-1 text-xs">
-            {t("dueDate")}
-            <input
-              type="date"
-              className="block h-9 w-full rounded border bg-background px-2"
-              value={goal.dueDate?.slice(0, 10) ?? ""}
-              onChange={(e) => void update({ dueDate: e.target.value || null })}
-            />
-          </label>
-          <label className="flex items-end gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={goal.pinned}
-              onChange={(e) => void update({ pinned: e.target.checked })}
-            />
-            {t("pin")}
-          </label>
-          <label className="space-y-1 text-xs">
-            {t("color")}
-            <input
-              type="color"
-              className="block h-9"
-              value={goal.color || "#3b82f6"}
-              onChange={(e) => void update({ color: e.target.value })}
-            />
-          </label>
-          <div className="sm:col-span-3">
-            <div className="mb-1 text-xs">{t("tags")}</div>
-            <div className="flex flex-wrap gap-1">
-              {goal.tags.map((v) => (
+              {focus && (
+                <span className="text-xs text-primary">{t("focus")}</span>
+              )}
+              <span className="rounded bg-muted px-2 py-1 text-xs text-muted-foreground">
+                {t(origins[originOf(goal)])}
+              </span>
+              {(goal.linkedConversationIds?.length ?? 0) > 0 && (
+                <span className="rounded bg-muted px-2 py-1 text-xs text-muted-foreground">
+                  {t("sessionLinkedCount", {
+                    count: goal.linkedConversationIds?.length ?? 0,
+                  })}
+                </span>
+              )}
+            </div>
+            <section className="rounded-lg border border-border bg-card p-3">
+              <div className="mb-2 flex justify-between">
+                <div className="flex items-center gap-1">
+                  <h3 className="text-sm font-semibold">{t("description")}</h3>
+                  {isLocked("description_md") && (
+                    <LockKeyhole className="size-3" />
+                  )}
+                </div>
                 <button
                   type="button"
-                  key={v}
-                  className="rounded bg-muted px-2 py-1 text-xs"
-                  onClick={() =>
-                    void update({ tags: goal.tags.filter((x) => x !== v) })
+                  className="text-xs text-primary"
+                  onClick={() => setPreview(!preview)}
+                >
+                  {preview ? t("edit") : t("preview")}
+                </button>
+              </div>
+              {preview ? (
+                <div className="prose prose-sm max-w-none dark:prose-invert">
+                  <MarkdownPreview text={goal.descriptionMd} />
+                </div>
+              ) : (
+                <TodoTextarea
+                  key={`${goal.id}-description`}
+                  initial={goal.descriptionMd}
+                  onCommit={(descriptionMd) => void update({ descriptionMd })}
+                  className="min-h-32 w-full rounded border bg-background p-2 text-sm outline-none"
+                />
+              )}
+            </section>
+            <TodoSubgoalsSection
+              key={goal.id}
+              goalId={goal.id}
+              md={goal.subgoalsMd}
+              onSave={(subgoalsMd) => update({ subgoalsMd })}
+              onDirtyChange={onDirtyChange}
+              onDispatch={(idx) => {
+                setDispatchIndex(idx)
+                setDispatch(true)
+              }}
+            />
+            <TodoAttachmentsSection
+              goalId={goal.id}
+              attachments={goal.attachments}
+              onChanged={() => void refresh()}
+            />
+            <section>
+              <h3 className="border-b pb-2 text-sm font-semibold">
+                {t("activity")}
+              </h3>
+              {events.map((ev) => (
+                <TodoTurnCard
+                  key={ev.id}
+                  ev={ev}
+                  goals={goals}
+                  onSelect={onSelect}
+                  onRefresh={onRefresh}
+                />
+              ))}
+            </section>
+          </div>
+          <aside className="grid min-w-0 gap-3 @min-[40rem]:sticky @min-[40rem]:top-0 @min-[40rem]:max-h-full @min-[40rem]:w-60 @min-[40rem]:shrink-0">
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                onClick={() => {
+                  setDispatchIndex(null)
+                  setDispatch(true)
+                }}
+              >
+                {t("dispatch")}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void exportMd()}
+              >
+                {t("export")}
+              </Button>
+            </div>
+            <div className="grid gap-3 rounded-lg border border-border bg-card p-3">
+              <label className="space-y-1 text-xs">
+                {t("status")}
+                <select
+                  className="block h-9 w-full rounded border bg-background px-2"
+                  value={goal.status}
+                  onChange={(e) => void update({ status: e.target.value })}
+                >
+                  {todoStatuses.map((v) => (
+                    <option key={v} value={v}>
+                      {t(statusLabels[v])}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="flex gap-1">
+                  <TodoPriorityIcon priority={goal.priority} />
+                  {t("priority")}
+                </span>
+                <select
+                  className="block h-9 w-full rounded border bg-background px-2"
+                  value={normalizeTodoPriority(goal.priority)}
+                  onChange={(e) => void update({ priority: e.target.value })}
+                >
+                  {todoPriorities.map((v) => (
+                    <option key={v} value={v}>
+                      {v.toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1 text-xs">
+                {t("folder")}
+                <select
+                  className="block h-9 w-full rounded border bg-background px-2"
+                  value={goal.folderId ?? ""}
+                  onChange={(e) =>
+                    void update({
+                      folderId: e.target.value ? Number(e.target.value) : null,
+                    })
                   }
                 >
-                  {v} ×
-                </button>
-              ))}
-              <input
-                aria-label={t("addTag")}
-                className="h-7 min-w-24 flex-1 bg-transparent text-xs outline-none"
-                placeholder={t("addTag")}
-                value={tag}
-                onChange={(e) => setTag(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && tag.trim()) {
-                    void update({ tags: [...goal.tags, tag.trim()] })
-                    setTag("")
+                  <option value="">{t("noFolder")}</option>
+                  {folders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1 text-xs">
+                {t("dueDate")}
+                <input
+                  type="date"
+                  className="block h-9 w-full rounded border bg-background px-2"
+                  value={goal.dueDate?.slice(0, 10) ?? ""}
+                  onChange={(e) =>
+                    void update({ dueDate: e.target.value || null })
                   }
-                }}
+                />
+              </label>
+              <label className="flex items-end gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={goal.pinned}
+                  onChange={(e) => void update({ pinned: e.target.checked })}
+                />
+                {t("pin")}
+              </label>
+              <label className="flex items-center gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={focus}
+                  onChange={onToggleFocus}
+                />
+                {t("focus")}
+              </label>
+              <div className="min-w-0">
+                <div className="mb-1 text-xs">{t("tags")}</div>
+                <div className="flex flex-wrap gap-1">
+                  {goal.tags.map((v) => (
+                    <button
+                      type="button"
+                      key={v}
+                      className="rounded bg-muted px-2 py-1 text-xs"
+                      onClick={() =>
+                        void update({ tags: goal.tags.filter((x) => x !== v) })
+                      }
+                    >
+                      {v} ×
+                    </button>
+                  ))}
+                  <input
+                    aria-label={t("addTag")}
+                    className="h-7 min-w-24 flex-1 bg-transparent text-xs outline-none"
+                    placeholder={t("addTag")}
+                    value={tag}
+                    onChange={(e) => setTag(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && tag.trim()) {
+                        void update({ tags: [...goal.tags, tag.trim()] })
+                        setTag("")
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+            <section className="space-y-2 rounded-lg border border-border bg-card p-3">
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <span>{t("sync")}</span>
+                <input
+                  aria-label={t("sync")}
+                  type="checkbox"
+                  checked={goal.mdSyncEnabled}
+                  onChange={(e) =>
+                    void update({ mdSyncEnabled: e.target.checked })
+                  }
+                />
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <TodoTextInput
+                  key={`${goal.id}-sync-path`}
+                  initial={goal.mdSyncPath ?? ""}
+                  onCommit={(mdSyncPath) =>
+                    void update({ mdSyncPath: mdSyncPath || null })
+                  }
+                  aria-label={t("syncPath")}
+                  placeholder={t("pathHint")}
+                  className="h-8 w-full rounded border bg-background px-2 text-xs"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={async () => {
+                    const path = await pickTodoSyncPath(goal.title)
+                    if (path)
+                      void update({ mdSyncPath: path, mdSyncEnabled: true })
+                    else toast.info(t("pathHint"))
+                  }}
+                >
+                  {t("chooseFolder")}
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={async () => {
+                    try {
+                      const updated = await todoSyncMarkdownNow(goal.id, {
+                        mdSyncPath: goal.mdSyncPath,
+                      })
+                      onChanged(updated)
+                      announceTodoChanged({
+                        source: "todo-page",
+                        goal: updated,
+                      })
+                    } catch (error) {
+                      toast.error(String(error))
+                    }
+                  }}
+                >
+                  {t("syncNow")}
+                </Button>
+              </div>
+              {goal.mdLastSyncedAt && (
+                <p className="text-xs text-muted-foreground">
+                  {t("lastSynced")}:{" "}
+                  {new Date(goal.mdLastSyncedAt).toLocaleString()}
+                </p>
+              )}
+            </section>
+            <fieldset className="grid gap-2 rounded border p-3 text-xs">
+              <legend>{t("locks")}</legend>
+              <p className="text-muted-foreground">{t("lockHint")}</p>
+              {(
+                [
+                  ["title", "title"],
+                  ["description_md", "description"],
+                  ["subgoals_md", "subgoals"],
+                  ["status", "status"],
+                ] as const
+              ).map(([field, label]) => (
+                <label key={field} className="flex gap-2">
+                  <input
+                    type="checkbox"
+                    checked={isLocked(field)}
+                    onChange={() => toggleLock(field)}
+                  />
+                  {field === "title" ? titleLabel : t(label)}
+                </label>
+              ))}
+            </fieldset>
+            <label className="space-y-1 text-xs">
+              {t("color")}
+              <input
+                type="color"
+                className="block h-9"
+                value={goal.color || "#3b82f6"}
+                onChange={(e) => void update({ color: e.target.value })}
               />
-            </div>
-          </div>
+            </label>
+          </aside>
         </div>
-        <section className="space-y-2 rounded-lg border border-border bg-card p-3">
-          <div className="flex items-center gap-2 text-sm font-semibold">
-            <span>{t("sync")}</span>
-            <input
-              aria-label={t("sync")}
-              type="checkbox"
-              checked={goal.mdSyncEnabled}
-              onChange={(e) => void update({ mdSyncEnabled: e.target.checked })}
-            />
-          </div>
-          <div className="flex gap-2">
-            <TodoTextInput
-              key={`${goal.id}-sync-path`}
-              initial={goal.mdSyncPath ?? ""}
-              onCommit={(mdSyncPath) =>
-                void update({ mdSyncPath: mdSyncPath || null })
-              }
-              aria-label={t("syncPath")}
-              placeholder={t("pathHint")}
-              className="min-w-0 flex-1 rounded border bg-background px-2 text-xs"
-            />
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={async () => {
-                const path = await pickTodoSyncPath(goal.title)
-                if (path) void update({ mdSyncPath: path, mdSyncEnabled: true })
-                else toast.info(t("pathHint"))
-              }}
-            >
-              {t("chooseFolder")}
-            </Button>
-            <Button
-              size="sm"
-              onClick={async () => {
-                try {
-                  onChanged(
-                    await todoSyncMarkdownNow(goal.id, {
-                      mdSyncPath: goal.mdSyncPath,
-                    })
-                  )
-                  announceTodoChanged()
-                } catch (error) {
-                  toast.error(String(error))
-                }
-              }}
-            >
-              {t("syncNow")}
-            </Button>
-          </div>
-          {goal.mdLastSyncedAt && (
-            <p className="text-xs text-muted-foreground">
-              {t("lastSynced")}:{" "}
-              {new Date(goal.mdLastSyncedAt).toLocaleString()}
-            </p>
-          )}
-        </section>
-        <section className="rounded-lg border border-border bg-card p-3">
-          <div className="mb-2 flex justify-between">
-            <div className="flex items-center gap-1">
-              <h3 className="text-sm font-semibold">{t("description")}</h3>
-              {lockButton("description_md")}
-            </div>
-            <button
-              type="button"
-              className="text-xs text-primary"
-              onClick={() => setPreview(!preview)}
-            >
-              {preview ? t("edit") : t("preview")}
-            </button>
-          </div>
-          {preview ? (
-            <div className="prose prose-sm max-w-none dark:prose-invert">
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                {goal.descriptionMd}
-              </ReactMarkdown>
-            </div>
-          ) : (
-            <TodoTextarea
-              key={`${goal.id}-description`}
-              initial={goal.descriptionMd}
-              onCommit={(descriptionMd) => void update({ descriptionMd })}
-              className="min-h-32 w-full rounded border bg-background p-2 text-sm outline-none"
-            />
-          )}
-        </section>
-        <TodoSubgoalsSection
-          key={goal.id}
-          goalId={goal.id}
-          md={goal.subgoalsMd}
-          onSave={(subgoalsMd) => void update({ subgoalsMd })}
-          onDispatch={(idx) => {
-            setDispatchIndex(idx)
-            setDispatch(true)
-          }}
-        />
-        <TodoAttachmentsSection
-          goalId={goal.id}
-          attachments={goal.attachments}
-          onChanged={() => void refresh()}
-        />
         <TodoDispatchDialog
           goal={goal}
           subgoalIndex={dispatchIndex}
@@ -405,6 +526,6 @@ export function TodoGoalDetail({
           </DialogContent>
         </Dialog>
       </div>
-    </div>
+    </section>
   )
 }

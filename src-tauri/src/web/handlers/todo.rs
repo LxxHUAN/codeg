@@ -153,6 +153,16 @@ pub async fn todo_list_goals(
     Ok(Json(service::list_goals(&state.db, query).await?))
 }
 
+#[derive(Deserialize)]
+pub struct TurnEventListParams { pub query: Option<TodoTurnEventListQuery> }
+
+pub async fn todo_list_turn_events(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Option<Json<TurnEventListParams>>,
+) -> Result<Json<Vec<TodoConversationTurnEventItem>>, AppCommandError> {
+    Ok(Json(service::list_turn_events(&state.db.conn, body.and_then(|Json(params)| params.query)).await?))
+}
+
 pub async fn todo_get_conversation_context(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<ConversationParams>,

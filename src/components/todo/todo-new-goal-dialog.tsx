@@ -25,19 +25,23 @@ export function TodoNewGoalDialog({
   onOpenChange,
   folders,
   onCreated,
+  defaults,
 }: {
+  defaults?: Partial<CreateTodoGoalRequest>
   open: boolean
   onOpenChange: (open: boolean) => void
   folders: FolderDetail[]
   onCreated: (goal: TodoGoalDetail) => void
 }) {
   const t = useTranslations("Todo")
+  const titleLabel = useTranslations("Tasks")("titleLabel")
   const [draft, setDraft] = useState<CreateTodoGoalRequest>({
     title: "",
     priority: "p2",
     descriptionMd: "",
     subgoalsMd: "",
     tags: [],
+    ...defaults,
   })
   const [tags, setTags] = useState("")
   const [busy, setBusy] = useState(false)
@@ -64,6 +68,7 @@ export function TodoNewGoalDialog({
         descriptionMd: "",
         subgoalsMd: "",
         tags: [],
+        ...defaults,
       })
       setTags("")
     } catch (error) {
@@ -80,7 +85,7 @@ export function TodoNewGoalDialog({
         </DialogHeader>
         <div className="space-y-3 text-sm">
           <label className="block space-y-1">
-            {t("title")}
+            {titleLabel}
             <Input
               autoFocus
               value={draft.title}

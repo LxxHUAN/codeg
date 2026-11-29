@@ -1,29 +1,33 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import messages from "@/i18n/messages/zh-CN.json"
 import { TodoSubgoalsSection } from "./todo-subgoals-section"
 
 const md = "- [ ] Parent\n  > Details\n  - [x] Existing child\n  - [ ] "
 
-function setup() {
+function setup(value = md) {
   const onSave = vi.fn()
+  const onDirtyChange = vi.fn()
   const user = userEvent.setup()
-  render(
+  const view = render(
     <NextIntlClientProvider locale="zh-CN" messages={messages}>
       <TodoSubgoalsSection
         goalId="goal"
-        md={md}
+        md={value}
+        onDirtyChange={onDirtyChange}
         onSave={onSave}
         onDispatch={vi.fn()}
       />
     </NextIntlClientProvider>
   )
-  return { user, onSave }
+  return { user, onSave, onDirtyChange, ...view }
 }
 
 describe("TodoSubgoalsSection", () => {
+  beforeEach(() => sessionStorage.clear())
+
   it("keeps the same focused title input after autosave", () => {
     vi.useFakeTimers()
     try {
@@ -41,6 +45,7 @@ describe("TodoSubgoalsSection", () => {
       })
       expect(onSave).toHaveBeenCalled()
       expect(document.activeElement).toBe(input)
+      expect(screen.getByDisplayValue("Details")).toBeVisible()
       expect(screen.getByRole("textbox", { name: "Subgoal 1" })).toBe(input)
     } finally {
       vi.useRealTimers()
@@ -68,6 +73,117 @@ describe("TodoSubgoalsSection", () => {
       "- [ ] Parent\n  > Details\n  - [x] Existing child\n  - [ ] \n  - [ ] "
     )
     expect(screen.getByRole("textbox", { name: "Subgoal 4" })).toHaveFocus()
+  })
+
+  it("keeps a later description mounted and expanded when splitting the first row", async () => {
+    const { user } = setup("- [ ] First\n- [ ] Later\n  > Later details")
+    await user.click(screen.getByDisplayValue("Later"))
+    const details = screen.getByDisplayValue("Later details")
+    await user.click(screen.getAllByRole("button", { name: /拆分/ })[0])
+    expect(screen.getByDisplayValue("Later details")).toBe(details)
+    expect(screen.getByRole("textbox", { name: "Subgoal 3" })).toHaveValue(
+      "Later"
+    )
+  })
+
+  it("guards dirty source across blur and mode changes until explicit restore or successful apply", async () => {
+    const { user, onSave, onDirtyChange } = setup()
+    const modes = messages.Todo
+    const button = (name: string) => screen.getByRole("button", { name })
+    await user.click(button(modes.markdown))
+    const source = screen.getByRole("textbox", { name: "Markdown source" })
+    fireEvent.change(source, { target: { value: "draft" } })
+    await user.click(button(modes.split))
+    expect(button(modes.visual)).toBeDisabled()
+    expect(screen.getByRole("status")).toHaveTextContent("未保存")
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true)
+    expect(onSave).not.toHaveBeenCalled()
+    await user.click(button("还原"))
+    expect(source).toHaveValue(md)
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false)
+    fireEvent.change(source, { target: { value: "- [x] Applied" } })
+    onSave.mockResolvedValueOnce(false)
+    await user.click(button("应用"))
+    expect(button(modes.visual)).toBeDisabled()
+    expect(source).toHaveValue("- [x] Applied")
+    await user.click(button("应用"))
+    expect(onSave).toHaveBeenLastCalledWith("- [x] Applied")
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false)
+    await user.click(button(modes.visual))
+    expect(
+      screen.getByRole("checkbox", { name: "Complete Applied" })
+    ).toBeChecked()
+  })
+
+  it("restores a raw draft after route unmount until it is applied or discarded", async () => {
+    const first = setup()
+    await first.user.click(
+      screen.getByRole("button", { name: messages.Todo.markdown })
+    )
+    const source = () =>
+      screen.getByRole("textbox", { name: "Markdown source" })
+    fireEvent.change(source(), { target: { value: "" } })
+    first.unmount()
+    const second = setup()
+    expect(source()).toHaveValue("")
+    expect(screen.getByRole("status")).toHaveTextContent(
+      messages.AcpAgentSettings.multiAgent.unsavedChanges
+    )
+    await second.user.click(
+      screen.getByRole("button", {
+        name: messages.Folder.fileWorkspace.restore,
+      })
+    )
+    expect(sessionStorage.getItem("codeg:todo:raw-draft:goal")).toBeNull()
+    let saved!: () => void
+    second.onSave.mockReturnValueOnce(
+      new Promise<void>((resolve) => { saved = resolve })
+    )
+    fireEvent.change(source(), { target: { value: "new draft" } })
+    await second.user.click(
+      screen.getByRole("button", {
+        name: messages.AppearanceSettings.customStyle.apply,
+      })
+    )
+    expect(second.onSave).toHaveBeenCalledWith("new draft")
+    second.unmount()
+    await act(async () => saved())
+    expect(sessionStorage.getItem("codeg:todo:raw-draft:goal")).toBeNull()
+  })
+
+  it("coalesces rapid edits and keeps the mounted inputs through intermediate echoes", async () => {
+    const user = userEvent.setup()
+    let resolve!: () => void
+    const onSave = vi.fn(
+      (_value: string) =>
+        new Promise<void>((done) => {
+          resolve = done
+        })
+    )
+    const section = (value: string) => (
+      <NextIntlClientProvider locale="zh-CN" messages={messages}>
+        <TodoSubgoalsSection
+          goalId="queue"
+          md={value}
+          onSave={onSave}
+          onDispatch={vi.fn()}
+        />
+      </NextIntlClientProvider>
+    )
+    const view = render(section("- [ ] A\n- [ ] B\n- [ ] C"))
+    const title = screen.getByDisplayValue("B")
+    for (const name of ["Complete A", "Complete B", "Complete C"])
+      await user.click(screen.getByRole("checkbox", { name }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    view.rerender(section(onSave.mock.calls[0][0]))
+    expect(screen.getByRole("checkbox", { name: "Complete C" })).toBeChecked()
+    expect(screen.getByDisplayValue("B")).toBe(title)
+    await act(async () => resolve())
+    expect(onSave.mock.calls.map(([value]) => value)).toEqual([
+      "- [x] A\n- [ ] B\n- [ ] C",
+      "- [x] A\n- [x] B\n- [x] C",
+    ])
+    await act(async () => resolve())
   })
 
   it("shows subgoals changed by another panel", () => {

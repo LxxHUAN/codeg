@@ -2218,6 +2218,7 @@ pub fn build_router_with_srn(
             post(handlers::group_chat::group_chat_read_wiki_file),
         )
         .route("/todo_list_goals", post(handlers::todo::todo_list_goals))
+        .route("/todo_list_turn_events", post(handlers::todo::todo_list_turn_events))
         .route("/todo_get_conversation_context", post(handlers::todo::todo_get_conversation_context))
         .route("/todo_update_conversation_state", post(handlers::todo::todo_update_conversation_state))
         .route("/todo_link_conversation_goal", post(handlers::todo::todo_link_conversation_goal))

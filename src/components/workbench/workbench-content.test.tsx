@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react"
+import { fireEvent, render, screen, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 
 // The registry is what is under test, not the pages it points at — each is
@@ -14,8 +14,12 @@ vi.mock("@/components/tasks/tasks-page", () => ({
 vi.mock("@/components/tasks/tasks-chrome-actions", () => ({
   TasksChromeActions: () => <div>ACTIONS tasks</div>,
 }))
-vi.mock("@/components/todo/todo-page", () => ({
-  TodoPage: () => <div>PAGE todo</div>,
+const { loadTodoPage } = vi.hoisted(() => ({ loadTodoPage: vi.fn() }))
+vi.mock("@/components/todo/todo-page", () => {
+  loadTodoPage()
+  return { TodoPage: () => <div>PAGE todo</div> }
+})
+vi.mock("@/components/todo/todo-chrome", () => ({
   TodoPageTitle: () => <div>TITLE todo</div>,
   TodoChromeActions: () => <div>ACTIONS todo</div>,
 }))
@@ -119,18 +123,21 @@ describe("workbench route registry", () => {
     expect(screen.getByTestId("page").textContent).toBe("")
     expect(screen.getByTestId("strip").textContent).toBe("")
     expect(screen.getByTestId("has-strip").textContent).toBe("false")
+    expect(loadTodoPage).not.toHaveBeenCalled()
   })
 
   it.each(FULL_PAGE_ROUTES)(
     "gives the %s route its page and its title strip",
-    (route) => {
+    async (route) => {
       renderWorkbench([route])
       fireEvent.click(screen.getByText(`go ${route}`))
 
-      expect(screen.getByTestId("page").textContent).toBe(`PAGE ${route}`)
       expect(screen.getByTestId("strip").textContent).toBe(`TITLE ${route}`)
       // The layout draws the strip's bottom border from this answer.
       expect(screen.getByTestId("has-strip").textContent).toBe("true")
+      expect(
+        await within(screen.getByTestId("page")).findByText(`PAGE ${route}`)
+      ).toBeVisible()
     }
   )
 
@@ -148,7 +155,7 @@ describe("workbench route registry", () => {
   })
 
   it("renders the active route's actions in the window chrome", () => {
-    renderWorkbench(["harness", "tasks", "groupChat", "canvas"])
+    renderWorkbench(["harness", "tasks", "groupChat", "todo", "canvas"])
 
     fireEvent.click(screen.getByText("go harness"))
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS harness")
@@ -159,20 +166,25 @@ describe("workbench route registry", () => {
     fireEvent.click(screen.getByText("go groupChat"))
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS groupChat")
 
+    fireEvent.click(screen.getByText("go todo"))
+    expect(screen.getByTestId("actions").textContent).toBe("ACTIONS todo")
+
     // Control: a route with nothing of its own leaves the slot empty.
     fireEvent.click(screen.getByText("go canvas"))
     expect(screen.getByTestId("actions").textContent).toBe("")
   })
 
-  it("has a page behind every row the sidebar can show", () => {
+  it("has a page behind every row the sidebar can show", async () => {
     // The sidebar builds its rows from this list and calls `setRoute(id)` for
     // each: an id with no page would be a row that opens a blank screen.
     renderWorkbench([...SIDEBAR_NAV_ITEM_IDS])
 
     for (const id of SIDEBAR_NAV_ITEM_IDS) {
       fireEvent.click(screen.getByText(`go ${id}`))
-      expect(screen.getByTestId("page").textContent).toBe(`PAGE ${id}`)
       expect(screen.getByTestId("strip").textContent).toBe(`TITLE ${id}`)
+      expect(
+        await within(screen.getByTestId("page")).findByText(`PAGE ${id}`)
+      ).toBeVisible()
     }
   })
 })

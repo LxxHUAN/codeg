@@ -21,6 +21,8 @@ import type {
   ImportTodoMarkdownRequest,
   SyncTodoMarkdownRequest,
   TodoGoalListQuery,
+  TodoTurnEventListQuery,
+  TodoConversationTurnEventItem,
   TodoConversationContext,
   UpdateConversationTodoStateRequest,
   LinkConversationGoalRequest,
@@ -34,6 +36,10 @@ export const todoListGoals = (
   query?: TodoGoalListQuery
 ): Promise<TodoGoalDetail[]> =>
   getTransport().call("todo_list_goals", query ? { query } : {})
+export const todoListTurnEvents = (
+  query?: TodoTurnEventListQuery
+): Promise<TodoConversationTurnEventItem[]> =>
+  getTransport().call("todo_list_turn_events", query ? { query } : {})
 export const todoGetConversationContext = (
   conversationId: number
 ): Promise<TodoConversationContext> =>

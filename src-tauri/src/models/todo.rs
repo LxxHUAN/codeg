@@ -119,6 +119,15 @@ pub struct UpdateTodoGoalRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TodoTurnEventListQuery {
+    #[serde(default)] pub before_created_at: Option<DateTime<Utc>>,
+    #[serde(default)] pub before_id: Option<String>,
+    #[serde(default)] pub goal_id: Option<String>,
+    #[serde(default)] pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TodoGoalListQuery {
     #[serde(default)] pub conversation_id: Option<i32>,
 }
@@ -152,6 +161,7 @@ pub struct TodoTurnOpSummary {
 pub struct TodoConversationTurnEventItem {
     pub id: String,
     pub conversation_id: i32,
+    #[serde(default)] pub conversation_title: Option<String>,
     pub turn_key: String,
     pub goal_id: Option<String>,
     pub goal_title: Option<String>,

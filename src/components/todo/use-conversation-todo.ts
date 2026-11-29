@@ -39,10 +39,10 @@ export function useConversationTodo({
   const reqGenRef = useRef(0)
   const pendingDraftOptOutRef = useRef<number | null>(null)
   const suppressSelfEventRef = useRef(false)
-  const announceOwnChange = useCallback(() => {
+  const announceOwnChange = useCallback((source?: string) => {
     suppressSelfEventRef.current = true
     try {
-      announceTodoChanged()
+      announceTodoChanged(source ? { source } : undefined)
     } finally {
       suppressSelfEventRef.current = false
     }
@@ -119,7 +119,7 @@ export function useConversationTodo({
         if (payload.conversationId !== conversationId) return
         if (mutatingRef.current) pendingRefreshRef.current = true
         else void refresh()
-        announceOwnChange()
+        announceOwnChange("conversation-sync")
       }
     )
       .then((stop) => {

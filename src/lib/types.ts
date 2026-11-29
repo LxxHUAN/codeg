@@ -5501,6 +5501,13 @@ export interface UpdateTodoGoalRequest {
   lockedFields?: string[]
 }
 
+export interface TodoTurnEventListQuery {
+  beforeCreatedAt?: string
+  beforeId?: string
+  goalId?: string
+  limit?: number
+}
+
 export interface TodoGoalListQuery {
   conversationId?: number
 }
@@ -5526,6 +5533,7 @@ export interface TodoTurnOpSummary {
 }
 
 export interface TodoConversationTurnEventItem {
+  conversationTitle?: string | null
   id: string
   conversationId: number
   turnKey: string
