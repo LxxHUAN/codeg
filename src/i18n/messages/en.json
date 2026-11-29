@@ -2478,6 +2478,7 @@
       "automations": "Automations",
       "tasks": "To-dos",
       "todo": "TODO",
+      "groupChat": "Group Chat",
       "loadingSubsessions": "Loading sub-conversations…",
       "forge": "Repository panel",
       "canvas": "Infinite Canvas",
@@ -13466,6 +13467,25 @@
     "untitled": "a conversation",
     "expand": "Show all",
     "collapse": "Show less"
+  },
+  "GroupChat": {
+    "title": "Group Chat",
+    "newRoom": "New room",
+    "group": "Group Chat",
+    "team": "Expert Team",
+    "wiki": "Collaboration Wiki",
+    "convergeNow": "Wrap up now",
+    "rooms": "Rooms",
+    "roomTitle": "Room name",
+    "lead": "Lead",
+    "members": "Members",
+    "rounds": "Rounds",
+    "workspace": "Workspace",
+    "maxRounds": "Maximum rounds",
+    "executionPolicy": "Execution policy",
+    "feedbackQueued": "Wrap-up request queued",
+    "converged": "Wrapped up",
+    "placeholder": "The group chat workspace is under development."
   },
   "SrnAccount": {
     "name": "SRN",

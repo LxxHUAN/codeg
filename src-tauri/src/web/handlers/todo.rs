@@ -25,14 +25,17 @@ fn resolved_web_path(path: &Path) -> Result<PathBuf, DbError> {
     Ok(canonical.join(path.strip_prefix(existing).map_err(|_| DbError::Validation("Invalid web path".into()))?))
 }
 
-async fn ensure_web_path_allowed(state: &AppState, path: &Path) -> Result<(), DbError> {
+pub(super) async fn ensure_web_path_allowed(
+    state: &AppState,
+    path: &Path,
+) -> Result<PathBuf, DbError> {
     let target = resolved_web_path(path)?;
-    if target.starts_with(resolved_web_path(&state.data_dir)?) { return Ok(()); }
+    if target.starts_with(resolved_web_path(&state.data_dir)?) { return Ok(target); }
     let folders = folder::Entity::find()
         .filter(folder::Column::DeletedAt.is_null())
         .all(&state.db.conn).await?;
     if folders.iter().any(|folder| resolved_web_path(Path::new(&folder.path))
-        .is_ok_and(|root| target.starts_with(root))) { return Ok(()); }
+        .is_ok_and(|root| target.starts_with(root))) { return Ok(target); }
     Err(DbError::Validation("Path is outside Codeg data and registered workspaces".into()))
 }
 

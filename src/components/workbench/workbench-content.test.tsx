@@ -19,6 +19,11 @@ vi.mock("@/components/todo/todo-page", () => ({
   TodoPageTitle: () => <div>TITLE todo</div>,
   TodoChromeActions: () => <div>ACTIONS todo</div>,
 }))
+vi.mock("@/components/group-chat/group-chat-page", () => ({
+  GroupChatPage: () => <div>PAGE groupChat</div>,
+  GroupChatPageTitle: () => <div>TITLE groupChat</div>,
+  GroupChatChromeActions: () => <div>ACTIONS groupChat</div>,
+}))
 vi.mock("@/components/forge/forge-page", () => ({
   ForgePage: () => <div>PAGE forge</div>,
   ForgePageTitle: () => <div>TITLE forge</div>,
@@ -65,6 +70,7 @@ const FULL_PAGE_ROUTES: WorkbenchRouteId[] = [
   "automations",
   "tasks",
   "todo",
+  "groupChat",
   "forge",
   "tokenUsage",
   "canvas",
@@ -141,14 +147,17 @@ describe("workbench route registry", () => {
     expect(screen.getByTestId("page").textContent).toBe("")
   })
 
-  it("puts Harness's refresh in the window chrome, as Tasks puts its own", () => {
-    renderWorkbench(["harness", "tasks", "canvas"])
+  it("renders the active route's actions in the window chrome", () => {
+    renderWorkbench(["harness", "tasks", "groupChat", "canvas"])
 
     fireEvent.click(screen.getByText("go harness"))
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS harness")
 
     fireEvent.click(screen.getByText("go tasks"))
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS tasks")
+
+    fireEvent.click(screen.getByText("go groupChat"))
+    expect(screen.getByTestId("actions").textContent).toBe("ACTIONS groupChat")
 
     // Control: a route with nothing of its own leaves the slot empty.
     fireEvent.click(screen.getByText("go canvas"))

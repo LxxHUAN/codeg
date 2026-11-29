@@ -2185,6 +2185,38 @@ pub fn build_router_with_srn(
             post(handlers::token_usage::token_usage_sync),
         )
         // ─── TODO panel ───
+        .route(
+            "/group_chat_list_rooms",
+            post(handlers::group_chat::group_chat_list_rooms),
+        )
+        .route(
+            "/group_chat_create_room",
+            post(handlers::group_chat::group_chat_create_room),
+        )
+        .route(
+            "/group_chat_update_room",
+            post(handlers::group_chat::group_chat_update_room),
+        )
+        .route(
+            "/group_chat_delete_room",
+            post(handlers::group_chat::group_chat_delete_room),
+        )
+        .route(
+            "/group_chat_list_workbuddy_teams",
+            post(handlers::group_chat::group_chat_list_workbuddy_teams),
+        )
+        .route(
+            "/group_chat_sync_task",
+            post(handlers::group_chat::group_chat_sync_task),
+        )
+        .route(
+            "/group_chat_list_wiki",
+            post(handlers::group_chat::group_chat_list_wiki),
+        )
+        .route(
+            "/group_chat_read_wiki_file",
+            post(handlers::group_chat::group_chat_read_wiki_file),
+        )
         .route("/todo_list_goals", post(handlers::todo::todo_list_goals))
         .route("/todo_get_conversation_context", post(handlers::todo::todo_get_conversation_context))
         .route("/todo_update_conversation_state", post(handlers::todo::todo_update_conversation_state))

@@ -2478,6 +2478,7 @@
       "automations": "الأتمتة",
       "tasks": "المهام قيد الانتظار",
       "todo": "TODO",
+      "groupChat": "دردشة جماعية",
       "loadingSubsessions": "جارٍ تحميل المحادثات الفرعية…",
       "forge": "لوحة المستودع",
       "canvas": "لوحة لا نهائية",
@@ -13466,6 +13467,25 @@
     "untitled": "محادثة",
     "expand": "عرض الكل",
     "collapse": "عرض أقل"
+  },
+  "GroupChat": {
+    "title": "دردشة جماعية",
+    "newRoom": "غرفة جديدة",
+    "group": "دردشة جماعية",
+    "team": "فريق الخبراء",
+    "wiki": "ويكي التعاون",
+    "convergeNow": "اختتم الآن",
+    "rooms": "الغرف",
+    "roomTitle": "اسم الغرفة",
+    "lead": "المنسّق",
+    "members": "الأعضاء",
+    "rounds": "الجولات",
+    "workspace": "مساحة العمل",
+    "maxRounds": "الحد الأقصى للجولات",
+    "executionPolicy": "سياسة التنفيذ",
+    "feedbackQueued": "طلب الاختتام في قائمة الانتظار",
+    "converged": "تم الاختتام",
+    "placeholder": "مساحة الدردشة الجماعية قيد التطوير."
   },
   "SrnAccount": {
     "name": "SRN",

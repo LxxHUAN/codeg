@@ -112,6 +112,7 @@ export type ParsedMeta = {
   task: string | null
   /** Broker-minted task id, mirrored on every meta write. */
   taskId: string | null
+  durationMs?: number
   /**
    * The child's agent type. Supplied only by the HISTORICAL injection
    * (`commands::conversations::build_historical_delegation_meta`, which reads
@@ -169,6 +170,7 @@ export function parseDelegationMeta(
   const error_code = obj["error_code"]
   const task_preview = obj["task_preview"]
   const task_id = obj["task_id"]
+  const duration_ms = obj["duration_ms"]
   return {
     status,
     childConnectionId:
@@ -179,6 +181,7 @@ export function parseDelegationMeta(
     task:
       typeof task_preview === "string" && task_preview ? task_preview : null,
     taskId: typeof task_id === "string" && task_id ? task_id : null,
+    ...(typeof duration_ms === "number" ? { durationMs: duration_ms } : {}),
     agentType: coerceAgentType(obj["agent_type"]),
     assistantId: coerceAssistantId(obj["assistant_id"]),
     assistantName: coerceAssistantName(obj["assistant_name"]),

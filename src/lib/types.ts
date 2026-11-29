@@ -9424,3 +9424,93 @@ export interface DeepSeekProviderRoutes {
    *  keep the routes they had until the rows are fixed. */
   invalid: string | null
 }
+
+export type GroupChatMode = "group" | "team"
+export type SingleExecPolicy = "hybrid" | "sub_acp" | "in_session"
+
+export interface GroupMemberSpec {
+  id: string
+  name: string
+  role: string
+  agentType: AgentType
+  strengths: string[]
+  promptMd?: string | null
+  color: string
+  short: string
+}
+
+export interface GroupChatRoom {
+  id: string
+  title: string
+  mode: GroupChatMode
+  lead: GroupMemberSpec
+  members: GroupMemberSpec[]
+  folderId?: number | null
+  workspacePath?: string | null
+  collabDir: string
+  maxRounds: number
+  singleExecPolicy: SingleExecPolicy
+  workbuddyTeamId?: string | null
+  conversationId?: number | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateGroupChatRoomRequest {
+  title: string
+  mode: GroupChatMode
+  lead: GroupMemberSpec
+  members: GroupMemberSpec[]
+  folderId?: number | null
+  workspacePath?: string | null
+  maxRounds?: number
+  singleExecPolicy?: SingleExecPolicy
+  workbuddyTeamId?: string | null
+}
+
+export interface UpdateGroupChatRoomRequest {
+  title?: string
+  maxRounds?: number
+  singleExecPolicy?: SingleExecPolicy
+  conversationId?: number
+  lead?: GroupMemberSpec
+  members?: GroupMemberSpec[]
+}
+
+export interface WorkBuddyExpertTeamTemplate {
+  id: string
+  name: string
+  description: string
+  source: string
+  lead: GroupMemberSpec
+  members: GroupMemberSpec[]
+}
+
+export interface SyncGroupTaskRequest {
+  roomId: string
+  userQuery: string
+}
+
+export interface SyncGroupTaskResponse {
+  roomId: string
+  collabDir: string
+  taskPath: string
+  indexPath: string
+}
+
+export interface CollabWikiEntry {
+  relativePath: string
+  folder: "root" | "artifacts" | "outputs" | string
+  kind: "task" | "index" | "html" | "json" | "markdown" | "other" | string
+  sizeBytes: number
+  modifiedAt: string
+}
+
+export interface CollabWikiFilePreview {
+  relativePath: string
+  fullPath: string
+  kind: string
+  sizeBytes: number
+  truncated: boolean
+  content: string
+}

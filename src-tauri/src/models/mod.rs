@@ -6,6 +6,7 @@ pub mod canvas;
 pub mod chat_channel;
 pub mod conversation;
 pub mod folder;
+pub mod group_chat;
 pub mod message;
 pub mod model_provider;
 pub mod personal_agent;

@@ -90,6 +90,7 @@ export const SIDEBAR_NAV_ITEM_IDS = [
   "automations",
   "tasks",
   "todo",
+  "groupChat",
   "forge",
   "canvas",
   "harness",

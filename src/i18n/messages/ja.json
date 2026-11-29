@@ -2478,6 +2478,7 @@
       "automations": "オートメーション",
       "tasks": "ToDo タスク",
       "todo": "TODO",
+      "groupChat": "グループチャット",
       "loadingSubsessions": "サブ会話を読み込み中…",
       "forge": "リポジトリパネル",
       "canvas": "無限キャンバス",
@@ -13466,6 +13467,25 @@
     "untitled": "ある会話",
     "expand": "すべて表示",
     "collapse": "折りたたむ"
+  },
+  "GroupChat": {
+    "title": "グループチャット",
+    "newRoom": "ルームを作成",
+    "group": "グループチャット",
+    "team": "専門家チーム",
+    "wiki": "共同作業 Wiki",
+    "convergeNow": "今すぐまとめる",
+    "rooms": "ルーム",
+    "roomTitle": "ルーム名",
+    "lead": "進行役",
+    "members": "メンバー",
+    "rounds": "ラウンド",
+    "workspace": "ワークスペース",
+    "maxRounds": "最大ラウンド数",
+    "executionPolicy": "実行方式",
+    "feedbackQueued": "まとめのリクエストを受け付けました",
+    "converged": "まとめ完了",
+    "placeholder": "グループチャットのワークスペースは開発中です。"
   },
   "SrnAccount": {
     "name": "SRN",

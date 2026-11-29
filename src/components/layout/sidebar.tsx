@@ -22,6 +22,7 @@ import {
   Menu,
   MessagesSquare,
   SquarePen,
+  Users,
   Zap,
   type LucideIcon,
 } from "lucide-react"
@@ -132,6 +133,7 @@ const NAV_ITEM_ICONS: Record<SidebarNavItemId, LucideIcon> = {
   automations: Zap,
   tasks: ListTodo,
   todo: NotebookPen,
+  groupChat: Users,
   forge: LayoutTemplate,
   canvas: MapIcon,
   harness: DraftingCompass,
@@ -688,6 +690,17 @@ export function Sidebar() {
             onClick={() => {
               if (isMobile) toggle()
               setRoute("todo")
+            }}
+          />
+        )}
+        {isNavItemVisible(navItems, "groupChat") && (
+          <SidebarNavButton
+            icon={Users}
+            label={t("groupChat")}
+            active={routeId === "groupChat"}
+            onClick={() => {
+              if (isMobile) toggle()
+              setRoute("groupChat")
             }}
           />
         )}

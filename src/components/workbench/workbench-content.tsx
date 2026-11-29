@@ -13,6 +13,11 @@ import { CanvasPage, CanvasPageTitle } from "@/components/canvas/canvas-page"
 import { ForgeChromeActions } from "@/components/forge/forge-chrome-actions"
 import { ForgePage, ForgePageTitle } from "@/components/forge/forge-page"
 import {
+  GroupChatChromeActions,
+  GroupChatPage,
+  GroupChatPageTitle,
+} from "@/components/group-chat/group-chat-page"
+import {
   PersonalAgentChromeActions,
   PersonalAgentPage,
   PersonalAgentPageTitle,
@@ -46,6 +51,7 @@ const WORKBENCH_ROUTES: Partial<Record<WorkbenchRouteId, ComponentType>> = {
   automations: AutomationsPage,
   tasks: TasksPage,
   todo: TodoPage,
+  groupChat: GroupChatPage,
   forge: ForgePage,
   tokenUsage: TokenUsagePage,
   canvas: CanvasPage,
@@ -60,6 +66,7 @@ const WORKBENCH_ROUTE_STRIPS: Partial<Record<WorkbenchRouteId, ComponentType>> =
     automations: AutomationsPageTitle,
     tasks: TasksPageTitle,
     todo: TodoPageTitle,
+    groupChat: GroupChatPageTitle,
     forge: ForgePageTitle,
     tokenUsage: TokenUsagePageTitle,
     canvas: CanvasPageTitle,
@@ -85,6 +92,7 @@ const WORKBENCH_ROUTE_CHROME_ACTIONS: Partial<
   forge: ForgeChromeActions,
   tasks: TasksChromeActions,
   todo: TodoChromeActions,
+  groupChat: GroupChatChromeActions,
   harness: HarnessChromeActions,
 }
 

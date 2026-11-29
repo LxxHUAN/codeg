@@ -2478,6 +2478,7 @@
       "automations": "자동화",
       "tasks": "할 일",
       "todo": "TODO",
+      "groupChat": "그룹 채팅",
       "loadingSubsessions": "하위 대화 로드 중…",
       "forge": "리포지토리 패널",
       "canvas": "무한 캔버스",
@@ -13466,6 +13467,25 @@
     "untitled": "어떤 대화",
     "expand": "모두 보기",
     "collapse": "접기"
+  },
+  "GroupChat": {
+    "title": "그룹 채팅",
+    "newRoom": "새 채팅방",
+    "group": "그룹 채팅",
+    "team": "전문가 팀",
+    "wiki": "협업 위키",
+    "convergeNow": "지금 마무리",
+    "rooms": "채팅방",
+    "roomTitle": "채팅방 이름",
+    "lead": "진행자",
+    "members": "구성원",
+    "rounds": "라운드",
+    "workspace": "작업 공간",
+    "maxRounds": "최대 라운드 수",
+    "executionPolicy": "실행 정책",
+    "feedbackQueued": "마무리 요청 대기 중",
+    "converged": "마무리 완료",
+    "placeholder": "그룹 채팅 작업 공간은 개발 중입니다."
   },
   "SrnAccount": {
     "name": "SRN",

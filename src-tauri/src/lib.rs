@@ -45,6 +45,7 @@ pub mod folder_links;
 pub mod forge;
 pub mod git_credential;
 pub mod git_repo;
+pub mod group_chat;
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
 /// every request to it goes through (both runtimes).
 pub mod harness;
@@ -137,6 +138,7 @@ mod tauri_app {
         token_usage as token_usage_commands,
         forge as forge_commands, version_control, windows, work_task as work_task_commands,
         todo as todo_commands,
+        group_chat as group_chat_commands,
         workspace_state as workspace_state_commands, workspace_windows,
     };
     use crate::terminal::manager::TerminalManager;
@@ -2441,6 +2443,14 @@ mod tauri_app {
                 token_usage_commands::token_usage_status,
                 token_usage_commands::token_usage_sync,
                 work_task_commands::work_task_list,
+                group_chat_commands::group_chat_list_rooms,
+                group_chat_commands::group_chat_create_room,
+                group_chat_commands::group_chat_update_room,
+                group_chat_commands::group_chat_delete_room,
+                group_chat_commands::group_chat_list_workbuddy_teams,
+                group_chat_commands::group_chat_sync_task,
+                group_chat_commands::group_chat_list_wiki,
+                group_chat_commands::group_chat_read_wiki_file,
                 todo_commands::todo_list_goals,
                 todo_commands::todo_get_conversation_context,
                 todo_commands::todo_update_conversation_state,

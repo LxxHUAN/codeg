@@ -2478,6 +2478,7 @@
       "automations": "Automatisations",
       "tasks": "Tâches à faire",
       "todo": "TODO",
+      "groupChat": "Discussion de groupe",
       "loadingSubsessions": "Chargement des sous-conversations…",
       "forge": "Panneau du dépôt",
       "canvas": "Canevas infini",
@@ -13466,6 +13467,25 @@
     "untitled": "une conversation",
     "expand": "Tout afficher",
     "collapse": "Afficher moins"
+  },
+  "GroupChat": {
+    "title": "Discussion de groupe",
+    "newRoom": "Nouveau salon",
+    "group": "Discussion de groupe",
+    "team": "Équipe d’experts",
+    "wiki": "Wiki collaboratif",
+    "convergeNow": "Conclure maintenant",
+    "rooms": "Salons",
+    "roomTitle": "Nom du salon",
+    "lead": "Responsable",
+    "members": "Membres",
+    "rounds": "Tours",
+    "workspace": "Espace de travail",
+    "maxRounds": "Nombre maximal de tours",
+    "executionPolicy": "Mode d’exécution",
+    "feedbackQueued": "Demande de clôture en attente",
+    "converged": "Terminé",
+    "placeholder": "L’espace de discussion de groupe est en cours de développement."
   },
   "SrnAccount": {
     "name": "SRN",

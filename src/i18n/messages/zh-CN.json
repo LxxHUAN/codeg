@@ -2478,6 +2478,7 @@
       "automations": "自动化",
       "tasks": "待办任务",
       "todo": "TODO",
+      "groupChat": "群聊",
       "loadingSubsessions": "正在加载子会话…",
       "forge": "仓库面板",
       "canvas": "无限画布",
@@ -13466,6 +13467,25 @@
     "untitled": "一个会话",
     "expand": "展开",
     "collapse": "收起"
+  },
+  "GroupChat": {
+    "title": "群聊",
+    "newRoom": "新建房间",
+    "group": "群聊",
+    "team": "专家团",
+    "wiki": "协作 Wiki",
+    "convergeNow": "立即收束",
+    "rooms": "房间",
+    "roomTitle": "房间名称",
+    "lead": "主理人",
+    "members": "成员",
+    "rounds": "轮次",
+    "workspace": "工作区",
+    "maxRounds": "最多轮次",
+    "executionPolicy": "执行策略",
+    "feedbackQueued": "收束请求已排队",
+    "converged": "已收束",
+    "placeholder": "群聊工作台正在开发中。"
   },
   "SrnAccount": {
     "name": "SRN",
