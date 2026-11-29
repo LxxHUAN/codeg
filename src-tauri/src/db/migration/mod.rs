@@ -67,6 +67,7 @@ mod m20261128_000001_personal_agent_watch_error_kind;
 mod m20261128_000001_todo_panel;
 mod m20261128_000002_todo_conversation_sync;
 mod m20261128_000003_todo_last_synced_turn;
+mod m20261130_000001_model_provider_protocols;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -140,6 +141,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261128_000001_todo_panel::Migration),
             Box::new(m20261128_000002_todo_conversation_sync::Migration),
             Box::new(m20261128_000003_todo_last_synced_turn::Migration),
+            Box::new(m20261130_000001_model_provider_protocols::Migration),
         ]
     }
 }
