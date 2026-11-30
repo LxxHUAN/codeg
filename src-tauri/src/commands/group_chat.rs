@@ -30,9 +30,11 @@ pub async fn group_chat_list_rooms(app: AppHandle) -> Result<Vec<GroupChatRoom>,
 pub async fn group_chat_create_room(
     app: AppHandle,
     request: CreateGroupChatRoomRequest,
+    db: tauri::State<'_, crate::db::AppDatabase>,
 ) -> Result<GroupChatRoom, AppCommandError> {
     let dir = data_dir(&app)?;
-    run_blocking(move || group_chat::create_room(&dir, request)).await
+    let paths = group_chat::resolve_room_paths(&db.conn, &request).await?;
+    run_blocking(move || group_chat::create_room(&dir, request, paths)).await
 }
 
 #[tauri::command]

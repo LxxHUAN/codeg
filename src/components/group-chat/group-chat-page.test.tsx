@@ -1,20 +1,41 @@
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { useEffect, useSyncExternalStore } from "react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type {
+  AcpActionsValue,
+  ConnectErrorInfo,
+  ConnectPendingInfo,
+  ConnectionState,
+  LiveMessage,
+  LiveMessageSink,
+} from "@/contexts/acp-connections-context"
 import messages from "@/i18n/messages/zh-CN.json"
-import type { EventEnvelope, GroupChatRoom } from "@/lib/types"
-import type { ConversationTimelineTurn } from "@/stores/conversation-runtime-store"
+import { clearMessageInputDraft } from "@/lib/message-input-draft"
+import type {
+  DbConversationDetail,
+  EventEnvelope,
+  GroupChatRoom,
+  MessageTurn,
+} from "@/lib/types"
+import {
+  getTimelineTurns,
+  releaseRuntimeSession,
+  resetConversationRuntimeStore,
+  useConversationRuntimeStore,
+} from "@/stores/conversation-runtime-store"
 import { GroupChatPage } from "./group-chat-page"
 
 const mock = vi.hoisted(() => ({
-  timeline: [] as ConversationTimelineTurn[],
   list: vi.fn(),
   wiki: vi.fn(),
   read: vi.fn(),
@@ -27,25 +48,27 @@ const mock = vi.hoisted(() => ({
   chat: vi.fn(),
   history: vi.fn(),
   feedback: vi.fn(),
+  settings: vi.fn(),
   actions: {
-    connect: vi.fn(),
-    sendPrompt: vi.fn(),
+    connect: vi.fn<AcpActionsValue["connect"]>(),
+    sendPrompt: vi.fn<AcpActionsValue["sendPrompt"]>(),
     cancel: vi.fn(),
     registerLiveSurfaceKeys: vi.fn(),
-    registerLiveMessageSink: vi.fn(() => () => {}),
+    registerLiveMessageSink:
+      vi.fn<AcpActionsValue["registerLiveMessageSink"]>(),
+    registerSessionFailureActions:
+      vi.fn<AcpActionsValue["registerSessionFailureActions"]>(),
+    dismissSessionFailures: vi.fn(),
+    clearAcpLoadError: vi.fn<AcpActionsValue["clearAcpLoadError"]>(),
+    getReconnectInfo: vi.fn<AcpActionsValue["getReconnectInfo"]>(),
+    reconnect: vi.fn<AcpActionsValue["reconnect"]>(),
   },
-  runtime: {
-    refetchDetail: vi.fn(async () => {}),
-    loadOlderTurnsThrough: vi.fn(),
-    appendOptimisticTurn: vi.fn(),
-    removeOptimisticTurn: vi.fn(),
-    completeTurn: vi.fn(),
-    syncTurnMetadata: vi.fn(),
-  },
-  connection: { status: "disconnected", connectionId: "acp-7" },
-  event: vi.fn<(event: EventEnvelope) => void>() as (
-    event: EventEnvelope
-  ) => void,
+  connections: new Map<string, ConnectionState>(),
+  connectErrors: new Map<string, ConnectErrorInfo>(),
+  connectPending: new Map<string, ConnectPendingInfo>(),
+  listeners: new Map<string, Set<() => void>>(),
+  sinks: new Map<string, LiveMessageSink>(),
+  eventHandlers: new Set<(event: EventEnvelope) => void>(),
 }))
 vi.mock("@/lib/api", () => ({
   groupChatListRooms: mock.list,
@@ -59,17 +82,28 @@ vi.mock("@/lib/api", () => ({
   createConversation: mock.create,
   createChatConversation: mock.chat,
   getFolderConversation: mock.history,
+  getFolderConversationTurns: vi.fn(),
   submitSessionFeedback: mock.feedback,
+  openSettingsWindow: mock.settings,
 }))
 vi.mock("@/contexts/acp-connections-context", () => ({
   useAcpActions: () => mock.actions,
-  useConnectionStore: () => ({ getConnection: () => mock.connection }),
-  useAcpEvent: (cb: typeof mock.event) => {
-    mock.event = cb
+  useConnectionStore: () => connectionStore,
+  useAcpEvent: (cb: (event: EventEnvelope) => void) => {
+    useEffect(() => {
+      mock.eventHandlers.add(cb)
+      return () => {
+        mock.eventHandlers.delete(cb)
+      }
+    }, [cb])
   },
 }))
 vi.mock("@/components/message/live-transcript-view", () => ({
-  useConnectionStateById: () => mock.connection,
+  useConnectionStateById: (key: string | null) =>
+    useSyncExternalStore(
+      (cb) => (key ? connectionStore.subscribeKey(key, cb) : () => {}),
+      () => (key ? connectionStore.getConnection(key) : undefined)
+    ),
 }))
 vi.mock("@/components/message/message-list-view", () => ({
   MessageListView: ({ conversationId }: { conversationId: number }) => (
@@ -81,13 +115,6 @@ vi.mock("@/components/chat/connection-blocking-prompts", () => ({
 }))
 vi.mock("@/components/message/sub-agent-session-dialog", () => ({
   SubAgentSessionDialog: () => null,
-}))
-vi.mock("@/hooks/use-conversation-detail", () => ({
-  useConversationDetail: () => ({ loading: false }),
-}))
-vi.mock("@/stores/conversation-runtime-store", () => ({
-  useConversationRuntimeStore: () => mock.timeline,
-  useConversationRuntimeActions: () => mock.runtime,
 }))
 vi.mock("@/hooks/use-acp-agents", () => ({
   useAcpAgents: () => ({ agents: [] }),
@@ -103,13 +130,11 @@ vi.mock("@/lib/group-chat-prompt", async (importOriginal) => {
     await importOriginal<typeof import("@/lib/group-chat-prompt")>()
   return {
     ...actual,
-    buildGroupChatOrchestrationPrompt: vi.fn(
-      actual.buildGroupChatOrchestrationPrompt
-    ),
+    buildGroupChatInternalContext: vi.fn(actual.buildGroupChatInternalContext),
   }
 })
 import {
-  buildGroupChatOrchestrationPrompt,
+  buildGroupChatInternalContext,
   buildConvergeNowFeedback,
 } from "@/lib/group-chat-prompt"
 
@@ -145,6 +170,153 @@ const room: GroupChatRoom = {
   createdAt: "",
   updatedAt: "",
 }
+const otherRoom = { ...room, id: "other", title: "Design" }
+const roomKey = "group-chat:engineering"
+
+const connectionStoreMethods = {
+  getConnection: (key: string) => mock.connections.get(key),
+  getConnectPending: (key: string) => mock.connectPending.get(key),
+  getConnectError: (key: string) => mock.connectErrors.get(key),
+  subscribeKey: (key: string, cb: () => void) => {
+    const listeners = mock.listeners.get(key) ?? new Set()
+    listeners.add(cb)
+    mock.listeners.set(key, listeners)
+    return () => {
+      listeners.delete(cb)
+    }
+  },
+}
+let connectionStore = { ...connectionStoreMethods }
+
+function setConnectPending(pending: boolean) {
+  if (pending) {
+    mock.connectPending.set(roomKey, {
+      agentType: room.lead.agentType,
+      workingDir: room.workspacePath ?? null,
+    })
+  } else {
+    mock.connectPending.delete(roomKey)
+  }
+  for (const cb of mock.listeners.get(roomKey) ?? []) cb()
+}
+
+function setConnection(change: Partial<ConnectionState> | null, key = roomKey) {
+  const previous = mock.connections.get(key)
+  if (change) {
+    const next = {
+      status: "connected",
+      selectorsReady: true,
+      connectionId: key === roomKey ? "acp-7" : "acp-other",
+      workingDir: room.workspacePath,
+      agentType: room.lead.agentType,
+      sessionId: "existing",
+      liveMessage: null,
+      loadError: null,
+      error: null,
+      errorLevel: "error",
+      sessionFailures: [],
+      asyncTasks: [],
+      delegatedChildren: [],
+      ...previous,
+      ...change,
+    } as ConnectionState
+    mock.connections.set(key, next)
+    if (next.liveMessage && next.liveMessage !== previous?.liveMessage)
+      mock.sinks.get(key)?.(next.liveMessage, next.status === "prompting")
+  } else {
+    mock.connections.delete(key)
+  }
+  for (const cb of mock.listeners.get(key) ?? []) cb()
+}
+
+function emit(event: EventEnvelope) {
+  for (const cb of mock.eventHandlers) cb(event)
+}
+
+function endTurn(stopReason = "end_turn", seq = 2, startIfNeeded = true) {
+  act(() => {
+    if (startIfNeeded && runtimeSession()?.syncState === "awaiting_persist")
+      setConnection({ status: "prompting" })
+    setConnection({ status: "connected" })
+    emit({
+      type: "turn_complete",
+      connection_id: mock.connections.get(roomKey)!.connectionId,
+      session_id: "existing",
+      stop_reason: stopReason,
+      seq,
+    })
+  })
+}
+
+function history(
+  id: number,
+  turns: DbConversationDetail["turns"] = []
+): DbConversationDetail {
+  return {
+    summary: {
+      id,
+      folder_id: 2,
+      title: room.title,
+      title_locked: false,
+      agent_type: "codex",
+      status: "completed",
+      kind: "regular",
+      model: null,
+      git_branch: null,
+      external_id: "existing",
+      message_count: turns.length,
+      child_count: 0,
+      created_at: "",
+      updated_at: "",
+      pinned_at: null,
+    },
+    turns,
+  }
+}
+
+function getInput() {
+  return screen.getByRole<HTMLTextAreaElement>("textbox", { name: "群聊" })
+}
+
+function parsedText(
+  id: string,
+  role: "user" | "assistant",
+  text: string
+): MessageTurn {
+  return {
+    id,
+    role,
+    timestamp: new Date().toISOString(),
+    blocks: [{ type: "text", text }],
+  }
+}
+
+function submit(text: string) {
+  const input = getInput()
+  fireEvent.change(input, { target: { value: text } })
+  fireEvent.click(screen.getByRole("button", { name: "发送" }))
+  return input
+}
+
+function runtimeSession(id = 17) {
+  return useConversationRuntimeStore.getState().byConversationId.get(id)
+}
+
+function expectSettled(id = 17) {
+  expect(runtimeSession(id)?.syncState).not.toBe("awaiting_persist")
+  expect(runtimeSession(id)?.optimisticTurns ?? []).toEqual([])
+}
+
+function latestFailureHandler() {
+  return mock.actions.registerSessionFailureActions.mock.lastCall?.[1]
+}
+
+function latestConnectCall(key: string) {
+  return [...mock.actions.connect.mock.calls]
+    .reverse()
+    .find(([id]) => id === key)
+}
+
 function mount() {
   return render(
     <NextIntlClientProvider locale="zh-CN" messages={messages} timeZone="UTC">
@@ -154,14 +326,59 @@ function mount() {
 }
 beforeEach(() => {
   vi.clearAllMocks()
-  mock.timeline = []
+  connectionStore = { ...connectionStoreMethods }
+  mock.connections.clear()
+  mock.connectErrors.clear()
+  mock.connectPending.clear()
   mock.list.mockResolvedValue([room])
   mock.wiki.mockResolvedValue([])
-  mock.connection.status = "disconnected"
-  mock.actions.connect.mockImplementation(async () => {
-    mock.connection.status = "connected"
+  mock.actions.connect.mockImplementation(
+    async (key, agentType, cwd, sessionId) => {
+      setConnection(
+        {
+          status: "connected",
+          selectorsReady: true,
+          agentType,
+          workingDir: cwd,
+          sessionId: sessionId ?? "existing",
+          error: null,
+          loadError: null,
+        },
+        key
+      )
+    }
+  )
+  mock.actions.getReconnectInfo.mockImplementation((key) => {
+    const call = latestConnectCall(key)
+    return call
+      ? {
+          agentType: call[1],
+          workingDir: call[2] ?? null,
+          sessionId: call[3] ?? null,
+        }
+      : null
   })
+  mock.actions.reconnect.mockImplementation(async (key) => {
+    const call = latestConnectCall(key)
+    if (!call) return false
+    const sessionId = mock.connections.get(key)?.sessionId ?? call[3]
+    setConnection(null, key)
+    await mock.actions.connect(call[0], call[1], call[2], sessionId, call[4])
+    return true
+  })
+  mock.actions.clearAcpLoadError.mockImplementation((key) => {
+    setConnection({ loadError: null }, key)
+  })
+  mock.actions.registerLiveMessageSink.mockImplementation((key, sink) => {
+    mock.sinks.set(key, sink)
+    return () => {
+      mock.sinks.delete(key)
+    }
+  })
+  mock.actions.registerSessionFailureActions.mockReturnValue(() => {})
   mock.actions.sendPrompt.mockResolvedValue(true)
+  mock.settings.mockResolvedValue(undefined)
+  mock.sync.mockResolvedValue(undefined)
   mock.create.mockResolvedValue(17)
   mock.chat.mockResolvedValue({
     conversationId: 17,
@@ -169,10 +386,17 @@ beforeEach(() => {
     folder: { path: "D:/scratch" },
   })
   mock.update.mockResolvedValue({ ...room, conversationId: 17 })
-  mock.history.mockResolvedValue({
-    summary: { folder_id: 2, external_id: "existing", message_count: 2 },
-    turns: [{}],
-  })
+  mock.history.mockImplementation(async (id: number) => history(id))
+})
+
+afterEach(() => {
+  cleanup()
+  resetConversationRuntimeStore()
+  clearMessageInputDraft(roomKey)
+  clearMessageInputDraft("group-chat:other")
+  mock.listeners.clear()
+  mock.sinks.clear()
+  mock.eventHandlers.clear()
 })
 describe("group chat workbench", () => {
   it("switches rooms and reads HTML from the selected Wiki with an empty sandbox", async () => {
@@ -204,7 +428,7 @@ describe("group chat workbench", () => {
   })
   it("deletes only the confirmed room and selects the remaining room", async () => {
     mock.list.mockResolvedValue([
-      room,
+      { ...room, wikiLocation: "legacy", workspacePath: null },
       { ...room, id: "other", title: "Design" },
     ])
     mount()
@@ -212,6 +436,9 @@ describe("group chat workbench", () => {
       await screen.findByRole("button", { name: "删除 Engineering" })
     )
     const dialog = within(screen.getByRole("dialog"))
+    expect(
+      dialog.getByText(/删除群聊记录和应用数据目录内的 Wiki 文件/)
+    ).toBeVisible()
     expect(mock.deleteRoom).not.toHaveBeenCalled()
     fireEvent.click(dialog.getByRole("button", { name: "删除" }))
     expect(
@@ -219,6 +446,112 @@ describe("group chat workbench", () => {
     ).toBeInTheDocument()
     expect(mock.deleteRoom).toHaveBeenCalledWith(room.id)
   })
+
+  it.each([
+    ["project_team_wiki", "D:/project/Team_wiki/Engineering-abcdef12"],
+    ["custom_dir", "/shared/wiki/Engineering-abcdef12"],
+    ["legacy", "D:/project/.codeg/collab/engineering"],
+  ] as const)(
+    "says disk files are retained for %s",
+    async (wikiLocation, collabDir) => {
+      mock.list.mockResolvedValue([{ ...room, wikiLocation, collabDir }])
+      mount()
+      fireEvent.click(
+        await screen.findByRole("button", { name: "删除 Engineering" })
+      )
+      const dialog = within(screen.getByRole("dialog"))
+      expect(
+        dialog.getByText(/仅删除群聊记录，保留磁盘上的协作 Wiki 文件/)
+      ).toHaveTextContent(collabDir)
+      expect(mock.deleteRoom).not.toHaveBeenCalled()
+    }
+  )
+
+  it("keeps the active group's shared runtime when another surface releases it", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mock.history.mockResolvedValue(
+      history(17, [parsedText("old", "user", "Ready")])
+    )
+    mount()
+    await waitFor(() => expect(getTimelineTurns(17)).toHaveLength(1))
+    await act(async () => {
+      releaseRuntimeSession(17)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual(["old"])
+  })
+
+  it("keeps room saves locked across Wiki reopen and room switches", async () => {
+    mock.list.mockResolvedValue([room, otherRoom])
+    let finishSave!: (updated: GroupChatRoom) => void
+    mock.update.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSave = resolve
+        })
+    )
+    mount()
+    const toggleWiki = () =>
+      fireEvent.click(screen.getByRole("button", { name: "协作 Wiki" }))
+    const editRules = async (value: string) => {
+      await userEvent.click(
+        await screen.findByRole("tab", { name: "协作规范" })
+      )
+      const rules = screen.getByRole("textbox", { name: "协作规范" })
+      fireEvent.change(rules, { target: { value } })
+      return rules
+    }
+    const save = () => screen.getByRole("button", { name: "保存规则" })
+    await editRules("第一版")
+    fireEvent.click(save())
+    expect(mock.update).toHaveBeenCalledTimes(1)
+    toggleWiki()
+    toggleWiki()
+    expect(screen.getByRole("textbox", { name: "协作规范" })).toBeDisabled()
+    expect(save()).toBeDisabled()
+
+    fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    const otherRules = await editRules("另一个房间")
+    expect(otherRules).toBeEnabled()
+    fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
+    await userEvent.click(screen.getByRole("tab", { name: "协作规范" }))
+    const reopenedRules = screen.getByRole("textbox", { name: "协作规范" })
+    expect(reopenedRules).toBeDisabled()
+    expect(save()).toBeDisabled()
+    fireEvent.click(save())
+    expect(mock.update).toHaveBeenCalledTimes(1)
+
+    await act(async () => finishSave({ ...room, collabRules: "第一版" }))
+    expect(reopenedRules).toHaveValue("第一版")
+    await editRules("第二版")
+    fireEvent.click(save())
+    expect(mock.update).toHaveBeenLastCalledWith(room.id, {
+      collabRules: "第二版",
+    })
+  })
+
+  it.each([
+    ["owner@Reviewer.example", []],
+    ["@Reviewer.example", []],
+    ["@Reviewer2", []],
+    ["@Reviewer请帮我看一下", ["review"]],
+    ["请@Reviewer 快速复核", ["review"]],
+    ["下一行\n@Reviewer。", ["review"]],
+  ] as const)(
+    "routes only a complete member mention in %s",
+    async (text, memberIds) => {
+      mount()
+      await screen.findByRole("textbox")
+      submit(text)
+      await waitFor(() =>
+        expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+      )
+      expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
+        expect.anything(),
+        { isFirstTurn: true, mentionMemberIds: memberIds }
+      )
+    }
+  )
   it("switches automatically to the WorkBuddy team and selects the created room", async () => {
     mock.teams.mockResolvedValue([
       {
@@ -244,7 +577,7 @@ describe("group chat workbench", () => {
       await dialog.findByRole("option", { name: "全栈工程研发专家团" })
     ).toBeInTheDocument()
     expect(dialog.getByText(/避免并发写锁/)).toBeInTheDocument()
-    fireEvent.change(dialog.getByRole("textbox"), {
+    fireEvent.change(dialog.getByRole("textbox", { name: "房间名称" }), {
       target: { value: "Design review" },
     })
     fireEvent.click(
@@ -291,38 +624,454 @@ describe("group chat workbench", () => {
         roomId: room.id,
         userQuery: "@Reviewer check",
       })
-      expect(buildGroupChatOrchestrationPrompt).toHaveBeenCalledWith(
-        current,
-        "@Reviewer check",
-        { isFirstTurn: true, mentionMemberIds: ["review"] }
-      )
-      expect(mock.actions.sendPrompt.mock.calls[0][1][0].text).toContain(
-        "## 协作规则"
-      )
+      expect(buildGroupChatInternalContext).toHaveBeenCalledWith(current, {
+        isFirstTurn: true,
+        mentionMemberIds: ["review"],
+      })
+      const [, blocks, options] = mock.actions.sendPrompt.mock.calls[0]
+      expect(blocks).toEqual([{ type: "text", text: "@Reviewer check" }])
+      expect(options).toMatchObject({
+        expectedConnectionId: "acp-7",
+        clientMessageId: runtimeSession()?.optimisticTurns[0].id,
+        internalContext: expect.stringContaining("## 协作规则"),
+      })
+      expect(options?.internalContext).not.toContain("@Reviewer check")
+      expect(runtimeSession()?.optimisticTurns[0].blocks).toEqual(blocks)
       expect(mock.sync.mock.invocationCallOrder[0]).toBeLessThan(
         mock.actions.sendPrompt.mock.invocationCallOrder[0]
       )
       expect(screen.getByText("Transcript 17")).toBeInTheDocument()
+      endTurn()
       fireEvent.change(input, { target: { value: "continue" } })
       fireEvent.click(screen.getByRole("button", { name: "发送" }))
       await waitFor(() =>
         expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
       )
       expect(mock.update).toHaveBeenCalledTimes(1)
-      expect(buildGroupChatOrchestrationPrompt).toHaveBeenLastCalledWith(
+      expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
         expect.anything(),
-        "continue",
         { isFirstTurn: false, mentionMemberIds: [] }
       )
     }
   )
+
+  it("replaces the process-only local reply with the completed history once it arrives", async () => {
+    mock.list.mockResolvedValue([room, otherRoom])
+    mount()
+    await screen.findByRole("textbox")
+    submit("inspect the evidence")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    const sent = mock.actions.sendPrompt.mock.lastCall?.[2]
+    const timestamp = new Date().toISOString()
+    const live: LiveMessage = {
+      id: "process-only",
+      role: "assistant",
+      startedAt: Date.now(),
+      content: [{ type: "thinking", text: "Reading the task file" }],
+    }
+    act(() => {
+      setConnection({ status: "prompting", liveMessage: live })
+      emit({
+        type: "user_message",
+        connection_id: "acp-7",
+        message_id: sent!.clientMessageId!,
+        blocks: [{ type: "text", text: "inspect the evidence" }],
+        seq: 1,
+      })
+    })
+    expect(
+      getTimelineTurns(17).filter(({ turn }) => turn.role === "user")
+    ).toHaveLength(1)
+    endTurn()
+    expectSettled()
+    expect(runtimeSession()?.liveMessage).toBeNull()
+    mock.history.mockResolvedValue(
+      history(17, [
+        {
+          id: "parsed-user",
+          role: "user",
+          timestamp,
+          blocks: [{ type: "text", text: "inspect the evidence" }],
+        },
+        {
+          id: "parsed-assistant",
+          role: "assistant",
+          timestamp,
+          blocks: [{ type: "text", text: "Here is the verified conclusion." }],
+        },
+      ])
+    )
+    fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
+    await waitFor(() =>
+      expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+        "parsed-user",
+        "parsed-assistant",
+      ])
+    )
+    act(() => mock.sinks.get(roomKey)?.(live, true))
+    expect(runtimeSession()?.liveMessage).toBeNull()
+    expect(runtimeSession()?.optimisticTurns).toEqual([])
+  })
+
+  it("uses the saved room profiles and rules in the next prompt", async () => {
+    const boundRoom = { ...room, conversationId: 17 }
+    mock.list.mockResolvedValue([boundRoom])
+    let saved = boundRoom
+    mock.update.mockImplementation(
+      async (_id, patch) => (saved = { ...saved, ...patch })
+    )
+    mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+
+    await userEvent.click(screen.getByRole("tab", { name: "成员" }))
+    const members = within(screen.getByRole("tabpanel", { name: "成员" }))
+    const lead = members.getByText("Lead", { selector: "summary *" })
+    fireEvent.click(lead)
+    fireEvent.change(within(lead.closest("details")!).getByLabelText("人设"), {
+      target: { value: "先列举证据再总结" },
+    })
+    fireEvent.click(members.getByRole("button", { name: "保存配置" }))
+    expect(await screen.findByText("成员配置已保存")).toBeVisible()
+    await userEvent.click(screen.getByRole("tab", { name: "协作规范" }))
+    fireEvent.change(screen.getByRole("textbox", { name: "协作规范" }), {
+      target: { value: "先查验收标准。" },
+    })
+    fireEvent.click(screen.getByRole("button", { name: "保存规则" }))
+    expect(await screen.findByText("协作规则已保存")).toBeVisible()
+
+    submit("Review the new draft.")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    const [, blocks, options] = mock.actions.sendPrompt.mock.lastCall!
+    expect(blocks).toEqual([{ type: "text", text: "Review the new draft." }])
+    expect(options?.internalContext).toContain("人设 先列举证据再总结")
+    expect(options?.internalContext).toContain("先查验收标准。")
+  })
+
+  it("keeps the live reply when disk has only a partial and folds it on completion retry", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    submit("continue")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    const token = mock.actions.sendPrompt.mock.lastCall![2]!.clientMessageId!
+    const timestamp = new Date().toISOString()
+    const prompt = {
+      id: token,
+      timestamp,
+      role: "user",
+      blocks: [{ type: "text", text: "continue" }],
+    } as const
+    const partial = {
+      id: "parsed-partial",
+      timestamp,
+      role: "assistant",
+      blocks: [{ type: "text", text: "The reply" }],
+    } as const
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          id: "complete-wire",
+          role: "assistant",
+          startedAt: Date.now(),
+          content: [{ type: "text", text: "The reply is complete." }],
+        },
+      })
+    )
+    const parsed = [
+      { ...prompt, blocks: [...prompt.blocks] },
+      { ...partial, blocks: [...partial.blocks] },
+    ]
+    const runtime = useConversationRuntimeStore.getState().actions
+    mock.history.mockResolvedValue({
+      ...history(17, parsed),
+      in_flight_user_turn_id: token,
+    })
+    await act(async () =>
+      runtime.refetchDetail(17, {
+        preserveLive: true,
+        reconcileGroupChat: true,
+      })
+    )
+    endTurn()
+    await waitFor(() =>
+      expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+        token,
+        "live-17-complete-wire",
+      ])
+    )
+    mock.history.mockResolvedValue(
+      history(17, [
+        { ...parsed[0], id: "parsed-continue" },
+        {
+          ...parsed[1],
+          blocks: [{ type: "text", text: "The reply is complete." }],
+        },
+      ])
+    )
+    await waitFor(
+      () =>
+        expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+          "parsed-continue",
+          "parsed-partial",
+        ]),
+      { timeout: 2500 }
+    )
+  })
+
+  it("folds a completed round following a cancelled process-only round", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    submit("cancelled task")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          id: "cancelled-process",
+          role: "assistant",
+          startedAt: Date.now(),
+          content: [{ type: "thinking", text: "Preparing to read" }],
+        },
+      })
+    )
+    endTurn("cancelled")
+    submit("follow-up")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+    const timestamp = new Date().toISOString()
+    mock.history.mockResolvedValue(
+      history(17, [
+        {
+          id: "old-prompt",
+          role: "user",
+          timestamp,
+          blocks: [{ type: "text", text: "cancelled task" }],
+        },
+        {
+          id: "old-process",
+          role: "assistant",
+          timestamp,
+          blocks: [{ type: "thinking", text: "Preparing to read" }],
+        },
+        {
+          id: "new-prompt",
+          role: "user",
+          timestamp,
+          blocks: [{ type: "text", text: "follow-up" }],
+        },
+        {
+          id: "new-reply",
+          role: "assistant",
+          timestamp,
+          blocks: [{ type: "text", text: "The follow-up is complete." }],
+        },
+      ])
+    )
+    endTurn()
+    await waitFor(() =>
+      expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+        "old-prompt",
+        "old-process",
+        "new-prompt",
+        "new-reply",
+      ])
+    )
+  })
+
+  it.each(["covered", "supplemented", "partial"] as const)(
+    "waits for both rounds to reach disk when the first is %s",
+    async (firstCoverage) => {
+      const firstIsPartial = firstCoverage === "partial"
+      const firstReply = parsedText(
+        "reply-1",
+        "assistant",
+        firstCoverage === "covered"
+          ? "First reply"
+          : "First reply, with the persisted conclusion."
+      )
+      const secondReply = parsedText(
+        "reply-2",
+        "assistant",
+        "Second final reply"
+      )
+      mount()
+      await screen.findByRole("textbox")
+      submit("first request")
+      await waitFor(() =>
+        expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+      )
+      act(() =>
+        setConnection({
+          status: "prompting",
+          liveMessage: {
+            id: "first-wire",
+            role: "assistant",
+            startedAt: Date.now(),
+            content: firstIsPartial
+              ? [{ type: "thinking", text: "Collecting evidence" }]
+              : [{ type: "text", text: "First reply" }],
+          },
+        })
+      )
+      endTurn()
+      submit("second request")
+      await waitFor(() =>
+        expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+      )
+      act(() =>
+        setConnection({
+          status: "prompting",
+          liveMessage: {
+            id: "second-wire",
+            role: "assistant",
+            startedAt: Date.now(),
+            content: [{ type: "thinking", text: "Reading evidence" }],
+          },
+        })
+      )
+      const disk: MessageTurn[] = [
+        parsedText("user-1", "user", "first request"),
+        firstIsPartial
+          ? {
+              ...firstReply,
+              blocks: [{ type: "thinking", text: "Collecting evidence" }],
+            }
+          : firstReply,
+        parsedText("user-2", "user", "second request"),
+        {
+          ...parsedText("process-2", "assistant", ""),
+          blocks: [{ type: "thinking", text: "Reading evidence" }],
+        },
+      ]
+      if (firstIsPartial) disk.push(secondReply)
+      mock.history.mockResolvedValue(history(17, disk))
+      await act(async () => endTurn())
+      expect(
+        getTimelineTurns(17).filter(({ turn }) => turn.role === "user")
+      ).toHaveLength(2)
+      if (firstCoverage === "supplemented") {
+        expect(
+          getTimelineTurns(17).some(
+            ({ turn }) => turn.source_turn_id === "reply-1"
+          )
+        ).toBe(true)
+      }
+      expect(runtimeSession()?.localTurns.length).toBeGreaterThan(0)
+      const completeDisk = firstIsPartial
+        ? [disk[0], firstReply, ...disk.slice(2)]
+        : [...disk, secondReply]
+      mock.history.mockResolvedValue(history(17, completeDisk))
+      await waitFor(
+        () =>
+          expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+            "user-1",
+            "reply-1",
+            "user-2",
+            "process-2",
+            "reply-2",
+          ]),
+        { timeout: 2500 }
+      )
+    }
+  )
+
+  it("keeps an older local reply when only the next round has reached disk", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    submit("first request")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          id: "first-live-only",
+          role: "assistant",
+          startedAt: Date.now(),
+          content: [
+            { type: "text", text: "First reply from the live stream." },
+          ],
+        },
+      })
+    )
+    endTurn("cancelled")
+    submit("second request")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          id: "second-process",
+          role: "assistant",
+          startedAt: Date.now(),
+          content: [{ type: "thinking", text: "Reading second file." }],
+        },
+      })
+    )
+    const timestamp = new Date().toISOString()
+    mock.history.mockResolvedValue(
+      history(17, [
+        {
+          id: "disk-prompt-two",
+          role: "user",
+          timestamp,
+          blocks: [{ type: "text", text: "second request" }],
+        },
+        {
+          id: "disk-reply-two",
+          role: "assistant",
+          timestamp,
+          blocks: [{ type: "text", text: "Second final reply from disk." }],
+        },
+      ])
+    )
+    const runtime = useConversationRuntimeStore.getState().actions
+    await act(async () =>
+      runtime.refetchDetail(17, {
+        preserveLive: true,
+        reconcileGroupChat: true,
+      })
+    )
+    const inFlight = getTimelineTurns(17)
+    expect(inFlight.filter(({ turn }) => turn.role === "user")).toHaveLength(2)
+    expect(inFlight[inFlight.length - 1]?.phase).toBe("streaming")
+
+    endTurn()
+    await waitFor(() => {
+      const turns = getTimelineTurns(17)
+      expect(
+        turns.flatMap(({ turn }) =>
+          turn.blocks.map((block) =>
+            block.type === "text" ? block.text : block.type
+          )
+        )
+      ).toEqual([
+        "first request",
+        "First reply from the live stream.",
+        "second request",
+        "Second final reply from disk.",
+      ])
+      expect(turns.some(({ phase }) => phase !== "persisted")).toBe(false)
+    })
+  })
   it("projects real SOP headings and opens their output from the round strip", async () => {
     mock.list.mockResolvedValue([{ ...room, mode: "team", conversationId: 17 }])
-    mock.timeline = [
-      {
-        key: "turn",
-        phase: "persisted",
-        turn: {
+    mock.history.mockResolvedValue(
+      history(17, [
+        {
           id: "turn",
           role: "assistant",
           timestamp: "2026-11-29T00:00:00Z",
@@ -333,8 +1082,8 @@ describe("group chat workbench", () => {
             },
           ],
         },
-      },
-    ]
+      ])
+    )
     mock.read.mockResolvedValue({
       relativePath: "outputs/report.md",
       content: "Final report",
@@ -346,7 +1095,7 @@ describe("group chat workbench", () => {
         name: /idle Reviewer|completed Reviewer/,
       })
     )
-    expect(screen.getByText(/Review complete/)).toBeInTheDocument()
+    expect(await screen.findByText(/Review complete/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: /主理人 · Lead/ }))
     expect(screen.getByText("Transcript 17")).toBeInTheDocument()
     fireEvent.click(screen.getByText(/^轮次 ·/))
@@ -371,8 +1120,8 @@ describe("group chat workbench", () => {
   })
   it("resumes the stored session and keeps feedback pending until consumed and the turn completes", async () => {
     mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
-    mock.actions.connect.mockImplementation(async () => {
-      mock.connection.status = "prompting"
+    mock.actions.connect.mockImplementation(async (key) => {
+      setConnection({ status: "prompting" }, key)
     })
     mock.feedback.mockResolvedValue({ id: "note", status: "pending" })
     mount()
@@ -391,7 +1140,7 @@ describe("group chat workbench", () => {
     expect(await screen.findByText(/待主 Agent 读取/)).toBeInTheDocument()
     expect(screen.queryByText("已收束")).toBeNull()
     act(() =>
-      mock.event({
+      emit({
         type: "feedback_consumed",
         ids: ["note"],
         seq: 1,
@@ -403,16 +1152,1299 @@ describe("group chat workbench", () => {
       messages.LiveFeedback.delivered
     )
     const before = mock.wiki.mock.calls.length
-    act(() =>
-      mock.event({
-        type: "turn_complete",
-        session_id: "existing",
-        stop_reason: "end_turn",
-        seq: 2,
-        connection_id: "acp-7",
-      })
-    )
+    endTurn()
     expect(screen.getByRole("status")).toHaveTextContent("已收束")
     expect(mock.wiki.mock.calls.length).toBe(before + 1)
+  })
+
+  it("submits plain Enter once and recognizes a member before a newline", async () => {
+    mount()
+    const input = await screen.findByRole("textbox")
+    fireEvent.change(input, { target: { value: "@Reviewer\ncheck this" } })
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false)
+    fireEvent.keyDown(input, { key: "Enter", repeat: true })
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    expect(mock.sync).toHaveBeenCalledWith({
+      roomId: room.id,
+      userQuery: "@Reviewer\ncheck this",
+    })
+    expect(buildGroupChatInternalContext).toHaveBeenCalledWith(room, {
+      isFirstTurn: true,
+      mentionMemberIds: ["review"],
+    })
+    expect(input).toHaveValue("")
+  })
+
+  it("inserts a newline with Shift+Enter", async () => {
+    mount()
+    const input = await screen.findByRole("textbox")
+    const user = userEvent.setup()
+    await user.type(input, "first{Shift>}{Enter}{/Shift}second")
+    expect(input).toHaveValue("first\nsecond")
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+  })
+
+  it("lets the IME confirm composition, including keyCode 229 after compositionend", async () => {
+    mount()
+    const input = await screen.findByRole("textbox")
+    fireEvent.change(input, { target: { value: "继续审查" } })
+    fireEvent.compositionStart(input)
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true)
+    fireEvent.compositionEnd(input)
+    expect(fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })).toBe(true)
+    expect(mock.sync).not.toHaveBeenCalled()
+    fireEvent.keyDown(input, { key: "Enter" })
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+  })
+
+  it("rejects blank, disabled, modified and repeated submissions", async () => {
+    mount()
+    const input = await screen.findByRole("textbox")
+    submit(" \n ")
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false)
+    fireEvent.change(input, { target: { value: "review" } })
+    expect(fireEvent.keyDown(input, { key: "Enter", repeat: true })).toBe(false)
+    for (const modifier of ["altKey", "ctrlKey", "metaKey"]) {
+      expect(fireEvent.keyDown(input, { key: "Enter", [modifier]: true })).toBe(
+        true
+      )
+    }
+    expect(mock.create).not.toHaveBeenCalled()
+    act(() => setConnection({ status: "prompting" }))
+    expect(input).toBeDisabled()
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled()
+    fireEvent.keyDown(input, { key: "Enter" })
+    fireEvent.submit(input.closest("form")!)
+    expect(mock.create).not.toHaveBeenCalled()
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+  })
+
+  it("waits for connected status and live selectors before touching the task or runtime", async () => {
+    mock.actions.connect.mockImplementationOnce(async () => {
+      setConnection({ status: "connecting", selectorsReady: false })
+    })
+    mount()
+    await screen.findByRole("textbox")
+    submit("slow connection")
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(1))
+    expect(mock.sync).not.toHaveBeenCalled()
+    expectSettled()
+    act(() => setConnection({ status: "connected" }))
+    expect(mock.sync).not.toHaveBeenCalled()
+    expectSettled()
+    act(() => setConnection({ selectorsReady: true }))
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    expect(mock.sync).toHaveBeenCalledTimes(1)
+    expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    endTurn()
+    expectSettled()
+  })
+
+  it("also waits for a handshake that resolves after publishing a ready connection", async () => {
+    let finishConnect: () => void = () => {}
+    mock.actions.connect.mockImplementationOnce(() => {
+      setConnection({ status: "connected", selectorsReady: true })
+      return new Promise<void>((resolve) => {
+        finishConnect = resolve
+      })
+    })
+    mount()
+    await screen.findByRole("textbox")
+    submit("check the handshake")
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(1))
+    expect(mock.sync).not.toHaveBeenCalled()
+    await act(async () => finishConnect())
+    expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    endTurn()
+  })
+
+  it.each([
+    ["a disconnected entry", { status: "disconnected" }],
+    ["a history load error", { loadError: "history failure" }],
+    ["a removed entry", null],
+  ] as const)(
+    "aborts a handshake with %s before writing the task",
+    async (_case, failure) => {
+      mock.actions.connect.mockImplementationOnce(async () => {
+        setConnection({ status: "connecting", selectorsReady: false })
+      })
+      mount()
+      await screen.findByRole("textbox")
+      const input = submit("handshake draft")
+      await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(1))
+      act(() => setConnection(failure))
+      expect(await screen.findByRole("alert")).toBeInTheDocument()
+      expect(mock.sync).not.toHaveBeenCalled()
+      expect(getTimelineTurns(17)).toEqual([])
+      expectSettled()
+      expect(input).toHaveValue("handshake draft")
+    }
+  )
+
+  it("restores the draft when the connect call never returns before the handshake timeout", async () => {
+    mock.actions.connect.mockImplementationOnce(() => new Promise(() => {}))
+    mount()
+    await screen.findByRole("textbox")
+    vi.useFakeTimers()
+    try {
+      let input: HTMLTextAreaElement | undefined
+      await act(async () => {
+        input = submit("timed out draft")
+      })
+      expect(mock.actions.connect).toHaveBeenCalledTimes(1)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(screen.getByRole("alert")).toHaveTextContent(/握手超时/)
+      expect(mock.sync).not.toHaveBeenCalled()
+      expectSettled()
+      expect(input).toHaveValue("timed out draft")
+      expect(input).toBeEnabled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("rechecks the connection after the task write before creating an optimistic turn", async () => {
+    let finishWrite: () => void = () => {}
+    mock.sync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishWrite = resolve
+        })
+    )
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("review before a reconnect")
+    await waitFor(() => expect(mock.sync).toHaveBeenCalledTimes(1))
+    act(() => setConnection({ connectionId: "replacement" }))
+    await act(async () => finishWrite())
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    expect(getTimelineTurns(17)).toEqual([])
+    expectSettled()
+    expect(input).toHaveValue("review before a reconnect")
+  })
+
+  it("joins a connection attempt while the old connection still shows an error", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    act(() => {
+      setConnection({ status: "error", error: "old connection failed" })
+      setConnectPending(true)
+    })
+    await act(async () => submit("wait for the replacement"))
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(mock.sync).not.toHaveBeenCalled()
+    act(() => {
+      setConnection({
+        connectionId: "replacement",
+        status: "connected",
+        error: null,
+      })
+      setConnectPending(false)
+    })
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledWith(
+        roomKey,
+        expect.any(Array),
+        expect.objectContaining({ expectedConnectionId: "replacement" })
+      )
+    )
+    expect(mock.actions.connect).not.toHaveBeenCalled()
+    endTurn()
+    expectSettled()
+  })
+
+  it("exposes Gemini handshake auth recovery without writing the task or adding a pending reply", async () => {
+    const gemini = {
+      ...room,
+      lead: { ...room.lead, agentType: "gemini" as const },
+    }
+    mock.list.mockResolvedValue([gemini])
+    mock.update.mockResolvedValue({ ...gemini, conversationId: 17 })
+    mock.actions.connect.mockImplementationOnce(async () => {
+      setConnection({
+        agentType: "gemini",
+        status: "connecting",
+        selectorsReady: false,
+      })
+    })
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("  @Reviewer\nreview with Gemini  ")
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(1))
+    const authError = "Gemini CLI needs to sign in"
+    act(() => {
+      setConnection({ error: authError })
+      emit({
+        type: "error",
+        connection_id: "acp-7",
+        agent_type: "gemini",
+        code: "agent_auth_required",
+        message: authError,
+        seq: 1,
+      })
+    })
+    expect(await screen.findByRole("alert")).toHaveTextContent(authError)
+    expect(mock.sync).not.toHaveBeenCalled()
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    expect(getTimelineTurns(17)).toEqual([])
+    expectSettled()
+    expect(input).toHaveValue("  @Reviewer\nreview with Gemini  ")
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: messages.Folder.chat.acpConnections.actions.openAgentsSettings,
+      })
+    )
+    expect(mock.settings).toHaveBeenCalledWith("agents", {
+      agentType: "gemini",
+    })
+    fireEvent.click(screen.getByRole("button", { name: /^智能体连接：/ }))
+    fireEvent.click(await screen.findByRole("button", { name: "重新连接" }))
+    await waitFor(() =>
+      expect(mock.actions.connect).toHaveBeenLastCalledWith(
+        roomKey,
+        "gemini",
+        "D:/project",
+        "existing",
+        17
+      )
+    )
+    expect(input).toHaveValue("  @Reviewer\nreview with Gemini  ")
+  })
+
+  it("reloads history and reconnects to the bound conversation after session/load fails", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mock.actions.connect.mockImplementationOnce(async () => {
+      setConnection({ status: "connected", loadError: "history unavailable" })
+    })
+    mount()
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "history unavailable"
+    )
+    expect(screen.getByText("Transcript 17")).toBeInTheDocument()
+    const priorReads = mock.history.mock.calls.length
+    fireEvent.click(screen.getByRole("button", { name: "重新加载" }))
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(2))
+    expect(mock.actions.clearAcpLoadError).toHaveBeenCalledWith(roomKey)
+    expect(mock.history.mock.calls.length).toBeGreaterThan(priorReads)
+    expect(mock.actions.connect).toHaveBeenLastCalledWith(
+      roomKey,
+      "codex",
+      "D:/project",
+      "existing",
+      17
+    )
+    expect(screen.queryByText("history unavailable")).not.toBeInTheDocument()
+  })
+
+  it("times out a stalled history reload and allows another reconnect", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mock.actions.connect.mockImplementationOnce(async () => {
+      setConnection({ status: "connected", loadError: "history unavailable" })
+    })
+    mount()
+    const reload = await screen.findByRole("button", { name: "重新加载" })
+    await waitFor(() => expect(reload).toBeEnabled())
+    mock.history.mockImplementationOnce(() => new Promise(() => {}))
+
+    vi.useFakeTimers()
+    try {
+      await act(async () => fireEvent.click(reload))
+      expect(getInput()).toBeDisabled()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(screen.getByRole("alert")).toHaveTextContent(/超时/)
+      expect(getInput()).toBeEnabled()
+
+      fireEvent.click(screen.getByRole("button", { name: /^智能体连接：/ }))
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "重新连接" }))
+      )
+      expect(mock.actions.reconnect).toHaveBeenCalledWith(roomKey)
+      expect(getInput()).toBeEnabled()
+      expect(runtimeSession()?.detailLoading).toBe(false)
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("releases a reconnect wait and its subscription on leaving the page", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    const { unmount } = mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    act(() => {
+      setConnection({ status: "error", error: "old connection failed" })
+      setConnectPending(true)
+    })
+    fireEvent.click(screen.getByRole("button", { name: /智能体连接/ }))
+    const reconnect = await screen.findByRole("button", { name: "重新连接" })
+    const listeners = mock.listeners.get(roomKey)?.size ?? 0
+    vi.useFakeTimers()
+    const schedule = vi.spyOn(globalThis, "setTimeout")
+    const cancel = vi.spyOn(globalThis, "clearTimeout")
+    try {
+      await act(async () => fireEvent.click(reconnect))
+      expect(mock.actions.reconnect).not.toHaveBeenCalled()
+      expect(mock.listeners.get(roomKey)?.size).toBe(listeners + 1)
+      const timeout = schedule.mock.calls.findIndex(([, ms]) => ms === 60_000)
+      expect(timeout).toBeGreaterThanOrEqual(0)
+      await act(async () => unmount())
+      expect(mock.listeners.get(roomKey)?.size).toBe(0)
+      expect(cancel).toHaveBeenCalledWith(schedule.mock.results[timeout].value)
+    } finally {
+      schedule.mockRestore()
+      cancel.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it("shows the room's retry incident and dismisses it for that connection", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    act(() =>
+      setConnection({
+        status: "prompting",
+        claudeApiRetry: {
+          sessionId: "existing",
+          attempt: 1,
+          maxRetries: 5,
+          error: "overloaded",
+          errorStatus: 529,
+          retryDelayMs: 1000,
+          reportsError: true,
+        },
+        sessionFailures: [
+          {
+            id: "retry-1",
+            revision: 1,
+            category: "connection",
+            severity: "warning",
+            title: "Reconnecting... 1/5",
+            actions: [],
+            resolved: false,
+          },
+        ],
+      })
+    )
+    expect(screen.getByRole("status")).toHaveTextContent("overloaded")
+    act(() => setConnection({ claudeApiRetry: null }))
+    expect(screen.getByRole("status")).toHaveTextContent("Reconnecting... 1/5")
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: messages.Folder.chat.sessionFailure.dismiss,
+      })
+    )
+    expect(mock.actions.dismissSessionFailures).toHaveBeenCalledWith(roomKey, [
+      "retry-1",
+    ])
+  })
+
+  it.each(["false", "throw"] as const)(
+    "rolls back the runtime and draft when sendPrompt returns %s",
+    async (mode) => {
+      let finishSend: () => void = () => {}
+      mock.actions.sendPrompt.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve, reject) => {
+            finishSend = () => {
+              if (mode === "false") resolve(false)
+              else reject(new Error("could not enqueue"))
+            }
+          })
+      )
+      mount()
+      await screen.findByRole("textbox")
+      const input = submit("review again")
+      await waitFor(() =>
+        expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+      )
+      await act(async () => finishSend())
+      expect(await screen.findByRole("alert")).toBeInTheDocument()
+      expectSettled()
+      expect(getTimelineTurns(17)).toEqual([])
+      expect(input).toHaveValue("review again")
+      fireEvent.click(screen.getByRole("button", { name: "发送" }))
+      await waitFor(() =>
+        expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+      )
+      expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
+        expect.anything(),
+        { isFirstTurn: true, mentionMemberIds: [] }
+      )
+      endTurn()
+    }
+  )
+
+  it("rolls back an admitted turn on removal, leaving newer input intact", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("first try")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    expect(input).toHaveValue("")
+    fireEvent.change(input, { target: { value: "newer draft" } })
+    await act(async () => setConnection(null))
+    expectSettled()
+    expect(getTimelineTurns(17)).toEqual([])
+    expect(input).toHaveValue("newer draft")
+    fireEvent.click(screen.getByRole("button", { name: "发送" }))
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+    expect(mock.actions.connect).toHaveBeenLastCalledWith(
+      roomKey,
+      "codex",
+      "D:/project",
+      "existing",
+      17
+    )
+    expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
+      expect.anything(),
+      { isFirstTurn: true, mentionMemberIds: [] }
+    )
+    endTurn()
+  })
+
+  it.each(["disconnected", "connected"] as const)(
+    "rolls back an empty prompting turn when the connection becomes %s without a completion event",
+    async (status) => {
+      mount()
+      await screen.findByRole("textbox")
+      const input = submit("  keep the original draft  ")
+      await waitFor(() =>
+        expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+      )
+      const live: LiveMessage = {
+        id: "empty-reply",
+        role: "assistant",
+        startedAt: Date.now(),
+        content: [],
+      }
+      act(() => setConnection({ status: "prompting", liveMessage: live }))
+      expect(runtimeSession()?.liveMessage).toEqual(live)
+      await act(async () => setConnection({ status }))
+      expectSettled()
+      expect(runtimeSession()?.liveMessage).toBeNull()
+      expect(getTimelineTurns(17)).toEqual([])
+      expect(input).toHaveValue("  keep the original draft  ")
+      expect(input).toBeEnabled()
+    }
+  )
+
+  it.each(["disconnected", "connected"] as const)(
+    "reconciles a prompting turn that became %s while the group chat page was unmounted",
+    async (status) => {
+      const boundRoom = { ...room, conversationId: 17 }
+      mock.list.mockResolvedValue([boundRoom])
+      const page = mount()
+      await waitFor(() => expect(getInput()).toBeEnabled())
+      submit("take this draft across navigation")
+      await waitFor(() =>
+        expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+      )
+      act(() =>
+        setConnection({
+          status: "prompting",
+          liveMessage: {
+            id: "empty-away-reply",
+            role: "assistant",
+            startedAt: Date.now(),
+            content: [],
+          },
+        })
+      )
+      page.unmount()
+      setConnection({ status, liveMessage: null })
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+      mount()
+      expect(await screen.findByRole("textbox")).toHaveValue(
+        "take this draft across navigation"
+      )
+      await waitFor(() => expect(getInput()).toBeEnabled())
+      expectSettled()
+      expect(runtimeSession()?.liveMessage).toBeNull()
+      expect(getTimelineTurns(17)).toEqual([])
+    }
+  )
+
+  it("keeps a reply persisted off-page after the original connection is removed", async () => {
+    const page = mount()
+    await screen.findByRole("textbox")
+    submit("first task")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    act(() => setConnection({ status: "prompting" }))
+    page.unmount()
+
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    let finishHistoryRead!: (detail: DbConversationDetail) => void
+    mock.history.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishHistoryRead = resolve
+        })
+    )
+    const persisted = history(17, [
+      {
+        id: "persisted-prompt",
+        role: "user",
+        timestamp: "2026-11-30T01:00:00Z",
+        blocks: [{ type: "text", text: "first task" }],
+      },
+      {
+        id: "persisted-reply",
+        role: "assistant",
+        timestamp: "2026-11-30T01:00:01Z",
+        blocks: [{ type: "text", text: "Finished while away" }],
+      },
+    ])
+    mock.history.mockResolvedValue(persisted)
+    setConnection(null)
+    mock.actions.connect.mockImplementationOnce(async () => {
+      setConnection({ connectionId: "acp-reopened" })
+    })
+    expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+
+    mount()
+    const input = await screen.findByRole("textbox")
+    expect(input).toBeDisabled()
+    expect(input).toHaveValue("")
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    await act(async () => finishHistoryRead(persisted))
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expect(getInput()).toHaveValue("")
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expectSettled()
+    expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+      "persisted-prompt",
+      "persisted-reply",
+    ])
+
+    submit("follow-up task")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+    expect(JSON.stringify(mock.actions.sendPrompt.mock.lastCall)).toContain(
+      "从下一个未使用的轮次编号继续"
+    )
+    endTurn()
+  })
+
+  it.each(["第一轮", "继续"])(
+    "walks past the late %s prompt to settle the next round on reconnect",
+    async (firstPrompt) => {
+      const page = mount()
+      await screen.findByRole("textbox")
+      submit(firstPrompt)
+      await waitFor(() =>
+        expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+      )
+      act(() =>
+        setConnection({
+          status: "prompting",
+          liveMessage: {
+            id: "first-live",
+            role: "assistant",
+            startedAt: Date.now(),
+            content: [{ type: "text", text: "First answer" }],
+          },
+        })
+      )
+      endTurn()
+      submit("继续")
+      await waitFor(() =>
+        expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+      )
+      act(() => setConnection({ status: "prompting" }))
+      page.unmount()
+      setConnection(null)
+
+      mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+      mock.history.mockResolvedValue(
+        history(17, [
+          parsedText("first-prompt", "user", firstPrompt),
+          parsedText("first-reply", "assistant", "First answer"),
+          parsedText("second-prompt", "user", "继续"),
+          parsedText("second-reply", "assistant", "Second answer"),
+        ])
+      )
+      mount()
+      await waitFor(() => expect(getInput()).toBeEnabled())
+      expect(getInput()).toHaveValue("")
+      expectSettled()
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+      expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+        "first-prompt",
+        "first-reply",
+        "second-prompt",
+        "second-reply",
+      ])
+    }
+  )
+
+  it("does not settle a second identical prompt using the first answer on reconnect", async () => {
+    const page = mount()
+    await screen.findByRole("textbox")
+    submit("继续")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          id: "first-live",
+          role: "assistant",
+          startedAt: Date.now(),
+          content: [{ type: "text", text: "First answer" }],
+        },
+      })
+    )
+    endTurn()
+    submit("继续")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          id: "second-live",
+          role: "assistant",
+          startedAt: Date.now(),
+          content: [
+            { type: "thinking", text: "Looking for the second answer" },
+          ],
+        },
+      })
+    )
+    page.unmount()
+    setConnection(null)
+
+    const firstDiskRound = [
+      parsedText("first-prompt", "user", "继续"),
+      parsedText("first-reply", "assistant", "First answer"),
+    ]
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mock.history.mockResolvedValue(history(17, firstDiskRound))
+    mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expect(getInput()).toHaveValue("")
+    expect(
+      getTimelineTurns(17).filter(({ turn }) => turn.role === "user")
+    ).toHaveLength(2)
+    mock.history.mockResolvedValue(
+      history(17, [
+        ...firstDiskRound,
+        parsedText("second-prompt", "user", "继续"),
+        parsedText("second-reply", "assistant", "Second answer landed late"),
+      ])
+    )
+    await waitFor(
+      () =>
+        expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+          "first-prompt",
+          "first-reply",
+          "second-prompt",
+          "second-reply",
+        ]),
+      { timeout: 2500 }
+    )
+  })
+
+  it("recovers the first acknowledged turn even if the first history read fails", async () => {
+    const page = mount()
+    await screen.findByRole("textbox")
+    submit("First acknowledged request")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    const token = mock.actions.sendPrompt.mock.lastCall![2]!.clientMessageId!
+    act(() => {
+      setConnection({ status: "prompting" })
+      emit({
+        type: "user_message",
+        connection_id: mock.connections.get(roomKey)!.connectionId,
+        message_id: token,
+        blocks: [{ type: "text", text: "First acknowledged request" }],
+        seq: 1,
+      })
+    })
+    page.unmount()
+    setConnection(null)
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mock.history.mockRejectedValueOnce(
+      new Error("History temporarily unavailable")
+    )
+    mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expect(getInput()).toHaveValue("")
+    expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([token])
+
+    mock.history.mockResolvedValue(
+      history(17, [
+        parsedText("recovered-prompt", "user", "First acknowledged request"),
+        parsedText("recovered-reply", "assistant", "The delayed answer"),
+      ])
+    )
+    await waitFor(
+      () =>
+        expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+          "recovered-prompt",
+          "recovered-reply",
+        ]),
+      { timeout: 2500 }
+    )
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  })
+
+  it("unblocks the composer if the runtime already settled the off-page turn", async () => {
+    const page = mount()
+    await screen.findByRole("textbox")
+    submit("settled by another surface")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    page.unmount()
+
+    useConversationRuntimeStore.getState().actions.completeTurn(17, {
+      id: "background-completion",
+      role: "assistant",
+      startedAt: Date.now(),
+      content: [{ type: "text", text: "Already settled" }],
+    })
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mock.history.mockImplementationOnce(() => new Promise(() => {}))
+    setConnection(null)
+
+    mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expect(getInput()).toHaveValue("")
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expectSettled()
+  })
+
+  it("clears a stranded empty live reply on reopen even without a tracked send", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    setConnection({ status: "disconnected" })
+    const runtime = useConversationRuntimeStore.getState().actions
+    runtime.setLiveMessage(17, {
+      id: "orphaned-reply",
+      role: "assistant",
+      startedAt: Date.now(),
+      content: [],
+    })
+    runtime.setSyncState(17, "awaiting_persist")
+    mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expectSettled()
+    expect(runtimeSession()?.liveMessage).toBeNull()
+    expect(getTimelineTurns(17)).toEqual([])
+  })
+
+  it("restores the draft in the reopened composer if the original dispatch rejects late", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    let rejectDispatch!: (error: Error) => void
+    mock.actions.sendPrompt.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((_resolve, reject) => {
+          rejectDispatch = reject
+        })
+    )
+    const page = mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    submit("retry the pending dispatch")
+    await waitFor(() => expect(mock.actions.sendPrompt).toHaveBeenCalled())
+    page.unmount()
+
+    mount()
+    const input = await screen.findByRole("textbox")
+    expect(input).toBeDisabled()
+    expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    await act(async () => rejectDispatch(new Error("dispatch refused")))
+    expect(input).toHaveValue("retry the pending dispatch")
+    expect(input).toBeEnabled()
+    expect(runtimeSession()?.syncState).toBe("idle")
+    expect(getTimelineTurns(17)).toEqual([])
+  })
+
+  it("preserves a partial reply after disconnect while another room is visible", async () => {
+    mock.list.mockResolvedValue([room, otherRoom])
+    mount()
+    await screen.findByRole("textbox")
+    submit("in progress")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    const live: LiveMessage = {
+      id: "partial",
+      role: "assistant",
+      startedAt: Date.now(),
+      content: [{ type: "text", text: "Already received" }],
+    }
+    fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    await screen.findByRole("heading", { name: "Design" })
+    fireEvent.change(getInput(), { target: { value: "design draft" } })
+    act(() => setConnection({ status: "prompting", liveMessage: live }))
+    expect(runtimeSession()?.liveMessage).toEqual(live)
+    await act(async () =>
+      setConnection({ status: "disconnected", liveMessage: null })
+    )
+    expectSettled()
+    expect(runtimeSession()?.liveMessage).toBeNull()
+    const received = () =>
+      getTimelineTurns(17).filter((entry) => entry.turn.role === "assistant")
+    expect(received()).toMatchObject([
+      {
+        turn: { blocks: [{ type: "text", text: "Already received" }] },
+      },
+    ])
+    expect(received()[0].phase).not.toBe("streaming")
+    endTurn()
+    expect(received()).toHaveLength(1)
+    expect(getInput()).toHaveValue("design draft")
+    fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
+    expect(await screen.findByRole("textbox")).toHaveValue("")
+  })
+
+  it("keeps each room's draft and restores a rolled-back turn while it is hidden", async () => {
+    mock.list.mockResolvedValue([room, otherRoom])
+    mount()
+    const input = await screen.findByRole("textbox")
+    fireEvent.change(input, { target: { value: "engineering draft" } })
+    fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    fireEvent.change(getInput(), { target: { value: "design draft" } })
+    fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
+    expect(await screen.findByRole("textbox")).toHaveValue("engineering draft")
+    fireEvent.click(screen.getByRole("button", { name: "发送" }))
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    await act(async () =>
+      setConnection({ status: "error", error: "connection broke" })
+    )
+    expectSettled()
+    expect(getInput()).toHaveValue("design draft")
+    fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
+    expect(await screen.findByRole("textbox")).toHaveValue("engineering draft")
+  })
+
+  it("skips promotion if another conversation surface settled the same turn", async () => {
+    const complete = vi.spyOn(
+      useConversationRuntimeStore.getState().actions,
+      "completeTurn"
+    )
+    try {
+      mount()
+      await screen.findByRole("textbox")
+      submit("review with a second view open")
+      await waitFor(() =>
+        expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+      )
+      act(() => setConnection({ status: "prompting" }))
+      act(() => complete(17))
+      endTurn()
+      expectSettled()
+      expect(complete).toHaveBeenCalledTimes(1)
+      expect(getInput()).toBeEnabled()
+    } finally {
+      complete.mockRestore()
+    }
+  })
+
+  it("ignores a late cancel completion while the next prompt is queued", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    submit("first turn")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    endTurn("cancelled")
+    submit("second turn")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+    endTurn("cancelled", 3, false)
+    expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    expect(runtimeSession()?.optimisticTurns[0].blocks).toEqual([
+      { type: "text", text: "second turn" },
+    ])
+    endTurn("end_turn", 4)
+    expectSettled()
+  })
+
+  it("keeps a late feedback response from marking the next turn as converged", async () => {
+    let feedbackDelivered: () => void = () => {}
+    mock.feedback.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          feedbackDelivered = () =>
+            resolve({ id: "first-note", status: "delivered" })
+        })
+    )
+    mount()
+    await screen.findByRole("textbox")
+    submit("first turn")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    act(() => setConnection({ status: "prompting" }))
+    fireEvent.click(screen.getByRole("button", { name: "立即收束" }))
+    endTurn("cancelled")
+    submit("second turn")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+    act(() => setConnection({ status: "prompting" }))
+    await act(async () => feedbackDelivered())
+    expect(screen.getByRole("button", { name: "立即收束" })).toBeEnabled()
+    endTurn("end_turn", 3)
+    expect(screen.queryByText("已收束")).not.toBeInTheDocument()
+  })
+
+  it("does not reopen a completed partial reply if another chunk arrives after the error", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    submit("in progress")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    const live: LiveMessage = {
+      id: "partial",
+      role: "assistant",
+      startedAt: Date.now(),
+      content: [{ type: "text", text: "Before the failure" }],
+    }
+    act(() => setConnection({ status: "prompting", liveMessage: live }))
+    await act(async () => setConnection({ error: "connection broke" }))
+    expectSettled()
+    expect(runtimeSession()?.liveMessage).toBeNull()
+    act(() =>
+      setConnection({
+        liveMessage: {
+          ...live,
+          content: [{ type: "text", text: "After the failure" }],
+        },
+      })
+    )
+    endTurn("error", 3, false)
+    expect(runtimeSession()?.liveMessage).toBeNull()
+    expect(
+      getTimelineTurns(17).filter((entry) => entry.turn.role === "assistant")
+    ).toMatchObject([
+      { turn: { blocks: [{ type: "text", text: "Before the failure" }] } },
+    ])
+  })
+
+  it("rolls back auth_required, reconnects, and resends the restored first turn into the runtime timeline", async () => {
+    mock.feedback.mockResolvedValue({ id: "note", status: "delivered" })
+    mount()
+    await screen.findByRole("textbox")
+    submit("@Reviewer\ncheck access")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    const emptyReply: LiveMessage = {
+      id: "auth-reply",
+      role: "assistant",
+      startedAt: Date.now(),
+      content: [],
+    }
+    act(() => setConnection({ status: "prompting", liveMessage: emptyReply }))
+    fireEvent.click(await screen.findByRole("button", { name: "立即收束" }))
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      messages.LiveFeedback.delivered
+    )
+    act(() =>
+      setConnection({
+        liveMessage: {
+          ...emptyReply,
+          content: [
+            { type: "text", text: "  " },
+            { type: "turn_error", message: "Log in first", fromAgent: false },
+          ],
+        },
+      })
+    )
+    endTurn("auth_required")
+    expectSettled()
+    expect(runtimeSession()?.liveMessage).toBeNull()
+    expect(getTimelineTurns(17)).toEqual([])
+    expect(getInput()).toHaveValue("@Reviewer\ncheck access")
+    expect(screen.getByRole("status")).toHaveTextContent(
+      messages.LiveFeedback.turnEnded
+    )
+    expect(screen.queryByText("已收束")).not.toBeInTheDocument()
+    const handler = latestFailureHandler()
+    expect(handler).toBeDefined()
+    act(() => handler?.("login"))
+    expect(mock.settings).toHaveBeenCalledWith("agents", { agentType: "codex" })
+    mock.actions.reconnect.mockImplementationOnce(async () => {
+      setConnection({ connectionId: "authenticated", liveMessage: null })
+      return true
+    })
+    fireEvent.click(screen.getByRole("button", { name: /智能体连接/ }))
+    fireEvent.click(await screen.findByRole("button", { name: "重新连接" }))
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expect(mock.actions.reconnect).toHaveBeenCalledWith(roomKey)
+    fireEvent.change(getInput(), { target: { value: "a separate draft" } })
+    act(() => handler?.("retry"))
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+    expect(mock.actions.sendPrompt.mock.lastCall?.[2]).toMatchObject({
+      expectedConnectionId: "authenticated",
+    })
+    expect(mock.sync).toHaveBeenLastCalledWith({
+      roomId: room.id,
+      userQuery: "@Reviewer\ncheck access",
+    })
+    expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
+      expect.anything(),
+      { isFirstTurn: true, mentionMemberIds: ["review"] }
+    )
+    expect(getInput()).toHaveValue("a separate draft")
+    expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          ...emptyReply,
+          id: "successful-reply",
+          content: [{ type: "text", text: "Access confirmed" }],
+        },
+      })
+    )
+    endTurn()
+    expectSettled()
+    expect(runtimeSession()?.syncState).toBe("idle")
+    expect(getTimelineTurns(17).map(({ turn }) => turn.blocks)).toEqual([
+      [{ type: "text", text: "@Reviewer\ncheck access" }],
+      [{ type: "text", text: "Access confirmed" }],
+    ])
+  })
+
+  it("reconciles a persisted reply without false connection error after partial output off-page", async () => {
+    const page = mount()
+    await screen.findByRole("textbox")
+    submit("partial then persisted off-page")
+    await waitFor(() =>
+      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    )
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          id: "partial-live",
+          role: "assistant",
+          startedAt: Date.now(),
+          content: [{ type: "text", text: "Working on it..." }],
+        },
+      })
+    )
+    page.unmount()
+
+    const persisted = history(17, [
+      {
+        id: "persisted-user",
+        role: "user",
+        timestamp: "2026-11-30T02:00:00Z",
+        blocks: [{ type: "text", text: "partial then persisted off-page" }],
+      },
+      {
+        id: "persisted-assistant",
+        role: "assistant",
+        timestamp: "2026-11-30T02:00:02Z",
+        blocks: [{ type: "text", text: "Completed off-page" }],
+      },
+    ])
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mock.history.mockResolvedValue(persisted)
+    setConnection(null)
+    mock.actions.connect.mockImplementationOnce(async () => {
+      setConnection({ connectionId: "acp-reopened-after-partial" })
+    })
+
+    mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expect(getInput()).toHaveValue("")
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expectSettled()
+    expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+      "persisted-user",
+      "persisted-assistant",
+    ])
+  })
+
+  it("anchors a new batch after the fresher binding history when the last prompt was identical", async () => {
+    const bound = { ...room, conversationId: 17 }
+    const earlier = [
+      parsedText("old-user", "user", "继续"),
+      parsedText("old-reply", "assistant", "Old reply"),
+    ]
+    mock.list.mockResolvedValue([bound])
+    mock.history.mockImplementation(async (_id, options) =>
+      history(17, options?.tailTurns === 1 ? earlier : [])
+    )
+    const page = mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expect(runtimeSession()?.detail?.turns).toEqual([])
+    submit("继续")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    const token = mock.actions.sendPrompt.mock.lastCall![2]!.clientMessageId!
+    act(() => {
+      setConnection({ status: "prompting" })
+      emit({
+        type: "user_message",
+        connection_id: mock.connections.get(roomKey)!.connectionId,
+        message_id: token,
+        blocks: [{ type: "text", text: "继续" }],
+        seq: 1,
+      })
+    })
+    page.unmount()
+    setConnection(null)
+    mock.history.mockResolvedValue(history(17, earlier))
+    mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+      "old-user",
+      "old-reply",
+      token,
+    ])
+    mock.history.mockResolvedValue(
+      history(17, [
+        ...earlier,
+        parsedText("new-user", "user", "继续"),
+        parsedText("new-reply", "assistant", "New reply"),
+      ])
+    )
+    await waitFor(
+      () =>
+        expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+          "old-user",
+          "old-reply",
+          "new-user",
+          "new-reply",
+        ]),
+      { timeout: 2500 }
+    )
+  })
+
+  it("recovers a missed completion while the room remains open", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    submit("Reconnect in place")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    const prompt = parsedText("disk-user", "user", "Reconnect in place")
+    act(() =>
+      setConnection({
+        status: "prompting",
+        liveMessage: {
+          id: "incomplete-wire",
+          role: "assistant",
+          startedAt: Date.now(),
+          content: [{ type: "text", text: "I am checking the files." }],
+        },
+      })
+    )
+    mock.history.mockResolvedValue(history(17, [prompt]))
+    await act(async () =>
+      setConnection({ status: "connected", liveMessage: null })
+    )
+    expectSettled()
+    expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toContain(
+      "live-17-incomplete-wire"
+    )
+    mock.history.mockResolvedValue(
+      history(17, [
+        prompt,
+        parsedText("disk-reply", "assistant", "The file check passed."),
+      ])
+    )
+    await waitFor(
+      () =>
+        expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+          "disk-user",
+          "disk-reply",
+        ]),
+      { timeout: 2500 }
+    )
+  })
+
+  it("alerts on handshake timeout and forces a fresh reconnect on retry even while connectPending stays true", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mount()
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    mock.actions.reconnect
+      .mockImplementationOnce(async () => {
+        setConnection({
+          connectionId: "stalled-handshake",
+          status: "connecting",
+          selectorsReady: false,
+          error: null,
+        })
+        setConnectPending(true)
+        return true
+      })
+      .mockImplementationOnce(async () => {
+        setConnectPending(false)
+        setConnection({
+          connectionId: "fresh-after-timeout",
+          status: "connected",
+          selectorsReady: true,
+          error: null,
+        })
+        return true
+      })
+
+    fireEvent.click(screen.getByRole("button", { name: /智能体连接/ }))
+    const reconnectBtn = await screen.findByRole("button", { name: "重新连接" })
+
+    vi.useFakeTimers()
+    try {
+      await act(async () => {
+        fireEvent.click(reconnectBtn)
+      })
+      expect(mock.actions.reconnect).toHaveBeenCalledTimes(1)
+      expect(getInput()).toBeDisabled()
+
+      await act(async () => {
+        vi.advanceTimersByTime(60_000)
+      })
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        messages.Folder.chat.acpConnections.backendErrors.initializeTimeout.replace(
+          "{agent}",
+          "Codex"
+        )
+      )
+      expect(getInput()).toBeEnabled()
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "重新连接" }))
+      })
+      expect(mock.actions.reconnect).toHaveBeenCalledTimes(2)
+      expect(mock.actions.reconnect).toHaveBeenLastCalledWith(roomKey)
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+      expect(getInput()).toBeEnabled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

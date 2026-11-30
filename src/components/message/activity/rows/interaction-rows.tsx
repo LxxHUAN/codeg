@@ -5,7 +5,10 @@ import { useLocale, useTranslations } from "next-intl"
 import { MapIcon, MessagesSquareIcon } from "lucide-react"
 
 import type { StepStatus } from "@/lib/activity/types"
-import { parseFeedbackCheckOutcome } from "@/lib/feedback-check"
+import {
+  parseFeedbackCheckOutcome,
+  summarizePrivateFeedbackCheck,
+} from "@/lib/feedback-check"
 import { unwrapWholeFence } from "@/lib/fenced-text"
 import { normalizeToolName } from "@/lib/tool-call-normalization"
 import { PlanMarkdownCard, usePlanModeMarker } from "../../plan-mode-card"
@@ -186,7 +189,8 @@ export const FeedbackRow = memo(function FeedbackRow({
         </span>
         {failed ? (
           <span className="min-w-0 truncate text-tone-danger">
-            {part.errorText?.trim()}
+            {summarizePrivateFeedbackCheck(part.errorText) ??
+              part.errorText?.trim()}
           </span>
         ) : entries[0] ? (
           <span className="min-w-0 truncate text-activity-secondary" dir="auto">

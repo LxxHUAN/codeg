@@ -216,6 +216,43 @@ describe("exportAsHtml", () => {
   })
 })
 
+describe("Pull feedback in exports", () => {
+  it.each([
+    ["Markdown", exportAsMarkdown],
+    ["HTML", exportAsHtml],
+  ])("shows the wrap-up label in %s", async (_format, exportConversation) => {
+    mockIsDesktop.mockReturnValue(true)
+    mockSave.mockResolvedValue("/Users/me/out")
+    mockInvoke.mockResolvedValue(undefined)
+    const data = makeData()
+    data.turns.push({
+      id: "pull",
+      role: "assistant",
+      timestamp: "2026-05-27T00:00:01Z",
+      blocks: [
+        {
+          type: "tool_result",
+          tool_use_id: "feedback",
+          is_error: false,
+          output_preview: [
+            "The user sent 1 message(s) while you were working.",
+            "1. 【立即收束 · 最高优先级】请立即收束房间「测试」的当前任务。",
+            "停止新派发和新角色阶段。使用当前已经完成的结果，停止等待仍在运行的成员。",
+            "更新 D:\\work\\wiki\\index.md，输出最终结论、已获得的产物路径和仍未完成的事项。",
+          ].join("\n"),
+        },
+      ],
+    })
+
+    await exportConversation(data)
+
+    const { contents } = mockInvoke.mock.calls[0][1] as { contents: string }
+    expect(contents).toContain("立即收束")
+    expect(contents).not.toContain("最高优先级")
+    expect(contents).not.toContain("index.md")
+  })
+})
+
 // A failed turn's line exports under its own label, never as text someone
 // said — and its message is escaped like any other agent text.
 describe("a failed turn", () => {

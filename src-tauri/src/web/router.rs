@@ -1468,6 +1468,7 @@ pub fn build_router_with_srn(
             post(handlers::acp::acp_touch_connection),
         )
         .route("/acp_prompt", post(handlers::acp::acp_prompt))
+        .route("/acp/prompt", post(handlers::acp::acp_prompt))
         .route("/rewrite_prompt", post(handlers::acp::rewrite_prompt))
         .route("/acp_preflight", post(handlers::acp::acp_preflight))
         .route("/acp_set_mode", post(handlers::acp::acp_set_mode))

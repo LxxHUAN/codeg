@@ -7,16 +7,11 @@ import {
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { isRegularTodoCandidate } from "@/components/todo/todo-eligibility"
 import {
-  AlertCircle,
-  Check,
-  Copy,
   Download,
   FileCode,
   FileImage,
   FileText,
   Info,
-  Loader2,
-  Plus,
   RefreshCw,
   SquarePen,
   X,
@@ -52,7 +47,7 @@ import {
 } from "@/stores/tab-store"
 import { computeRects, leafIds } from "@/lib/tab-group-layout"
 import { useTaskContext } from "@/contexts/task-context"
-import { cn, copyTextToClipboard, randomUUID } from "@/lib/utils"
+import { cn, randomUUID } from "@/lib/utils"
 import { buildQuotedMarkdown } from "@/lib/message-quote"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import { useMessageQueue, type QueuedMessage } from "@/hooks/use-message-queue"
@@ -67,6 +62,7 @@ import {
 } from "@/components/message/goal-control-context"
 import { useAdvertisedGoalActions } from "@/hooks/use-goal-actions"
 import { ConversationShell } from "@/components/chat/conversation-shell"
+import { ComposerLoadErrorBanner } from "@/components/chat/composer-load-error-banner"
 import {
   ConversationTodoBar,
   ConversationTodoToggle,
@@ -124,10 +120,12 @@ import { toErrorMessage } from "@/lib/app-error"
 import { blockingPrompts } from "@/lib/blocking-prompts"
 import { notify } from "@/lib/notify"
 import {
-  claimRuntimeSession,
+  hasRuntimeConsumer,
+  registerRuntimeConsumer,
   getConversationIdByExternalIdFromStore,
   getRuntimeSession,
   getTimelineTurns,
+  hasUnsettledTurn,
   releaseRuntimeSession,
   useConversationRuntimeActions,
   useConversationRuntimeStore,
@@ -299,7 +297,6 @@ const ConversationTabView = memo(function ConversationTabView({
   const tWelcome = useTranslations("Folder.chat.welcomeInputPanel")
   const tDiag = useTranslations("DiagnosticsSettings")
   const sharedT = useTranslations("Folder.chat.shared")
-  const tMessageList = useTranslations("Folder.chat.messageList")
   const tAsyncTasks = useTranslations("Folder.chat.asyncTasks")
   const tAskConversations = useTranslations("Folder.askConversations")
   const refreshConversations = useAppWorkspaceStore(
@@ -494,8 +491,9 @@ const ConversationTabView = memo(function ConversationTabView({
   // Clear pendingCleanup when tab is (re)opened, and take the session back from
   // a release the view just before this one scheduled on it.
   useEffect(() => {
-    claimRuntimeSession(effectiveConversationId)
+    const unregister = registerRuntimeConsumer(effectiveConversationId)
     setPendingCleanup(effectiveConversationId, false)
+    return unregister
   }, [effectiveConversationId, setPendingCleanup])
 
   const latestReloadSignal = useRef(reloadSignal)
@@ -967,7 +965,10 @@ const ConversationTabView = memo(function ConversationTabView({
     // session.liveMessage, which the connection dispatch's sink wrote
     // synchronously as the final chunk landed (turn_complete flushes the stream
     // queue BEFORE the status change), so it already holds the final message.
-    completeTurn(effectiveConversationId)
+    const runtimeSession = getRuntimeSession(effectiveConversationId)
+    if (runtimeSession && hasUnsettledTurn(runtimeSession)) {
+      completeTurn(effectiveConversationId)
+    }
 
     // Cancel previous metadata sync (handles rapid consecutive turns)
     syncCancelRef.current?.()
@@ -2347,30 +2348,6 @@ const ConversationTabView = memo(function ConversationTabView({
     closeTab(tabId)
   }, [closeTab, folder, openNewConversationTab, tabId, workingDirForConnection])
 
-  // Some load failures come with a shell command that undoes them (today:
-  // `codex unarchive <id>`). The banner names it in prose, but prose here is
-  // one ellipsized line — so offer the exact string as a copy action too,
-  // rather than asking the user to retype a session id they may not even be
-  // able to see. Read off the connection, which is where the connections
-  // layer parks it beside the localized message.
-  const recoveryCommand = conn.loadErrorCommand
-  const [commandCopied, setCommandCopied] = useState(false)
-  const copiedResetRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  useEffect(
-    () => () => {
-      if (copiedResetRef.current) clearTimeout(copiedResetRef.current)
-    },
-    []
-  )
-  const handleCopyRecoveryCommand = useCallback(async () => {
-    if (!recoveryCommand) return
-    const ok = await copyTextToClipboard(recoveryCommand)
-    if (!ok) return
-    setCommandCopied(true)
-    if (copiedResetRef.current) clearTimeout(copiedResetRef.current)
-    copiedResetRef.current = setTimeout(() => setCommandCopied(false), 1500)
-  }, [recoveryCommand])
-
   // A session/load failure no longer hijacks the whole message area (the
   // transcript stays readable — see message-list-view's blockingLoadError);
   // instead the failure lands here, as a banner docked where the composer
@@ -2378,72 +2355,15 @@ const ConversationTabView = memo(function ConversationTabView({
   // conversations only: drafts never session/load.
   const acpLoadErrorBanner =
     hasPersistedConversation && acpLoadError ? (
-      // `flex-wrap` + a message floor, because the actions are all `shrink-0`
-      // and the row has no other give: without them a third action pushes the
-      // message to zero width and shoves "New conversation" outside the
-      // banner (measured: 34-172px past the edge at 320-384px, worse in
-      // French/German). Wrapping costs a second row only when the panel is
-      // actually too narrow — at >=700px this lays out exactly as before.
-      <div
-        role="alert"
-        className="flex w-full flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
-      >
-        <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
-        <span
-          className="min-w-40 flex-1 overflow-hidden text-ellipsis whitespace-nowrap"
-          title={acpLoadError}
-        >
-          {acpLoadError}
-        </span>
-        {/* Deliberately outside `canShowDetailErrorActions`: that gate exists
-            because Reload refetches the DB detail and New session opens a tab
-            in the folder, so both need a conversation id and a folder. Copying
-            a string needs neither — withholding the one recovery the user can
-            still act on would be the wrong call. */}
-        {recoveryCommand && (
-          <button
-            type="button"
-            onClick={handleCopyRecoveryCommand}
-            title={recoveryCommand}
-            className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10"
-          >
-            {commandCopied ? (
-              <Check aria-hidden="true" className="h-3 w-3" />
-            ) : (
-              <Copy aria-hidden="true" className="h-3 w-3" />
-            )}
-            {commandCopied
-              ? tMessageList("errorActionCommandCopied")
-              : tMessageList("errorActionCopyCommand")}
-          </button>
-        )}
-        {canShowDetailErrorActions && (
-          <>
-            <button
-              type="button"
-              onClick={handleReloadDetail}
-              disabled={detailLoading}
-              aria-busy={detailLoading}
-              className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10 disabled:pointer-events-none disabled:opacity-50"
-            >
-              {detailLoading ? (
-                <Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />
-              ) : (
-                <RefreshCw aria-hidden="true" className="h-3 w-3" />
-              )}
-              {tMessageList("errorActionReload")}
-            </button>
-            <button
-              type="button"
-              onClick={handleOpenNewSession}
-              className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10"
-            >
-              <Plus aria-hidden="true" className="h-3 w-3" />
-              {tMessageList("errorActionNewSession")}
-            </button>
-          </>
-        )}
-      </div>
+      <ComposerLoadErrorBanner
+        message={acpLoadError}
+        recoveryCommand={conn.loadErrorCommand}
+        reloading={detailLoading}
+        onReload={canShowDetailErrorActions ? handleReloadDetail : undefined}
+        onNewSession={
+          canShowDetailErrorActions ? handleOpenNewSession : undefined
+        }
+      />
     ) : null
 
   // Goal pause/clear is a live, owner-only action, so decide availability once
@@ -3113,6 +3033,7 @@ export function ConversationDetailPanel() {
   const {
     completeTurn: runtimeCompleteTurn,
     removeConversation: runtimeRemoveConversation,
+    setPendingCleanup: runtimeSetPendingCleanup,
   } = useConversationRuntimeActions()
   const { activeFolder: folder } = useActiveFolder()
   const conversations = useAppWorkspaceStore((s) => s.conversations)
@@ -3148,7 +3069,7 @@ export function ConversationDetailPanel() {
     if (!workingDir) return null
     return { workingDir, folderId: activeTab.folderId }
   }, [tabs, activeTabId, folder?.path])
-  const { disconnectIfIdle } = useAcpActions()
+  const { disconnectIfIdle, hasTurnCompletionOwner } = useAcpActions()
   const { addTask, updateTask } = useTaskContext()
   const [reloadByTabId, setReloadByTabId] = useState<Record<string, number>>({})
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -3215,17 +3136,30 @@ export function ConversationDetailPanel() {
         )
         if (isOpenInTabs) return
 
-        // Promote liveMessage + optimisticTurns to localTurns immediately
-        runtimeCompleteTurn(matchedConversationId)
-
-        // If tab was closed while agent was responding, clean up now.
-        // Event-time read: fresh via getState(), no reactive subscription.
         const session = getRuntimeSession(matchedConversationId)
+        if (
+          session &&
+          !hasTurnCompletionOwner(envelope.connection_id) &&
+          hasUnsettledTurn(session)
+        ) {
+          runtimeCompleteTurn(matchedConversationId)
+        }
+        // If tab was closed while agent was responding, clean up now.
         if (session?.pendingCleanup) {
-          runtimeRemoveConversation(matchedConversationId)
+          if (hasRuntimeConsumer(matchedConversationId)) {
+            runtimeSetPendingCleanup(matchedConversationId, false)
+          } else {
+            runtimeRemoveConversation(matchedConversationId)
+          }
         }
       },
-      [tabs, runtimeCompleteTurn, runtimeRemoveConversation]
+      [
+        tabs,
+        hasTurnCompletionOwner,
+        runtimeCompleteTurn,
+        runtimeRemoveConversation,
+        runtimeSetPendingCleanup,
+      ]
     )
   )
 

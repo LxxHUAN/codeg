@@ -16,6 +16,15 @@ pub enum SingleExecPolicy {
     InSession,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupChatWikiLocation {
+    ProjectTeamWiki,
+    CustomDir,
+    #[default]
+    Legacy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupMemberSpec {
@@ -24,6 +33,8 @@ pub struct GroupMemberSpec {
     pub role: String,
     pub agent_type: String,
     pub strengths: Vec<String>,
+    #[serde(default)]
+    pub persona: Option<String>,
     pub prompt_md: Option<String>,
     pub color: String,
     pub short: String,
@@ -40,6 +51,10 @@ pub struct GroupChatRoom {
     pub folder_id: Option<i32>,
     pub workspace_path: Option<String>,
     pub collab_dir: String,
+    #[serde(default)]
+    pub wiki_location: GroupChatWikiLocation,
+    #[serde(default)]
+    pub collab_rules: Option<String>,
     pub max_rounds: u8,
     pub single_exec_policy: SingleExecPolicy,
     pub workbuddy_team_id: Option<String>,
@@ -57,6 +72,10 @@ pub struct CreateGroupChatRoomRequest {
     pub members: Vec<GroupMemberSpec>,
     pub folder_id: Option<i32>,
     pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub custom_wiki_dir: Option<String>,
+    #[serde(default)]
+    pub collab_rules: Option<String>,
     pub max_rounds: Option<u8>,
     pub single_exec_policy: Option<SingleExecPolicy>,
     pub workbuddy_team_id: Option<String>,
@@ -71,6 +90,9 @@ pub struct UpdateGroupChatRoomRequest {
     pub conversation_id: Option<i32>,
     pub lead: Option<GroupMemberSpec>,
     pub members: Option<Vec<GroupMemberSpec>>,
+    /// Missing/null leaves the rules unchanged. A blank string restores defaults.
+    #[serde(default)]
+    pub collab_rules: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

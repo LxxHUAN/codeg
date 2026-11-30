@@ -50,6 +50,9 @@ pub struct FeedbackItem {
     pub text: String,
     pub created_at: DateTime<Utc>,
     pub status: FeedbackStatus,
+    /// Agent-facing instructions for a control action in the pull queue.
+    #[serde(skip)]
+    private_delivery_text: Option<String>,
     /// When the agent read this note. `None` while `Pending`. On the native
     /// push path it is the submit instant (see [`Self::new_delivered`]) — a
     /// lower bound on the read rather than the read itself.
@@ -84,6 +87,7 @@ impl FeedbackItem {
             text,
             created_at,
             status: FeedbackStatus::Pending,
+            private_delivery_text: None,
             delivered_at: None,
             blocks: None,
         }
@@ -116,9 +120,19 @@ impl FeedbackItem {
             text,
             created_at: at,
             status: FeedbackStatus::Delivered,
+            private_delivery_text: None,
             delivered_at: Some(at),
             blocks,
         }
+    }
+
+    pub(crate) fn with_private_delivery(mut self, label: &str) -> Self {
+        self.private_delivery_text = Some(std::mem::replace(&mut self.text, label.to_owned()));
+        self
+    }
+
+    pub(crate) fn delivery_text(&self) -> &str {
+        self.private_delivery_text.as_deref().unwrap_or(&self.text)
     }
 }
 

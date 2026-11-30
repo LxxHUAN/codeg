@@ -83,6 +83,7 @@ pub(crate) fn wire_title(agent_type: AgentType, title: Option<&str>) -> Option<S
         AgentType::KimiCode => crate::parsers::kimi_code::displayed_session_title(title?),
         _ => native_title_from_session_info(title),
     }
+    .filter(|title| !title.trim().is_empty())
 }
 
 /// The name pi-acp (0.0.35+) gives a session it created after its first

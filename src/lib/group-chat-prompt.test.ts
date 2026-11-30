@@ -6,8 +6,11 @@ import type {
 import type { AgentType, GroupChatRoom, GroupMemberSpec } from "@/lib/types"
 import {
   buildConvergeNowFeedback,
-  buildGroupChatOrchestrationPrompt,
+  buildGroupChatInternalContext,
+  createDefaultMemberSpec,
   extractRoundProjections,
+  getDefaultGroupChatCollabRules,
+  getDefaultMemberProfile,
   isSupportedGroupLeadAgent,
   parseRoundRoleHeader,
   resolveEffectiveSinglePolicy,
@@ -114,7 +117,11 @@ describe("group chat execution policy", () => {
 
   it.each([
     ["hybrid", "codex", "in_session"],
+    ["hybrid", "pi", "in_session"],
+    ["hybrid", "cline", "in_session"],
+    ["hybrid", "open_claw", "in_session"],
     ["hybrid", "claude_code", "sub_acp"],
+    ["sub_acp", "pi", "in_session"],
     ["sub_acp", "codex", "sub_acp"],
     ["in_session", "opencode", "in_session"],
   ] as const)(
@@ -132,8 +139,11 @@ describe("group chat execution policy", () => {
 
 describe("group chat orchestration prompts", () => {
   it("assigns actual agents and defines the round and Wiki protocol in group mode", () => {
-    const request = "Review the release.\nUse the existing data."
-    const prompt = buildGroupChatOrchestrationPrompt(room, request)
+    const prompt = buildGroupChatInternalContext({
+      ...room,
+      lead: { ...room.lead, persona: "Facilitate with evidence" },
+      members: [{ ...author, persona: "Check design boundaries" }, reviewer],
+    })
 
     for (const fragment of [
       room.title,
@@ -146,6 +156,9 @@ describe("group chat orchestration prompts", () => {
       author.role,
       author.agentType,
       "Design、Types",
+      "人设 Facilitate with evidence",
+      "人设 Check design boundaries",
+      "专长与人设带入任务说明",
       reviewer.name,
       "盲评隔离",
       "跨轮接力仅传 task.md、index.md",
@@ -162,29 +175,35 @@ describe("group chat orchestration prompts", () => {
     ]) {
       expect(prompt).toContain(fragment)
     }
-    expect(prompt.endsWith(request)).toBe(true)
+    expect(prompt).toContain("按需决定分工与派发")
+    expect(prompt).not.toContain("## 用户请求")
     expect(prompt).not.toContain(author.promptMd)
     expect(prompt).not.toContain("### [Round")
   })
 
-  it("prioritizes recognized mentions once and continues the existing round sequence", () => {
-    const prompt = buildGroupChatOrchestrationPrompt(room, "Follow up", {
+  it("requires named members and accounts for an unavailable member", () => {
+    const prompt = buildGroupChatInternalContext(room, {
       isFirstTurn: false,
       mentionMemberIds: ["reviewer", "absent", "author", "reviewer"],
     })
-    expect(prompt).toContain("@Reviewer（reviewer）、@Author（author）")
+    expect(prompt).toContain("【强制点名约束】")
+    expect(prompt).toContain("@Reviewer（reviewer）")
+    expect(prompt).toContain("@Author（author）")
     expect(prompt.match(/@Reviewer/g)).toHaveLength(1)
-    expect(prompt).not.toContain("absent")
+    expect(prompt).toContain("@absent（成员不可用）")
+    expect(prompt).toContain("必须向这些被点名成员派发任务")
+    expect(prompt).toContain("必须明确向用户说明原因")
     expect(prompt).toContain("从下一个未使用的轮次编号继续")
   })
 
   it.each(["claude_code", "workbuddy"])(
     "injects role cards and delegates with the single lead agent %s",
     (agentType: AgentType) => {
-      const prompt = buildGroupChatOrchestrationPrompt(
-        { ...room, mode: "team", lead: { ...lead, agentType } },
-        "Review"
-      )
+      const prompt = buildGroupChatInternalContext({
+        ...room,
+        mode: "team",
+        lead: { ...lead, agentType },
+      })
       expect(prompt).toContain("单 Agent 专家团")
       expect(prompt).toContain(lead.promptMd)
       expect(prompt).toContain(author.promptMd)
@@ -195,15 +214,35 @@ describe("group chat orchestration prompts", () => {
   )
 
   it("runs Codex hybrid teams in stages in the main session", () => {
-    const prompt = buildGroupChatOrchestrationPrompt(
-      { ...room, mode: "team" },
-      "Review"
-    )
+    const prompt = buildGroupChatInternalContext({ ...room, mode: "team" })
     expect(prompt).toContain("WorkBuddy SOP")
     expect(prompt).toContain("### [Round #N | Role: <member_id>]")
     expect(prompt).toContain(author.promptMd)
     expect(prompt).toContain("每轮结束更新协作 Wiki")
     expect(prompt).not.toContain("delegate_to_agent")
+  })
+
+  it("uses the shared rules and keeps the protocol when the rules are customized", () => {
+    const groupRules = getDefaultGroupChatCollabRules("group", "in_session", 4)
+    const teamRules = getDefaultGroupChatCollabRules("team", "in_session", 7)
+    expect(buildGroupChatInternalContext(room)).toContain(groupRules)
+    expect(teamRules).toContain("在主会话内分阶段")
+    expect(teamRules).toContain("软预算上限为 7 轮")
+    expect(getDefaultGroupChatCollabRules("team", "sub_acp", 5)).toContain(
+      "角色卡"
+    )
+    const custom = buildGroupChatInternalContext({
+      ...room,
+      maxRounds: 2,
+      collabRules: "先检查验收材料。",
+    })
+    expect(custom).toContain("先检查验收材料。")
+    expect(custom).toContain("软预算上限为 2 轮")
+    expect(custom).toContain(room.collabDir)
+    expect(custom).toContain("[Round #N | Role: <member_id>]")
+    expect(custom).toContain("delegate_to_agent")
+    expect(custom).toContain("get_delegation_status")
+    expect(custom).not.toContain("盲评隔离")
   })
 
   it("builds high-priority feedback that uses only results already returned", () => {
@@ -214,6 +253,33 @@ describe("group chat orchestration prompts", () => {
     expect(feedback).toContain("停止等待仍在运行的成员")
     expect(feedback).toContain(`${room.collabDir}\\index.md`)
     expect(feedback).toContain("仍未完成的事项")
+  })
+})
+
+describe("group member defaults", () => {
+  it("gives the host a facilitation profile independent of the runtime", () => {
+    expect(createDefaultMemberSpec("claude_code", true)).toMatchObject({
+      id: "claude_code",
+      strengths: ["任务拆解", "分工统筹", "证据验收"],
+      persona: expect.stringContaining("房间主持人"),
+    })
+  })
+
+  it("sets distinct profiles for common runtimes and supplies a fallback", () => {
+    const profiles = [
+      "codex",
+      "claude_code",
+      "gemini",
+      "antigravity",
+      "open_code",
+      "custom:agent",
+    ].map((agent) => getDefaultMemberProfile(agent, false))
+    expect(new Set(profiles.map((profile) => profile.persona)).size).toBe(6)
+    expect(profiles.every(({ strengths }) => strengths.length > 0)).toBe(true)
+    profiles[0].strengths.push("changed")
+    expect(getDefaultMemberProfile("codex", false).strengths).not.toContain(
+      "changed"
+    )
   })
 })
 

@@ -21,6 +21,7 @@ import {
   Map as MapIcon,
   Menu,
   MessagesSquare,
+  PanelLeft,
   SquarePen,
   Users,
   Zap,
@@ -204,6 +205,7 @@ export { useAssistantsBadge } from "@/components/personal-agent/use-assistants-b
 
 export function Sidebar() {
   const t = useTranslations("Folder.sidebar")
+  const tTitleBar = useTranslations("Folder.folderTitleBar")
   const { isOpen, toggle } = useSidebarContext()
   const { activeFolder } = useActiveFolder()
   const { openNewConversationTab, openChatModeTab } = useTabActions()
@@ -395,17 +397,27 @@ export function Sidebar() {
           // background image on, a border-border/50 hairline washes out against the
           // frosted shade, so it takes the boosted `ws-chrome-border` (like the
           // frosted status bar) to stay legible. Mobile (Drawer): keep the original
-          // title padding + a full-strength divider — mobile is unchanged.
+          // title padding and a full-strength divider.
           isMobile
             ? "border-b border-border pl-4"
             : "border-b border-border/50 ws-chrome-border pl-0"
         )}
       >
         {isMobile ? (
-          <div className="flex min-w-0 items-center gap-4">
+          <div className="flex min-w-0 items-center gap-2">
             <h2 className="truncate text-[0.875rem] font-bold tracking-[-0.00625rem] text-sidebar-foreground">
               {t("title")}
             </h2>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6 shrink-0 text-muted-foreground"
+              onClick={toggle}
+              title={tTitleBar("hideSidebar")}
+              aria-label={tTitleBar("hideSidebar")}
+            >
+              <PanelLeft aria-hidden="true" className="h-3.5 w-3.5" />
+            </Button>
           </div>
         ) : (
           // Reserve exactly the fixed left overlay's width so the view controls

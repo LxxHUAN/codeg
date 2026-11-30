@@ -7,6 +7,7 @@ import {
   JsonTreeView,
   parseJsonForTree,
 } from "@/components/ai-elements/json-tree"
+import { summarizePrivateFeedbackCheck } from "@/lib/feedback-check"
 import { unwrapWholeFence } from "@/lib/fenced-text"
 import { cn } from "@/lib/utils"
 
@@ -53,8 +54,11 @@ export const ResultBody = memo(function ResultBody({
   // Small JSON is pretty-printed text (what the reader expects to scan and
   // copy); a big payload gets the collapsible tree.
   const view = useMemo(() => {
+    const display = summarizePrivateFeedbackCheck(text) ?? text
     const body = unwrapWholeFence(
-      text.length > MAX_RESULT_CHARS ? text.slice(0, MAX_RESULT_CHARS) : text
+      display.length > MAX_RESULT_CHARS
+        ? display.slice(0, MAX_RESULT_CHARS)
+        : display
     )
     const trimmed = body.trimStart()
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {

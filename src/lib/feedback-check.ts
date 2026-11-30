@@ -1,7 +1,5 @@
 /**
- * Parsing helper for the codeg-mcp `check_user_feedback` tool result, shared by
- * the timeline's feedback-check row and the adapter pass that hides no-op
- * checks (`dropHiddenFeedbackChecks`).
+ * User-facing parsing for the codeg-mcp `check_user_feedback` tool result.
  *
  * The tool polls for live-steering notes the user sent mid-turn. Its result is
  * persisted differently per host:
@@ -16,6 +14,9 @@
  * `feedback` array (the texts to show), not `count`, so a truncated transcript
  * that kept only the count still resolves to "nothing to render".
  */
+import { parseCliExecutionEnvelope } from "./activity/command"
+import { mcpResultPayload } from "./activity/mcp"
+import { unwrapWholeFence } from "./fenced-text"
 
 export interface FeedbackEntry {
   /** ISO 8601 send time, or null when only the human-readable text survived. */
@@ -32,31 +33,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
-}
-
-function tryParseObject(text: string): Record<string, unknown> | null {
-  try {
-    return asRecord(JSON.parse(text))
-  } catch {
-    return null
-  }
-}
-
-/**
- * Pull a JSON object out of `text`, tolerant of a leading non-JSON envelope
- * (Codex's "Wall time:/Output:" header). Tries a direct parse first, then falls
- * back to the first `{` … last `}` slice — the feedback payload is the only JSON
- * object the tool ever emits, so the outer braces bound it cleanly.
- */
-function extractJsonObject(text: string): Record<string, unknown> | null {
-  const direct = tryParseObject(text)
-  if (direct) return direct
-  const start = text.indexOf("{")
-  const end = text.lastIndexOf("}")
-  if (start >= 0 && end > start) {
-    return tryParseObject(text.slice(start, end + 1))
-  }
-  return null
 }
 
 function parseEntries(raw: unknown): FeedbackEntry[] {
@@ -79,53 +55,81 @@ function parseEntries(raw: unknown): FeedbackEntry[] {
   return out
 }
 
-const NUMBERED_LINE_RE = /^\s*\d+\.\s+(.+?)\s*$/gm
+const NUMBERED_NOTE_RE = /^[ \t]*\d+\.[ \t]+/gm
+
+function readFeedbackEntries(
+  output: string | null | undefined
+): FeedbackEntry[] | null {
+  if (!output || !output.trim()) return null
+
+  const body = unwrapWholeFence(parseCliExecutionEnvelope(output).output)
+  const payload = mcpResultPayload(body)
+  const env = asRecord(payload?.json)
+  if (Array.isArray(env?.feedback)) return parseEntries(env.feedback)
+  // Count present without the array (truncated payload): nothing to show.
+  if (typeof env?.count === "number") return []
+
+  // Fallback: the companion's human-readable text, for any CLI that keeps
+  // `content` instead of `structuredContent`.
+  const text = payload?.text?.trimStart()
+  if (!text) return null
+  if (/^no new feedback\b/i.test(text)) return []
+  if (!/^the user sent\b/i.test(text)) return null
+  const notes = [...text.matchAll(NUMBERED_NOTE_RE)]
+  const entries = notes
+    .map((match, index) => ({
+      createdAt: null,
+      text: text
+        .slice(match.index + match[0].length, notes[index + 1]?.index)
+        .trim(),
+    }))
+    .filter((entry) => entry.text.length > 0)
+  return entries.length > 0 ? entries : null
+}
+
+const WRAP_UP_DELIVERY_PREFIX = "【立即收束 · 最高优先级】请立即收束房间「"
+const WRAP_UP_LABEL = "立即收束"
+
+function isInternalWrapUp(text: string): boolean {
+  return text.trimStart().startsWith(WRAP_UP_DELIVERY_PREFIX)
+}
+
+function displayFeedbackText(text: string): string {
+  return isInternalWrapUp(text) ? WRAP_UP_LABEL : text
+}
 
 /**
- * Reconstruct the feedback-check outcome from the persisted tool result.
- *
- * Returns `null` when there is no result yet (the call is still in flight) or
- * the text is unrecognizable — callers treat that the same as "no feedback to
- * show". A successful parse with `entries: []` is the explicit "no new feedback"
- * case, distinct from `null` only in that we know the check actually ran.
+ * Read the notes as shown in the activity timeline. A group wrap-up note
+ * carries private steering for the Agent, so its display text is the label
+ * of the action that sent it. Unrecognized output or a pending check is null.
  */
 export function parseFeedbackCheckOutcome(
   output: string | null | undefined
 ): FeedbackCheckOutcome | null {
-  if (!output || !output.trim()) return null
-
-  // Primary: the structured `{ count, feedback }` envelope, possibly nested
-  // under `structuredContent` (full MCP result) and possibly preceded by the
-  // Codex exec wrapper.
-  const obj = extractJsonObject(output)
-  if (obj) {
-    const env =
-      Array.isArray(obj.feedback) || typeof obj.count === "number"
-        ? obj
-        : asRecord(obj.structuredContent)
-    if (env) {
-      if (Array.isArray(env.feedback)) {
-        return { entries: parseEntries(env.feedback) }
-      }
-      // Count present without the array (truncated payload): nothing to show.
-      if (typeof env.count === "number") return { entries: [] }
+  const entries = readFeedbackEntries(output)
+  if (!entries?.length && output?.includes(WRAP_UP_DELIVERY_PREFIX)) {
+    // A transcript preview can cut a JSON result before its closing delimiter.
+    return { entries: [{ createdAt: null, text: WRAP_UP_LABEL }] }
+  }
+  return (
+    entries && {
+      entries: entries.map((entry) => ({
+        ...entry,
+        text: displayFeedbackText(entry.text),
+      })),
     }
-  }
+  )
+}
 
-  // Fallback: the companion's human-readable text, for any CLI that keeps
-  // `content` instead of `structuredContent`.
-  //   "No new feedback from the user. Continue with your current plan."
-  //   "The user sent N message(s) … \n1. <text>\n2. <text>\n"
-  if (/no new feedback/i.test(output)) return { entries: [] }
-  if (/the user sent\b/i.test(output)) {
-    const entries = [...output.matchAll(NUMBERED_LINE_RE)].map((m) => ({
-      createdAt: null,
-      text: m[1],
-    }))
-    if (entries.length > 0) return { entries }
-  }
-
-  return null
+/** A safe summary for generic result views and exports that lack a feedback row. */
+export function summarizePrivateFeedbackCheck(
+  output: string | null | undefined
+): string | null {
+  if (!output?.includes(WRAP_UP_DELIVERY_PREFIX)) return null
+  const entries = readFeedbackEntries(output)
+  if (!entries?.some((entry) => isInternalWrapUp(entry.text)))
+    return WRAP_UP_LABEL
+  return entries.map((entry) => displayFeedbackText(entry.text)).join("\n")
 }
 
 /**
@@ -136,6 +140,8 @@ export function parseFeedbackCheckOutcome(
 export function feedbackCheckHasContent(
   output: string | null | undefined
 ): boolean {
-  const outcome = parseFeedbackCheckOutcome(output)
-  return !!outcome && outcome.entries.length > 0
+  return (
+    (readFeedbackEntries(output)?.length ?? 0) > 0 ||
+    Boolean(output?.includes(WRAP_UP_DELIVERY_PREFIX))
+  )
 }

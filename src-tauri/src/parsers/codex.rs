@@ -6879,7 +6879,10 @@ fn turn_collaboration_mode(value: &serde_json::Value) -> Option<&str> {
 /// the other spelling, and the list path forwards each rewrite to the chat
 /// channels. Taking both steps here agrees by construction.
 fn codex_thread_title(name: &str) -> Option<String> {
-    crate::acp::session_title::native_title_from_session_info(Some(&codex_acp_session_title(name)))
+    let visible = super::strip_for_title(name);
+    crate::acp::session_title::native_title_from_session_info(Some(&codex_acp_session_title(
+        &visible,
+    )))
 }
 
 /// Whether a session-index name is one `load_thread_name_index` takes; backup

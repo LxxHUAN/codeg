@@ -4,21 +4,22 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, Metadata},
     io::{self, ErrorKind, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard},
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
     app_error::AppCommandError,
-    db::error::DbError,
+    db::{error::DbError, service::folder_service},
     models::group_chat::{
         CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatRoom,
-        GroupMemberSpec, SyncGroupTaskRequest, SyncGroupTaskResponse, UpdateGroupChatRoomRequest,
-        WorkBuddyExpertTeamTemplate,
+        GroupChatWikiLocation, GroupMemberSpec, SyncGroupTaskRequest, SyncGroupTaskResponse,
+        UpdateGroupChatRoomRequest, WorkBuddyExpertTeamTemplate,
     },
     paths::simplify_verbatim_path,
     todo_fs::safe_relative,
@@ -29,6 +30,7 @@ const PREVIEW_LIMIT: u64 = 256 * 1024;
 const DEFAULT_ROUNDS: u8 = 4;
 const TASK_FILE: &str = "task.md";
 const INDEX_FILE: &str = "index.md";
+const TEAM_WIKI_DIR: &str = "Team_wiki";
 const INITIAL_TASK: &str = "# 任务\n";
 const INITIAL_INDEX: &str = "# 协作 Wiki\n\n- [当前任务](task.md)\n";
 
@@ -58,22 +60,144 @@ pub fn list_rooms(data_dir: &Path) -> Result<Vec<GroupChatRoom>, DbError> {
     }
 }
 
-pub fn create_room(
+pub(crate) struct RoomPaths {
+    pub(crate) workspace: Option<PathBuf>,
+    pub(crate) custom_wiki_base: Option<PathBuf>,
+}
+
+pub(crate) async fn resolve_room_paths(
+    conn: &DatabaseConnection,
+    request: &CreateGroupChatRoomRequest,
+) -> Result<RoomPaths, AppCommandError> {
+    let folder_path = if let Some(id) = request.folder_id {
+        let folder = folder_service::get_folder_by_id(conn, id)
+            .await
+            .map_err(command_error)?
+            .ok_or_else(|| {
+                AppCommandError::not_found(format!("Project folder {id} does not exist"))
+            })?;
+        Some(folder.path)
+    } else {
+        None
+    };
+    let workspace = request.workspace_path.clone();
+    let custom = request.custom_wiki_dir.clone();
+    run_blocking(move || {
+        RoomPaths::resolve(
+            folder_path.as_deref(),
+            workspace.as_deref(),
+            custom.as_deref(),
+        )
+    })
+    .await
+}
+
+impl RoomPaths {
+    fn resolve(
+        folder: Option<&str>,
+        workspace: Option<&str>,
+        custom: Option<&str>,
+    ) -> Result<Self, DbError> {
+        let supplied_workspace = workspace
+            .filter(|path| !path.trim().is_empty())
+            .map(|path| canonical_workspace(Path::new(path)))
+            .transpose()?;
+        let registered_workspace = folder
+            .map(|path| canonical_workspace(Path::new(path)))
+            .transpose()?;
+        if let (Some(registered), Some(supplied)) = (&registered_workspace, &supplied_workspace) {
+            if registered != supplied {
+                return Err(DbError::Validation(
+                    "Workspace path does not match the registered project folder".into(),
+                ));
+            }
+        }
+        let workspace = registered_workspace.or(supplied_workspace);
+        let custom_wiki_base = if workspace.is_none() {
+            custom
+                .filter(|path| !path.trim().is_empty())
+                .map(|path| checked_custom_wiki_base(Path::new(path), false))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Self {
+            workspace,
+            custom_wiki_base,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "tauri-runtime"))]
+pub(crate) fn create_room(
     data_dir: &Path,
     request: CreateGroupChatRoomRequest,
+    paths: RoomPaths,
+) -> Result<GroupChatRoom, DbError> {
+    create_room_with_roots(data_dir, request, paths, None)
+}
+
+pub(crate) fn create_room_with_roots(
+    data_dir: &Path,
+    request: CreateGroupChatRoomRequest,
+    paths: RoomPaths,
+    registered_roots: Option<&[PathBuf]>,
 ) -> Result<GroupChatRoom, DbError> {
     let _lock = lock_rooms()?;
     let dir = rooms_dir(data_dir, true)?;
     let mut rooms = load_rooms(&dir)?;
-    let workspace = match request.workspace_path.as_deref() {
-        Some(path) if !path.trim().is_empty() => {
-            missing(Path::new(path).canonicalize())?.filter(|path| path.is_dir())
+    for base in [
+        paths.workspace.as_deref(),
+        paths.custom_wiki_base.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure_wiki_access(&dir, base, registered_roots)?;
+        if rooms
+            .iter()
+            .filter_map(|room| internal_legacy_room_dir(&dir, room))
+            .any(|managed| base.starts_with(dir.join(managed)))
+        {
+            return Err(DbError::Validation(
+                "External Wiki must be outside the app-owned directory of another group chat"
+                    .into(),
+            ));
         }
-        _ => None,
-    };
+    }
     let id = Uuid::new_v4().to_string();
     let timestamp = timestamp(Utc::now());
-    let (root, relative) = wiki_location(&dir, workspace.as_deref(), Path::new(&id));
+    let (parent, leaf, wiki_location) = if let Some(workspace) = &paths.workspace {
+        if canonical_workspace(workspace)? != *workspace {
+            return Err(DbError::Validation(
+                "Project folder changed while creating the Wiki".into(),
+            ));
+        }
+        (
+            checked_dir(workspace, Path::new(TEAM_WIKI_DIR), true)?,
+            wiki_dir_name(&request.title, &id),
+            GroupChatWikiLocation::ProjectTeamWiki,
+        )
+    } else if let Some(custom) = &paths.custom_wiki_base {
+        if checked_custom_wiki_base(custom, false)? != *custom {
+            return Err(DbError::Validation(
+                "Custom Wiki path changed while creating the room".into(),
+            ));
+        }
+        (
+            checked_custom_wiki_base(custom, true)?,
+            wiki_dir_name(&request.title, &id),
+            GroupChatWikiLocation::CustomDir,
+        )
+    } else {
+        (dir.clone(), id.clone(), GroupChatWikiLocation::Legacy)
+    };
+    let owned_dir = parent.join(&leaf);
+    let wiki = if wiki_location == GroupChatWikiLocation::Legacy {
+        owned_dir.join("collab")
+    } else {
+        owned_dir.clone()
+    };
     let room = GroupChatRoom {
         id,
         title: request.title,
@@ -81,8 +205,12 @@ pub fn create_room(
         lead: request.lead,
         members: request.members,
         folder_id: request.folder_id,
-        workspace_path: workspace.as_deref().map(wire_path).transpose()?,
-        collab_dir: wire_path(&root.join(&relative))?,
+        workspace_path: paths.workspace.as_deref().map(wire_path).transpose()?,
+        collab_dir: wire_path(&wiki)?,
+        wiki_location,
+        collab_rules: request
+            .collab_rules
+            .filter(|rules| !rules.trim().is_empty()),
         max_rounds: request.max_rounds.unwrap_or(DEFAULT_ROUNDS).clamp(1, 8),
         single_exec_policy: request.single_exec_policy.unwrap_or_default(),
         workbuddy_team_id: request.workbuddy_team_id,
@@ -91,18 +219,19 @@ pub fn create_room(
         updated_at: timestamp,
     };
 
+    // Reserve the leaf exclusively so a collision cannot write into, or roll
+    // back, a pre-existing Wiki.
+    let _parent = guard_directory(&parent)?;
+    fs::create_dir(&owned_dir)?;
     let result = (|| {
-        let wiki = initialize_wiki(&dir, &room)?;
+        let wiki = initialize_wiki(&dir, &room, registered_roots)?;
         ensure_wiki_file(&wiki, TASK_FILE, INITIAL_TASK)?;
         ensure_wiki_file(&wiki, INDEX_FILE, INITIAL_INDEX)?;
-        if let Some(workspace) = workspace {
-            add_git_exclude(&workspace)?;
-        }
         rooms.push(room.clone());
         save_rooms(&dir, &rooms)
     })();
     if result.is_err() {
-        cleanup_room_dirs(&dir, &room);
+        cleanup_owned_dir(&parent, Path::new(&leaf), &room.id);
     }
     result?;
     Ok(room)
@@ -138,6 +267,9 @@ pub fn update_room(
     if let Some(members) = request.members {
         room.members = members;
     }
+    if let Some(rules) = request.collab_rules {
+        room.collab_rules = (!rules.trim().is_empty()).then_some(rules);
+    }
     room.updated_at = timestamp(Utc::now());
     let updated = room.clone();
     save_rooms(&dir, &rooms)?;
@@ -154,7 +286,9 @@ pub fn delete_room(data_dir: &Path, id: &str) -> Result<(), DbError> {
         .ok_or_else(|| room_not_found(id))?;
     let room = rooms.remove(index);
     save_rooms(&dir, &rooms)?;
-    cleanup_room_dirs(&dir, &room);
+    if let Some(id) = internal_legacy_room_dir(&dir, &room) {
+        cleanup_owned_dir(&dir, &id, &room.id);
+    }
     Ok(())
 }
 
@@ -162,12 +296,19 @@ pub fn sync_task(
     data_dir: &Path,
     request: SyncGroupTaskRequest,
 ) -> Result<SyncGroupTaskResponse, DbError> {
+    sync_task_with_roots(data_dir, request, None)
+}
+
+pub(crate) fn sync_task_with_roots(
+    data_dir: &Path,
+    request: SyncGroupTaskRequest,
+    registered_roots: Option<&[PathBuf]>,
+) -> Result<SyncGroupTaskResponse, DbError> {
     let _lock = lock_rooms()?;
     let (dir, room) = find_room(data_dir, &request.room_id)?;
-    let wiki = initialize_wiki(&dir, &room)?;
+    let wiki = initialize_wiki(&dir, &room, registered_roots)?;
     let index = ensure_wiki_file(&wiki, INDEX_FILE, INITIAL_INDEX)?;
     let task = wiki.join(TASK_FILE);
-    let _ = missing(checked_file(&wiki, Path::new(TASK_FILE)))?;
     let content = format!(
         "# 任务\n\n更新时间：{}\n\n## 原始需求\n\n{}",
         timestamp(Utc::now()),
@@ -183,13 +324,31 @@ pub fn sync_task(
 }
 
 pub fn list_wiki_entries(data_dir: &Path, room_id: &str) -> Result<Vec<CollabWikiEntry>, DbError> {
+    list_wiki_entries_with_roots(data_dir, room_id, None)
+}
+
+pub(crate) fn list_wiki_entries_with_roots(
+    data_dir: &Path,
+    room_id: &str,
+    registered_roots: Option<&[PathBuf]>,
+) -> Result<Vec<CollabWikiEntry>, DbError> {
     let _lock = lock_rooms()?;
     let (dir, room) = find_room(data_dir, room_id)?;
-    let root = room_wiki_dir(&dir, &room, false)?;
+    let root = room_wiki_dir(&dir, &room, false, registered_roots)?;
     let mut pending = vec![(root.clone(), String::new())];
     let mut entries = Vec::new();
     while let Some((directory, prefix)) = pending.pop() {
-        for entry in fs::read_dir(directory)? {
+        let _directory = match guard_directory(&directory) {
+            Ok(guard) => guard,
+            Err(DbError::Validation(_)) if !prefix.is_empty() => continue,
+            Err(DbError::Io(error))
+                if !prefix.is_empty() && error.kind() == ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for entry in fs::read_dir(&directory)? {
             let name = entry?.file_name();
             let Some(name) = name.to_str() else {
                 continue;
@@ -235,12 +394,20 @@ pub fn read_wiki_file(
     room_id: &str,
     relative_path: &str,
 ) -> Result<CollabWikiFilePreview, DbError> {
+    read_wiki_file_with_roots(data_dir, room_id, relative_path, None)
+}
+
+pub(crate) fn read_wiki_file_with_roots(
+    data_dir: &Path,
+    room_id: &str,
+    relative_path: &str,
+    registered_roots: Option<&[PathBuf]>,
+) -> Result<CollabWikiFilePreview, DbError> {
     let relative = safe_relative(relative_path)?;
     let _lock = lock_rooms()?;
     let (dir, room) = find_room(data_dir, room_id)?;
-    let root = room_wiki_dir(&dir, &room, false)?;
-    let path = checked_file(&root, &relative)?;
-    let file = File::open(&path)?;
+    let root = room_wiki_dir(&dir, &room, false, registered_roots)?;
+    let (path, file) = open_checked_file(&root, &relative)?;
     let mut bytes = Vec::new();
     (&file).take(PREVIEW_LIMIT).read_to_end(&mut bytes)?;
     let size_bytes = file.metadata()?.len();
@@ -318,10 +485,10 @@ fn room_not_found(id: &str) -> DbError {
 }
 
 fn load_rooms(dir: &Path) -> Result<Vec<GroupChatRoom>, DbError> {
-    let Some(path) = missing(checked_file(dir, Path::new("rooms.json")))? else {
+    let Some((_, file)) = missing(open_checked_file(dir, Path::new("rooms.json")))? else {
         return Ok(Vec::new());
     };
-    Ok(serde_json::from_slice(&fs::read(path)?).map_err(io::Error::from)?)
+    Ok(serde_json::from_reader(file).map_err(io::Error::from)?)
 }
 
 fn save_rooms(dir: &Path, rooms: &[GroupChatRoom]) -> Result<(), DbError> {
@@ -358,49 +525,231 @@ fn single_component(raw: &str) -> Result<PathBuf, DbError> {
     Ok(path)
 }
 
-fn wiki_location<'a>(dir: &'a Path, workspace: Option<&'a Path>, id: &Path) -> (&'a Path, PathBuf) {
-    match workspace {
-        Some(workspace) => (workspace, Path::new(".codeg").join("collab").join(id)),
-        None => (dir, id.join("collab")),
+fn internal_legacy_room_dir(dir: &Path, room: &GroupChatRoom) -> Option<PathBuf> {
+    if room.wiki_location != GroupChatWikiLocation::Legacy {
+        return None;
     }
+    let id = single_component(&room.id).ok()?;
+    (simplify_verbatim_path(&dir.join(&id).join("collab")) == Path::new(&room.collab_dir))
+        .then_some(id)
 }
 
-fn room_wiki_dir(dir: &Path, room: &GroupChatRoom, create: bool) -> Result<PathBuf, DbError> {
+fn validate_absolute_path(path: &Path) -> Result<(), DbError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(DbError::Validation(
+            "Wiki paths must be absolute and contain no '..'".into(),
+        ));
+    }
+    #[cfg(windows)]
+    for component in path.components() {
+        use std::path::Prefix;
+        match component {
+            Component::Prefix(prefix)
+                if matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_)) =>
+            {
+                return Err(DbError::Validation(
+                    "Expected a filesystem path for the Wiki".into(),
+                ));
+            }
+            Component::Normal(name) if name.to_string_lossy().contains(':') => {
+                return Err(DbError::Validation(
+                    "Expected a directory path for the Wiki".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn canonical_workspace(path: &Path) -> Result<PathBuf, DbError> {
+    validate_absolute_path(path)?;
+    let workspace = missing(path.canonicalize())?.filter(|path| path.is_dir());
+    workspace.ok_or_else(|| {
+        DbError::Validation("Project workspace must be an existing directory".into())
+    })
+}
+
+/// Check each existing component of the supplied path before canonicalizing
+/// it. For an absent tail, only create descendants of that verified ancestor.
+fn checked_custom_wiki_base(path: &Path, create: bool) -> Result<PathBuf, DbError> {
+    validate_absolute_path(path)?;
+    let mut ancestors: Vec<&Path> = path.ancestors().take_while(|p| p.is_absolute()).collect();
+    while let Some(ancestor) = ancestors.pop() {
+        match missing(fs::symlink_metadata(ancestor))? {
+            Some(meta) if meta.is_dir() && !is_link(&meta) => {}
+            Some(_) => {
+                return Err(DbError::Validation(
+                    "Custom Wiki path must contain only real directories".into(),
+                ))
+            }
+            None => {
+                let parent = ancestor
+                    .parent()
+                    .filter(|p| p.is_absolute())
+                    .ok_or_else(|| {
+                        DbError::Validation("Custom Wiki path has no existing root".into())
+                    })?;
+                let relative = path
+                    .strip_prefix(parent)
+                    .expect("parent came from the path ancestors");
+                let root = parent.canonicalize()?;
+                if !create {
+                    return Ok(root.join(relative));
+                }
+                if root != parent {
+                    return Err(DbError::Validation("Custom Wiki base changed".into()));
+                }
+                return checked_dir(&root, relative, true);
+            }
+        }
+    }
+    let resolved = path.canonicalize()?;
+    if create && resolved != path {
+        return Err(DbError::Validation("Custom Wiki base changed".into()));
+    }
+    Ok(resolved)
+}
+
+fn wiki_dir_name(title: &str, id: &str) -> String {
+    let slug: String = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .take(48)
+        .collect();
+    let slug = slug.trim_end_matches('-');
+    let name = if slug.is_empty() { "room" } else { slug };
+    format!("{name}-{}", &id[..8])
+}
+
+fn recorded_wiki_leaf(collab: &Path, id: &str) -> Result<PathBuf, DbError> {
+    let short_id = id
+        .get(..8)
+        .ok_or_else(|| DbError::Validation("Invalid room ID".into()))?;
+    let leaf = collab
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| {
+            name.strip_suffix(short_id)
+                .is_some_and(|prefix| prefix.ends_with('-'))
+        })
+        .ok_or_else(|| {
+            DbError::Validation("Wiki directory name does not match the room ID".into())
+        })?;
+    single_component(leaf)
+}
+
+fn normalized_existing_prefix(path: &Path) -> Result<PathBuf, DbError> {
+    validate_absolute_path(path)?;
+    for ancestor in path.ancestors().take_while(|part| part.is_absolute()) {
+        if let Some(resolved) = missing(ancestor.canonicalize())? {
+            return Ok(resolved.join(path.strip_prefix(ancestor).expect("path ancestor")));
+        }
+    }
+    Err(DbError::Validation("Wiki path has no existing root".into()))
+}
+
+fn ensure_wiki_access(
+    rooms_dir: &Path,
+    target: &Path,
+    registered_roots: Option<&[PathBuf]>,
+) -> Result<(), DbError> {
+    let Some(registered_roots) = registered_roots else {
+        return Ok(());
+    };
+    if rooms_dir
+        .parent()
+        .is_some_and(|data| target.starts_with(data))
+        || registered_roots
+            .iter()
+            .any(|root| normalized_existing_prefix(root).is_ok_and(|root| target.starts_with(root)))
+    {
+        return Ok(());
+    }
+    Err(DbError::Validation(
+        "Path is outside Codeg data and registered workspaces".into(),
+    ))
+}
+
+fn room_wiki_dir(
+    dir: &Path,
+    room: &GroupChatRoom,
+    create: bool,
+    registered_roots: Option<&[PathBuf]>,
+) -> Result<PathBuf, DbError> {
     let id = single_component(&room.id)?;
-    let workspace = room
-        .workspace_path
-        .as_deref()
-        .map(fs::canonicalize)
-        .transpose()?;
-    let (root, relative) = wiki_location(dir, workspace.as_deref(), &id);
-    // Rebuild the host path so a changed workspace or registry path cannot
-    // redirect file reads, writes, or workspace cleanup.
-    if simplify_verbatim_path(&root.join(&relative)) != Path::new(&room.collab_dir) {
+    let recorded = Path::new(&room.collab_dir);
+    let internal = id.join("collab");
+    let workspace = || {
+        room.workspace_path
+            .as_deref()
+            .ok_or_else(|| DbError::Validation("Project Wiki is missing its workspace".into()))
+            .and_then(|path| canonical_workspace(Path::new(path)))
+    };
+    let (root, relative) = match room.wiki_location {
+        GroupChatWikiLocation::ProjectTeamWiki => (
+            workspace()?,
+            Path::new(TEAM_WIKI_DIR).join(recorded_wiki_leaf(recorded, &room.id)?),
+        ),
+        GroupChatWikiLocation::CustomDir => {
+            let leaf = recorded_wiki_leaf(recorded, &room.id)?;
+            let base = recorded
+                .parent()
+                .ok_or_else(|| DbError::Validation("Custom Wiki has no parent".into()))?;
+            let root = checked_custom_wiki_base(base, false)?;
+            if simplify_verbatim_path(&root) != base {
+                return Err(DbError::Validation("Custom Wiki base changed".into()));
+            }
+            (root, leaf)
+        }
+        GroupChatWikiLocation::Legacy
+            if simplify_verbatim_path(&dir.join(&internal)) == recorded =>
+        {
+            (dir.to_owned(), internal)
+        }
+        GroupChatWikiLocation::Legacy => {
+            (workspace()?, Path::new(".codeg").join("collab").join(id))
+        }
+    };
+    let expected = root.join(&relative);
+    if simplify_verbatim_path(&expected) != recorded {
         return Err(DbError::Validation(
             "Wiki path does not match the room's collaboration directory".into(),
         ));
     }
-    checked_dir(root, &relative, create)
+    ensure_wiki_access(dir, &expected, registered_roots)?;
+    if create && room.wiki_location == GroupChatWikiLocation::CustomDir {
+        checked_custom_wiki_base(&root, true)?;
+    }
+    checked_dir(&root, &relative, create)
 }
 
-fn initialize_wiki(dir: &Path, room: &GroupChatRoom) -> Result<PathBuf, DbError> {
-    let wiki = room_wiki_dir(dir, room, true)?;
+fn initialize_wiki(
+    dir: &Path,
+    room: &GroupChatRoom,
+    registered_roots: Option<&[PathBuf]>,
+) -> Result<PathBuf, DbError> {
+    let wiki = room_wiki_dir(dir, room, true, registered_roots)?;
     checked_dir(&wiki, Path::new("artifacts"), true)?;
     checked_dir(&wiki, Path::new("outputs"), true)?;
     Ok(wiki)
 }
 
-fn cleanup_room_dirs(dir: &Path, room: &GroupChatRoom) {
-    let mut paths = vec![single_component(&room.id).and_then(|id| checked_dir(dir, &id, false))];
-    if room.workspace_path.is_some() {
-        paths.push(room_wiki_dir(dir, room, false));
-    }
-    for path in paths {
-        if let Err(error) =
-            missing(path.and_then(|path| fs::remove_dir_all(path).map_err(DbError::from)))
-        {
-            tracing::warn!(room_id = %room.id, %error, "Could not clean up group chat directory");
-        }
+fn cleanup_owned_dir(root: &Path, relative: &Path, room_id: &str) {
+    let result = (|| {
+        let _parent = guard_directory(root)?;
+        let path = checked_dir(root, relative, false)?;
+        fs::remove_dir_all(path).map_err(DbError::from)
+    })();
+    if let Err(error) = missing(result) {
+        tracing::warn!(%room_id, %error, "Could not clean up group chat directory");
     }
 }
 
@@ -422,38 +771,119 @@ fn is_link(meta: &Metadata) -> bool {
     }
 }
 
-// root is canonical, and relative comes from safe_relative or fixed names.
+fn checked_entry(path: &Path) -> Result<(PathBuf, Metadata), DbError> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_link(&meta) {
+        return Err(DbError::Validation(
+            "Symbolic links are not allowed here".into(),
+        ));
+    }
+    Ok((path.canonicalize()?, meta))
+}
+
+fn check_canonical_directory(path: &Path) -> Result<(), DbError> {
+    let (resolved, meta) = checked_entry(path)?;
+    if resolved != path {
+        return Err(DbError::Validation(
+            "Path no longer matches its canonical location".into(),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(DbError::Validation("Expected a directory".into()));
+    }
+    Ok(())
+}
+
+fn checked_child_entry(path: &Path) -> Result<(PathBuf, Metadata), DbError> {
+    let (resolved, meta) = checked_entry(path)?;
+    if resolved.parent() != path.parent() {
+        return Err(DbError::Validation(
+            "Path escapes its parent directory".into(),
+        ));
+    }
+    Ok((resolved, meta))
+}
+
+struct DirectoryGuard {
+    #[cfg(windows)]
+    _ancestors: Vec<File>,
+}
+
+fn guard_directory(path: &Path) -> Result<DirectoryGuard, DbError> {
+    validate_absolute_path(path)?;
+    #[cfg(windows)]
+    let ancestors = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        };
+
+        // Prevent a directory from being moved or replaced while using its path.
+        let mut paths: Vec<_> = path.ancestors().take_while(|p| p.is_absolute()).collect();
+        let mut handles = Vec::with_capacity(paths.len());
+        while let Some(ancestor) = paths.pop() {
+            let handle = File::options()
+                .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(ancestor)?;
+            let meta = handle.metadata()?;
+            if !meta.is_dir() || is_link(&meta) {
+                return Err(DbError::Validation("Expected a real directory".into()));
+            }
+            handles.push(handle);
+        }
+        handles
+    };
+    check_canonical_directory(path)?;
+    Ok(DirectoryGuard {
+        #[cfg(windows)]
+        _ancestors: ancestors,
+    })
+}
+
+// `root` is an expected canonical directory, and `relative` is confined to it.
 fn checked_child(
     root: &Path,
     relative: &Path,
     create_dirs: bool,
 ) -> Result<(PathBuf, Metadata), DbError> {
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(DbError::Validation("Expected a child path".into()));
+    }
+    check_canonical_directory(root)?;
     let mut path = root.to_path_buf();
     let mut metadata = None;
-    for component in relative.iter() {
-        path.push(component);
-        if create_dirs {
-            match fs::create_dir(&path) {
-                Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
-                _ => {}
+    let mut components = relative.iter().peekable();
+    while let Some(component) = components.next() {
+        let child = path.join(component);
+        let (resolved, meta) = if create_dirs {
+            let _parent = guard_directory(&path)?;
+            match missing(checked_child_entry(&child))? {
+                Some(meta) => meta,
+                None => {
+                    match fs::create_dir(&child) {
+                        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+                            return Err(error.into());
+                        }
+                        _ => {}
+                    }
+                    checked_child_entry(&child)?
+                }
             }
-        }
-        let meta = fs::symlink_metadata(&path)?;
-        if is_link(&meta) {
-            return Err(DbError::Validation(
-                "Symbolic links are not allowed here".into(),
-            ));
-        }
-        if create_dirs && !meta.is_dir() {
+        } else {
+            checked_child_entry(&child)?
+        };
+        if (create_dirs || components.peek().is_some()) && !meta.is_dir() {
             return Err(DbError::Validation("Expected a directory".into()));
         }
+        path = resolved;
         metadata = Some(meta);
-    }
-    let path = path.canonicalize()?;
-    if path == root || !path.starts_with(root) {
-        return Err(DbError::Validation(
-            "Path escapes its parent directory".into(),
-        ));
     }
     let meta = metadata.ok_or_else(|| DbError::Validation("Expected a child path".into()))?;
     Ok((path, meta))
@@ -475,6 +905,32 @@ fn checked_file(root: &Path, relative: &Path) -> Result<PathBuf, DbError> {
     Ok(path)
 }
 
+fn guard_parent(path: &Path) -> Result<DirectoryGuard, DbError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| DbError::Validation("Expected a parent directory".into()))?;
+    guard_directory(parent)
+}
+
+fn open_checked_file(root: &Path, relative: &Path) -> Result<(PathBuf, File), DbError> {
+    let path = checked_file(root, relative)?;
+    let _parent = guard_parent(&path)?;
+    let file = crate::commands::folders::open_no_follow(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(DbError::Validation("Expected a regular file".into()));
+    }
+    Ok((path, file))
+}
+
+fn ensure_regular_file_or_missing(path: &Path) -> Result<(), DbError> {
+    match missing(checked_child_entry(path))? {
+        Some((_, meta)) if meta.is_file() => Ok(()),
+        Some(_) => Err(DbError::Validation("Expected a regular file".into())),
+        None => Ok(()),
+    }
+}
+
 fn staged_file(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, DbError> {
     let parent = path
         .parent()
@@ -489,89 +945,32 @@ fn staged_file(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, DbE
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), DbError> {
+    let _parent = guard_parent(path)?;
+    ensure_regular_file_or_missing(path)?;
+    let file = staged_file(path, bytes)?;
+    let _parent = guard_parent(path)?;
+    ensure_regular_file_or_missing(path)?;
     // persist renames in place, using replace-existing semantics on Windows.
-    staged_file(path, bytes)?
-        .persist(path)
-        .map_err(|error| error.error)?;
+    file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 
 fn ensure_wiki_file(root: &Path, name: &str, initial: &str) -> Result<PathBuf, DbError> {
     let relative = Path::new(name);
+    let path = root.join(relative);
+    let _parent = guard_parent(&path)?;
     if let Some(existing) = missing(checked_file(root, relative))? {
         return Ok(existing);
     }
-    let path = root.join(relative);
-    if let Err(error) = staged_file(&path, initial.as_bytes())?.persist_noclobber(&path) {
+    let file = staged_file(&path, initial.as_bytes())?;
+    let _parent = guard_parent(&path)?;
+    ensure_regular_file_or_missing(&path)?;
+    if let Err(error) = file.persist_noclobber(&path) {
         if error.error.kind() != ErrorKind::AlreadyExists {
             return Err(error.error.into());
         }
     }
     checked_file(root, relative)
-}
-
-fn add_git_exclude(workspace: &Path) -> Result<(), DbError> {
-    let Some(git_dir) = git_common_dir(workspace)? else {
-        return Ok(());
-    };
-    let info = checked_dir(&git_dir, Path::new("info"), true)?;
-    let mut content = match missing(checked_file(&info, Path::new("exclude")))? {
-        Some(path) => fs::read(path)?,
-        None => Vec::new(),
-    };
-    let rule = b".codeg/collab/";
-    if content
-        .split(|byte| *byte == b'\n')
-        .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == rule)
-    {
-        return Ok(());
-    }
-    if !content.is_empty() && !content.ends_with(b"\n") {
-        content.push(b'\n');
-    }
-    content.extend_from_slice(rule);
-    content.push(b'\n');
-    atomic_write(&info.join("exclude"), &content)
-}
-
-fn git_common_dir(workspace: &Path) -> Result<Option<PathBuf>, DbError> {
-    let marker = workspace.join(".git");
-    let Some(meta) = missing(fs::symlink_metadata(&marker))? else {
-        return Ok(None);
-    };
-    if is_link(&meta) {
-        return Ok(None);
-    }
-    if meta.is_dir() {
-        return Ok(Some(marker.canonicalize()?));
-    }
-    if !meta.is_file() {
-        return Ok(None);
-    }
-
-    let pointer = fs::read_to_string(&marker)?;
-    let Some(git_dir) = pointer
-        .trim()
-        .strip_prefix("gitdir:")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
-    let Some(git_dir) = missing(workspace.join(git_dir).canonicalize())? else {
-        return Ok(None);
-    };
-    if !git_dir.is_dir() {
-        return Ok(None);
-    }
-    let Some(common_file) = missing(checked_file(&git_dir, Path::new("commondir")))? else {
-        return Ok(Some(git_dir));
-    };
-    let common = fs::read_to_string(common_file)?;
-    if common.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(missing(git_dir.join(common.trim()).canonicalize())?.filter(|path| path.is_dir()))
 }
 
 const EXPERT_COLORS: [&str; 6] = [
@@ -764,6 +1163,7 @@ fn imported_expert(root: &Path, member: &WorkBuddyMember, index: usize) -> Group
         role: role.into(),
         agent_type: "workbuddy".into(),
         strengths: member.strengths.clone(),
+        persona: None,
         prompt_md,
         color: EXPERT_COLORS[index % EXPERT_COLORS.len()].into(),
         short: name.chars().take(1).collect(),
@@ -781,6 +1181,7 @@ fn builtin_team() -> WorkBuddyExpertTeamTemplate {
                 .iter()
                 .map(|strength| (*strength).into())
                 .collect(),
+            persona: None,
             prompt_md: Some(prompt.into()),
             color: EXPERT_COLORS[color].into(),
             short: role.chars().take(1).collect(),
@@ -840,10 +1241,24 @@ mod tests {
             members: template.members,
             folder_id: None,
             workspace_path: workspace.map(|path| path.to_str().unwrap().to_owned()),
+            custom_wiki_dir: None,
+            collab_rules: None,
             max_rounds: None,
             single_exec_policy: None,
             workbuddy_team_id: Some(template.id),
         }
+    }
+
+    fn create_room(
+        data_dir: &Path,
+        request: CreateGroupChatRoomRequest,
+    ) -> Result<GroupChatRoom, DbError> {
+        let paths = RoomPaths::resolve(
+            None,
+            request.workspace_path.as_deref(),
+            request.custom_wiki_dir.as_deref(),
+        )?;
+        super::create_room(data_dir, request, paths)
     }
 
     #[test]
@@ -857,6 +1272,7 @@ mod tests {
         assert_eq!(room.max_rounds, 4);
         assert_eq!(room.single_exec_policy, SingleExecPolicy::Hybrid);
         assert_eq!(room.conversation_id, None);
+        assert_eq!(room.wiki_location, GroupChatWikiLocation::Legacy);
         assert_eq!(room.created_at, room.updated_at);
         assert_eq!(
             DateTime::parse_from_rfc3339(&room.created_at)
@@ -899,7 +1315,14 @@ mod tests {
         assert_eq!(wire["collabDir"], updated.collab_dir);
         assert!(wire.get("collab_dir").is_none());
 
-        let mut request = room_request("Unbound", Some(&temp.path().join("missing")));
+        assert!(matches!(
+            create_room(
+                &dir,
+                room_request("Missing project", Some(&temp.path().join("missing")))
+            ),
+            Err(DbError::Validation(_))
+        ));
+        let mut request = room_request("Unbound", None);
         request.max_rounds = Some(0);
         request.mode = GroupChatMode::Group;
         request.single_exec_policy = Some(SingleExecPolicy::InSession);
@@ -971,7 +1394,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_git_repository_excludes_wiki_once_and_deletes_only_room_directory() {
+    fn project_wiki_is_created_and_retained_without_touching_git_exclude() {
         let temp = tempdir().unwrap();
         let workspace = temp.path().join("workspace");
         let data = temp.path().join("data");
@@ -979,40 +1402,216 @@ mod tests {
         fs::create_dir_all(&info).unwrap();
         let exclude = info.join("exclude");
         fs::write(&exclude, b"*.bak\r\n# existing rule").unwrap();
-        let first = create_room(&data, room_request("First", Some(&workspace))).unwrap();
+        let first =
+            create_room(&data, room_request(" 研发 / 设计: v2? ", Some(&workspace))).unwrap();
         let second = create_room(&data, room_request("Second", Some(&workspace))).unwrap();
-        let wiki = workspace.join(".codeg/collab").join(&first.id);
+        assert_eq!(first.wiki_location, GroupChatWikiLocation::ProjectTeamWiki);
+        let wiki = workspace
+            .join("Team_wiki")
+            .join(format!("研发-设计-v2-{}", &first.id[..8]));
         assert_eq!(
             wire_path(&wiki.canonicalize().unwrap()).unwrap(),
             first.collab_dir
         );
-        assert_eq!(
-            fs::read(&exclude).unwrap(),
-            b"*.bak\r\n# existing rule\n.codeg/collab/\n"
-        );
+        assert_eq!(fs::read(&exclude).unwrap(), b"*.bak\r\n# existing rule");
+        for folder in ["artifacts", "outputs"] {
+            assert!(wiki.join(folder).is_dir());
+        }
+        fs::write(wiki.join("outputs/result.md"), "keep this result").unwrap();
         fs::write(workspace.join("keep.txt"), "keep").unwrap();
 
         delete_room(&data, &first.id).unwrap();
-        assert!(!wiki.exists());
+        assert!(wiki.join(TASK_FILE).is_file());
+        assert_eq!(
+            fs::read_to_string(wiki.join("outputs/result.md")).unwrap(),
+            "keep this result"
+        );
         assert!(Path::new(&second.collab_dir).is_dir());
         assert!(workspace.join("keep.txt").is_file());
+        assert_eq!(list_rooms(&data).unwrap(), vec![second]);
     }
 
     #[test]
-    fn linked_worktree_uses_relative_gitdir_and_shared_exclude() {
+    fn linked_worktree_uses_its_own_team_wiki_and_leaves_shared_git_metadata_alone() {
         let temp = tempdir().unwrap();
         let (main, linked) = crate::git_repo::fixture_linked_worktree(temp.path());
         let marker = linked.join(".git");
         fs::write(marker, "gitdir: ../main/.git/worktrees/wt\r\n").unwrap();
         let data = temp.path().join("data");
-        create_room(&data, room_request("One", Some(&linked))).unwrap();
-        create_room(&data, room_request("Two", Some(&linked))).unwrap();
+        let room = create_room(&data, room_request("One", Some(&linked))).unwrap();
         let common = main.join(".git");
-        assert_eq!(
-            fs::read_to_string(common.join("info/exclude")).unwrap(),
-            ".codeg/collab/\n"
-        );
+        assert!(Path::new(&room.collab_dir).starts_with(linked.join("Team_wiki")));
+        assert!(!common.join("info/exclude").exists());
         assert!(!common.join("worktrees/wt/info/exclude").exists());
+    }
+
+    #[test]
+    fn custom_wiki_is_created_with_a_safe_name_and_retained_after_deletion() {
+        let temp = tempdir().unwrap();
+        let data = temp.path().join("data");
+        let base = temp.path().join("custom/wiki");
+        let mut request = room_request(" / : ", None);
+        request.custom_wiki_dir = Some(base.to_str().unwrap().into());
+        let room = create_room(&data, request).unwrap();
+        let wiki = base.join(format!("room-{}", &room.id[..8]));
+        assert_eq!(room.wiki_location, GroupChatWikiLocation::CustomDir);
+        assert_eq!(room.workspace_path, None);
+        assert_eq!(Path::new(&room.collab_dir), wiki);
+        assert!(wiki.join(INDEX_FILE).is_file());
+        assert!(wiki.join("artifacts").is_dir());
+        fs::write(wiki.join("outputs/final.md"), "deliverable").unwrap();
+        let synced = sync_task(
+            &data,
+            SyncGroupTaskRequest {
+                room_id: room.id.clone(),
+                user_query: "new task".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(synced.collab_dir, room.collab_dir);
+        assert_eq!(
+            read_wiki_file(&data, &room.id, "outputs/final.md")
+                .unwrap()
+                .content,
+            "deliverable"
+        );
+        delete_room(&data, &room.id).unwrap();
+        assert!(wiki.join("outputs/final.md").is_file());
+        assert!(list_rooms(&data).unwrap().is_empty());
+
+        for invalid in [
+            PathBuf::from("relative/wiki"),
+            temp.path().join("up/../wiki"),
+            wiki.join(TASK_FILE),
+        ] {
+            let mut request = room_request("Invalid", None);
+            request.custom_wiki_dir = Some(invalid.to_str().unwrap().into());
+            assert!(matches!(
+                create_room(&data, request),
+                Err(DbError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn old_rooms_keep_both_legacy_layouts_and_only_delete_internal_wikis() {
+        let temp = tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        let internal = create_room(&data, room_request("Internal", None)).unwrap();
+        let external = create_room(&data, room_request("Old project", None)).unwrap();
+        let external_wiki = workspace.join(".codeg/collab").join(&external.id);
+        fs::create_dir_all(&external_wiki).unwrap();
+        fs::write(external_wiki.join(INDEX_FILE), "legacy index").unwrap();
+        let mut old = json!([internal, external]);
+        old[1]["workspacePath"] = json!(workspace);
+        old[1]["collabDir"] = json!(external_wiki);
+        for room in old.as_array_mut().unwrap() {
+            let fields = room.as_object_mut().unwrap();
+            fields.remove("wikiLocation");
+            fields.remove("collabRules");
+            fields
+                .get_mut("lead")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("persona");
+        }
+        fs::write(data.join("group-chats/rooms.json"), old.to_string()).unwrap();
+        let rooms = list_rooms(&data).unwrap();
+        assert!(rooms
+            .iter()
+            .all(|room| room.wiki_location == GroupChatWikiLocation::Legacy
+                && room.collab_rules.is_none()
+                && room.lead.persona.is_none()));
+        assert_eq!(rooms[0].collab_dir, internal.collab_dir);
+        assert_eq!(Path::new(&rooms[1].collab_dir), external_wiki);
+        let synced = sync_task(
+            &data,
+            SyncGroupTaskRequest {
+                room_id: external.id.clone(),
+                user_query: "continue".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(Path::new(&synced.task_path), external_wiki.join(TASK_FILE));
+        assert_eq!(
+            fs::read_to_string(&synced.index_path).unwrap(),
+            "legacy index"
+        );
+        delete_room(&data, &internal.id).unwrap();
+        assert!(!Path::new(&internal.collab_dir).exists());
+        delete_room(&data, &external.id).unwrap();
+        assert!(external_wiki.join(INDEX_FILE).is_file());
+    }
+
+    #[test]
+    fn an_external_wiki_cannot_be_nested_in_a_room_that_will_be_cleaned_up() {
+        let data = tempdir().unwrap();
+        let old = create_room(data.path(), room_request("Legacy", None)).unwrap();
+        let wiki = Path::new(&old.collab_dir);
+        let mut custom = room_request("Custom", None);
+        custom.custom_wiki_dir = Some(wiki.join("outputs").to_str().unwrap().to_owned());
+        let project = room_request("Project", Some(wiki));
+        for request in [custom, project] {
+            assert!(matches!(
+                create_room(data.path(), request),
+                Err(DbError::Validation(_))
+            ));
+        }
+        assert_eq!(list_rooms(data.path()).unwrap(), vec![old]);
+    }
+
+    #[test]
+    fn persona_and_rules_persist_through_updates_and_reset() {
+        let data = tempdir().unwrap();
+        let mut request = room_request("Room", None);
+        request.lead.persona = Some("务实的主理人".into());
+        request.members[0].persona = Some("独立复核".into());
+        request.collab_rules = Some("- 每轮复核证据\n- 写入 Wiki".into());
+        let room = create_room(data.path(), request).unwrap();
+        let wire = serde_json::to_value(&room).unwrap();
+        assert_eq!(wire["lead"]["persona"], "务实的主理人");
+        assert_eq!(wire["members"][0]["persona"], "独立复核");
+        assert_eq!(wire["collabRules"], "- 每轮复核证据\n- 写入 Wiki");
+        let mut lead = room.lead.clone();
+        lead.persona = Some("审查优先".into());
+        let mut members = room.members.clone();
+        members[0].persona = None;
+        let patch = serde_json::from_value(json!({
+            "title": "New title", "lead": lead, "members": members, "maxRounds": 6,
+            "singleExecPolicy": "in_session", "collabRules": "  新规则\n第二行"
+        }))
+        .unwrap();
+        let updated = update_room(data.path(), &room.id, patch).unwrap();
+        assert_eq!(updated.title, "New title");
+        assert_eq!(updated.lead, lead);
+        assert_eq!(updated.members, members);
+        assert_eq!(updated.max_rounds, 6);
+        assert_eq!(updated.single_exec_policy, SingleExecPolicy::InSession);
+        assert_eq!(updated.collab_dir, room.collab_dir);
+        assert_eq!(updated.collab_rules.as_deref(), Some("  新规则\n第二行"));
+        assert_eq!(list_rooms(data.path()).unwrap(), vec![updated]);
+
+        let update_rules = |patch| {
+            update_room(
+                data.path(),
+                &room.id,
+                serde_json::from_value(patch).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            update_rules(json!({"collabRules": null}))
+                .collab_rules
+                .as_deref(),
+            Some("  新规则\n第二行")
+        );
+        assert_eq!(
+            update_rules(json!({"collabRules": " \r\n\t"})).collab_rules,
+            None
+        );
+        assert_eq!(list_rooms(data.path()).unwrap()[0].collab_rules, None);
     }
 
     #[test]
@@ -1134,6 +1733,103 @@ mod tests {
         std::os::unix::fs::symlink(target, link).unwrap();
         #[cfg(windows)]
         junction::create(target, link).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn wiki_directory_creation_rejects_a_replaced_parent_before_creating_children() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("wiki");
+        let other = temp.path().join("other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        let resolved = root.canonicalize().unwrap();
+        fs::rename(&root, temp.path().join("previous-wiki")).unwrap();
+        link_dir(&other, &root);
+
+        assert!(matches!(
+            checked_dir(&resolved, Path::new("artifacts/nested"), true),
+            Err(DbError::Validation(_))
+        ));
+        assert!(!other.join("artifacts").exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn wiki_atomic_write_rejects_a_replaced_ancestor_before_staging() {
+        let temp = tempdir().unwrap();
+        let container = temp.path().join("container");
+        let root = container.join("wiki");
+        let other = temp.path().join("other");
+        let other_wiki = other.join("wiki");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&other_wiki).unwrap();
+        fs::write(other_wiki.join(TASK_FILE), "keep").unwrap();
+        let path = root.canonicalize().unwrap().join(TASK_FILE);
+        fs::rename(&container, temp.path().join("previous-container")).unwrap();
+        link_dir(&other, &container);
+
+        assert!(matches!(
+            atomic_write(&path, b"replacement"),
+            Err(DbError::Validation(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(other_wiki.join(TASK_FILE)).unwrap(),
+            "keep"
+        );
+        assert_eq!(fs::read_dir(other_wiki).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wiki_directory_guard_prevents_rename_while_in_use() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let wiki = root.join("wiki");
+        let renamed = root.join("renamed");
+        fs::create_dir(&wiki).unwrap();
+
+        let guard = guard_directory(&wiki).unwrap();
+        assert!(fs::rename(&wiki, &renamed).is_err());
+        drop(guard);
+        fs::rename(&wiki, &renamed).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn custom_wiki_rejects_links_in_the_selected_base_and_its_ancestors() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("target");
+        let alias = temp.path().join("alias");
+        fs::create_dir(&target).unwrap();
+        link_dir(&target, &alias);
+        for path in [alias.clone(), alias.join("not-created")] {
+            let mut request = room_request("Room", None);
+            request.custom_wiki_dir = Some(path.to_str().unwrap().into());
+            assert!(matches!(
+                create_room(temp.path(), request),
+                Err(DbError::Validation(_))
+            ));
+        }
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn project_wiki_rejects_an_existing_link_instead_of_writing_through_it() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        link_dir(&outside, &workspace.join(TEAM_WIKI_DIR));
+        let request = room_request("Room", Some(&workspace));
+        assert!(matches!(
+            create_room(temp.path(), request),
+            Err(DbError::Validation(_))
+        ));
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        assert!(list_rooms(temp.path()).unwrap().is_empty());
     }
 
     #[cfg(any(unix, windows))]

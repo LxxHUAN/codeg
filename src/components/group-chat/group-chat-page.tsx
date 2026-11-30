@@ -1,6 +1,16 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react"
 import { useTranslations } from "next-intl"
 import { BookOpen, Plus, Trash2 } from "lucide-react"
 import {
@@ -16,16 +26,27 @@ import { Button } from "@/components/ui/button"
 import { MessageListView } from "@/components/message/message-list-view"
 import { useConnectionStateById } from "@/components/message/live-transcript-view"
 import { ConnectionBlockingPrompts } from "@/components/chat/connection-blocking-prompts"
+import { ComposerConnectionStatus } from "@/components/chat/composer-connection-status"
+import { ComposerLoadErrorBanner } from "@/components/chat/composer-load-error-banner"
+import { ComposerStatusStrips } from "@/components/chat/composer-status-strips"
 import {
   useAcpActions,
   useAcpEvent,
   useConnectionStore,
+  type ConnectionState,
+  type ConnectionStoreApi,
+  type LiveMessage,
 } from "@/contexts/acp-connections-context"
 import { useConversationDetail } from "@/hooks/use-conversation-detail"
+import { useImeGuard } from "@/hooks/use-ime-guard"
 import {
   useConversationRuntimeStore,
   useConversationRuntimeActions,
   selectTimelineTurns,
+  getRuntimeSession,
+  hasUnsettledTurn,
+  registerRuntimeConsumer,
+  GROUP_CHAT_TURN_PREFIX,
 } from "@/stores/conversation-runtime-store"
 import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
 import { createMessageTurnAdapter } from "@/lib/adapters/ai-elements-adapter"
@@ -39,20 +60,42 @@ import {
   createChatConversation,
   getFolder,
   getFolderConversation,
+  openSettingsWindow,
   submitSessionFeedback,
 } from "@/lib/api"
+import { getAgentLabel } from "@/lib/custom-agents"
 import {
   buildConvergeNowFeedback,
-  buildGroupChatOrchestrationPrompt,
+  buildGroupChatInternalContext,
   extractRoundProjections,
   resolveEffectiveSinglePolicy,
 } from "@/lib/group-chat-prompt"
+import {
+  clearMessageInputDraft,
+  loadMessageInputDraft,
+  saveMessageInputDraft,
+} from "@/lib/message-input-draft"
+import {
+  latestActiveTerminalFailure,
+  type SessionFailureAction,
+} from "@/lib/session-failures"
+import { turnsTotalOf } from "@/lib/turn-window"
 import { randomUUID } from "@/lib/utils"
-import type { GroupChatRoom } from "@/lib/types"
+import type { GroupChatRoom, UpdateGroupChatRoomRequest } from "@/lib/types"
 import { MemberBar } from "./member-bar"
 import { RoundChainStrip } from "./round-chain-strip"
 import { CollabWikiPanel } from "./collab-wiki-panel"
 import { CreateGroupDialog } from "./create-group-dialog"
+import {
+  GROUP_CHAT_CONNECTION_TIMEOUT_MS,
+  isGroupChatConnectionReady,
+  raceWithAbort,
+  waitForGroupChatConnection,
+} from "./group-chat-connection"
+
+function roomKey(roomId: string) {
+  return "group-chat:" + roomId
+}
 
 export function GroupChatPageTitle() {
   return <>{useTranslations("GroupChat")("title")}</>
@@ -63,6 +106,8 @@ export function GroupChatChromeActions() {
 
 export function GroupChatPage() {
   const t = useTranslations()
+  const store = useConnectionStore()
+  const { roomSessions, pendingTurns } = getGroupChatState(store)
   const [rooms, setRooms] = useState<GroupChatRoom[]>([])
   const [selected, setSelected] = useState("")
   const [deleting, setDeleting] = useState<GroupChatRoom | null>(null)
@@ -71,6 +116,14 @@ export function GroupChatPage() {
   const [loading, setLoading] = useState(true)
   const [locked, setLocked] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  const [roomViews, setRoomViews] = useState<Record<string, RoomView>>({})
+  const savingRooms = useRef(new Set<string>())
+  const updateRoomView = useCallback((roomId: string, patch: RoomView) => {
+    setRoomViews((current) => ({
+      ...current,
+      [roomId]: { ...current[roomId], ...patch },
+    }))
+  }, [])
   useEffect(() => {
     let current = true
     groupChatListRooms()
@@ -84,10 +137,35 @@ export function GroupChatPage() {
     }
   }, [attempt])
   const room = rooms.find((r) => r.id === selected) ?? rooms[0]
+  async function saveRoom(id: string, request: UpdateGroupChatRoomRequest) {
+    if (savingRooms.current.has(id)) return false
+    savingRooms.current.add(id)
+    updateRoomView(id, { saving: true })
+    try {
+      const updated = await groupChatUpdateRoom(id, request)
+      setRooms((list) =>
+        list.map((r) =>
+          r.id === id
+            ? {
+                ...updated,
+                conversationId: r.conversationId ?? updated.conversationId,
+              }
+            : r
+        )
+      )
+      return true
+    } finally {
+      savingRooms.current.delete(id)
+      updateRoomView(id, { saving: false })
+    }
+  }
   async function remove(id: string) {
+    if (savingRooms.current.has(id)) return
     setLocked(true)
     try {
       await groupChatDeleteRoom(id)
+      roomSessions.delete(id)
+      clearMessageInputDraft(roomKey(id))
       setDeleting(null)
       setRooms((list) => list.filter((r) => r.id !== id))
     } catch (e) {
@@ -160,7 +238,9 @@ export function GroupChatPage() {
               </span>
             </button>
             <button
-              disabled={locked}
+              disabled={
+                locked || pendingTurns.has(r.id) || roomViews[r.id]?.saving
+              }
               aria-label={t("Folder.common.delete") + " " + r.title}
               onClick={() => setDeleting(r)}
               className="absolute right-2 top-2 text-muted-foreground hover:text-destructive"
@@ -171,16 +251,32 @@ export function GroupChatPage() {
         ))}
       </aside>
       {room ? (
-        <RoomWorkspace
-          key={room.id}
-          room={room}
-          onLock={setLocked}
-          onBound={(updated) =>
-            setRooms((list) =>
-              list.map((r) => (r.id === updated.id ? updated : r))
-            )
-          }
-        />
+        // Keep the controllers of in-flight turns alive across room switches.
+        // Only the selected room renders its transcript, composer and Wiki.
+        rooms
+          .filter((r) => r.id === room.id || pendingTurns.has(r.id))
+          .map((r) => (
+            <RoomWorkspace
+              key={r.id}
+              room={r}
+              active={r.id === room.id}
+              view={roomViews[r.id]}
+              roomSessions={roomSessions}
+              pendingTurns={pendingTurns}
+              updateRoomView={updateRoomView}
+              onLock={setLocked}
+              onBound={(updated) =>
+                setRooms((list) =>
+                  list.map((r) =>
+                    r.id === updated.id
+                      ? { ...r, conversationId: updated.conversationId }
+                      : r
+                  )
+                )
+              }
+              onSaveRoom={(request) => saveRoom(r.id, request)}
+            />
+          ))
       ) : (
         <div className="m-auto text-sm text-muted-foreground">
           {loading ? "…" : t("GroupChat.newRoom")}
@@ -197,7 +293,14 @@ export function GroupChatPage() {
                 {t("Folder.common.delete")} · {deleting.title}
               </DialogTitle>
               <DialogDescription className="break-all">
-                房间及其中的协作 Wiki 文件将被删除。{deleting.collabDir}
+                {t(
+                  deleting.workspacePath ||
+                    deleting.wikiLocation === "project_team_wiki" ||
+                    deleting.wikiLocation === "custom_dir"
+                    ? "GroupChat.deleteExternalWiki"
+                    : "GroupChat.deleteLegacyWiki",
+                  { path: deleting.collabDir }
+                )}
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -210,7 +313,11 @@ export function GroupChatPage() {
               </Button>
               <Button
                 variant="destructive"
-                disabled={locked}
+                disabled={
+                  locked ||
+                  roomViews[deleting.id]?.pending ||
+                  roomViews[deleting.id]?.saving
+                }
                 onClick={() => void remove(deleting.id)}
               >
                 {t("Folder.common.delete")}
@@ -239,13 +346,132 @@ interface Binding {
   cwd: string
   sessionId?: string
   first: boolean
+  historyTurnCount: number
+}
+
+interface RoomDraft {
+  rawQuery: string
+  mentions: string[]
+}
+
+interface RoomError {
+  message: string
+  connection?: boolean
+}
+
+interface RoomSession {
+  binding?: Binding
+  lastAttempt?: RoomDraft
+  settledLiveMessageId?: string
+  settlePendingTurn?: (
+    turn: PendingTurn,
+    stopReason: string,
+    settlement: TurnSettlement,
+    error?: RoomError
+  ) => void
+}
+
+interface RoomView {
+  error?: RoomError
+  pending?: boolean
+  saving?: boolean
+}
+
+interface PendingTurn extends RoomDraft {
+  roomId: string
+  conversationId: number
+  connectionId: string
+  token: string
+  first: boolean
+  acknowledged: boolean
+  sawPrompting: boolean
+  hadOutput: boolean
+  historyTurnCount: number
+  previousMessageId?: string
+  liveMessage?: LiveMessage
+}
+
+type TurnSettlement = "live" | "persisted" | "rollback"
+
+interface ConnectionWatch {
+  signal: AbortSignal
+  reconciling?: PendingTurn
+}
+
+interface SendAttempt {
+  controller: AbortController
+  draft: RoomDraft
+  turn?: PendingTurn
+  release: () => void
+}
+
+// The connection provider outlives this route. Keep each provider's room
+// bindings and unsettled sends across navigation, including hidden rooms.
+const groupChatState = new WeakMap<
+  ConnectionStoreApi,
+  {
+    roomSessions: Map<string, RoomSession>
+    pendingTurns: Map<string, PendingTurn>
+  }
+>()
+
+function getGroupChatState(store: ConnectionStoreApi) {
+  let state = groupChatState.get(store)
+  if (!state) {
+    state = { roomSessions: new Map(), pendingTurns: new Map() }
+    groupChatState.set(store, state)
+  }
+  return state
+}
+
+function getRoomSession(
+  roomSessions: Map<string, RoomSession>,
+  roomId: string
+) {
+  let session = roomSessions.get(roomId)
+  if (!session) {
+    session = {}
+    roomSessions.set(roomId, session)
+  }
+  return session
+}
+
+function hasRealAssistantOutput(live: LiveMessage | null | undefined) {
+  return (
+    live?.content.some((block) => {
+      switch (block.type) {
+        case "text":
+        case "thinking":
+          return block.text.trim().length > 0
+        case "plan":
+          return block.entries.length > 0
+        case "tool_call":
+          return true
+        case "steering":
+        case "turn_error":
+          return false
+      }
+    }) ?? false
+  )
+}
+
+function connectionFailure(conn: ConnectionState | undefined) {
+  return conn?.loadError || (conn?.errorLevel !== "warning" && conn?.error)
+}
+
+function hasOptimisticTurn(turn: PendingTurn) {
+  return getRuntimeSession(turn.conversationId)?.optimisticTurns.some(
+    ({ id }) => id === turn.token
+  )
 }
 
 async function loadBinding(
   id: number,
-  workspacePath?: string | null
+  workspacePath?: string | null,
+  signal?: AbortSignal
 ): Promise<Binding> {
   const history = await getFolderConversation(id, { tailTurns: 1 })
+  signal?.throwIfAborted()
   const folderId = history.summary.folder_id
   return {
     id,
@@ -253,31 +479,44 @@ async function loadBinding(
     cwd: workspacePath ?? (await getFolder(folderId)).path,
     sessionId: history.summary.external_id ?? undefined,
     first: !history.turns.length && !history.summary.message_count,
+    historyTurnCount: turnsTotalOf(history),
   }
 }
 
 function RoomWorkspace({
   room,
+  active,
+  view,
+  roomSessions,
+  pendingTurns,
+  updateRoomView,
   onBound,
+  onSaveRoom,
   onLock,
 }: {
   room: GroupChatRoom
+  active: boolean
+  view: RoomView | undefined
+  roomSessions: Map<string, RoomSession>
+  pendingTurns: Map<string, PendingTurn>
+  updateRoomView: (roomId: string, patch: RoomView) => void
   onBound: (r: GroupChatRoom) => void
+  onSaveRoom: (request: UpdateGroupChatRoomRequest) => Promise<boolean>
   onLock: (v: boolean) => void
 }) {
   const t = useTranslations()
   const actions = useAcpActions()
   const store = useConnectionStore()
-  const key = "group-chat:" + room.id
-  const conn = useConnectionStateById(key)
-  const running = conn?.status === "prompting"
+  const key = roomKey(room.id)
+  const conn = useConnectionStateById(active ? key : null)
+  const running = conn?.status === "prompting" && !connectionFailure(conn)
   const id = room.conversationId ?? 0
   const { loading, error: detailError } = useConversationDetail(id, {
     enabled: false,
   })
   const runtime = useConversationRuntimeActions()
   const timeline = useConversationRuntimeStore((s) =>
-    selectTimelineTurns(s, id)
+    selectTimelineTurns(s, active ? id : 0)
   )
   const [adapter] = useState(createMessageTurnAdapter)
   const pageHandoffName = usePageHandoffName()
@@ -311,124 +550,648 @@ function RoomWorkspace({
   const [tab, setTab] = useState("wiki")
   const [file, setFile] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)
-  const [error, setError] = useState("")
+  const [historyRetry, setHistoryRetry] = useState(0)
+  const error = view?.error
+  const input = useRef<HTMLTextAreaElement>(null)
   const [busy, setBusy] = useState(false)
-  const sending = useRef(false)
-  const binding = useRef<Binding | null>(null)
+  const sending = useRef<SendAttempt | null>(null)
   const initialId = useRef(id)
   const [connecting, setConnecting] = useState(Boolean(id))
+  const reconnecting = useRef<AbortController | null>(null)
+  const stalledConnect = useRef(false)
   const [feedback, setFeedback] = useState("")
   const note = useRef<{ id: string; read: boolean } | null>(null)
-  const submittingFeedback = useRef(false)
+  const turnGeneration = useRef(0)
+  const submittingFeedback = useRef<number | null>(null)
+  const promptingConnectionId = useRef<string | null>(null)
   const turnEnd = useRef<string | null>(null)
   const consumed = useRef(new Set<string>())
-  useEffect(() => {
-    if (!id) return
-    let mounted = true
-    // A turn may have completed while another room was visible.
-    void runtime.refetchDetail(id, { preserveLive: true }).then(() => {
-      if (mounted) void runtime.loadOlderTurnsThrough(id, 0)
-    })
-    const unregister = actions.registerLiveMessageSink(key, (live, active) =>
-      runtime.setLiveMessage(id, live, active)
+  const agentType = room.lead.agentType
+  const agentLabel = getAgentLabel(agentType)
+  const connectionError = t("Folder.chat.acpConnections.connectFailedTitle", {
+    agent: agentLabel,
+  })
+  const connectionTimeout = t(
+    "Folder.chat.acpConnections.backendErrors.initializeTimeout",
+    { agent: agentLabel }
+  )
+  const loadError = conn?.loadError ?? null
+
+  function reportError(cause?: unknown, connection = false) {
+    const next =
+      cause == null
+        ? undefined
+        : {
+            message: cause instanceof Error ? cause.message : String(cause),
+            connection,
+          }
+    updateRoomView(room.id, { error: next })
+  }
+
+  function draftText() {
+    return input.current?.value ?? loadMessageInputDraft(key) ?? ""
+  }
+
+  function writeDraft(text: string) {
+    if (input.current) input.current.value = text
+    saveMessageInputDraft(key, text)
+  }
+
+  function restoreDraft(draft: RoomDraft) {
+    if (!draftText() && !loadMessageInputDraft(key)) writeDraft(draft.rawQuery)
+  }
+
+  function connect(saved: Binding, force = false) {
+    const current = store.getConnection(key)
+    const sameTarget =
+      current?.agentType === agentType && current.workingDir === saved.cwd
+    if (
+      force &&
+      (sameTarget || (!current && store.getConnectPending(key))) &&
+      actions.getReconnectInfo(key)
+    ) {
+      return actions.reconnect(key).then((reconnected) => {
+        if (!reconnected) throw new Error(connectionError)
+      })
+    }
+    return actions.connect(
+      key,
+      agentType,
+      saved.cwd,
+      (sameTarget ? current.sessionId : null) ?? saved.sessionId,
+      saved.id
     )
-    return () => {
-      mounted = false
-      unregister()
-    }
-  }, [id, key, actions, runtime])
-  useEffect(() => {
-    let current = true
-    const existing = initialId.current
-    if (existing) {
-      async function resume() {
-        const saved = await loadBinding(existing, room.workspacePath)
-        if (!current) return
-        binding.current = saved
-        const { cwd, sessionId } = saved
-        await actions.connect(
-          key,
-          room.lead.agentType,
-          cwd,
-          sessionId,
-          existing
+  }
+
+  function waitForConnection(
+    saved: Binding,
+    signal: AbortSignal,
+    force = false,
+    timeout?: string
+  ) {
+    const current = store.getConnection(key)
+    const pending = store.getConnectPending(key)
+    if (
+      !force &&
+      !pending &&
+      isGroupChatConnectionReady(current, saved.cwd, agentType)
+    )
+      return Promise.resolve(current)
+    const bypassStalledPending = force && stalledConnect.current
+    const join =
+      !bypassStalledPending &&
+      (pending ||
+        (!force &&
+          !connectionFailure(current) &&
+          current?.agentType === agentType &&
+          current.workingDir === saved.cwd &&
+          (current.status === "connecting" || current.status === "connected")))
+    if (bypassStalledPending) stalledConnect.current = false
+    return waitForGroupChatConnection(
+      store,
+      key,
+      saved.cwd,
+      agentType,
+      { failed: connectionError, timeout },
+      join ? undefined : () => connect(saved, force || Boolean(current?.error)),
+      signal
+    ).then((ready) => {
+      stalledConnect.current = false
+      return ready
+    })
+  }
+
+  async function reloadHistory(conversationId: number, signal?: AbortSignal) {
+    await runtime.refetchDetail(conversationId, {
+      preserveLive: true,
+      reconcileGroupChat: true,
+    })
+    signal?.throwIfAborted()
+    await runtime.loadOlderTurnsThrough(conversationId, 0)
+  }
+
+  async function recoverConnection(reload = false, force = true) {
+    if (!id || sending.current || reconnecting.current) return
+    const controller = new AbortController()
+    const { signal } = controller
+    reconnecting.current = controller
+    let timeoutMessage = t("Folder.workspaceContext.reloadRequestTimedOut")
+    let handshakeTimedOut = false
+    const timer = setTimeout(() => {
+      if (timeoutMessage === connectionTimeout) handshakeTimedOut = true
+      controller.abort(new Error(timeoutMessage))
+    }, GROUP_CHAT_CONNECTION_TIMEOUT_MS)
+    setConnecting(true)
+    reportError()
+    try {
+      const session = getRoomSession(roomSessions, room.id)
+      if (!session.binding) {
+        const binding = await raceWithAbort(
+          loadBinding(id, room.workspacePath, signal),
+          signal
         )
+        signal.throwIfAborted()
+        session.binding ??= binding
       }
-      void resume()
-        .catch((e) => current && setError(String(e)))
-        .finally(() => current && setConnecting(false))
+      const saved = session.binding
+      signal.throwIfAborted()
+      if (reload) {
+        actions.clearAcpLoadError(key)
+        runtime.setAcpLoadError(id, null)
+        await raceWithAbort(reloadHistory(id, signal), signal)
+      }
+      signal.throwIfAborted()
+      const current = store.getConnection(key)
+      if (
+        !force &&
+        current?.status === "prompting" &&
+        !connectionFailure(current) &&
+        current.agentType === agentType &&
+        current.workingDir === saved.cwd
+      )
+        return
+      timeoutMessage = connectionTimeout
+      await waitForConnection(saved, signal, force)
+    } catch (cause) {
+      if (handshakeTimedOut) stalledConnect.current = true
+      if (reconnecting.current === controller) {
+        reportError(signal.aborted ? signal.reason : cause, true)
+      }
+    } finally {
+      clearTimeout(timer)
+      if (reconnecting.current === controller) {
+        reconnecting.current = null
+        setConnecting(false)
+      }
     }
-    actions.registerLiveSurfaceKeys(key, new Set([key]))
+  }
+
+  const resume = useEffectEvent(() => recoverConnection(false, false))
+  useEffect(() => {
+    if (initialId.current) void resume()
     return () => {
-      current = false
-      actions.registerLiveSurfaceKeys(key, new Set())
+      reconnecting.current?.abort()
+      reconnecting.current = null
+      const attempt = sending.current
+      if (attempt) {
+        attempt.controller.abort()
+        if (!attempt.turn && !loadMessageInputDraft(key))
+          saveMessageInputDraft(key, attempt.draft.rawQuery)
+      }
     }
-  }, [actions, key, room.workspacePath, room.lead.agentType])
+  }, [key])
+
+  const loadHistory = useEffectEvent((conversationId: number) => {
+    void reloadHistory(conversationId)
+  })
+
+  useEffect(() => {
+    if (id) return registerRuntimeConsumer(id)
+  }, [id])
+
+  useEffect(() => {
+    if (active && id) runtime.setAcpLoadError(id, loadError)
+  }, [active, id, loadError, runtime])
+
+  useEffect(() => {
+    actions.registerLiveSurfaceKeys(key, new Set([key]))
+    return () => actions.registerLiveSurfaceKeys(key, new Set())
+  }, [actions, key])
+
+  function recordLive(turn: PendingTurn, live: LiveMessage | null | undefined) {
+    if (
+      !live ||
+      live.id === turn.previousMessageId ||
+      live.id === roomSessions.get(turn.roomId)?.settledLiveMessageId
+    )
+      return
+    turn.liveMessage = live
+    turn.hadOutput ||= hasRealAssistantOutput(live)
+  }
+
+  const mirrorLive = useEffectEvent((live: LiveMessage, isLive: boolean) => {
+    const turn = pendingTurns.get(room.id)
+    const session = roomSessions.get(room.id)
+    if (live.id === session?.settledLiveMessageId) return
+    const connectionId = store.getConnection(key)?.connectionId
+    if (turn) {
+      if (
+        connectionId !== turn.connectionId ||
+        live.id === turn.previousMessageId
+      )
+        return
+      recordLive(turn, live)
+    } else if (
+      turnEnd.current &&
+      promptingConnectionId.current === connectionId
+    ) {
+      // An error can settle the turn before ACP leaves prompting.
+      return
+    }
+    const conversationId = turn?.conversationId ?? session?.binding?.id ?? id
+    if (conversationId && (isLive || turn?.liveMessage === live)) {
+      runtime.setLiveMessage(conversationId, live, isLive)
+    }
+  })
+  useEffect(
+    () =>
+      actions.registerLiveMessageSink(
+        key,
+        (live, isLive) => mirrorLive(live, isLive),
+        { handlesTurnComplete: true }
+      ),
+    [actions, key]
+  )
+
+  function resetTurnFeedback() {
+    turnGeneration.current += 1
+    turnEnd.current = null
+    note.current = null
+    consumed.current.clear()
+    setFeedback("")
+  }
+
+  function updateFeedback(read: boolean) {
+    if (!turnEnd.current) {
+      setFeedback(
+        t(read ? "LiveFeedback.delivered" : "GroupChat.feedbackQueued")
+      )
+    } else if (read && turnEnd.current === "end_turn") {
+      setFeedback(t("GroupChat.converged"))
+    } else {
+      setFeedback(
+        t(read ? "LiveFeedback.turnEnded" : "LiveFeedback.turnEndedUnread")
+      )
+    }
+  }
+
+  function reportTurnEnd(stopReason: string) {
+    turnEnd.current = stopReason
+    setRevision((n) => n + 1)
+    if (note.current) updateFeedback(note.current.read)
+  }
+
+  function completeTurn(
+    conversationId: number,
+    live?: LiveMessage,
+    stopReason?: string
+  ) {
+    const current = getRuntimeSession(conversationId)
+    if (current && hasUnsettledTurn(current)) {
+      const liveId = (live ?? current.liveMessage)?.id
+      if (liveId)
+        getRoomSession(roomSessions, room.id).settledLiveMessageId = liveId
+      runtime.completeTurn(conversationId, live, {
+        reconcileGroupChat:
+          stopReason === "end_turn" || stopReason === "unseen",
+        groupChatUnseen: stopReason === "unseen",
+      })
+    }
+    runtime.syncTurnMetadata(conversationId)
+  }
+
+  function settleTurn(
+    turn: PendingTurn,
+    stopReason: string,
+    settlement: TurnSettlement,
+    error?: RoomError
+  ) {
+    if (pendingTurns.get(turn.roomId) !== turn) return
+    pendingTurns.delete(turn.roomId)
+    const session = getRoomSession(roomSessions, turn.roomId)
+    const runtimeSession = getRuntimeSession(turn.conversationId)
+    const currentLive = runtimeSession?.liveMessage
+    const settledLive =
+      turn.liveMessage ??
+      (runtimeSession?.activeTurnToken === turn.token ? currentLive : undefined)
+    if (settledLive) session.settledLiveMessageId = settledLive.id
+    if (settlement === "live") {
+      completeTurn(turn.conversationId, settledLive ?? undefined, stopReason)
+    } else {
+      // Once history contains the reply, publishing the optimistic prompt
+      // as a local turn would duplicate its persisted copy.
+      if (currentLive && currentLive.id === settledLive?.id)
+        runtime.setLiveMessage(turn.conversationId, null)
+      if (hasOptimisticTurn(turn))
+        runtime.removeOptimisticTurn(turn.conversationId, turn.token)
+    }
+    if (settlement === "rollback") {
+      const binding = session.binding
+      if (binding?.id === turn.conversationId) {
+        binding.first = turn.first
+      }
+      restoreDraft(turn)
+    }
+    if (error) updateRoomView(turn.roomId, { error })
+    reportTurnEnd(stopReason)
+    updateRoomView(turn.roomId, { pending: false })
+    const attempt = sending.current
+    if (attempt?.turn === turn) attempt.release()
+  }
+
+  const settleCurrentTurn = useEffectEvent(settleTurn)
+  useEffect(() => {
+    const session = getRoomSession(roomSessions, room.id)
+    // A send can reject after its workspace was replaced. Settle it through
+    // the workspace that now owns the composer, if it has mounted again.
+    const settle: NonNullable<RoomSession["settlePendingTurn"]> = (
+      turn,
+      reason,
+      settlement,
+      error
+    ) => settleCurrentTurn(turn, reason, settlement, error)
+    session.settlePendingTurn = settle
+    return () => {
+      if (session.settlePendingTurn === settle) delete session.settlePendingTurn
+    }
+  }, [roomSessions, room.id])
+
+  async function reconcilePendingHistory(
+    turn: PendingTurn,
+    watch: ConnectionWatch,
+    settleFromConnection: () => void
+  ) {
+    const { conversationId } = turn
+    const { signal } = watch
+    const hadEarlierRound = getRuntimeSession(
+      conversationId
+    )?.localTurns[0]?.id.startsWith(GROUP_CHAT_TURN_PREFIX)
+    let persistedInFlight = false
+    try {
+      const detail = await raceWithAbort(
+        runtime.refetchDetail(conversationId, {
+          preserveLive: true,
+          reconcileGroupChat: true,
+          recoverGroupChatTurnId: turn.token,
+        }),
+        signal
+      )
+      persistedInFlight = detail?.in_flight_user_turn_id === turn.token
+    } catch (cause) {
+      if (!signal.aborted && pendingTurns.get(turn.roomId) === turn)
+        reportError(cause)
+    } finally {
+      if (watch.reconciling === turn) watch.reconciling = undefined
+    }
+    if (signal.aborted) return
+    if (pendingTurns.get(turn.roomId) === turn) {
+      const current = store.getConnection(key)
+      const stillPrompting =
+        current?.connectionId === turn.connectionId &&
+        current.status === "prompting" &&
+        !connectionFailure(current)
+      if (!hasOptimisticTurn(turn)) {
+        settleTurn(turn, "end_turn", "persisted")
+      } else if (!stillPrompting) {
+        if (
+          persistedInFlight ||
+          turn.hadOutput ||
+          turn.acknowledged ||
+          (turn.sawPrompting && hadEarlierRound)
+        ) {
+          // Retain a confirmed prompt while its answer catches up on disk.
+          settleTurn(turn, "unseen", "live")
+        } else {
+          settleFromConnection()
+        }
+      }
+    }
+    if (active) void runtime.loadOlderTurnsThrough(conversationId, 0)
+  }
+
+  function reconcileRuntime(conversationId: number) {
+    const session = getRuntimeSession(conversationId)
+    if (!session || !hasUnsettledTurn(session)) return
+    // The runtime is shared with conversation tabs. Roll back only optimistic
+    // messages that the group chat admitted.
+    if (
+      session.optimisticTurns.some(
+        ({ id }) => !id.startsWith(GROUP_CHAT_TURN_PREFIX)
+      )
+    )
+      return
+    if (hasRealAssistantOutput(session.liveMessage)) {
+      completeTurn(conversationId, undefined, "unseen")
+      return
+    }
+    const last = session.optimisticTurns[session.optimisticTurns.length - 1]
+    for (const turn of session.optimisticTurns)
+      runtime.removeOptimisticTurn(conversationId, turn.id)
+    runtime.setLiveMessage(conversationId, null)
+    runtime.setSyncState(conversationId, "idle")
+    const original = last?.blocks.find((block) => block.type === "text")?.text
+    if (original) restoreDraft({ rawQuery: original, mentions: [] })
+  }
+
+  function inspectConnection(watch: ConnectionWatch, initial = false) {
+    const current = store.getConnection(key)
+    const binding = roomSessions.get(room.id)?.binding
+    if (
+      binding &&
+      current?.sessionId &&
+      current.agentType === agentType &&
+      current.workingDir === binding.cwd
+    ) {
+      binding.sessionId = current.sessionId
+    }
+    const turn = pendingTurns.get(room.id)
+    const prompting =
+      current?.status === "prompting" ? current.connectionId : null
+    if (!turn && prompting && prompting !== promptingConnectionId.current) {
+      resetTurnFeedback()
+    }
+    promptingConnectionId.current = prompting
+    if (!turn) {
+      if (initial && id && (!prompting || connectionFailure(current))) {
+        reconcileRuntime(id)
+      }
+      return
+    }
+    const matching =
+      current?.connectionId === turn.connectionId ? current : undefined
+    if (initial && !hasOptimisticTurn(turn)) {
+      queueMicrotask(() => {
+        if (!watch.signal.aborted) settleTurn(turn, "end_turn", "persisted")
+      })
+      return
+    }
+    if (matching?.status === "prompting") {
+      turn.sawPrompting = true
+    }
+    const session = getRuntimeSession(turn.conversationId)
+    if (!turn.liveMessage && session?.activeTurnToken === turn.token)
+      recordLive(turn, session.liveMessage)
+    recordLive(turn, matching?.liveMessage)
+    const failure = connectionFailure(matching)
+    const explicitFailure = matching?.status === "error" || Boolean(failure)
+    const lost = !matching || matching.status === "disconnected"
+    const connected = matching?.status === "connected"
+    if (!explicitFailure) {
+      // Reconnecting can publish a replacement before the read returns.
+      if (watch.reconciling === turn) return
+      if (initial && (lost || connected)) {
+        watch.reconciling = turn
+        void reconcilePendingHistory(turn, watch, () =>
+          inspectConnection(watch)
+        )
+        return
+      }
+    }
+    const failed = lost || explicitFailure
+    const ended =
+      connected &&
+      (turn.acknowledged || turn.sawPrompting || turn.liveMessage != null)
+    if (!failed && !ended) return
+    // The ACP reducer publishes the store update before fanning out the
+    // envelope. Give a turn_complete from that dispatch first refusal.
+    queueMicrotask(() => {
+      if (watch.signal.aborted) return
+      if (!hasOptimisticTurn(turn)) {
+        settleTurn(turn, "end_turn", "persisted")
+        return
+      }
+      if (!explicitFailure && (turn.acknowledged || turn.hadOutput)) {
+        settleTurn(turn, "unseen", "live")
+        return
+      }
+      settleTurn(
+        turn,
+        "error",
+        turn.hadOutput ? "live" : "rollback",
+        failed || !turn.hadOutput
+          ? { message: failure || connectionError, connection: true }
+          : undefined
+      )
+    })
+  }
+  const watchConnection = useEffectEvent(inspectConnection)
+  useEffect(() => {
+    const controller = new AbortController()
+    const watch: ConnectionWatch = { signal: controller.signal }
+    const unsubscribe = store.subscribeKey(key, () => {
+      watchConnection(watch)
+    })
+    watchConnection(watch, true)
+    if (active && id && !watch.reconciling) loadHistory(id)
+    return () => {
+      controller.abort()
+      unsubscribe()
+    }
+  }, [store, key, active, id, historyRetry])
+
   useAcpEvent((event) => {
-    if (event.connection_id !== store.getConnection(key)?.connectionId) return
+    const current = store.getConnection(key)
+    const turn = pendingTurns.get(room.id)
+    if (event.connection_id !== (turn?.connectionId ?? current?.connectionId))
+      return
+    if (
+      turn &&
+      event.type === "user_message" &&
+      event.message_id === turn.token
+    )
+      turn.acknowledged = true
     if (event.type === "feedback_consumed") {
       for (const item of event.ids) consumed.current.add(item)
       if (note.current && consumed.current.has(note.current.id)) {
         note.current = { ...note.current, read: true }
-        setFeedback(t("LiveFeedback.delivered"))
+        updateFeedback(true)
       }
     }
-    if (event.type === "turn_complete") {
-      turnEnd.current = event.stop_reason
-      const conversationId = binding.current?.id ?? id
-      if (conversationId) {
-        runtime.completeTurn(
-          conversationId,
-          store.getConnection(key)?.liveMessage
+    if (event.type === "turn_complete" && !turnEnd.current) {
+      const stopReason =
+        event.stop_reason === "end_turn" &&
+        latestActiveTerminalFailure(current?.sessionFailures ?? [])
+          ? "error"
+          : event.stop_reason
+      if (turn) {
+        if (current?.connectionId === turn.connectionId)
+          recordLive(turn, current.liveMessage)
+        // A cancel can emit a second completion after the next send queues.
+        if (
+          stopReason === "cancelled" &&
+          !turn.acknowledged &&
+          !turn.sawPrompting &&
+          !turn.hadOutput
         )
-        runtime.syncTurnMetadata(conversationId)
+          return
+        const failed = stopReason === "auth_required" || stopReason === "error"
+        settleTurn(
+          turn,
+          stopReason,
+          failed && !turn.hadOutput ? "rollback" : "live"
+        )
+      } else {
+        const conversationId = roomSessions.get(room.id)?.binding?.id ?? id
+        if (conversationId) completeTurn(conversationId, undefined, stopReason)
+        reportTurnEnd(stopReason)
       }
-      setRevision((n) => n + 1)
-      if (note.current)
-        setFeedback(
-          note.current.read && event.stop_reason === "end_turn"
-            ? t("GroupChat.converged")
-            : t(
-                note.current.read
-                  ? "LiveFeedback.turnEnded"
-                  : "LiveFeedback.turnEndedUnread"
-              )
+      if (stopReason === "auth_required") {
+        reportError(
+          current?.error ||
+            t(
+              "Folder.chat.acpConnections.backendErrors.turnFailedAuthRequired",
+              { agent: agentLabel }
+            ),
+          true
         )
+      }
     }
+    if (event.type === "error" && event.code === "agent_auth_required")
+      reportError(current?.error || event.message, true)
   })
   async function converge() {
-    if (!conn || submittingFeedback.current || note.current) return
-    submittingFeedback.current = true
+    const generation = turnGeneration.current
+    if (!conn || submittingFeedback.current === generation || note.current)
+      return
+    submittingFeedback.current = generation
     try {
       const item = await submitSessionFeedback(
         conn.connectionId,
         buildConvergeNowFeedback(room)
       )
+      if (turnGeneration.current !== generation) return
       const read = item.status === "delivered" || consumed.current.has(item.id)
       note.current = { id: item.id, read }
-      setFeedback(
-        turnEnd.current
-          ? read && turnEnd.current === "end_turn"
-            ? t("GroupChat.converged")
-            : t(
-                read ? "LiveFeedback.turnEnded" : "LiveFeedback.turnEndedUnread"
-              )
-          : t(read ? "LiveFeedback.delivered" : "GroupChat.feedbackQueued")
-      )
+      updateFeedback(read)
     } catch (e) {
-      setError(String(e))
+      if (turnGeneration.current === generation) reportError(e)
     } finally {
-      submittingFeedback.current = false
+      if (submittingFeedback.current === generation)
+        submittingFeedback.current = null
     }
   }
-  async function send(query: string, mentions: string[]) {
-    if (sending.current || running || connecting) return false
-    sending.current = true
+  async function send(draft: RoomDraft) {
+    const query = draft.rawQuery.trim()
+    const current = store.getConnection(key)
+    if (
+      !query ||
+      sending.current ||
+      pendingTurns.has(room.id) ||
+      reconnecting.current ||
+      current?.loadError ||
+      (current?.status === "prompting" && !connectionFailure(current))
+    )
+      return
+    const controller = new AbortController()
+    const { signal } = controller
+    const attempt: SendAttempt = { controller, draft, release: releaseSend }
+    function releaseSend() {
+      if (sending.current !== attempt) return
+      sending.current = null
+      if (signal.aborted) return
+      setBusy(false)
+      onLock(false)
+    }
+    sending.current = attempt
     setBusy(true)
     onLock(true)
-    setError("")
+    reportError()
+    const session = getRoomSession(roomSessions, room.id)
+    session.lastAttempt = draft
+    if (draftText() === draft.rawQuery) writeDraft("")
+    let connectingForSend = false
     try {
-      let b = binding.current
+      let b = session.binding
       if (!b) {
         if (id) {
           b = await loadBinding(id, room.workspacePath)
@@ -444,6 +1207,7 @@ function RoomWorkspace({
             folderId: room.folderId,
             cwd,
             first: true,
+            historyTurnCount: 0,
           }
         } else {
           const chat = await createChatConversation(
@@ -455,78 +1219,136 @@ function RoomWorkspace({
             folderId: chat.folderId,
             cwd: chat.folder.path,
             first: true,
+            historyTurnCount: 0,
           }
         }
-        binding.current = b
+        session.binding = b
       }
       if (!id)
         onBound(await groupChatUpdateRoom(room.id, { conversationId: b.id }))
-      const connection = store.getConnection(key)
-      if (connection?.status !== "connected")
-        await actions.connect(
-          key,
-          room.lead.agentType,
-          b.cwd,
-          connection?.sessionId ?? b.sessionId,
-          b.id
+      const saved = b
+      signal.throwIfAborted()
+      connectingForSend = true
+      const ready = await waitForConnection(
+        saved,
+        signal,
+        false,
+        connectionTimeout
+      )
+      function checkReady() {
+        signal.throwIfAborted()
+        const latest = store.getConnection(key)
+        if (
+          latest?.connectionId !== ready.connectionId ||
+          !isGroupChatConnectionReady(latest, saved.cwd, agentType)
         )
-      const ready = store.getConnection(key)
-      if (ready?.loadError) throw Error(ready.loadError)
-      if (ready?.status === "prompting") return false
+          throw new Error(latest?.loadError || latest?.error || connectionError)
+        return latest
+      }
+      checkReady()
+      connectingForSend = false
       await groupChatSyncTask({ roomId: room.id, userQuery: query })
-      const prompt = buildGroupChatOrchestrationPrompt(room, query, {
-        isFirstTurn: b.first,
-        mentionMemberIds: mentions,
+      connectingForSend = true
+      const latest = checkReady()
+      connectingForSend = false
+      const internalContext = buildGroupChatInternalContext(room, {
+        isFirstTurn: saved.first,
+        mentionMemberIds: draft.mentions,
       })
-      const token = "optimistic-" + randomUUID()
+      const token = GROUP_CHAT_TURN_PREFIX + randomUUID()
+      const blocks = [{ type: "text" as const, text: query }]
+      const history = getRuntimeSession(saved.id)?.detail ?? null
+      const turn: PendingTurn = {
+        ...draft,
+        roomId: room.id,
+        conversationId: saved.id,
+        connectionId: latest.connectionId,
+        token,
+        first: saved.first,
+        acknowledged: false,
+        sawPrompting: false,
+        hadOutput: false,
+        historyTurnCount: Math.max(
+          saved.historyTurnCount,
+          turnsTotalOf(history)
+        ),
+        previousMessageId: latest.liveMessage?.id,
+      }
+      pendingTurns.set(room.id, turn)
+      attempt.turn = turn
+      updateRoomView(room.id, { pending: true })
+      saved.first = false
+      saved.sessionId = latest.sessionId ?? saved.sessionId
+      resetTurnFeedback()
       runtime.appendOptimisticTurn(
-        b.id,
+        saved.id,
         {
           id: token,
           role: "user",
           timestamp: new Date().toISOString(),
-          blocks: [{ type: "text", text: query }],
+          blocks,
         },
-        token
+        token,
+        turn.historyTurnCount
       )
-      turnEnd.current = null
-      note.current = null
-      consumed.current.clear()
-      setFeedback("")
-      try {
-        if (
-          !(await actions.sendPrompt(key, [{ type: "text", text: prompt }], {
-            folderId: b.folderId,
-            conversationId: b.id,
-            clientMessageId: token,
-          }))
-        )
-          throw Error(t("LiveFeedback.submitFailed"))
-      } catch (e) {
-        runtime.removeOptimisticTurn(b.id, token)
-        throw e
+      if (
+        !(await actions.sendPrompt(key, blocks, {
+          folderId: saved.folderId,
+          conversationId: saved.id,
+          clientMessageId: token,
+          expectedConnectionId: latest.connectionId,
+          internalContext,
+        }))
+      )
+        throw new Error(t("LiveFeedback.submitFailed"))
+    } catch (cause) {
+      const turn = attempt.turn
+      if (turn) {
+        const settle = session.settlePendingTurn ?? settleTurn
+        settle(turn, "error", turn.hadOutput ? "live" : "rollback", {
+          message: cause instanceof Error ? cause.message : String(cause),
+          connection: connectingForSend,
+        })
+      } else if (!signal.aborted) {
+        reportError(cause, connectingForSend)
+        restoreDraft(draft)
       }
-      binding.current = {
-        ...b,
-        first: false,
-        sessionId: store.getConnection(key)?.sessionId ?? b.sessionId,
-      }
-      return true
-    } catch (e) {
-      setError(String(e))
-      return false
     } finally {
-      sending.current = false
-      setBusy(false)
-      onLock(false)
+      releaseSend()
     }
   }
+
+  function openAgentSettings() {
+    void openSettingsWindow("agents", { agentType }).catch(reportError)
+  }
+
+  const handleSessionFailure = useEffectEvent(
+    (action: SessionFailureAction) => {
+      if (action === "login") openAgentSettings()
+      if (action === "retry") {
+        const lastAttempt = roomSessions.get(room.id)?.lastAttempt
+        if (lastAttempt) void send(lastAttempt)
+        else reportError(t("Folder.chat.sessionFailure.retryUnavailable"))
+      }
+    }
+  )
+  const canRecoverSession = active && !!conn && !conn.isViewer
+  useEffect(() => {
+    if (!canRecoverSession) return
+    return actions.registerSessionFailureActions(
+      key,
+      (action) => handleSessionFailure(action),
+      ["login", "retry"]
+    )
+  }, [actions, canRecoverSession, key])
+
   const prompts = blockingPrompts(conn)
   function openFile(path: string) {
     setWiki(true)
     setTab("wiki")
     setFile(path)
   }
+  if (!active) return null
   return (
     <div className="relative flex min-w-0 flex-1">
       <main className="flex min-w-0 flex-1 flex-col">
@@ -561,9 +1383,7 @@ function RoomWorkspace({
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() =>
-                    void actions.cancel(key).catch((e) => setError(String(e)))
-                  }
+                  onClick={() => void actions.cancel(key).catch(reportError)}
                 >
                   {t("Folder.chat.asyncTasks.stop")}
                 </Button>
@@ -613,23 +1433,83 @@ function RoomWorkspace({
                 imageRoot={conn?.workingDir ?? room.workspacePath}
                 agentType={room.lead.agentType}
                 availableCommands={conn?.availableCommands}
-                connStatus={conn?.status}
+                connStatus={
+                  conn?.status === "prompting" && !running
+                    ? "error"
+                    : conn?.status
+                }
                 detailLoading={loading}
                 detailError={detailError}
-                acpLoadError={conn?.loadError}
+                acpLoadError={loadError}
+                onReload={() => {
+                  if (loadError) void recoverConnection(true)
+                  else if (pendingTurns.has(room.id))
+                    setHistoryRetry((attempt) => attempt + 1)
+                  else void reloadHistory(id)
+                }}
               />
             )}
           </div>
         )}
-        {error && (
-          <p role="alert" className="px-4 text-sm text-destructive">
-            {error}
-          </p>
+        {loadError && (
+          <div className="px-3 py-2">
+            <ComposerLoadErrorBanner
+              message={loadError}
+              recoveryCommand={conn?.loadErrorCommand}
+              reloading={connecting || loading}
+              onReload={() => void recoverConnection(true)}
+            />
+          </div>
+        )}
+        {error && error.message !== loadError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 px-4 text-sm text-destructive"
+          >
+            <span>{error.message}</span>
+            {error.connection && (
+              <Button size="xs" variant="outline" onClick={openAgentSettings}>
+                {t("Folder.chat.acpConnections.actions.openAgentsSettings")}
+              </Button>
+            )}
+          </div>
         )}
         <Composer
           room={room}
-          disabled={busy || connecting || running}
+          ref={input}
+          draftKey={key}
+          disabled={
+            busy ||
+            connecting ||
+            Boolean(view?.pending) ||
+            pendingTurns.has(room.id) ||
+            running ||
+            Boolean(loadError)
+          }
           send={send}
+          connectionStatus={
+            <ComposerConnectionStatus
+              tabId={key}
+              localError={error?.connection ? error.message : undefined}
+              onReconnect={
+                id
+                  ? () => recoverConnection(Boolean(loadError) || loading)
+                  : undefined
+              }
+            />
+          }
+        />
+        <ComposerStatusStrips
+          status={
+            conn?.status === "prompting" && !running
+              ? "error"
+              : (conn?.status ?? null)
+          }
+          claudeApiRetry={running ? (conn?.claudeApiRetry ?? null) : null}
+          sessionFailures={conn?.sessionFailures}
+          onSessionFailureDismiss={(ids) =>
+            actions.dismissSessionFailures(key, ids)
+          }
         />
       </main>
       {wiki && (
@@ -641,6 +1521,8 @@ function RoomWorkspace({
           onSelect={openFile}
           tab={tab}
           onTab={setTab}
+          savingRoom={view?.saving === true}
+          onSaveRoom={onSaveRoom}
         />
       )}
     </div>
@@ -649,30 +1531,53 @@ function RoomWorkspace({
 
 function Composer({
   room,
+  ref,
+  draftKey,
   disabled,
   send,
+  connectionStatus,
 }: {
   room: GroupChatRoom
+  ref: RefObject<HTMLTextAreaElement | null>
+  draftKey: string
   disabled: boolean
-  send: (query: string, mentions: string[]) => Promise<boolean>
+  send: (draft: RoomDraft) => Promise<void>
+  connectionStatus: ReactNode
 }) {
-  const ref = useRef<HTMLTextAreaElement>(null)
   const t = useTranslations()
+  const ime = useImeGuard()
+  const responseHintId = useId()
+  useEffect(() => {
+    if (ref.current) ref.current.value = loadMessageInputDraft(draftKey) ?? ""
+  }, [draftKey, ref])
   return (
     <form
       className="space-y-2 border-t p-3"
-      onSubmit={async (e) => {
+      onSubmit={(e) => {
         e.preventDefault()
-        const input = ref.current
-        const query = input?.value.trim()
-        if (!input || !query) return
+        const rawQuery = ref.current?.value
+        if (disabled || !rawQuery?.trim()) return
+        const names = [...new Set(room.members.map(({ name }) => name))]
+          .filter(Boolean)
+          .sort((a, b) => b.length - a.length)
+          .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        const mentionedNames = new Set(
+          names.length
+            ? Array.from(
+                rawQuery.matchAll(
+                  new RegExp(
+                    String.raw`(?<![A-Za-z0-9_])@(${names.join("|")})(?![A-Za-z0-9_]|\.[\p{L}\p{N}_])`,
+                    "gu"
+                  )
+                ),
+                ([, name]) => name
+              )
+            : []
+        )
         const mentions = room.members
-          .filter(
-            (m) =>
-              query.includes("@" + m.name + " ") || query.endsWith("@" + m.name)
-          )
-          .map((m) => m.id)
-        if (await send(query, mentions)) input.value = ""
+          .filter(({ name }) => mentionedNames.has(name))
+          .map(({ id }) => id)
+        void send({ rawQuery, mentions })
       }}
     >
       <div className="flex gap-1 overflow-auto">
@@ -692,6 +1597,7 @@ function Composer({
                   input.selectionEnd,
                   "end"
                 )
+                saveMessageInputDraft(draftKey, input.value)
                 input.focus()
               }
             }}
@@ -706,12 +1612,36 @@ function Composer({
           rows={2}
           disabled={disabled}
           aria-label={t("GroupChat.title")}
+          aria-describedby={responseHintId}
           className="min-w-0 flex-1 resize-none rounded-lg border bg-background p-2 text-sm"
+          onChange={(e) =>
+            saveMessageInputDraft(draftKey, e.currentTarget.value)
+          }
+          onCompositionStart={ime.props.onCompositionStart}
+          onCompositionEnd={ime.props.onCompositionEnd}
+          onKeyDown={(e) => {
+            if (ime.isComposing(e)) return
+            if (
+              e.key === "Enter" &&
+              !e.shiftKey &&
+              !e.altKey &&
+              !e.ctrlKey &&
+              !e.metaKey
+            ) {
+              e.preventDefault()
+              if (e.repeat || disabled) return
+              e.currentTarget.form?.requestSubmit()
+            }
+          }}
         />
+        {connectionStatus}
         <Button disabled={disabled} type="submit">
           {t("LiveFeedback.send")}
         </Button>
       </div>
+      <p id={responseHintId} className="text-xs text-muted-foreground">
+        {t("GroupChat.responseHint")}
+      </p>
     </form>
   )
 }

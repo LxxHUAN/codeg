@@ -525,7 +525,8 @@ export async function acpPrompt(
   conversationId: number | null = null,
   clientMessageId: string | null = null,
   rewind: PromptRewindTarget | null = null,
-  trackTodoGoal?: boolean | null
+  trackTodoGoal?: boolean | null,
+  options?: { internalContext?: string }
 ): Promise<void> {
   try {
     await getTransport().call("acp_prompt", {
@@ -541,6 +542,9 @@ export async function acpPrompt(
       clientMessageId,
       ...(rewind ? { rewind } : {}),
       trackTodoGoal: trackTodoGoal ?? null,
+      ...(options?.internalContext !== undefined
+        ? { internalContext: options.internalContext }
+        : {}),
     })
   } catch (e) {
     if (isTurnInProgressRejection(e)) throw new TurnBusyError()

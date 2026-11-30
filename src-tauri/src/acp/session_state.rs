@@ -26,6 +26,7 @@ use crate::acp::types::{
 };
 use crate::models::agent::AgentType;
 use crate::models::message::MessageRole;
+use crate::todo_sync::PendingTodoTurnMeta;
 
 /// 当前 streaming 中的 turn 的累积内容。turn 完成后清空。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +259,14 @@ pub struct PendingUserMessage {
     pub blocks: Vec<crate::acp::types::UserMessageBlock>,
 }
 
+/// Private TODO input captured before a completed turn releases its prompt gate.
+#[derive(Debug)]
+pub(crate) struct CompletedTodoTurn {
+    pub(crate) conversation_id: i32,
+    pub(crate) meta: Option<PendingTodoTurnMeta>,
+    pub(crate) assistant_text: Option<String>,
+}
+
 /// 后端权威的会话状态。每个 AgentConnection 持有一个 Arc<RwLock<SessionState>>。
 ///
 /// 字段范围：仅当前 turn 的 in-flight 数据 + 元信息 + 协商出的能力。
@@ -303,7 +312,10 @@ pub struct SessionState {
     /// whatever became of the earlier card. Per-turn, like `active_tool_calls`.
     pub permission_matched_calls: BTreeSet<String>,
     pub pending_permission: Option<PendingPermissionState>,
-    pub pending_todo_turn: Option<crate::todo_sync::PendingTodoTurnMeta>,
+    pub(crate) pending_todo_turn: Option<PendingTodoTurnMeta>,
+    /// Successful turns awaiting the lifecycle worker, keyed by the seq of
+    /// their own `TurnComplete` envelope. Never exposed in a snapshot.
+    completed_todo_turns: BTreeMap<u64, CompletedTodoTurn>,
 
     /// The agent's in-flight `ask_user_question` (one set of multiple-choice
     /// questions awaiting the user's answer). Set by `QuestionRequest`, cleared
@@ -1011,6 +1023,43 @@ impl SessionState {
         }
     }
 
+    pub(crate) fn take_completed_todo_turn(&mut self, seq: u64) -> Option<CompletedTodoTurn> {
+        self.completed_todo_turns.remove(&seq)
+    }
+
+    fn finish_todo_turn(&mut self, stop_reason: &str) {
+        let meta = self.pending_todo_turn.take();
+        if stop_reason != "end_turn" || self.status != ConnectionStatus::Prompting {
+            return;
+        }
+        let Some(conversation_id) = self.conversation_id else {
+            return;
+        };
+        if let Some(meta) = &meta {
+            if meta.conversation_id != conversation_id {
+                tracing::warn!(
+                    conversation_id,
+                    pending_conversation_id = meta.conversation_id,
+                    "Discarded stale TODO turn metadata"
+                );
+                return;
+            }
+        }
+        let assistant_text = meta.as_ref().and(self.last_assistant_text.as_ref()).cloned();
+        self.completed_todo_turns.insert(
+            self.event_seq + 1,
+            CompletedTodoTurn { conversation_id, meta, assistant_text },
+        );
+        // The worker removes each entry it receives. Bound entries left by a
+        // missing or lagging subscriber so a long-lived session can recover.
+        const MAX_COMPLETED_TODO_TURNS: usize = 128;
+        if self.completed_todo_turns.len() > MAX_COMPLETED_TODO_TURNS {
+            if let Some((seq, _)) = self.completed_todo_turns.pop_first() {
+                tracing::warn!(conversation_id, seq, "Dropped an unhandled TODO turn completion");
+            }
+        }
+    }
+
     /// What this connection's Claude session requests all name in
     /// `_meta.claudeCode`.
     pub(crate) fn claude_session_options(&self) -> crate::acp::connection::ClaudeSessionOptions {
@@ -1045,6 +1094,7 @@ impl SessionState {
             permission_matched_calls: BTreeSet::new(),
             pending_permission: None,
             pending_todo_turn: None,
+            completed_todo_turns: BTreeMap::new(),
             pending_question: None,
             pending_plan_approval: None,
             ask_delegate: None,
@@ -1417,6 +1467,7 @@ impl SessionState {
                 ) {
                     // Remote Control ran in the agent CLI, which is gone.
                     self.remote_control = None;
+                    self.pending_todo_turn = None;
                 }
                 self.status = status.clone();
             }
@@ -1806,6 +1857,9 @@ impl SessionState {
                 // A turn the agent started itself never held the gate; a set
                 // flag then belongs to a prompt admitted while it ran.
                 if !self.agent_initiated_turn {
+                    if self.turn_in_flight {
+                        self.finish_todo_turn(stop_reason);
+                    }
                     self.turn_in_flight = false;
                 }
                 self.agent_initiated_turn = false;
@@ -1923,6 +1977,7 @@ impl SessionState {
                 message,
                 code,
                 details,
+                terminal,
                 ..
             } => {
                 // Capture so post-mortem readers (probe path, debug
@@ -1935,6 +1990,9 @@ impl SessionState {
                     code: code.clone(),
                     details: details.clone(),
                 });
+                if *terminal {
+                    self.pending_todo_turn = None;
+                }
             }
             AcpEvent::DelegationStarted {
                 parent_tool_use_id,

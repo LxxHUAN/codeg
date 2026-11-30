@@ -10,11 +10,13 @@ use sea_orm::{
     TransactionTrait,
 };
 
+use crate::acp::agent_mentions::{
+    append_group_chat_context, append_todo_sync, strip_route_separator_from_prompt,
+};
 use crate::acp::connection::{
     spawn_agent_connection, AgentConnection, ConnectionCommand, GoalControlAction, SetterOutcome,
     SteerOutcome,
 };
-use crate::acp::agent_mentions::strip_route_separator_from_prompt;
 use crate::acp::error::AcpError;
 use crate::acp::feedback::{
     bounded_feedback_batch, FeedbackItem, FeedbackStatus, PendingFeedback,
@@ -36,6 +38,7 @@ use crate::db::entities::conversation::{self, ConversationKind, ConversationStat
 use crate::db::service::conversation_service;
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
+use crate::todo_sync::PendingTodoTurnMeta;
 use crate::web::event_bridge::{emit_with_state, emit_with_state_gated, EventEmitter};
 
 /// Cap on the number of prompt-text chars kept in the `user_prompt_sent`
@@ -248,8 +251,8 @@ fn user_prompt_text_preview(blocks: &[PromptInputBlock]) -> Option<String> {
 }
 
 /// Seed title for a freshly-created delegation child row, derived from the
-/// delegating prompt's text blocks (the sub-agent's task). Uses the parser's own
-/// `title_from_user_text` (folds reference links, caps at 100 chars) so the value
+/// delegating prompt's text blocks (the sub-agent's task). Uses the same title
+/// formatting as the transcript parser (folds reference links, caps at 100 chars) so the value
 /// matches what `refresh_auto_title` would later compute from that same first
 /// turn — the conditional UPDATE then sees no change and doesn't churn. Kept
 /// unlocked by the caller so an AI-generated title can still replace it later.
@@ -274,10 +277,10 @@ fn delegation_child_title_seed(blocks: &[PromptInputBlock]) -> Option<String> {
         .join(" ");
     let trimmed = joined.trim();
     if !trimmed.is_empty() {
-        return Some(crate::parsers::title_from_user_text(trimmed));
+        return Some(crate::parsers::title_from_visible_user_text(trimmed));
     }
     crate::acp::types::attachment_names_from_prompt(blocks)
-        .map(|names| crate::parsers::title_from_user_text(&names))
+        .map(|names| crate::parsers::title_from_visible_user_text(&names))
 }
 
 /// Composite key identifying a logical agent session for spawn-time dedup.
@@ -1456,6 +1459,7 @@ impl ConnectionManager {
         internal_suffix: Vec<PromptInputBlock>,
         reply_token: Option<String>,
         receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
+        pending_todo_turn: Option<PendingTodoTurnMeta>,
         // The token of a `RewindHold` this prompt is the edited message for.
         hold_token: Option<&str>,
     ) -> Result<(), AcpError> {
@@ -1525,6 +1529,7 @@ impl ConnectionManager {
                 return Err(AcpError::TurnInProgress);
             }
             s.rewind_hold = None;
+            s.pending_todo_turn = pending_todo_turn;
             s.turn_in_flight = true;
         }
         permit.send(ConnectionCommand::Prompt {
@@ -1558,7 +1563,7 @@ impl ConnectionManager {
     ) -> Result<(), AcpError> {
         let prompt_lock = self.clone_prompt_lock(conn_id).await?;
         let _guard = prompt_lock.lock_owned().await;
-        self.send_prompt_inner(conn_id, blocks, None, Vec::new(), None, None, None)
+        self.send_prompt_inner(conn_id, blocks, None, Vec::new(), None, None, None, None)
             .await
     }
 
@@ -1634,6 +1639,42 @@ impl ConnectionManager {
             None,
             None,
             None,
+            track_todo_goal,
+        )
+        .await
+    }
+
+    /// Desktop and Web prompt ingress. Context and any edited-turn rewind
+    /// travel with this admission, under the same prompt lock as the user text.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_user_prompt(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        client_message_id: Option<String>,
+        rewind: Option<crate::acp::rewind::RewindTarget>,
+        track_todo_goal: Option<bool>,
+        internal_context: Option<String>,
+    ) -> Result<Option<i32>, AcpError> {
+        let mut suffix = Vec::new();
+        if let Some(context) = internal_context.filter(|text| !text.trim().is_empty()) {
+            append_group_chat_context(&mut suffix, &context);
+        }
+        self.send_prompt_linked_full(
+            db,
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            None,
+            client_message_id,
+            suffix,
+            None,
+            None,
+            rewind,
             track_todo_goal,
         )
         .await
@@ -1748,7 +1789,7 @@ impl ConnectionManager {
         reply_token: Option<String>,
         receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
         // An edited message's rewind, done in the same step as its admission
-        // (see `send_prompt_linked_rewinding`).
+        // (see `send_user_prompt`).
         rewind: Option<crate::acp::rewind::RewindTarget>,
         track_todo_goal: Option<bool>,
     ) -> Result<Option<i32>, AcpError> {
@@ -2306,21 +2347,33 @@ impl ConnectionManager {
         // for a prompt that never reached the agent, so without this the
         // lifecycle subscriber's PendingReview write also never fires and the
         // row would be stuck until a follow-up `send_prompt_linked` re-flipped it.
+        let mut pending_todo_turn = None;
         if delegation.is_none() {
             if let Some(cid) = conversation_id_for_status {
-                let turn_key = user_message.as_ref().map(|(id, _)| id.clone())
-                    .unwrap_or_else(|| format!("turn-{}-{}", conn_id, chrono::Utc::now().timestamp_millis()));
+                let turn_key = user_message
+                    .as_ref()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_else(|| {
+                        format!("turn-{}-{}", conn_id, chrono::Utc::now().timestamp_millis())
+                    });
                 match crate::db::service::todo_service::prepare_conversation_turn_todo_injection(
-                    &db.conn, Some(&emitter), cid, track_todo_goal, turn_key, first_prompt_title.clone(), user_prompt_preview.clone()
-                ).await {
+                    &db.conn,
+                    Some(&emitter),
+                    cid,
+                    track_todo_goal,
+                    turn_key,
+                    first_prompt_title.clone(),
+                    user_prompt_preview.clone(),
+                )
+                .await
+                {
                     Ok(Some((suffix, meta))) => {
-                        internal_suffix.push(suffix);
-                        state_arc.write().await.pending_todo_turn = Some(meta);
+                        append_todo_sync(&mut internal_suffix, &suffix);
+                        pending_todo_turn = Some(meta);
                     }
-                    Ok(None) => { state_arc.write().await.pending_todo_turn = None; }
+                    Ok(None) => {}
                     Err(error) => {
                         tracing::warn!(conversation_id = cid, error = %error, "TODO injection preparation failed");
-                        state_arc.write().await.pending_todo_turn = None;
                     }
                 }
             }
@@ -2334,6 +2387,7 @@ impl ConnectionManager {
                 internal_suffix,
                 reply_token,
                 receipt,
+                pending_todo_turn,
                 hold_token.as_deref(),
             )
             .await
@@ -2380,7 +2434,6 @@ impl ConnectionManager {
                 Ok(conversation_id_for_status)
             }
             Err(send_err) => {
-                state_arc.write().await.pending_todo_turn = None;
                 if let Some(cid) = conversation_id_for_status {
                     match conversation_service::update_status(
                         &db.conn,
@@ -2647,42 +2700,7 @@ impl ConnectionManager {
             .map_err(|_| AcpError::protocol("Async task stop reply channel closed".to_string()))?
     }
 
-    /// Send an edited message in place of the one it replaces: as
-    /// [`Self::send_prompt_linked_with_message_id`], but the session is first
-    /// cut back to just before that message (`_session/rewind`, see
-    /// `crate::acp::rewind`) — in the same call and under the same prompt lock
-    /// as the admission, so the edited message is the cut session's next turn.
-    /// A declined rewind is [`AcpError::RewindRefused`] and sends nothing.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_prompt_linked_rewinding(
-        &self,
-        db: &AppDatabase,
-        conn_id: &str,
-        blocks: Vec<PromptInputBlock>,
-        folder_id: Option<i32>,
-        conversation_id: Option<i32>,
-        client_message_id: Option<String>,
-        rewind: crate::acp::rewind::RewindTarget,
-        track_todo_goal: Option<bool>,
-    ) -> Result<Option<i32>, AcpError> {
-        self.send_prompt_linked_full(
-            db,
-            conn_id,
-            blocks,
-            folder_id,
-            conversation_id,
-            None,
-            client_message_id,
-            Vec::new(),
-            None,
-            None,
-            Some(rewind),
-            track_todo_goal,
-        )
-        .await
-    }
-
-    /// The rewind half of [`Self::send_prompt_linked_rewinding`]; the caller
+    /// The rewind half of [`Self::send_user_prompt`]; the caller
     /// holds the prompt lock and has checked that no turn is in flight.
     ///
     /// The message is named by its agent id (`MessageTurn::agent_message_id`)
@@ -4438,11 +4456,12 @@ impl ConnectionManager {
             return Err(AcpError::NoActiveTurn);
         }
 
-        let item = FeedbackItem::new_pending(
-            uuid::Uuid::new_v4().to_string(),
-            text,
-            chrono::Utc::now(),
-        );
+        let is_convergence = crate::parsers::is_legacy_group_convergence(&text);
+        let mut item =
+            FeedbackItem::new_pending(uuid::Uuid::new_v4().to_string(), text, chrono::Utc::now());
+        if is_convergence {
+            item = item.with_private_delivery("立即收束");
+        }
         // Gate on `turn_in_flight` and append in ONE critical section (via the
         // gated emit): a `TurnComplete` (flips the flag) or `UserMessage`
         // (clears `feedback`) can't slip between the gate and the append+seq, so
@@ -4535,6 +4554,7 @@ impl ConnectionManager {
         // block list at all: a text-only steer must keep producing exactly the
         // note it always produced.
         let had_blocks = blocks.is_some();
+        let is_convergence = !had_blocks && crate::parsers::is_legacy_group_convergence(&text);
         let wire_blocks = match blocks {
             Some(mut blocks) => {
                 crate::acp::prompt_hydration::hydrate_prompt_blocks(
@@ -4564,6 +4584,11 @@ impl ConnectionManager {
                     return Err(AcpError::NoActiveTurn);
                 }
                 blocks
+            }
+            None if is_convergence => {
+                let mut frames = Vec::new();
+                append_group_chat_context(&mut frames, &text);
+                frames
             }
             None => vec![PromptInputBlock::Text { text: text.clone() }],
         };
@@ -4642,17 +4667,26 @@ impl ConnectionManager {
                 }
                 let item = FeedbackItem::new_delivered(
                     uuid::Uuid::new_v4().to_string(),
-                    text,
+                    if is_convergence {
+                        "立即收束".into()
+                    } else {
+                        text
+                    },
                     created_at,
                     record_blocks,
                 );
+                // Native feedback submission becomes a user bubble in the
+                // transcript UI. A control action only needs its receipt.
+                let event = if is_convergence {
+                    AcpEvent::FeedbackConsumed {
+                        ids: vec![item.id.clone()],
+                        delivered_at: created_at,
+                    }
+                } else {
+                    AcpEvent::FeedbackSubmitted { item: item.clone() }
+                };
                 // Ungated on purpose — see the invariant on this fn's doc.
-                emit_with_state(
-                    &state,
-                    &emitter,
-                    AcpEvent::FeedbackSubmitted { item: item.clone() },
-                )
-                .await;
+                emit_with_state(&state, &emitter, event).await;
                 Ok(item)
             }
             .await;
@@ -4692,7 +4726,7 @@ impl ConnectionManager {
                 .filter(|f| f.status == FeedbackStatus::Pending)
                 .map(|f| PendingFeedback {
                     id: f.id.clone(),
-                    text: f.text.clone(),
+                    text: f.delivery_text().to_owned(),
                     created_at: f.created_at,
                 })
                 .collect()
@@ -7898,6 +7932,291 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_prompt_and_todo_context_travel_only_in_the_agent_suffix() {
+        use crate::acp::agent_mentions::{contains_only_internal_frames, strip_internal_frames};
+        use crate::db::test_helpers;
+
+        for track_todo in [true, false] {
+            let db = test_helpers::fresh_in_memory_db().await;
+            let folder_id = test_helpers::seed_folder(&db, "/tmp/group-context").await;
+            let mgr = ConnectionManager::new();
+            let conn_id = "conn-group-context";
+            let mut cmd_rx = insert_live_connection(
+                &mgr,
+                conn_id,
+                AgentType::ClaudeCode,
+                Some(PathBuf::from("/tmp/group-context")),
+            )
+            .await;
+            let visible = "Verify the output";
+            let internal = "## 你的身份\nAgent persona\n## 协作规则\nPrivate evaluation";
+            let sent = vec![PromptInputBlock::Text {
+                text: visible.into(),
+            }];
+            let id = mgr
+                .send_user_prompt(
+                    &db,
+                    conn_id,
+                    sent.clone(),
+                    Some(folder_id),
+                    None,
+                    Some("optimistic-group".into()),
+                    None,
+                    Some(track_todo),
+                    Some(internal.into()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let ConnectionCommand::Prompt {
+                blocks,
+                user_message,
+                internal_suffix,
+                ..
+            } = cmd_rx.try_recv().unwrap()
+            else {
+                panic!("expected the prompt command");
+            };
+            assert_eq!(blocks, sent);
+            let (message_id, user_blocks) = user_message.unwrap();
+            assert_eq!(message_id, "optimistic-group");
+            assert_eq!(user_blocks, crate::acp::user_blocks_from_prompt(&sent));
+            let suffix: Vec<&str> = internal_suffix
+                .iter()
+                .map(|block| match block {
+                    PromptInputBlock::Text { text } => text.as_str(),
+                    _ => panic!("private frames contain text only"),
+                })
+                .collect();
+            assert_eq!(suffix.len(), if track_todo { 2 } else { 1 });
+            assert!(suffix[0].contains(internal));
+            assert!(suffix[0].contains("codeg_internal_group_chat"));
+            if track_todo {
+                assert!(suffix[1].contains("codeg_internal_todo_sync"));
+                assert!(suffix[1].contains(crate::todo_sync::PRIVATE_SYNC_HEADER));
+            }
+            assert!(suffix
+                .iter()
+                .all(|text| contains_only_internal_frames(text)));
+            assert_eq!(
+                strip_internal_frames(&format!("{visible}{}", suffix.concat())),
+                visible
+            );
+            let row = conversation_service::get_by_id(&db.conn, id).await.unwrap();
+            assert_eq!(row.title.as_deref(), Some(visible));
+            let state = mgr.get_state(conn_id).await.unwrap();
+            let s = state.read().await;
+            assert_eq!(s.pending_todo_turn.is_some(), track_todo);
+            if let Some(meta) = &s.pending_todo_turn {
+                assert_eq!(meta.turn_key, "optimistic-group");
+                assert_eq!(meta.user_prompt_preview.as_deref(), Some(visible));
+            }
+            assert!(s.recent_events_retained_after(0).iter().any(|event| matches!(
+                &event.payload, AcpEvent::UserPromptSent { text_preview } if text_preview == visible
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn send_user_prompt_preserves_a_pasted_legacy_group_template() {
+        use crate::db::test_helpers;
+
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/pasted-group-template").await;
+        let mgr = ConnectionManager::new();
+        let conn_id = "conn-pasted-group-template";
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            conn_id,
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/pasted-group-template")),
+        )
+        .await;
+        let template = "# 多 Agent 群聊 · 工程团队\n\n## 你的身份\n\
+            你是本房间的主理人，负责分工、回收结果、维护协作 Wiki 和汇总答复。\n\n\
+            ## 协作 Wiki\n绝对路径 D:/project/wiki\n\n\
+            ## 协作规则\n- 同轮并发成员默认盲评隔离。各成员独立工作，回收前禁止分享同轮其他成员的任务结果。\n\
+            - 本次请求的软预算上限为 4 轮。达成目标、用完轮次预算或收到用户「立即收束」反馈时，停止新派发和新阶段，基于已回收的证据输出结论、产物路径和未完成事项。\n\n\
+            ## 用户请求\n请检查项目中的测试";
+        assert!(crate::parsers::split_legacy_group_chat_prompt(template).is_some());
+        let submitted = vec![PromptInputBlock::Text {
+            text: template.into(),
+        }];
+        let cid = mgr
+            .send_user_prompt(
+                &db,
+                conn_id,
+                submitted.clone(),
+                Some(folder_id),
+                None,
+                Some("optimistic-template".into()),
+                None,
+                Some(false),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ConnectionCommand::Prompt {
+            blocks,
+            user_message,
+            internal_suffix,
+            ..
+        } = cmd_rx.try_recv().unwrap()
+        else {
+            panic!("expected the prompt command");
+        };
+        assert_eq!(blocks, submitted);
+        assert_eq!(
+            user_message.unwrap().1,
+            crate::acp::user_blocks_from_prompt(&submitted)
+        );
+        assert!(internal_suffix.is_empty());
+        // The summary produced on read also sanitizes legacy-looking titles.
+        // Inspect the seed written on send before that display projection.
+        let row = conversation::Entity::find_by_id(cid)
+            .one(&db.conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.title.as_deref(),
+            Some(crate::parsers::truncate_str(template, 100).as_str())
+        );
+        let state = mgr.get_state(conn_id).await.unwrap();
+        assert!(state.read().await.recent_events_retained_after(0).iter().any(
+            |event| matches!(&event.payload, AcpEvent::UserPromptSent { text_preview } if text_preview == template)
+        ));
+    }
+
+    #[tokio::test]
+    async fn delayed_todo_lifecycle_uses_each_completed_turns_metadata_and_reply() {
+        use crate::db::service::todo_service;
+        use crate::db::test_helpers;
+
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/consecutive-todos").await;
+        let mgr = ConnectionManager::new();
+        let conn_id = "conn-consecutive-todos";
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            conn_id,
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/consecutive-todos")),
+        )
+        .await;
+        let state = mgr.get_state(conn_id).await.unwrap();
+        let mut completions = Vec::new();
+        let mut cid = None;
+
+        for (key, stop_reason) in [
+            ("optimistic-first", "end_turn"),
+            ("optimistic-cancelled", "cancelled"),
+            ("optimistic-rejected", "rejected"),
+            ("optimistic-last", "end_turn"),
+        ] {
+            cid = mgr
+                .send_user_prompt(
+                    &db,
+                    conn_id,
+                    vec![PromptInputBlock::Text { text: key.into() }],
+                    Some(folder_id),
+                    cid,
+                    Some(key.into()),
+                    None,
+                    Some(true),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ConnectionCommand::Prompt { user_message, .. } = cmd_rx.try_recv().unwrap()
+            else {
+                panic!("expected the prompt command");
+            };
+            emit_with_state(
+                &state,
+                &EventEmitter::Noop,
+                AcpEvent::StatusChanged {
+                    status: ConnectionStatus::Prompting,
+                },
+            )
+            .await;
+            let (message_id, blocks) = user_message.unwrap();
+            emit_with_state(
+                &state,
+                &EventEmitter::Noop,
+                AcpEvent::UserMessage { message_id, blocks },
+            )
+            .await;
+            emit_with_state(
+                &state,
+                &EventEmitter::Noop,
+                AcpEvent::ContentDelta {
+                    text: format!(
+                        r#"Reply\n<codeg-todo>{{"relation":"create_goal","summary":"{key}","ops":[{{"op":"create_goal","title":"{key}"}}]}}</codeg-todo>"#
+                    ),
+                    parent_tool_use_id: None,
+                },
+            )
+            .await;
+            emit_with_state(
+                &state,
+                &EventEmitter::Noop,
+                AcpEvent::TurnComplete {
+                    session_id: "session-todos".into(),
+                    stop_reason: stop_reason.into(),
+                    agent_type: "claude_code".into(),
+                },
+            )
+            .await;
+            completions.push(state.read().await.recent_events_retained_after(0).pop().unwrap());
+        }
+
+        // The worker has not received any of those completions yet. A send
+        // failure in the meantime cannot discard the successful turns.
+        drop(cmd_rx);
+        let send = mgr
+            .send_user_prompt(
+                &db,
+                conn_id,
+                vec![PromptInputBlock::Text {
+                    text: "The closed channel cannot send this".into(),
+                }],
+                Some(folder_id),
+                cid,
+                Some("optimistic-not-enqueued".into()),
+                None,
+                Some(true),
+                None,
+            )
+            .await;
+        assert!(matches!(send, Err(AcpError::ProcessExited)));
+        assert!(state.read().await.pending_todo_turn.is_none());
+
+        for completion in completions {
+            crate::acp::lifecycle::handle_event(&db.conn, &mgr, &completion, None, None)
+                .await
+                .unwrap();
+        }
+        let context = todo_service::get_conversation_context(&db.conn, cid.unwrap())
+            .await
+            .unwrap();
+        let synced: BTreeMap<_, _> = context
+            .recent_events
+            .into_iter()
+            .map(|event| (event.turn_key, event.summary))
+            .collect();
+        assert_eq!(
+            synced,
+            BTreeMap::from([
+                ("optimistic-first".into(), "optimistic-first".into()),
+                ("optimistic-last".into(), "optimistic-last".into()),
+            ])
+        );
+    }
+
+    #[tokio::test]
     async fn reserved_route_separator_is_scrubbed_not_rejected() {
         // The separator is invisible and usually arrives inside content the user
         // did not author — an attached file's bytes land in `Resource.text`.
@@ -8626,6 +8945,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let res = tokio::time::timeout(std::time::Duration::from_millis(50), fut).await;
         assert!(
@@ -8664,18 +8984,18 @@ mod tests {
 
         let (blocks, user) = prompt(Some("optimistic-other"));
         let other = mgr
-            .send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None)
+            .send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None, None)
             .await;
         assert!(matches!(other, Err(AcpError::TurnInProgress)));
         let (blocks, user) = prompt(None);
         let anonymous = mgr
-            .send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None)
+            .send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None, None)
             .await;
         assert!(matches!(anonymous, Err(AcpError::TurnInProgress)));
         assert!(!state.read().await.turn_in_flight);
 
         let (blocks, user) = prompt(Some("optimistic-edit"));
-        mgr.send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None)
+        mgr.send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None, None)
             .await
             .expect("the edited message is admitted");
         let s = state.read().await;
@@ -8702,7 +9022,7 @@ mod tests {
         .await;
 
         let err = mgr
-            .send_prompt_linked_rewinding(
+            .send_user_prompt(
                 &db,
                 conn_id,
                 vec![PromptInputBlock::Text {
@@ -8711,10 +9031,11 @@ mod tests {
                 Some(folder_id),
                 None,
                 Some("optimistic-edit".to_string()),
-                crate::acp::rewind::RewindTarget {
+                Some(crate::acp::rewind::RewindTarget {
                     agent_message_id: "u2".into(),
                     text: "original".into(),
-                },
+                }),
+                None,
                 None,
             )
             .await
@@ -11748,6 +12069,66 @@ mod tests {
             mgr.read_pending_feedback("c1").await.is_empty(),
             "a check_user_feedback pull must never re-deliver a natively-injected note"
         );
+    }
+
+    #[tokio::test]
+    async fn group_convergence_delivers_control_without_a_live_or_historical_user_echo() {
+        let mgr = ConnectionManager::new();
+        let control = "【立即收束 · 最高优先级】请立即收束房间「测试」的当前任务。\n\
+            停止新派发和新角色阶段。使用当前已经完成的结果，停止等待仍在运行的成员。\n\
+            更新 /private/wiki/index.md，输出最终结论、已获得的产物路径和仍未完成的事项。";
+        for native in [false, true] {
+            let conn_id = if native { "push" } else { "pull" };
+            let rx = mgr
+                .insert_test_connection_live(
+                    conn_id,
+                    AgentType::ClaudeCode,
+                    None,
+                    EventEmitter::Noop,
+                )
+                .await;
+            mark_feedback_ready(&mgr, conn_id).await;
+            let fake_loop = if native {
+                mark_native_steering_ready(&mgr, conn_id).await;
+                Some(answer_steer(rx, Ok(SteerOutcome::Injected)))
+            } else {
+                None
+            };
+            let item = mgr
+                .submit_feedback(conn_id, control.into(), None)
+                .await
+                .unwrap();
+            assert_eq!(item.text, "立即收束");
+            assert!(!serde_json::to_string(&item)
+                .unwrap()
+                .contains("/private/wiki"));
+            if let Some(fake_loop) = fake_loop {
+                assert_eq!(item.status, FeedbackStatus::Delivered);
+                let blocks = fake_loop.await.unwrap();
+                let [PromptInputBlock::Text { text }] = blocks.as_slice() else {
+                    panic!("expected one control frame");
+                };
+                assert!(text.contains(control));
+                assert!(crate::acp::agent_mentions::contains_only_internal_frames(
+                    text
+                ));
+                let state = mgr.get_state(conn_id).await.unwrap();
+                let s = state.read().await;
+                assert!(s.feedback.is_empty());
+                assert!(s.recent_events_retained_after(0).iter().any(|event| matches!(
+                    &event.payload, AcpEvent::FeedbackConsumed { ids, .. } if ids == &[item.id.clone()]
+                )));
+            } else {
+                assert_eq!(item.status, FeedbackStatus::Pending);
+                assert_eq!(mgr.read_pending_feedback(conn_id).await[0].text, control);
+                mgr.commit_feedback_delivered(conn_id, vec![item.id.clone()])
+                    .await;
+            }
+            assert!(mgr.read_pending_feedback(conn_id).await.is_empty());
+        }
+        let mut old_history = control.to_owned();
+        assert!(crate::parsers::sanitize_text(&mut old_history));
+        assert!(old_history.is_empty());
     }
 
     #[tokio::test]

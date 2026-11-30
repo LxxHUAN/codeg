@@ -509,11 +509,10 @@ pub(crate) fn sanitized(inner: impl AgentParser + 'static) -> Box<dyn AgentParse
     Box::new(RouteSanitized(Box::new(inner)))
 }
 
-/// Removes Codeg's internal prompt frames — the `@agent` and `@assistant`
-/// routing frames and the assistant brief — from whatever a parser read back
-/// out of an agent's own transcript.
+/// Removes Codeg's internal prompt frames and legacy injected context from
+/// whatever a parser read back out of an agent's own transcript.
 ///
-/// Only complete frames that re-render byte-for-byte are touched (see
+/// Only complete, validated frames are touched (see
 /// [`crate::acp::agent_mentions::strip_internal_frames`]), and the
 /// separator that opens one is scrubbed from every prompt at ingress, so
 /// look-alike user prose is never eligible. A BLOCK left with no content after
@@ -552,7 +551,24 @@ impl AgentParser for RouteSanitized {
     fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
         let mut summaries = self.0.list_conversations()?;
         for summary in &mut summaries {
-            sanitize_summary(summary);
+            if sanitize_summary(summary) && summary.title.is_none() {
+                // Some agent indexes carry only the already-cut legacy group
+                // heading. The full prompt can still supply the real title.
+                summary.title = self
+                    .get_conversation(&summary.id)
+                    .ok()
+                    .and_then(|d| d.summary.title);
+            } else if let Some(prefix) = summary
+                .title
+                .as_deref()
+                .and_then(crate::todo_sync::capped_private_sync_title_prefix)
+            {
+                if let Ok(detail) = self.0.get_conversation(&summary.id) {
+                    if let Some(title) = recover_capped_todo_title(prefix, &detail.turns) {
+                        summary.title = (!title.is_empty()).then_some(title);
+                    }
+                }
+            }
         }
         Ok(summaries)
     }
@@ -560,6 +576,12 @@ impl AgentParser for RouteSanitized {
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
         let mut detail = self.0.get_conversation(conversation_id)?;
         let before = detail.turns.len();
+        let recovered_todo_title = detail
+            .summary
+            .title
+            .as_deref()
+            .and_then(crate::todo_sync::capped_private_sync_title_prefix)
+            .and_then(|prefix| recover_capped_todo_title(prefix, &detail.turns));
         detail.turns.retain_mut(|turn| {
             if !matches!(turn.role, TurnRole::User) {
                 return true;
@@ -583,22 +605,47 @@ impl AgentParser for RouteSanitized {
         // rendered; the summary rides along inside the detail.
         let dropped = (before - detail.turns.len()) as u32;
         detail.summary.message_count = detail.summary.message_count.saturating_sub(dropped);
-        sanitize_summary(&mut detail.summary);
+        if let Some(title) = recovered_todo_title {
+            detail.summary.title = (!title.is_empty()).then_some(title);
+        } else if sanitize_summary(&mut detail.summary) && detail.summary.title.is_none() {
+            detail.summary.title = detail
+                .turns
+                .iter()
+                .filter(|turn| matches!(turn.role, TurnRole::User))
+                .flat_map(|turn| &turn.blocks)
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } if !text.trim().is_empty() => Some(text),
+                    _ => None,
+                })
+                .next()
+                .map(|text| title_from_user_text(text.trim()));
+        }
         Ok(detail)
     }
 }
 
-fn sanitize_summary(summary: &mut ConversationSummary) {
-    if let Some(title) = summary.title.as_mut() {
-        sanitize_text(title);
-        // Titles are capped by their parser BEFORE reaching here, so a frame can
-        // straddle the cut and survive `sanitize_text`, which only removes whole
-        // frames. Anything from a leftover marker on is truncated frame.
-        crate::acp::agent_mentions::cut_at_route_frame_marker(title);
-        if title.trim().is_empty() {
-            summary.title = None;
-        }
-    }
+fn recover_capped_todo_title(title_prefix: &str, turns: &[MessageTurn]) -> Option<String> {
+    turns
+        .iter()
+        .filter(|turn| matches!(turn.role, TurnRole::User))
+        .flat_map(|turn| &turn.blocks)
+        .find_map(|block| {
+            let ContentBlock::Text { text } = block else {
+                return None;
+            };
+            crate::todo_sync::before_capped_legacy_private_sync(text, title_prefix)
+                .map(title_from_user_text)
+        })
+}
+
+fn sanitize_summary(summary: &mut ConversationSummary) -> bool {
+    let Some(title) = summary.title.take() else {
+        return false;
+    };
+    let legacy_group = is_legacy_group_title_preview(&title);
+    let title = strip_for_title(&title);
+    summary.title = (!title.trim().is_empty()).then_some(title);
+    legacy_group
 }
 
 /// Strip every complete frame from `text`, reporting whether one was there.
@@ -609,15 +656,157 @@ fn sanitize_summary(summary: &mut ConversationSummary) {
 /// frame, so `"prose\n\n<frame>"` comes back as `"prose\n"` — which
 /// `whitespace-pre-wrap` paints as an extra blank line under the message. Text
 /// with no frame in it is never touched.
-fn sanitize_text(text: &mut String) -> bool {
-    // Single scan short-circuit: history with no frame pays one memchr per
-    // string, not a parse attempt.
-    if !crate::acp::agent_mentions::contains_internal_frames(text) {
+pub(crate) fn sanitize_text(text: &mut String) -> bool {
+    let mut changed = false;
+    if crate::acp::agent_mentions::contains_internal_frames(text) {
+        *text = crate::acp::agent_mentions::strip_internal_frames(text);
+        text.truncate(text.trim_end().len());
+        changed = true;
+    }
+    if let Some((_, query)) = split_legacy_group_chat_prompt(text) {
+        *text = query.to_owned();
+        changed = true;
+    }
+    if let Some(visible) = crate::todo_sync::before_legacy_private_sync(text) {
+        text.truncate(visible.len());
+        changed = true;
+    }
+    if is_legacy_group_convergence(text) {
+        text.clear();
+        changed = true;
+    }
+    changed
+}
+
+const LEGACY_GROUP_HEADINGS: [&str; 2] = ["# 多 Agent 群聊 · ", "# 单 Agent 专家团 · "];
+const LEGACY_GROUP_IDENTITY: &str =
+    "你是本房间的主理人，负责分工、回收结果、维护协作 Wiki 和汇总答复。";
+const LEGACY_GROUP_FIRST_RULE: &str =
+    "- 同轮并发成员默认盲评隔离。各成员独立工作，回收前禁止分享同轮其他成员的任务结果。";
+const LEGACY_GROUP_FINAL_RULE: &str = " 轮。达成目标、用完轮次预算或收到用户「立即收束」反馈时，停止新派发和新阶段，基于已回收的证据输出结论、产物路径和未完成事项。";
+
+fn has_legacy_group_heading(text: &str) -> bool {
+    LEGACY_GROUP_HEADINGS
+        .iter()
+        .any(|heading| text.starts_with(heading))
+}
+
+/// Old group clients put the orchestration and the user's request in one
+/// block. Require the ordered sections and fixed generated lines, and stop
+/// before searching the user's request for any more headings.
+pub(crate) fn split_legacy_group_chat_prompt(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    if !has_legacy_group_heading(text) {
+        return None;
+    }
+    let mut offset = 0;
+    let mut lines = text
+        .split_inclusive('\n')
+        .map(|raw| {
+            let start = offset;
+            offset += raw.len();
+            (start, offset, raw.trim_end_matches(['\r', '\n']))
+        })
+        .peekable();
+    lines.next()?;
+    if lines.next()?.2 != ""
+        || lines.next()?.2 != "## 你的身份"
+        || lines.next()?.2 != LEGACY_GROUP_IDENTITY
+    {
+        return None;
+    }
+    let mut wiki = false;
+    let mut rules = false;
+    let mut previous = "";
+    while let Some((start, end, line)) = lines.next() {
+        match line {
+            "## 协作 Wiki"
+                if lines
+                    .peek()
+                    .is_some_and(|line| line.2.starts_with("绝对路径 ")) =>
+            {
+                wiki = true;
+            }
+            "## 协作规则"
+                if wiki
+                    && lines
+                        .peek()
+                        .is_some_and(|line| line.2 == LEGACY_GROUP_FIRST_RULE) =>
+            {
+                rules = true;
+            }
+            "## 用户请求"
+                if rules
+                    && text.as_bytes()[end - 1] == b'\n'
+                    && previous
+                        .strip_prefix("- 本次请求的软预算上限为 ")
+                        .and_then(|rule: &str| rule.strip_suffix(LEGACY_GROUP_FINAL_RULE))
+                        .is_some_and(|rounds| rounds.parse::<u8>().is_ok()) =>
+            {
+                return Some((text[..start].trim_end(), &text[end..]));
+            }
+            _ => {}
+        }
+        if !line.is_empty() {
+            previous = line;
+        }
+    }
+    None
+}
+
+pub(crate) fn is_legacy_group_convergence(text: &str) -> bool {
+    let mut lines = text.trim().lines();
+    lines.next().is_some_and(|line| {
+        line.starts_with("【立即收束 · 最高优先级】请立即收束房间「")
+            && line.ends_with("」的当前任务。")
+    }) && lines.next()
+        == Some("停止新派发和新角色阶段。使用当前已经完成的结果，停止等待仍在运行的成员。")
+        && lines.next().is_some_and(|line| {
+            line.starts_with("更新 ")
+                && line.ends_with("index.md，输出最终结论、已获得的产物路径和仍未完成的事项。")
+        })
+        && lines.next().is_none()
+}
+
+fn is_legacy_group_title_preview(text: &str) -> bool {
+    let text = text.trim_start();
+    if !has_legacy_group_heading(text) {
         return false;
     }
-    *text = crate::acp::agent_mentions::strip_internal_frames(text);
-    text.truncate(text.trim_end().len());
-    true
+    if let Some((before, identity)) = text.split_once("## 你的身份") {
+        let identity = identity.trim_start();
+        return (has_title_ellipsis(text)
+            && (identity.starts_with(LEGACY_GROUP_IDENTITY)
+                || LEGACY_GROUP_IDENTITY.starts_with(identity.trim_end_matches(['.', '…']))))
+            || (!before.contains('\n') && identity.starts_with(LEGACY_GROUP_IDENTITY));
+    }
+    // Very long room names can use up the cap before or within the identity heading.
+    let capped_at_known_limit = text.strip_suffix("...")
+        .is_some_and(|body| matches!(body.chars().count(), 80 | 100))
+        || (text.ends_with('…') && text.encode_utf16().count() == 256);
+    capped_at_known_limit
+        && match text.split_once('\n') {
+            None => true,
+            Some((_, tail)) => {
+                "## 你的身份".starts_with(tail.trim_start().trim_end_matches(['.', '…']))
+            }
+        }
+}
+
+fn has_title_ellipsis(text: &str) -> bool {
+    text.ends_with("...") || text.ends_with('…')
+}
+
+/// Clean full prompt text before capping, and handle already-capped titles
+/// whose agent omitted the end of an injected block.
+pub(crate) fn strip_for_title(raw: &str) -> String {
+    let mut title = raw.to_owned();
+    let cleaned = sanitize_text(&mut title);
+    if !cleaned && is_legacy_group_title_preview(raw) {
+        return String::new();
+    }
+    crate::acp::agent_mentions::cut_at_route_frame_marker(&mut title);
+    title
 }
 
 /// Expand a leading `~` in a relocation env var, for the agents whose OWN
@@ -1025,6 +1214,13 @@ pub fn fold_reference_links(text: &str) -> String {
 /// `[name](file://<long path>)` mention becomes `name` instead of a raw — and,
 /// once truncated, unterminable — Markdown link.
 pub fn title_from_user_text(text: &str) -> String {
+    let mut visible = text.to_owned();
+    sanitize_text(&mut visible);
+    title_from_visible_user_text(&visible)
+}
+
+/// Format a title from user text whose provenance is already known at ingress.
+pub(crate) fn title_from_visible_user_text(text: &str) -> String {
     truncate_str(&fold_reference_links(text), 100)
 }
 
@@ -2184,6 +2380,161 @@ mod route_sanitizer_tests {
             .expect("fixture parses")
     }
 
+    #[test]
+    fn private_group_prompt_uses_the_original_request_for_history_and_titles() {
+        let query = "请检查项目中的测试\n\n## 用户请求\n保留这个用户写下的标题";
+        let (todo, _) = crate::todo_sync::build_todo_prompt_suffix(None, &[], &[]);
+        for mode in ["多 Agent 群聊", "单 Agent 专家团"] {
+            let old = format!(
+                "# {mode} · 工程团队\n\n## 你的身份\n\
+                 你是本房间的主理人，负责分工、回收结果、维护协作 Wiki 和汇总答复。\n\
+                 - 主理人（lead） · 架构 · codex · 专长 验收\n\n## 成员清单\n\n\
+                 ## 协作 Wiki\n绝对路径 D:/project/wiki\n\
+                 - task.md · D:/project/wiki/task.md\n- index.md · D:/project/wiki/index.md\n\
+                 - artifacts/ · D:/project/wiki/artifacts/\n- outputs/ · D:/project/wiki/outputs/\n\n\
+                 ## 协作规则\n- 同轮并发成员默认盲评隔离。各成员独立工作，回收前禁止分享同轮其他成员的任务结果。\n\
+                 - 本次请求的软预算上限为 4 轮。达成目标、用完轮次预算或收到用户「立即收束」反馈时，停止新派发和新阶段，基于已回收的证据输出结论、产物路径和未完成事项。\n\n\
+                 ## 用户请求\n{query}\n\n{todo}"
+            );
+            for recorded in [old.clone(), old.replace('\n', "\r\n")] {
+                let detail = sanitized(Fixture {
+                    summary: summary(Some(&super::truncate_str(&recorded, 80)), 1),
+                    turns: vec![turn(TurnRole::User, &recorded)],
+                });
+                assert!(matches!(
+                    detail.turns[0].blocks.as_slice(),
+                    [ContentBlock::Text { text }] if text.replace("\r\n", "\n") == query
+                ));
+                assert_eq!(detail.summary.title.unwrap().replace("\r\n", "\n"), query);
+                assert_eq!(
+                    super::title_from_user_text(&recorded).replace("\r\n", "\n"),
+                    query
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn private_todo_suffix_is_absent_from_history_and_titles() {
+        let visible = "Check current tasks";
+        let (todo, _) = crate::todo_sync::build_todo_prompt_suffix(None, &[], &[]);
+        let joined = format!("{visible} {}", todo.replace('\n', "\r\n"));
+        let fixture = || Fixture {
+            summary: summary(Some(&super::truncate_str(&joined, 64)), 2),
+            turns: vec![turn(TurnRole::User, &joined), turn(TurnRole::User, &todo)],
+        };
+        let detail = sanitized(fixture());
+        assert_eq!(detail.summary.title.as_deref(), Some(visible));
+        assert_eq!(detail.summary.message_count, 1);
+        assert!(matches!(detail.turns[0].blocks.as_slice(),
+            [ContentBlock::Text { text }] if text == visible));
+        assert_eq!(super::title_from_user_text(&joined), visible);
+        let listed = RouteSanitized(Box::new(fixture()))
+            .list_conversations()
+            .unwrap();
+        assert_eq!(listed[0].title.as_deref(), Some(visible));
+    }
+
+    #[test]
+    fn capped_title_mention_preceding_an_injected_todo_suffix_is_preserved() {
+        let visible = "分析 [Codeg TODO private sync]";
+        let title = format!("{visible}\n...");
+        let (todo, _) = crate::todo_sync::build_todo_prompt_suffix(None, &[], &[]);
+        let fixture = Fixture {
+            summary: summary(Some(&title), 1),
+            turns: vec![turn(TurnRole::User, &format!("{visible}\n\n{todo}"))],
+        };
+        let parser = RouteSanitized(Box::new(fixture));
+        let detail = parser.get_conversation("conv-1").unwrap();
+        assert_eq!(detail.summary.title.as_deref(), Some(title.as_str()));
+        assert_eq!(
+            parser.list_conversations().unwrap()[0].title.as_deref(),
+            Some(title.as_str())
+        );
+        assert!(matches!(
+            detail.turns[0].blocks.as_slice(),
+            [ContentBlock::Text { text }] if text == visible
+        ));
+    }
+
+    #[test]
+    fn private_prompt_frames_are_removed_from_joined_and_separate_history_blocks() {
+        use crate::acp::agent_mentions::{
+            append_group_chat_context, append_todo_sync, ROUTE_FRAME_SEPARATOR,
+        };
+        let request = "Summarize these records";
+        let mut frames = Vec::new();
+        append_group_chat_context(&mut frames, &"roles and rules\n".repeat(4500));
+        let (todo, _) = crate::todo_sync::build_todo_prompt_suffix(None, &[], &[]);
+        append_todo_sync(&mut frames, &todo);
+        let frames: Vec<String> = frames
+            .into_iter()
+            .map(|block| match block {
+                PromptInputBlock::Text { text } => text,
+                _ => unreachable!(),
+            })
+            .collect();
+        let bare = frames
+            .join(" ")
+            .replace(ROUTE_FRAME_SEPARATOR, " ")
+            .replace('\n', "\r\n");
+        let mut separate = turn(TurnRole::User, request);
+        separate.blocks.extend(
+            frames
+                .iter()
+                .map(|text| ContentBlock::Text { text: text.clone() }),
+        );
+        let joined = format!("{request} {bare}");
+        let detail = sanitized(Fixture {
+            summary: summary(Some(&super::truncate_str(&joined, 43)), 3),
+            turns: vec![
+                separate,
+                turn(TurnRole::User, &joined),
+                turn(TurnRole::User, &bare),
+            ],
+        });
+        assert_eq!(detail.summary.title.as_deref(), Some(request));
+        assert_eq!(detail.summary.message_count, 2);
+        for turn in detail.turns {
+            assert!(
+                matches!(turn.blocks.as_slice(), [ContentBlock::Text { text }] if text == request)
+            );
+        }
+        assert_eq!(super::title_from_user_text(&joined), request);
+    }
+
+    #[test]
+    fn ordinary_prompts_with_similar_headings_or_todo_tags_are_kept() {
+        for text in [
+            "分析 [Codeg TODO private sync]",
+            "分析 [Codeg TODO private sync]...",
+            "分析 [Codeg TODO private...",
+            "分析 [Codeg TODO private sync]\n[G1] 项目示例...",
+            "[Codeg TODO private sync]\nExplain what this marker means.",
+            "[Codeg TODO private sync]\nAt the very end of the final reply output <codeg-todo>test</codeg-todo>.",
+            "# 多 Agent 群聊 · 文档\n\n## 你的身份\n示例\n## 协作 Wiki\n示例\n## 协作规则\n示例\n## 用户请求\n写正文",
+            "# 单 Agent 专家团 · 项目说明",
+            "# 多 Agent 群聊 · 今天讨论...",
+            "请解释 <codeg-todo>...</codeg-todo> 的作用。",
+            "【立即收束】请总结答案。",
+            "【立即收束 · 最高优先级】请立即收束房间「示例」这个按钮在哪里？",
+        ] {
+            let mut history = text.to_owned();
+            assert!(!super::sanitize_text(&mut history));
+            assert_eq!(history, text);
+            assert_eq!(super::strip_for_title(text), text);
+            assert_eq!(super::title_from_user_text(text), super::truncate_str(text, 100));
+            let parser = RouteSanitized(Box::new(Fixture {
+                summary: summary(Some(text), 1),
+                turns: vec![turn(TurnRole::User, text)],
+            }));
+            assert_eq!(
+                parser.list_conversations().unwrap()[0].title.as_deref(),
+                Some(text)
+            );
+        }
+    }
+
     /// A title is capped by its parser BEFORE it reaches the decorator, and the
     /// cap has no idea where the frame starts. A short first prompt puts the cut
     /// inside the frame, leaving an opening separator and half a descriptor with
@@ -2294,9 +2645,8 @@ mod route_sanitizer_tests {
         let persisted = format!("{visible} {}", frame.replace('\u{001e}', " "));
         assert!(!persisted.contains('\u{001e}'), "fixture must lose its separators");
 
-        // The title the parser hands over: folded, then capped mid-frame — the
-        // cap is 100 chars and the body alone runs past 500.
-        let capped = super::title_from_user_text(&persisted);
+        // An already-capped title stored by an older parser.
+        let capped = super::truncate_str(&super::fold_reference_links(&persisted), 100);
         assert!(
             capped.contains("codeg_internal_agent_routes"),
             "fixture must straddle the frame, or the cut proves nothing"
@@ -2311,6 +2661,7 @@ mod route_sanitizer_tests {
             [ContentBlock::Text { text }] if text == visible
         ));
         assert_eq!(detail.summary.title.as_deref(), Some("ask @A to help"));
+        assert_eq!(super::title_from_user_text(&persisted), "ask @A to help");
     }
 
     /// The 100-char cap can land INSIDE the descriptor prefix rather than
@@ -2323,7 +2674,7 @@ mod route_sanitizer_tests {
         let frame = routing_frame("antigravity");
         let persisted = format!("{prose} {}", frame.replace('\u{001e}', " "));
 
-        let capped = super::title_from_user_text(&persisted);
+        let capped = super::truncate_str(&super::fold_reference_links(&persisted), 100);
         let marker = "{\"kind\":\"codeg_internal_agent_routes\"";
         assert!(
             capped.contains("{\"kind\":\"codeg") && !capped.contains(marker),

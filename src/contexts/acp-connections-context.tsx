@@ -3809,8 +3809,10 @@ export interface AcpActionsValue {
       folderId?: number | null
       conversationId?: number | null
       clientMessageId?: string | null
+      expectedConnectionId?: string
       rewind?: PromptRewindTarget | null
       trackTodoGoal?: boolean | null
+      internalContext?: string
     }
   ): Promise<boolean>
   setMode(contextKey: string, modeId: string): Promise<void>
@@ -3887,7 +3889,13 @@ export interface AcpActionsValue {
    * only removes the entry if it still points at this sink). See
    * `LiveMessageSink`.
    */
-  registerLiveMessageSink(contextKey: string, sink: LiveMessageSink): () => void
+  registerLiveMessageSink(
+    contextKey: string,
+    sink: LiveMessageSink,
+    options?: { handlesTurnComplete?: boolean }
+  ): () => void
+  /** Whether a mounted surface has taken over this connection's completion. */
+  hasTurnCompletionOwner(connectionId: string): boolean
   /**
    * Clear `loadError` (and its `loadErrorCommand`) set by a `session/load`
    * failure so the next auto-connect attempt isn't gated by stale failure
@@ -3991,11 +3999,13 @@ export interface AcpActionsValue {
    * failure notification's "retry" (re-send the last prompt) and "new
    * session". The view that owns `contextKey`'s session registers while it is
    * mounted; a notification only offers those buttons while one is, and a
-   * click after it unmounted does nothing. Returns the unregister function.
+   * click after it unmounted does nothing. Surfaces can limit the actions
+   * they offer. Returns the unregister function.
    */
   registerSessionFailureActions(
     contextKey: string,
-    handler: (action: SessionFailureAction) => void
+    handler: (action: SessionFailureAction) => void,
+    supportedActions?: readonly SessionFailureAction[]
   ): () => void
 }
 
@@ -4195,7 +4205,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // contextKey → the conversation view's answer to a failure notification's
   // "retry" / "new session" (see `registerSessionFailureActions`).
   const sessionFailureActionsRef = useRef(
-    new Map<string, (action: SessionFailureAction) => void>()
+    new Map<
+      string,
+      {
+        handler: (action: SessionFailureAction) => void
+        supportedActions?: readonly SessionFailureAction[]
+      }
+    >()
   )
   // connectionId → what its current turn has told about its failures (see
   // `notifyTurnFailure`); retired when the next prompt starts.
@@ -4577,7 +4593,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // Per-contextKey liveMessage sinks. Fired synchronously from `dispatch` when a
   // connection's liveMessage reference changes, mirroring it into the runtime
   // store outside React (see `LiveMessageSink`). A ref → no re-renders.
-  const liveMessageSinksRef = useRef(new Map<string, LiveMessageSink>())
+  const liveMessageSinksRef = useRef(
+    new Map<string, { sink: LiveMessageSink; handlesTurnComplete?: boolean }>()
+  )
 
   // Activity tracking (no re-renders)
   const lastActivityRef = useRef(new Map<string, number>())
@@ -4798,12 +4816,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // the panel and the runtime-store-driven message list then re-render off a
       // consistent snapshot (not relying on React batching to reconcile the two).
       const mirrorLiveMessage = (key: string) => {
-        const sink = liveMessageSinksRef.current.get(key)
-        if (!sink) return
+        const target = liveMessageSinksRef.current.get(key)
+        if (!target) return
         const nextConn = next.get(key)
         if (!nextConn || nextConn.liveMessage == null) return
         if (nextConn.liveMessage === prev.get(key)?.liveMessage) return
-        sink(nextConn.liveMessage, nextConn.status === "prompting")
+        target.sink(nextConn.liveMessage, nextConn.status === "prompting")
       }
 
       // A list the connection now advertises is also what its folder's
@@ -4988,8 +5006,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   )
 
   const registerLiveMessageSink = useCallback(
-    (contextKey: string, sink: LiveMessageSink) => {
-      liveMessageSinksRef.current.set(contextKey, sink)
+    (
+      contextKey: string,
+      sink: LiveMessageSink,
+      options?: { handlesTurnComplete?: boolean }
+    ) => {
+      const target = { sink, handlesTurnComplete: options?.handlesTurnComplete }
+      liveMessageSinksRef.current.set(contextKey, target)
       // Replay the CURRENT liveMessage immediately, matching the removed mirror
       // effect's setup write. A panel can mount/remount over a connection that
       // already holds a non-null liveMessage — connection reuse, a viewer
@@ -5004,13 +5027,24 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       return () => {
         // Idempotent: only drop the entry if it still points at this sink (a
         // remount may have already replaced it).
-        if (liveMessageSinksRef.current.get(contextKey) === sink) {
+        if (liveMessageSinksRef.current.get(contextKey) === target) {
           liveMessageSinksRef.current.delete(contextKey)
         }
       }
     },
     []
   )
+
+  const hasTurnCompletionOwner = useCallback((connectionId: string) => {
+    for (const [key, target] of liveMessageSinksRef.current) {
+      if (
+        target.handlesTurnComplete &&
+        storeRef.current.connections.get(key)?.connectionId === connectionId
+      )
+        return true
+    }
+    return false
+  }, [])
 
   const clearAcpLoadError = useCallback(
     (contextKey: string) => {
@@ -5142,11 +5176,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   )
 
   const registerSessionFailureActions = useCallback(
-    (contextKey: string, handler: (action: SessionFailureAction) => void) => {
+    (
+      contextKey: string,
+      handler: (action: SessionFailureAction) => void,
+      supportedActions?: readonly SessionFailureAction[]
+    ) => {
       const handlers = sessionFailureActionsRef.current
-      handlers.set(contextKey, handler)
+      const entry = { handler, supportedActions }
+      handlers.set(contextKey, entry)
       return () => {
-        if (handlers.get(contextKey) === handler) handlers.delete(contextKey)
+        if (handlers.get(contextKey) === entry) handlers.delete(contextKey)
       }
     },
     []
@@ -5156,16 +5195,24 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
    *  Matched by connection rather than by the key a notification was raised
    *  under: one connection can feed several surfaces, and only the owner's
    *  view registers. */
-  const sessionFailureHandlerFor = useCallback((connectionId: string) => {
-    for (const [key, handler] of sessionFailureActionsRef.current) {
-      if (
-        storeRef.current.connections.get(key)?.connectionId === connectionId
-      ) {
-        return handler
+  const sessionFailureHandlerFor = useCallback(
+    (connectionId: string, action: SessionFailureAction) => {
+      for (const [
+        key,
+        { handler, supportedActions },
+      ] of sessionFailureActionsRef.current) {
+        if (
+          storeRef.current.connections.get(key)?.connectionId ===
+            connectionId &&
+          (!supportedActions || supportedActions.includes(action))
+        ) {
+          return handler
+        }
       }
-    }
-    return null
-  }, [])
+      return null
+    },
+    []
+  )
 
   /**
    * A failure record's recovery buttons, for its notification. "Sign in" opens
@@ -5192,12 +5239,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               })
             },
           })
-        } else if (sessionFailureHandlerFor(connectionId)) {
+        } else if (sessionFailureHandlerFor(connectionId, action)) {
           actions.push({
             label: tFailure(
               action === "retry" ? "action.retry" : "action.newSession"
             ),
-            onClick: () => sessionFailureHandlerFor(connectionId)?.(action),
+            onClick: () =>
+              sessionFailureHandlerFor(connectionId, action)?.(action),
             toastOnly: true,
           })
         }
@@ -8816,8 +8864,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         folderId?: number | null
         conversationId?: number | null
         clientMessageId?: string | null
+        expectedConnectionId?: string
         rewind?: PromptRewindTarget | null
         trackTodoGoal?: boolean | null
+        internalContext?: string
       }
     ) => {
       // Cut-off taken synchronously: only the setters already in flight.
@@ -8828,6 +8878,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         await Promise.allSettled(pendingSetters)
       }
       const conn = storeRef.current.connections.get(contextKey)
+      // A surface that admitted a turn on a specific connection must not
+      // dispatch it on a replacement that appeared during a selector write.
+      if (
+        opts?.expectedConnectionId !== undefined &&
+        (conn?.connectionId !== opts.expectedConnectionId ||
+          conn.status !== "connected" ||
+          !conn.selectorsReady ||
+          conn.error ||
+          conn.loadError)
+      )
+        return false
       // Resolves whether the prompt went out: `false` when there is no
       // connection to send it on (a reconnect removed it meanwhile).
       if (!conn) {
@@ -8845,7 +8906,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           opts?.conversationId ?? null,
           opts?.clientMessageId ?? null,
           opts?.rewind ?? null,
-          opts?.trackTodoGoal ?? null
+          opts?.trackTodoGoal ?? null,
+          opts?.internalContext === undefined
+            ? undefined
+            : { internalContext: opts.internalContext }
         )
       } catch (e) {
         // Same reasoning as `cancel`: the backend disowning this id proves the
@@ -9259,6 +9323,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       registerOpenTabKeys,
       registerLiveSurfaceKeys,
       registerLiveMessageSink,
+      hasTurnCompletionOwner,
       clearAcpLoadError,
       attachDelegationChild,
       detachDelegationChild,
@@ -9291,6 +9356,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       registerOpenTabKeys,
       registerLiveSurfaceKeys,
       registerLiveMessageSink,
+      hasTurnCompletionOwner,
       clearAcpLoadError,
       attachDelegationChild,
       detachDelegationChild,

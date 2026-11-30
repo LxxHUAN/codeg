@@ -9435,6 +9435,10 @@ export interface DeepSeekProviderRoutes {
 
 export type GroupChatMode = "group" | "team"
 export type SingleExecPolicy = "hybrid" | "sub_acp" | "in_session"
+export type GroupChatWikiLocation =
+  | "project_team_wiki"
+  | "custom_dir"
+  | "legacy"
 
 export interface GroupMemberSpec {
   id: string
@@ -9442,6 +9446,7 @@ export interface GroupMemberSpec {
   role: string
   agentType: AgentType
   strengths: string[]
+  persona?: string | null
   promptMd?: string | null
   color: string
   short: string
@@ -9456,6 +9461,8 @@ export interface GroupChatRoom {
   folderId?: number | null
   workspacePath?: string | null
   collabDir: string
+  wikiLocation?: GroupChatWikiLocation
+  collabRules?: string | null
   maxRounds: number
   singleExecPolicy: SingleExecPolicy
   workbuddyTeamId?: string | null
@@ -9471,6 +9478,8 @@ export interface CreateGroupChatRoomRequest {
   members: GroupMemberSpec[]
   folderId?: number | null
   workspacePath?: string | null
+  customWikiDir?: string | null
+  collabRules?: string | null
   maxRounds?: number
   singleExecPolicy?: SingleExecPolicy
   workbuddyTeamId?: string | null
@@ -9483,6 +9492,8 @@ export interface UpdateGroupChatRoomRequest {
   conversationId?: number
   lead?: GroupMemberSpec
   members?: GroupMemberSpec[]
+  /** Omit or pass null to keep the current rules. An empty string restores defaults. */
+  collabRules?: string | null
 }
 
 export interface WorkBuddyExpertTeamTemplate {

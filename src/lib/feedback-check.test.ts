@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import {
   feedbackCheckHasContent,
   parseFeedbackCheckOutcome,
+  summarizePrivateFeedbackCheck,
 } from "./feedback-check"
 
 // Real strings captured from a Codex session transcript (the persisted
@@ -11,6 +12,15 @@ const CODEX_WITH_FEEDBACK =
   'Wall time: 0.0029 seconds\nOutput:\n{"count":1,"feedback":[{"created_at":"2026-06-09T07:47:12.920050Z","text":"还有package"}]}'
 const CODEX_NO_FEEDBACK =
   'Wall time: 0.0017 seconds\nOutput:\n{"count":0,"feedback":[]}'
+
+const WRAP_UP_DELIVERY = [
+  "【立即收束 · 最高优先级】请立即收束房间「测试」的当前任务。",
+  "停止新派发和新角色阶段。使用当前已经完成的结果，停止等待仍在运行的成员。",
+  "更新 D:\\work\\wiki\\index.md，输出最终结论、已获得的产物路径和仍未完成的事项。",
+].join("\n")
+const NUMBERED_FEEDBACK =
+  "The user sent 2 message(s) while you were working. Treat this as high-priority steering.\n" +
+  `1. ${WRAP_UP_DELIVERY}\n2. Keep CSV working\nCheck column order\n`
 
 describe("parseFeedbackCheckOutcome", () => {
   it("parses the Codex exec-wrapped envelope with feedback", () => {
@@ -131,6 +141,36 @@ describe("parseFeedbackCheckOutcome", () => {
         { createdAt: null, text: "second note" },
       ],
     })
+  })
+
+  it.each([
+    ["numbered text", NUMBERED_FEEDBACK],
+    [
+      "wrapped MCP content",
+      JSON.stringify({
+        result: { content: [{ type: "text", text: NUMBERED_FEEDBACK }] },
+        error: null,
+      }),
+    ],
+  ])("shows the wrap-up label from %s", (_name, output) => {
+    expect(parseFeedbackCheckOutcome(output)).toEqual({
+      entries: [
+        { createdAt: null, text: "立即收束" },
+        { createdAt: null, text: "Keep CSV working\nCheck column order" },
+      ],
+    })
+  })
+
+  it("keeps a truncated Pull result private when its JSON cannot be parsed", () => {
+    const preview = JSON.stringify({
+      count: 1,
+      feedback: [{ text: WRAP_UP_DELIVERY }],
+    }).slice(0, -2)
+    expect(parseFeedbackCheckOutcome(preview)).toEqual({
+      entries: [{ createdAt: null, text: "立即收束" }],
+    })
+    expect(summarizePrivateFeedbackCheck(preview)).toBe("立即收束")
+    expect(feedbackCheckHasContent(preview)).toBe(true)
   })
 
   it("returns null for in-flight (no output) and unrecognized text", () => {

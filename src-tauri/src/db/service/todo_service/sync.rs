@@ -5,7 +5,6 @@ use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
-use crate::acp::types::PromptInputBlock;
 use crate::db::entities::{automation, automation_run, conversation, todo_attachment, todo_conversation_state as state, todo_conversation_turn_event as event, todo_goal as goal, todo_goal_conversation as link, work_task};
 use crate::db::error::DbError;
 use crate::db::AppDatabase;
@@ -165,8 +164,18 @@ pub async fn unlink_conversation_goal(db: &DatabaseConnection, req: UnlinkConver
     emit(emitter, req.conversation_id, context.active_goal_id.clone(), None);
     Ok(context)
 }
-pub async fn prepare_conversation_turn_todo_injection(db: &DatabaseConnection, emitter: Option<&EventEmitter>, cid: i32, track_todo_goal: Option<bool>, turn_key: String, first_prompt_title: Option<String>, user_prompt_preview: Option<String>) -> Result<Option<(PromptInputBlock, PendingTodoTurnMeta)>, DbError> {
-    if !is_conversation_todo_eligible(db, cid).await? { return Ok(None); }
+pub async fn prepare_conversation_turn_todo_injection(
+    db: &DatabaseConnection,
+    emitter: Option<&EventEmitter>,
+    cid: i32,
+    track_todo_goal: Option<bool>,
+    turn_key: String,
+    first_prompt_title: Option<String>,
+    user_prompt_preview: Option<String>,
+) -> Result<Option<(String, PendingTodoTurnMeta)>, DbError> {
+    if !is_conversation_todo_eligible(db, cid).await? {
+        return Ok(None);
+    }
     let old = state::Entity::find_by_id(cid).one(db).await?;
     let enabled = track_todo_goal.unwrap_or_else(|| old.as_ref().map_or(true, |r| r.tracking_enabled));
     match old {
@@ -196,7 +205,18 @@ pub async fn prepare_conversation_turn_todo_injection(db: &DatabaseConnection, e
         }
     }
     let (suffix, refs) = todo_sync::build_todo_prompt_suffix(active.as_ref(), &linked, &recent);
-    Ok(Some((PromptInputBlock::Text { text: suffix }, PendingTodoTurnMeta { conversation_id: cid, turn_key, first_prompt_title, user_prompt_preview, goal_ref_map: refs.goal_ref_map, subgoal_ref_map: refs.subgoal_ref_map, subgoal_title_map: refs.subgoal_title_map })))
+    Ok(Some((
+        suffix,
+        PendingTodoTurnMeta {
+            conversation_id: cid,
+            turn_key,
+            first_prompt_title,
+            user_prompt_preview,
+            goal_ref_map: refs.goal_ref_map,
+            subgoal_ref_map: refs.subgoal_ref_map,
+            subgoal_title_map: refs.subgoal_title_map,
+        },
+    )))
 }
 
 pub async fn mark_conversation_turn_skipped(db: &DatabaseConnection, conversation_id: i32, turn_key: &str) -> Result<(), DbError> {

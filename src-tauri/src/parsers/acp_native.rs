@@ -235,7 +235,8 @@ fn epoch_ms_to_utc(ms: u64) -> DateTime<Utc> {
 
 fn first_prompt_title(entries: &[TranscriptEntry]) -> Option<String> {
     let first = entries.iter().find(|e| e.k == EntryKind::Prompt)?;
-    let text = prompt_text(&first.p);
+    let mut text = prompt_text(&first.p);
+    super::sanitize_text(&mut text);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;

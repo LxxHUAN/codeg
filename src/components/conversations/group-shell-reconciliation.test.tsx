@@ -483,7 +483,7 @@ describe("a reparented view inherits its predecessor's runtime key", () => {
     // The mount effect that clears a deferred cleanup also takes the session
     // back from a release the previous view scheduled.
     expect(source).toMatch(
-      /claimRuntimeSession\(effectiveConversationId\)\s*setPendingCleanup\(effectiveConversationId, false\)/
+      /registerRuntimeConsumer\(effectiveConversationId\)\s*setPendingCleanup\(effectiveConversationId, false\)\s*return unregister/
     )
   })
 })

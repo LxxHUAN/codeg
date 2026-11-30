@@ -24,6 +24,10 @@ const conversationShellSource = readFileSync(
   resolve(process.cwd(), "src/components/chat/conversation-shell.tsx"),
   "utf8"
 )
+const composerLoadErrorSource = readFileSync(
+  resolve(process.cwd(), "src/components/chat/composer-load-error-banner.tsx"),
+  "utf8"
+)
 const globalsCssSource = readFileSync(
   resolve(process.cwd(), "src/app/globals.css"),
   "utf8"
@@ -668,24 +672,32 @@ describe("ConversationDetailPanel session-load failure surface", () => {
     expect(bannerEnd).toBeGreaterThan(bannerStart)
     const banner = source.slice(bannerStart, bannerEnd)
     expect(banner).toContain("hasPersistedConversation && acpLoadError")
-    expect(banner).toContain("handleReloadDetail")
-    expect(banner).toContain("handleOpenNewSession")
+    expect(banner).toContain("<ComposerLoadErrorBanner")
+    expect(banner).toContain(
+      "onReload={canShowDetailErrorActions ? handleReloadDetail : undefined}"
+    )
+    expect(banner).toMatch(
+      /onNewSession=\{\s*canShowDetailErrorActions \? handleOpenNewSession : undefined\s*\}/
+    )
+    expect(banner).toContain("recoveryCommand={conn.loadErrorCommand}")
     // A failure with a runnable fix (archived session → `codex unarchive
     // <id>`) offers it as a copy action. The message itself renders in a
     // one-line ellipsized strip, so a 36-char session id inside the prose is
     // exactly what gets truncated away — the button is what makes the
     // command reachable at all, and it must not show when there is no
     // command to copy.
-    expect(banner).toContain("{recoveryCommand && (")
-    expect(banner).toContain("handleCopyRecoveryCommand")
+    expect(composerLoadErrorSource).toContain("{recoveryCommand && (")
+    expect(composerLoadErrorSource).toContain("handleCopyRecoveryCommand")
     // Every action is shrink-0 and the message is the only elastic child, so
     // a third action has to be able to wrap. Without `flex-wrap` plus a floor
     // under the message, the row silently pushes "New conversation" outside
     // the banner at narrow widths (measured 34-172px past the edge at
     // 320-384px) — i.e. adding a recovery action would break the two that
     // were already there.
-    expect(banner).toContain("flex w-full flex-wrap items-center")
-    expect(banner).toContain("min-w-40 flex-1 overflow-hidden")
+    expect(composerLoadErrorSource).toContain(
+      "flex w-full flex-wrap items-center"
+    )
+    expect(composerLoadErrorSource).toContain("min-w-40 flex-1 overflow-hidden")
     // The shell renders the banner inside the composer dock, constrained to
     // the same message-column width as the input it replaces.
     const dockIdx = conversationShellSource.indexOf("{composerBanner && (")

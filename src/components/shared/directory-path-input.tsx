@@ -29,6 +29,8 @@ interface DirectoryPathInputProps {
   className?: string
   /** Tooltip and accessible name for the picker button. */
   browseLabel?: string
+  /** Show the picker label alongside its icon. */
+  showBrowseLabel?: boolean
   /** Title of the in-app browser; defaults to its own generic one. */
   browserTitle?: string
   /** Directory the in-app browser opens at; defaults to the user's home. */
@@ -52,6 +54,7 @@ export function DirectoryPathInput({
   disabled,
   className,
   browseLabel,
+  showBrowseLabel = false,
   browserTitle,
   initialPath,
 }: DirectoryPathInputProps) {
@@ -89,7 +92,7 @@ export function DirectoryPathInput({
             <Tooltip>
               <TooltipTrigger asChild>
                 <InputGroupButton
-                  size="icon-xs"
+                  size={showBrowseLabel ? "xs" : "icon-xs"}
                   variant="ghost"
                   type="button"
                   onClick={handleBrowse}
@@ -101,6 +104,7 @@ export function DirectoryPathInput({
                   ) : (
                     <FolderSearch className="size-3.5" />
                   )}
+                  {showBrowseLabel && label}
                 </InputGroupButton>
               </TooltipTrigger>
               <TooltipContent>{label}</TooltipContent>

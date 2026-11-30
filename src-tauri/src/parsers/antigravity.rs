@@ -1855,9 +1855,12 @@ fn project_steps(steps: &[Step]) -> SessionParse {
             yielded = false;
         }
         if let Some(user_input) = step.user_input.as_ref() {
-            let Some(text) = user_input_text(user_input) else {
+            let Some(mut text) = user_input_text(user_input) else {
                 continue;
             };
+            if super::sanitize_text(&mut text) && text.trim().is_empty() {
+                continue;
+            }
             parsed
                 .first_user_text
                 .get_or_insert_with(|| title_from_user_text(&text));

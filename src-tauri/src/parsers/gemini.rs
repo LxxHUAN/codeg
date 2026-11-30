@@ -673,8 +673,9 @@ impl GeminiParser {
             .get("summary")
             .and_then(|v| v.as_str())
             .map(str::trim)
+            .map(super::strip_for_title)
             .filter(|s| !s.is_empty())
-            .map(|s| truncate_str(s, 100));
+            .map(|s| truncate_str(&s, 100));
 
         let topic_title = messages.iter().rev().find_map(|m| {
             m.get("toolCalls")
@@ -686,8 +687,9 @@ impl GeminiParser {
                                 .and_then(|a| a.get("title"))
                                 .and_then(|t| t.as_str())
                                 .map(str::trim)
+                                .map(super::strip_for_title)
                                 .filter(|t| !t.is_empty())
-                                .map(|t| truncate_str(t, 100))
+                                .map(|t| truncate_str(&t, 100))
                         } else {
                             None
                         }
@@ -699,8 +701,9 @@ impl GeminiParser {
             .iter()
             .filter(|m| m.get("type").and_then(|t| t.as_str()) == Some("user"))
             .filter_map(Self::extract_message_text)
-            .find(|t| !t.trim_start().starts_with("<session_context"))
-            .map(|t| title_from_user_text(&t));
+            .filter(|t| !t.trim_start().starts_with("<session_context"))
+            .map(|t| title_from_user_text(&t))
+            .find(|t| !t.is_empty());
 
         let title = summary_title.or(topic_title).or(fallback_title);
 

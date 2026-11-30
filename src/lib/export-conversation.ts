@@ -6,6 +6,7 @@ import type {
   TurnUsage,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
+import { summarizePrivateFeedbackCheck } from "@/lib/feedback-check"
 import { downloadImage } from "@/lib/image-download"
 import { saveTextFile, type SaveFileResult } from "@/lib/save-file"
 import { toPng } from "html-to-image"
@@ -196,7 +197,10 @@ function blocksToMarkdown(
             .join("\n")}`
         }
         case "tool_result": {
-          const content = formatToolContent(block.output_preview)
+          const content = formatToolContent(
+            summarizePrivateFeedbackCheck(block.output_preview) ??
+              block.output_preview
+          )
           const label = block.is_error ? labels.toolError : labels.toolResult
           if (!content) return `> *${label}*`
           return `> *${label}:*\n>\n${content
@@ -246,7 +250,10 @@ function blocksToHtml(blocks: ContentBlock[], labels: ExportLabels): string {
           return `<details class="tool-use"><summary class="tool-summary">${escapeHtml(name)}</summary>${content ? `<div class="tool-content">${escapeHtml(content).replace(/\n/g, "<br>")}</div>` : ""}</details>`
         }
         case "tool_result": {
-          const content = formatToolContent(block.output_preview)
+          const content = formatToolContent(
+            summarizePrivateFeedbackCheck(block.output_preview) ??
+              block.output_preview
+          )
           const label = block.is_error ? labels.toolError : labels.toolResult
           return `<details class="tool-result ${block.is_error ? "error" : ""}"><summary class="tool-summary">${escapeHtml(label)}</summary>${content ? `<div class="tool-content">${escapeHtml(content).replace(/\n/g, "<br>")}</div>` : ""}</details>`
         }
