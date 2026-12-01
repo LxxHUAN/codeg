@@ -89,7 +89,15 @@ function DetailRow({ label, value }: { label: string; value: string }) {
  * the store holds no entry at all and the params come from what `connect()` last
  * recorded for this key (see `AcpActionsValue.reconnect`).
  */
-export function ComposerConnectionStatus({ tabId }: { tabId: string | null }) {
+export function ComposerConnectionStatus({
+  tabId,
+  localError,
+  onReconnect,
+}: {
+  tabId: string | null
+  localError?: string
+  onReconnect?: () => Promise<unknown>
+}) {
   const t = useTranslations("Folder.statusBar.connection")
   const store = useConnectionStore()
   const { reconnect, getReconnectInfo } = useAcpActions()
@@ -138,8 +146,10 @@ export function ComposerConnectionStatus({ tabId }: { tabId: string | null }) {
   )
   const failedConnect = !conn && !connectPending ? connectError : undefined
   const status =
-    conn?.status ??
-    (connectPending ? "connecting" : failedConnect ? "error" : null)
+    localError && !connectPending
+      ? "error"
+      : (conn?.status ??
+        (connectPending ? "connecting" : failedConnect ? "error" : null))
   // What went wrong, in one line: the live connection's error, or why the
   // last connect attempt failed.
   const errorText =
@@ -148,7 +158,7 @@ export function ComposerConnectionStatus({ tabId }: { tabId: string | null }) {
       ? failedConnect.detail
         ? `${failedConnect.title} · ${failedConnect.detail}`
         : failedConnect.title
-      : null)
+      : (localError ?? null))
 
   const statusKey = toConnStatus(status)
   const statusLabel = t(statusKey)
@@ -186,18 +196,18 @@ export function ComposerConnectionStatus({ tabId }: { tabId: string | null }) {
   // a viewer's only detaches and re-attaches, leaving the owner's agent alone —
   // so only the former is worth warning about.
   const destructive = conn != null && !conn.isViewer && isConnectionBusy(conn)
-  const canReconnect = reconnectInfo !== null
+  const canReconnect = reconnectInfo !== null || onReconnect != null
 
   const handleReconnect = useCallback(() => {
     if (!tabId) return
     setPending(true)
-    void reconnect(tabId)
+    void (onReconnect ? onReconnect() : reconnect(tabId))
       .catch(() => {
         // connect() notifies its own failures (with the agent-settings
         // action); the status icon flipping to `error` is the local signal.
       })
       .finally(() => setPending(false))
-  }, [reconnect, tabId])
+  }, [onReconnect, reconnect, tabId])
 
   // The trigger keeps the native `title` (hover tooltip) it had as a plain span,
   // so the detail is still one hover away now that a click opens the popover.

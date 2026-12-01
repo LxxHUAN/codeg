@@ -12,19 +12,26 @@
 //! does not depend on it. Hidden assistants, and ones whose work agent is
 //! turned off, are not delegated to.
 
+#[cfg(feature = "runtime-core")]
 use std::path::PathBuf;
+#[cfg(feature = "runtime-core")]
 use std::sync::Arc;
 
+#[cfg(feature = "runtime-core")]
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "runtime-core")]
 use crate::acp::delegation::types::{AgentDelegationDefaults, DelegationAssistant};
+#[cfg(feature = "runtime-core")]
 use crate::db::AppDatabase;
+#[cfg(feature = "runtime-core")]
 use crate::models::personal_agent_bots::BotAvatar;
 use crate::models::AgentType;
 
 /// One of the owner's assistants as a delegation may run as it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "runtime-core")]
 pub struct DelegatableAssistant {
     /// Its row (`personal_agent.id`).
     pub id: i32,
@@ -47,6 +54,7 @@ pub struct DelegatableAssistant {
 /// The broker's view of the owner's assistants. A trait so the broker and
 /// the listener can be tested without a database.
 #[async_trait]
+#[cfg(feature = "runtime-core")]
 pub trait AssistantLookup: Send + Sync {
     /// The assistant `uid` names, if a delegation may run as it right now:
     /// it exists, is not deleted or hidden, and its work agent is on.
@@ -75,9 +83,11 @@ pub trait AssistantLookup: Send + Sync {
 
 /// No assistants at all — the default for brokers built without a database.
 #[derive(Default, Clone)]
+#[cfg(feature = "runtime-core")]
 pub struct NoAssistants;
 
 #[async_trait]
+#[cfg(feature = "runtime-core")]
 impl AssistantLookup for NoAssistants {
     async fn by_uid(&self, _uid: &str) -> Option<DelegatableAssistant> {
         None
@@ -94,11 +104,13 @@ impl AssistantLookup for NoAssistants {
 
 /// [`AssistantLookup`] over the live database (and the data dir, where
 /// their personas are).
+#[cfg(feature = "runtime-core")]
 pub struct DbAssistantLookup {
     pub db: Arc<AppDatabase>,
     pub data_dir: PathBuf,
 }
 
+#[cfg(feature = "runtime-core")]
 impl DbAssistantLookup {
     async fn delegatable(
         &self,
@@ -137,6 +149,7 @@ impl DbAssistantLookup {
 }
 
 #[async_trait]
+#[cfg(feature = "runtime-core")]
 impl AssistantLookup for DbAssistantLookup {
     async fn by_uid(&self, uid: &str) -> Option<DelegatableAssistant> {
         let row = self
@@ -260,6 +273,7 @@ impl AssistantLookup for DbAssistantLookup {
     }
 }
 
+#[cfg(feature = "runtime-core")]
 impl From<DelegatableAssistant> for DelegationAssistant {
     fn from(a: DelegatableAssistant) -> Self {
         DelegationAssistant {
@@ -293,6 +307,7 @@ pub struct AssistantRosterEntry {
     pub agent_type: AgentType,
 }
 
+#[cfg(feature = "runtime-core")]
 impl From<&DelegatableAssistant> for AssistantRosterEntry {
     fn from(a: &DelegatableAssistant) -> Self {
         AssistantRosterEntry {
@@ -308,6 +323,7 @@ impl From<&DelegatableAssistant> for AssistantRosterEntry {
 /// The roster as a companion is sent it: whole to one that names
 /// assistants by uid (`bots`); to one from before uids, only those it can
 /// name — the ones converted from the collaboration settings, by that id.
+#[cfg(feature = "runtime-core")]
 pub fn roster_for_companion(
     roster: Vec<AssistantRosterEntry>,
     bots: bool,
@@ -367,6 +383,7 @@ pub fn roster_for_schema(roster: &[AssistantRosterEntry]) -> String {
 /// assistants that ARE usable and tells the agent not to fall back to an agent
 /// of its choosing: that would drop the assistant's options and instructions
 /// without the user ever knowing.
+#[cfg(feature = "runtime-core")]
 pub fn assistant_not_found_message(asked: &str, roster: &[AssistantRosterEntry]) -> String {
     let available = if roster.is_empty() {
         "There are no usable assistants right now.".to_string()
@@ -411,6 +428,7 @@ mod tests {
         assert!(empty.contains("No assistants could be delegated to"));
     }
 
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn the_refusal_names_the_usable_assistants_and_forbids_a_fallback() {
         let text = assistant_not_found_message("9", &[entry(3, "Reviewer", "ignored here")]);
@@ -425,6 +443,7 @@ mod tests {
     /// which resolves through the collaboration settings' id it came from:
     /// it is sent only those, by that id — never a row id, which would name
     /// another assistant there.
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn a_companion_from_before_uids_is_sent_only_the_assistants_it_can_name() {
         let made = |id: i32, legacy_id: Option<i32>| DelegatableAssistant {

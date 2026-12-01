@@ -18,6 +18,7 @@ import messages from "@/i18n/messages/zh-CN.json"
 import {
   todoGetGoal,
   todoCreateGoal,
+  todoImportMarkdown,
   todoListGoals,
   todoListTurnEvents,
   todoUpdateGoal,
@@ -28,20 +29,23 @@ import type {
   TodoGoalDetail,
   TodoConversationTurnEventItem,
   TodoConversationSyncEventPayload,
+  TodoTurnEventListQuery,
 } from "@/lib/types"
+import { TodoChromeActions } from "./todo-chrome"
 import { TodoPage } from "./todo-page"
 import { announceTodoChanged, requestSelectTodoGoal } from "./todo-shared"
 
 vi.mock("@/lib/api", () => ({
   todoGetGoal: vi.fn(),
   todoCreateGoal: vi.fn(),
+  todoImportMarkdown: vi.fn(),
   todoListGoals: vi.fn(),
   todoListTurnEvents: vi.fn(async () => []),
   todoUpdateGoal: vi.fn(),
   todoUndoConversationTurnEvent: vi.fn(),
   todoRebindConversationTurnEvent: vi.fn(),
 }))
-const { subscribe } = vi.hoisted(() => ({
+const { subscribe, onTransportReconnect } = vi.hoisted(() => ({
   subscribe: vi
     .fn<
       (
@@ -50,10 +54,13 @@ const { subscribe } = vi.hoisted(() => ({
       ) => Promise<() => void>
     >()
     .mockResolvedValue(() => {}),
+  onTransportReconnect: vi.fn<(callback: () => void) => () => void>(
+    () => () => {}
+  ),
 }))
 vi.mock("@/lib/platform", () => ({
   subscribe,
-  onTransportReconnect: () => () => {},
+  onTransportReconnect,
 }))
 vi.mock("./todo-dispatch-dialog", () => ({ TodoDispatchDialog: () => null }))
 vi.mock("@/stores/app-workspace-store", () => ({
@@ -96,6 +103,53 @@ function mount() {
     </NextIntlClientProvider>
   )
 }
+
+it.each(["newGoal", "import"] as const)(
+  "handles a cold chrome %s click when the TODO page mounts",
+  async (action) => {
+    const picker = vi
+      .spyOn(HTMLInputElement.prototype, "click")
+      .mockImplementation(() => {})
+    const renderTodo = (ready: boolean) => (
+      <NextIntlClientProvider locale="zh-CN" messages={messages}>
+        <TodoChromeActions buttonClassName="" iconClassName="" />
+        {ready && <TodoPage />}
+      </NextIntlClientProvider>
+    )
+    const { container, rerender } = render(renderTodo(false))
+    try {
+      fireEvent.click(screen.getByTitle(messages.Todo[action]))
+      const markdown = "# Imported goal"
+      if (action === "import") {
+        expect(picker).toHaveBeenCalledTimes(1)
+        vi.mocked(todoImportMarkdown).mockResolvedValue(first)
+        const file = new File([markdown], "goal.md", { type: "text/markdown" })
+        Object.defineProperty(file, "text", { value: async () => markdown })
+        fireEvent.change(container.querySelector('input[type="file"]')!, {
+          target: { files: [file] },
+        })
+        expect(todoImportMarkdown).not.toHaveBeenCalled()
+      }
+
+      rerender(renderTodo(true))
+      if (action === "newGoal") {
+        expect(
+          await screen.findByRole("dialog", { name: messages.Todo.newGoal })
+        ).toBeVisible()
+      } else {
+        await waitFor(() =>
+          expect(todoImportMarkdown).toHaveBeenCalledExactlyOnceWith({
+            markdown,
+            folderId: null,
+            mdSyncPath: null,
+          })
+        )
+      }
+    } finally {
+      picker.mockRestore()
+    }
+  }
+)
 
 it("sorts auxiliary goals, updates saved progress in place and opens the selected goal", async () => {
   const user = userEvent.setup()
@@ -237,9 +291,7 @@ it("moves cards with drag and accessible controls, updates locally and respects 
     status: "paused",
   })
   expect(todoListGoals).toHaveBeenCalledTimes(1)
-  await user.click(
-    screen.getByRole("button", { name: messages.Todo.list })
-  )
+  await user.click(screen.getByRole("button", { name: messages.Todo.list }))
   expect(container.querySelector('[data-goal-row="First"]')).toBeInTheDocument()
 })
 
@@ -570,16 +622,24 @@ it("preserves a local change across an older list read while still accepting its
   ).toHaveTextContent("1")
 })
 
-it("renders the lower revision after undo and saves only the restored checklist", async () => {
+it("renders the lower revision with a higher write version after undo", async () => {
   const user = userEvent.setup()
   vi.mocked(todoListGoals).mockResolvedValue([
-    { ...first, rev: 2, title: "Edited", subgoalsMd: "- [ ] Superseded" },
+    {
+      ...first,
+      rev: 2,
+      writeVersion: 4,
+      title: "Edited",
+      subgoalsMd: "- [ ] Superseded",
+    },
   ])
   vi.mocked(todoListTurnEvents).mockResolvedValue([turn])
   mount()
   await screen.findByDisplayValue("Edited")
   expect(screen.getByDisplayValue("Superseded")).toBeVisible()
-  vi.mocked(todoListGoals).mockResolvedValue([{ ...first, rev: 1 }])
+  vi.mocked(todoListGoals).mockResolvedValue([
+    { ...first, rev: 1, writeVersion: 5 },
+  ])
   await user.click(
     screen.getByRole("button", { name: messages.Todo.sessionUndoTurn })
   )
@@ -587,6 +647,8 @@ it("renders the lower revision after undo and saves only the restored checklist"
   expect(screen.getByDisplayValue("First task")).toBeVisible()
   vi.mocked(todoUpdateGoal).mockResolvedValue({
     ...first,
+    rev: 2,
+    writeVersion: 6,
     subgoalsMd: "- [x] First task",
   })
   await user.click(
@@ -594,6 +656,7 @@ it("renders the lower revision after undo and saves only the restored checklist"
   )
   expect(todoUpdateGoal).toHaveBeenLastCalledWith(first.id, {
     subgoalsMd: "- [x] First task",
+    expectedVersion: 5,
   })
 })
 
@@ -700,9 +763,13 @@ it("loads older pending events and keeps them visible after an undo refresh", as
   const user = userEvent.setup()
   const firstPage = Array.from({ length: 50 }, (_, i) => ({
     ...turn,
-    id: String(100 - i),
+    id: String(100 - i).padStart(3, "0"),
   }))
-  const earlier = { ...turn, summary: "Earlier pending turn" }
+  const earlier = {
+    ...turn,
+    createdAt: "2026-11-30T11:00:00Z",
+    summary: "Earlier pending turn",
+  }
   const list = vi.mocked(todoListTurnEvents)
   list.mockImplementation(async (q) =>
     q?.goalId ? [] : q?.beforeId ? [earlier] : firstPage
@@ -719,7 +786,7 @@ it("loads older pending events and keeps them visible after an undo refresh", as
   expect(todoListTurnEvents).toHaveBeenCalledWith({
     limit: 50,
     beforeCreatedAt: turn.createdAt,
-    beforeId: "51",
+    beforeId: "051",
   })
   const earlierSummary = await screen.findByText(earlier.summary)
   expect(earlierSummary).toBeVisible()
@@ -741,4 +808,280 @@ it("loads older pending events and keeps them visible after an undo refresh", as
   expect(list).toHaveBeenLastCalledWith({ limit: 51 })
   expect(screen.getByText(earlier.summary)).toBeVisible()
   expect(screen.getAllByRole("article")).toHaveLength(51)
+})
+
+function turnHistory(count: number): TodoConversationTurnEventItem[] {
+  return Array.from({ length: count }, (_, index) => {
+    const id = String(count - index).padStart(4, "0")
+    return {
+      ...turn,
+      id,
+      turnKey: id,
+      summary: `Turn ${id}`,
+      goalId: null,
+      goalTitle: null,
+      ops: [],
+      skippedLocked: [],
+      revertedAt: "2026-11-30T13:00:00Z",
+    }
+  })
+}
+
+function historyPage(
+  history: TodoConversationTurnEventItem[],
+  query?: TodoTurnEventListQuery
+) {
+  if (query?.goalId) return []
+  const { beforeCreatedAt, beforeId, limit = 50 } = query ?? {}
+  const cursor = history.findIndex(
+    (item) => item.createdAt === beforeCreatedAt && item.id === beforeId
+  )
+  if (beforeId && cursor < 0) throw new Error(`Unexpected cursor ${beforeId}`)
+  return history.slice(cursor + 1, cursor + 1 + Math.min(limit, 200))
+}
+
+const triageRead = vi.mocked(todoListTurnEvents)
+const moreHistory = () => screen.getByText(messages.Todo.sessionShowAllEvents)
+const triageRows = () =>
+  [...document.querySelectorAll("article > p")].map((row) => row.textContent)
+
+async function openTriage(history: TodoConversationTurnEventItem[], pages = 1) {
+  triageRead.mockImplementation(async (query) => historyPage(history, query))
+  mount()
+  await screen.findByDisplayValue("First task")
+  fireEvent.click(screen.getByText(messages.Todo.triage))
+  for (let page = 1; page < pages; page++) {
+    await act(async () => fireEvent.click(moreHistory()))
+  }
+  triageRead.mockClear()
+}
+
+function receiveTurnChange(eventId: string) {
+  subscribe.mock.calls[0][1]({
+    conversationId: turn.conversationId,
+    activeGoalId: first.id,
+    eventId,
+    reason: null,
+  })
+}
+
+function deferredHistoryPage() {
+  let resolve!: (items: TodoConversationTurnEventItem[]) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<TodoConversationTurnEventItem[]>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+
+it("merges new activity by id above 250 loaded turns and keeps the older cursor", async () => {
+  const history = turnHistory(275)
+  await openTriage(history, 5)
+  expect(triageRows()).toHaveLength(250)
+
+  const newTurn = {
+    ...history[0],
+    id: "0276",
+    turnKey: "0276",
+    summary: "New Triage activity",
+    createdAt: "2026-11-30T12:00:00.000001Z",
+    revertedAt: null,
+  }
+  history.unshift(newTurn)
+  await act(async () => receiveTurnChange(newTurn.id))
+  expect(triageRows()).toEqual(
+    history.slice(0, 251).map(({ summary }) => summary)
+  )
+  expect(triageRead).toHaveBeenCalledExactlyOnceWith({ limit: 50 })
+
+  await act(async () => receiveTurnChange(newTurn.id))
+  expect(triageRows()).toHaveLength(251)
+  await act(async () => fireEvent.click(moreHistory()))
+  expect(triageRead).toHaveBeenLastCalledWith({
+    beforeCreatedAt: turn.createdAt,
+    beforeId: "0026",
+    limit: 50,
+  })
+  expect(triageRows()).toEqual(history.map(({ summary }) => summary))
+  expect(screen.queryByText(messages.Todo.sessionShowAllEvents)).toBeNull()
+
+  history.unshift({
+    ...newTurn,
+    id: "0277",
+    turnKey: "0277",
+    summary: "Newest Triage activity",
+  })
+  await act(async () => receiveTurnChange("0277"))
+  expect(triageRows()).toHaveLength(277)
+  expect(screen.queryByText(messages.Todo.sessionShowAllEvents)).toBeNull()
+})
+
+it.each(["manual refresh", "reconnect", "older event notification"])(
+  "refreshes the entire loaded window on %s in requests of at most 200",
+  async (trigger) => {
+    const history = turnHistory(265)
+    await openTriage(history, 5)
+    history[230] = { ...history[230], summary: "Updated deep in history" }
+    await act(async () => {
+      if (trigger === "manual refresh") announceTodoChanged()
+      else if (trigger === "reconnect") onTransportReconnect.mock.calls[0][0]()
+      else receiveTurnChange(history[230].id)
+    })
+
+    expect(triageRows()).toEqual(
+      history.slice(0, 250).map(({ summary }) => summary)
+    )
+    expect(triageRead.mock.calls.some(([query]) => query?.beforeId)).toBe(true)
+    expect(
+      triageRead.mock.calls.every(([query]) => (query?.limit ?? 50) <= 200)
+    ).toBe(true)
+    expect(moreHistory()).toBeEnabled()
+  }
+)
+
+it("refreshes an older notified turn when new activity arrives during its read", async () => {
+  const history = turnHistory(125)
+  await openTriage(history, 2)
+  const slow = deferredHistoryPage()
+  history[75] = { ...history[75], summary: "Updated older turn" }
+  triageRead.mockReturnValueOnce(slow.promise)
+  act(() => receiveTurnChange(history[75].id))
+
+  const newest = {
+    ...history[0],
+    id: "0126",
+    turnKey: "0126",
+    summary: "Newest turn",
+    revertedAt: null,
+  }
+  history.unshift(newest)
+  await act(async () => receiveTurnChange(newest.id))
+  expect(triageRows()).toEqual(
+    history.slice(0, 101).map(({ summary }) => summary)
+  )
+
+  await act(async () => slow.resolve(history.slice(1, 51)))
+  expect(triageRows()[0]).toBe(newest.summary)
+  expect(triageRows()).toContain("Updated older turn")
+})
+
+it.each(["undo", "rebind"])(
+  "refreshes a deep record after %s from its Triage card",
+  async (action) => {
+    const history = turnHistory(265)
+    const original = {
+      ...history[230],
+      goalId: first.id,
+      goalTitle: first.title,
+      revertedAt: null,
+    }
+    history[230] = original
+    await openTriage(history, 5)
+    const article = screen.getByText(original.summary).closest("article")!
+    const row = within(article)
+    if (action === "undo") {
+      history[230] = { ...original, revertedAt: "2026-11-30T13:00:00Z" }
+      await act(async () =>
+        fireEvent.click(row.getByText(messages.Todo.sessionUndoTurn))
+      )
+    } else {
+      history[230] = { ...original, goalId: second.id, goalTitle: second.title }
+      fireEvent.change(row.getByRole("combobox"), {
+        target: { value: second.id },
+      })
+      await act(async () =>
+        fireEvent.click(row.getByText(messages.Todo.sessionRebindGoal))
+      )
+    }
+
+    expect(triageRows()).toHaveLength(250)
+    if (action === "undo") {
+      expect(todoUndoConversationTurnEvent).toHaveBeenCalledWith({
+        eventId: original.id,
+      })
+      const updatedRow = screen.getByText(original.summary).closest("article")!
+      expect(
+        within(updatedRow).getByText(messages.Todo.sessionReverted)
+      ).toBeVisible()
+    } else {
+      expect(todoRebindConversationTurnEvent).toHaveBeenCalledWith({
+        eventId: original.id,
+        targetGoalId: second.id,
+      })
+      expect(row.getByRole("button", { name: second.title })).toBeVisible()
+    }
+    expect(screen.getByText(history[249].summary)).toBeVisible()
+  }
+)
+
+it.each(["refresh", "load more"])(
+  "uses the refreshed cursor when %s starts first",
+  async (firstRequest) => {
+    const history = turnHistory(75)
+    await openTriage(history)
+    const refreshed = deferredHistoryPage()
+    const older = deferredHistoryPage()
+    let nextPageReads = 0
+    triageRead.mockImplementation((query) => {
+      if (!query?.beforeId) return refreshed.promise
+      if (++nextPageReads === 1 && firstRequest === "load more")
+        return older.promise
+      return Promise.resolve(historyPage(history, query))
+    })
+    history[0] = { ...history[0], summary: "Refreshed first turn" }
+
+    if (firstRequest === "load more") {
+      fireEvent.click(moreHistory())
+      act(() => announceTodoChanged())
+      expect(moreHistory()).toBeDisabled()
+      await act(async () => older.resolve(history.slice(50)))
+    } else {
+      act(() => announceTodoChanged())
+      expect(moreHistory()).toBeEnabled()
+      fireEvent.click(moreHistory())
+      expect(nextPageReads).toBe(0)
+    }
+
+    expect(triageRows()).toHaveLength(50)
+    await act(async () => refreshed.resolve(history.slice(0, 50)))
+    expect(nextPageReads).toBe(firstRequest === "load more" ? 2 : 1)
+    expect(triageRows()).toEqual(history.map(({ summary }) => summary))
+    expect(screen.queryByText(messages.Todo.sessionShowAllEvents)).toBeNull()
+  }
+)
+
+it("keeps the previous window when a later refresh page fails", async () => {
+  const history = turnHistory(265)
+  await openTriage(history, 5)
+  const previous = triageRows()
+  const failed = deferredHistoryPage()
+  history[0] = { ...history[0], summary: "New snapshot head" }
+  triageRead.mockImplementation((query) =>
+    query?.beforeId
+      ? failed.promise
+      : Promise.resolve(historyPage(history, query))
+  )
+  await act(async () => announceTodoChanged())
+  expect(triageRead.mock.calls.some(([query]) => query?.beforeId)).toBe(true)
+  await act(async () => failed.reject(new Error("Page unavailable")))
+  expect(triageRows()).toEqual(previous)
+  expect(moreHistory()).toBeEnabled()
+})
+
+it("keeps the older cursor available for retry after a failed load more", async () => {
+  const history = turnHistory(75)
+  await openTriage(history)
+  const failed = deferredHistoryPage()
+  triageRead.mockReturnValueOnce(failed.promise)
+  fireEvent.click(moreHistory())
+  await act(async () => failed.reject(new Error("Page unavailable")))
+  expect(triageRows()).toEqual(
+    history.slice(0, 50).map(({ summary }) => summary)
+  )
+  expect(moreHistory()).toBeEnabled()
+
+  await act(async () => fireEvent.click(moreHistory()))
+  expect(triageRead.mock.calls[1]).toEqual(triageRead.mock.calls[0])
+  expect(triageRows()).toHaveLength(75)
 })

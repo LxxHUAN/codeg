@@ -112,6 +112,62 @@ beforeEach(() => {
   vi.clearAllMocks()
 })
 
+it.each([
+  ["Markdown", exportAsMarkdown],
+  ["HTML", exportAsHtml],
+] as const)(
+  "strips only assistant TODO control blocks in %s",
+  async (format, exportConversation) => {
+    mockIsDesktop.mockReturnValue(true)
+    mockSave.mockResolvedValue("/out/conversation")
+    const data = makeData()
+    data.turns[0].blocks = [
+      { type: "text", text: "User <codeg-todo>user literal</codeg-todo>" },
+    ]
+    data.turns.push({
+      ...data.turns[0],
+      id: "t2",
+      role: "assistant",
+      blocks: [
+        { type: "text", text: "Before  \n\n<COdeg-to" },
+        {
+          type: "text",
+          text: 'do data-x="legacy">first secret</CODEG-TODO>\n\n    after<codeg-todo />\n<codeg-to',
+        },
+        {
+          type: "tool_result",
+          tool_use_id: "tool",
+          output_preview: "<codeg-todo>tool literal</codeg-todo>",
+          is_error: false,
+        },
+        {
+          type: "text",
+          text: "do>second secret</codeg-todo>Last</codeg-todo>  ",
+        },
+      ],
+    })
+
+    await exportConversation(data)
+
+    const { contents } = mockInvoke.mock.lastCall?.[1] as { contents: string }
+    for (const origin of ["user", "tool"]) {
+      expect(contents).toContain(
+        format === "Markdown"
+          ? `<codeg-todo>${origin} literal</codeg-todo>`
+          : `&lt;codeg-todo&gt;${origin} literal&lt;/codeg-todo&gt;`
+      )
+    }
+    expect(contents).not.toContain("first secret")
+    expect(contents).not.toContain("second secret")
+    expect(contents).not.toContain('data-x="legacy"')
+    expect(contents).toContain("    after")
+    expect(contents).toContain("Last  ")
+    expect(contents).toContain(
+      format === "Markdown" ? "Before  \n\n" : "Before  <br><br>"
+    )
+  }
+)
+
 // ---------------------------------------------------------------------------
 // exportAsMarkdown — the function that triggered issue #202.
 //
@@ -213,6 +269,43 @@ describe("exportAsHtml", () => {
       { name: "HTML", extensions: ["html"] },
     ])
     expect(mockInvoke.mock.calls[0][0]).toBe("save_text_file")
+  })
+})
+
+describe("Pull feedback in exports", () => {
+  it.each([
+    ["Markdown", exportAsMarkdown],
+    ["HTML", exportAsHtml],
+  ])("shows the wrap-up label in %s", async (_format, exportConversation) => {
+    mockIsDesktop.mockReturnValue(true)
+    mockSave.mockResolvedValue("/Users/me/out")
+    mockInvoke.mockResolvedValue(undefined)
+    const data = makeData()
+    data.turns.push({
+      id: "pull",
+      role: "assistant",
+      timestamp: "2026-05-27T00:00:01Z",
+      blocks: [
+        {
+          type: "tool_result",
+          tool_use_id: "feedback",
+          is_error: false,
+          output_preview: [
+            "The user sent 1 message(s) while you were working.",
+            "1. 【立即收束 · 最高优先级】请立即收束房间「测试」的当前任务。",
+            "停止新派发和新角色阶段。使用当前已经完成的结果，停止等待仍在运行的成员。",
+            "更新 D:\\work\\wiki\\index.md，输出最终结论、已获得的产物路径和仍未完成的事项。",
+          ].join("\n"),
+        },
+      ],
+    })
+
+    await exportConversation(data)
+
+    const { contents } = mockInvoke.mock.calls[0][1] as { contents: string }
+    expect(contents).toContain("立即收束")
+    expect(contents).not.toContain("最高优先级")
+    expect(contents).not.toContain("index.md")
   })
 })
 

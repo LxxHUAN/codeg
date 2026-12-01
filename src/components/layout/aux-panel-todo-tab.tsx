@@ -1,10 +1,12 @@
 "use client"
 
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
-import { todoUpdateGoal } from "@/lib/api"
+import { todoGetGoal, todoUpdateGoal } from "@/lib/api"
+import { isTodoVersionConflict, toErrorMessage } from "@/lib/app-error"
+import { getActiveTransportGeneration } from "@/lib/transport"
 import type { TodoGoalDetail } from "@/lib/types"
 import { useTodoGoalSync } from "@/components/todo/use-todo-goal-sync"
 import {
@@ -13,9 +15,11 @@ import {
   TodoStatusIcon,
 } from "@/components/todo/todo-icons"
 import {
+  computeSubgoalBlockKeys,
   countSubgoalBlocksProgress,
   parseSubgoalsMd,
   serializeSubgoalsMd,
+  type SubgoalBlock,
 } from "@/components/todo/todo-markdown"
 import {
   announceTodoChanged,
@@ -28,11 +32,77 @@ function isOpenGoal(goal: TodoGoalDetail) {
   return goal.status === "active" || goal.status === "planning"
 }
 
+type ChecklistIntent =
+  | { kind: "append"; text: string }
+  | {
+      kind: "toggle"
+      text: string
+      checked: boolean
+      index: number
+      fingerprint: string
+      scope: string
+      observedMarkdown: string
+      unique: boolean
+    }
+
+function taskFingerprint(block: SubgoalBlock) {
+  return block.kind === "task"
+    ? JSON.stringify([block.level, block.text, block.description])
+    : null
+}
+
+function applyIntent(
+  blocks: SubgoalBlock[],
+  intent: ChecklistIntent,
+  replay = false
+): SubgoalBlock[] | null {
+  if (intent.kind === "append") {
+    return [
+      ...blocks,
+      {
+        kind: "task",
+        level: 0,
+        checked: false,
+        text: intent.text,
+        description: "",
+      },
+    ]
+  }
+  const matches = blocks.flatMap((block, index) =>
+    taskFingerprint(block) === intent.fingerprint ? [index] : []
+  )
+  const index =
+    !replay && serializeSubgoalsMd(blocks) === intent.observedMarkdown
+      ? intent.index
+      : intent.unique &&
+          matches.length === 1 &&
+          subgoalScope(computeSubgoalBlockKeys(blocks)[matches[0]]) ===
+            intent.scope
+        ? matches[0]
+        : -1
+  const target = blocks[index]
+  if (target?.kind !== "task") return null
+  if (target.checked === intent.checked) return blocks
+  return blocks.map((block, i) =>
+    i === index ? { ...target, checked: intent.checked } : block
+  )
+}
+
+function subgoalScope(key: string) {
+  return key.replace(/:\d+$/, "")
+}
+
 export function AuxPanelTodoTab() {
   const t = useTranslations("Todo")
+  const backend = getActiveTransportGeneration()
   const { setRoute } = useWorkbenchRoute()
   const [goals, setGoals] = useState<TodoGoalDetail[]>([])
   const [quick, setQuick] = useState<Record<string, string>>({})
+  const [pending, setPending] = useState<Record<string, ChecklistIntent[]>>({})
+  const [unresolved, setUnresolved] = useState<
+    Record<string, ChecklistIntent[]>
+  >({})
+  const queues = useRef(new Map<string, Promise<void>>())
   const cards = useMemo(
     () =>
       [...goals]
@@ -42,13 +112,24 @@ export function AuxPanelTodoTab() {
             todoPriorityRank(a.priority) - todoPriorityRank(b.priority)
         )
         .map((goal) => {
-          const blocks = parseSubgoalsMd(goal.subgoalsMd)
+          const blocks = (pending[goal.id] ?? []).reduce(
+            (blocks, intent) => applyIntent(blocks, intent) ?? blocks,
+            parseSubgoalsMd(goal.subgoalsMd)
+          )
           return { goal, blocks, progress: countSubgoalBlocksProgress(blocks) }
         }),
-    [goals]
+    [goals, pending]
   )
   const onList = useCallback(
-    (list: TodoGoalDetail[]) => setGoals(list.filter(isOpenGoal)),
+    (list: TodoGoalDetail[], backendChanged?: boolean) => {
+      if (backendChanged) {
+        queues.current.clear()
+        setPending({})
+        setUnresolved({})
+        setQuick({})
+      }
+      setGoals(list.filter(isOpenGoal))
+    },
     []
   )
   const onGoal = useCallback((goal: TodoGoalDetail) => {
@@ -59,15 +140,102 @@ export function AuxPanelTodoTab() {
         : [...list, goal]
     })
   }, [])
-  const { changed } = useTodoGoalSync("aux-panel", onList, onGoal)
-  const save = async (goal: TodoGoalDetail, md: string) => {
-    try {
-      const updated = await todoUpdateGoal(goal.id, { subgoalsMd: md })
-      changed(updated)
-      announceTodoChanged({ source: "aux-panel", goal: updated })
-    } catch (error) {
-      toast.error(String(error))
+  const { changed, getConfirmedGoal } = useTodoGoalSync(
+    "aux-panel",
+    onList,
+    onGoal
+  )
+  const enqueue = (id: string, intent: ChecklistIntent) => {
+    const live = () => backend === getActiveTransportGeneration()
+    if (!live()) return
+    setPending((current) => ({
+      ...current,
+      [id]: [...(current[id] ?? []), intent],
+    }))
+    const save = async (replay: boolean) => {
+      if (!live()) return
+      const confirmed = getConfirmedGoal(id)
+      const blocks = parseSubgoalsMd(confirmed?.subgoalsMd ?? "")
+      const next = applyIntent(blocks, intent, replay)
+      if (!confirmed || !next) throw new Error(t("goalWriteConflict"))
+      if (next === blocks) return
+      const updated = await todoUpdateGoal(id, {
+        subgoalsMd: serializeSubgoalsMd(next),
+        ...(confirmed.writeVersion !== undefined && {
+          expectedVersion: confirmed.writeVersion,
+        }),
+      })
+      if (live() && changed(updated)) {
+        announceTodoChanged({ source: "aux-panel", goal: updated })
+      }
     }
+    const run = async () => {
+      try {
+        try {
+          await save(false)
+        } catch (error) {
+          if (
+            !live() ||
+            !isTodoVersionConflict(error) ||
+            (intent.kind === "toggle" && !intent.unique)
+          )
+            throw error
+          const fresh = await todoGetGoal(id)
+          if (!live()) return
+          changed(fresh)
+          await save(true)
+        }
+        if (live())
+          setUnresolved((current) => {
+            const drafts = current[id] ?? []
+            const resolved = drafts.findIndex((draft) => {
+              if (draft.kind === "append")
+                return intent.kind === "append" && draft.text === intent.text
+              return (
+                intent.kind === "toggle" &&
+                draft.fingerprint === intent.fingerprint &&
+                draft.scope === intent.scope &&
+                ((draft.unique && intent.unique) ||
+                  (draft.index === intent.index &&
+                    draft.observedMarkdown === intent.observedMarkdown))
+              )
+            })
+            return resolved < 0
+              ? current
+              : {
+                  ...current,
+                  [id]: drafts.filter((_, index) => index !== resolved),
+                }
+          })
+      } catch (error) {
+        if (!live()) return
+        setUnresolved((current) => ({
+          ...current,
+          [id]: [...(current[id] ?? []), intent],
+        }))
+        if (intent.kind === "append")
+          setQuick((current) => ({
+            ...current,
+            [id]: current[id] || intent.text,
+          }))
+        toast.error(
+          isTodoVersionConflict(error)
+            ? t("goalWriteConflict")
+            : toErrorMessage(error)
+        )
+      } finally {
+        if (live())
+          setPending((current) => ({
+            ...current,
+            [id]: (current[id] ?? []).filter((item) => item !== intent),
+          }))
+      }
+    }
+    const queued = (queues.current.get(id) ?? Promise.resolve()).then(run)
+    queues.current.set(id, queued)
+    void queued.then(() => {
+      if (queues.current.get(id) === queued) queues.current.delete(id)
+    })
   }
   return (
     <div className="h-full space-y-2 overflow-y-auto p-3">
@@ -130,18 +298,24 @@ export function AuxPanelTodoTab() {
                   <input
                     type="checkbox"
                     checked={block.checked}
-                    onChange={(e) =>
-                      void save(
-                        goal,
-                        serializeSubgoalsMd(
-                          blocks.map((b, i) =>
-                            i === idx && b.kind === "task"
-                              ? { ...b, checked: e.target.checked }
-                              : b
-                          )
-                        )
-                      )
-                    }
+                    onChange={(e) => {
+                      const fingerprint = taskFingerprint(block)!
+                      enqueue(goal.id, {
+                        kind: "toggle",
+                        text: block.text,
+                        checked: e.target.checked,
+                        index: idx,
+                        fingerprint,
+                        scope: subgoalScope(
+                          computeSubgoalBlockKeys(blocks)[idx]
+                        ),
+                        observedMarkdown: serializeSubgoalsMd(blocks),
+                        unique:
+                          blocks.filter(
+                            (row) => taskFingerprint(row) === fingerprint
+                          ).length === 1,
+                      })
+                    }}
                   />
                   <span
                     className={
@@ -159,19 +333,7 @@ export function AuxPanelTodoTab() {
                 event.preventDefault()
                 const text = quick[goal.id]?.trim()
                 if (!text) return
-                void save(
-                  goal,
-                  serializeSubgoalsMd([
-                    ...blocks,
-                    {
-                      kind: "task",
-                      level: 0,
-                      checked: false,
-                      text,
-                      description: "",
-                    },
-                  ])
-                )
+                enqueue(goal.id, { kind: "append", text })
                 setQuick((q) => ({ ...q, [goal.id]: "" }))
               }}
             >
@@ -191,6 +353,21 @@ export function AuxPanelTodoTab() {
                 {t("add")}
               </button>
             </form>
+            {!!unresolved[goal.id]?.length && (
+              <p
+                role="status"
+                className="mt-1 break-words text-xs text-destructive"
+              >
+                {t("unsavedChecklist")}{" "}
+                {unresolved[goal.id]
+                  .map((intent) =>
+                    intent.kind === "append"
+                      ? intent.text
+                      : `${intent.checked ? "☑" : "☐"} ${intent.text}`
+                  )
+                  .join(", ")}
+              </p>
+            )}
           </section>
         )
       })}

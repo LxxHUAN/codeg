@@ -63,9 +63,16 @@ const OPERATION_FRAME_VERSION: u8 = 1;
 const OPERATION_LINE_PREFIX: &str = "Codeg operation reference (internal): ";
 const MAX_OPERATION_ID_CHARS: usize = 64;
 
+const TODO_SYNC_FRAME_KIND: &str = "codeg_internal_todo_sync";
+const GROUP_CHAT_CONTEXT_FRAME_KIND: &str = "codeg_internal_group_chat";
+const PROMPT_CONTEXT_FRAME_VERSION: u8 = 1;
+const MAX_PROMPT_CONTEXT_FRAME_BYTES: usize = 256 * 1024;
+// Leave room for the envelope and a worst-case LF to CRLF rewrite in history.
+const MAX_PROMPT_CONTEXT_PAYLOAD_BYTES: usize = (MAX_PROMPT_CONTEXT_FRAME_BYTES - 256) / 2;
+
 /// Largest frame of any kind: the window the separated scan looks for a closing
 /// separator in.
-const MAX_INTERNAL_FRAME_BYTES: usize = MAX_ASSISTANT_BRIEF_FRAME_BYTES;
+const MAX_INTERNAL_FRAME_BYTES: usize = MAX_PROMPT_CONTEXT_FRAME_BYTES;
 
 /// One routed agent inside the frame — nothing but the wire slug.
 ///
@@ -648,26 +655,92 @@ pub(crate) fn operation_ids_in(text: &str) -> Vec<String> {
     ids
 }
 
+pub(crate) fn append_todo_sync(blocks: &mut Vec<PromptInputBlock>, text: &str) {
+    append_prompt_context(blocks, text, TODO_SYNC_FRAME_KIND);
+}
+
+pub(crate) fn append_group_chat_context(blocks: &mut Vec<PromptInputBlock>, text: &str) {
+    append_prompt_context(blocks, text, GROUP_CHAT_CONTEXT_FRAME_KIND);
+}
+
+fn append_prompt_context(blocks: &mut Vec<PromptInputBlock>, text: &str, kind: &str) {
+    let clean = text.replace(ROUTE_FRAME_SEPARATOR, "");
+    if clean.trim().is_empty() {
+        return;
+    }
+    let mut remaining = clean.as_str();
+    while !remaining.is_empty() {
+        let mut end = remaining.len().min(MAX_PROMPT_CONTEXT_PAYLOAD_BYTES);
+        while !remaining.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < remaining.len() {
+            if let Some(newline) = remaining[..end].rfind('\n').filter(|&at| at >= end / 2) {
+                end = newline + 1;
+            }
+        }
+        let (chunk, rest) = remaining.split_at(end);
+        let descriptor = FrameDescriptor::fresh(kind, PROMPT_CONTEXT_FRAME_VERSION);
+        let footer = prompt_context_footer(&descriptor.nonce);
+        let header = serde_json::to_string(&descriptor).expect("frame descriptor is serializable");
+        blocks.push(PromptInputBlock::Text {
+            text: format!(
+                "{ROUTE_FRAME_SEPARATOR}{header}\n{chunk}{footer}\n{ROUTE_FRAME_SEPARATOR}"
+            ),
+        });
+        remaining = rest;
+    }
+}
+
+fn prompt_context_footer(nonce: &str) -> String {
+    format!("\n{{\"codegInternalEnd\":\"{nonce}\"}}")
+}
+
+// The nonce ties the closing line to the descriptor. Context is left as raw
+// Markdown for the agent, so the number of lines can vary and CRLF is valid.
+fn prompt_context_end(text: &str, kind: &str) -> Option<usize> {
+    let (header, remainder) = text.split_once('\n')?;
+    let header = header.strip_suffix('\r').unwrap_or(header);
+    let descriptor: FrameDescriptor = serde_json::from_str(header).ok()?;
+    if !descriptor.is(kind, PROMPT_CONTEXT_FRAME_VERSION)
+        || serde_json::to_string(&descriptor).ok()? != header
+    {
+        return None;
+    }
+    let footer = prompt_context_footer(&descriptor.nonce);
+    let end = text.len() - remainder.len() + remainder.find(&footer)? + footer.len();
+    let trailing = &text[end..];
+    Some(
+        end + if trailing.starts_with("\r\n") {
+            2
+        } else {
+            usize::from(trailing.starts_with('\n'))
+        },
+    )
+}
+
 /// Every kind of internal frame codeg appends to an agent-bound prompt.
 ///
-/// They share the envelope — the reserved separator around a body of exactly
-/// three newline-terminated lines that opens with a `{"kind":…}` descriptor —
-/// and the identity rule: a candidate counts only if the CURRENT renderer for
-/// its kind reproduces it byte-for-byte. That shared shape is what lets one
-/// pair of finders, one strip and one title cut serve all of them.
+/// All kinds share the reserved separator and a versioned descriptor line.
+/// Routing and operation frames have fixed bodies and validate byte-for-byte.
+/// Prompt context has a multiline body and a nonce-matched closing line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameKind {
     AgentRoutes,
     AssistantRoutes,
     AssistantBrief,
     Operation,
+    TodoSync,
+    GroupChatContext,
 }
 
-const FRAME_KINDS: [FrameKind; 4] = [
+const FRAME_KINDS: [FrameKind; 6] = [
     FrameKind::AgentRoutes,
     FrameKind::AssistantRoutes,
     FrameKind::AssistantBrief,
     FrameKind::Operation,
+    FrameKind::TodoSync,
+    FrameKind::GroupChatContext,
 ];
 
 impl FrameKind {
@@ -679,6 +752,8 @@ impl FrameKind {
             FrameKind::AssistantRoutes => ASSISTANT_ROUTE_FRAME_BODY_PREFIX,
             FrameKind::AssistantBrief => ASSISTANT_BRIEF_FRAME_BODY_PREFIX,
             FrameKind::Operation => OPERATION_FRAME_BODY_PREFIX,
+            FrameKind::TodoSync => "{\"kind\":\"codeg_internal_todo_sync\"",
+            FrameKind::GroupChatContext => "{\"kind\":\"codeg_internal_group_chat\"",
         }
     }
 
@@ -688,12 +763,23 @@ impl FrameKind {
                 MAX_ROUTE_FRAME_BYTES
             }
             FrameKind::AssistantBrief => MAX_ASSISTANT_BRIEF_FRAME_BYTES,
+            FrameKind::TodoSync | FrameKind::GroupChatContext => MAX_PROMPT_CONTEXT_FRAME_BYTES,
         }
     }
 
-    /// Whether `body` (separators already removed) is a frame of this kind
-    /// the current renderer reproduces exactly.
+    fn prompt_context_kind(self) -> Option<&'static str> {
+        match self {
+            FrameKind::TodoSync => Some(TODO_SYNC_FRAME_KIND),
+            FrameKind::GroupChatContext => Some(GROUP_CHAT_CONTEXT_FRAME_KIND),
+            _ => None,
+        }
+    }
+
+    /// Whether `body` (separators already removed) is one complete frame.
     fn accepts_body(self, body: &str) -> bool {
+        if body.len() > self.max_bytes() || !body.starts_with(self.body_prefix()) {
+            return false;
+        }
         match self {
             FrameKind::AgentRoutes => parse_internal_agent_routes_body(body).is_some(),
             FrameKind::AssistantRoutes => {
@@ -702,6 +788,12 @@ impl FrameKind {
             }
             FrameKind::AssistantBrief => parse_assistant_brief_body(body).is_some(),
             FrameKind::Operation => parse_operation_body(body).is_some(),
+            FrameKind::TodoSync => {
+                prompt_context_end(body, TODO_SYNC_FRAME_KIND) == Some(body.len())
+            }
+            FrameKind::GroupChatContext => {
+                prompt_context_end(body, GROUP_CHAT_CONTEXT_FRAME_KIND) == Some(body.len())
+            }
         }
     }
 }
@@ -731,10 +823,7 @@ fn find_separated_frame(input: &str, from: usize) -> Option<(usize, usize)> {
     while search_from < input.len() {
         let start = search_from + input[search_from..].find(ROUTE_FRAME_SEPARATOR)?;
         let after_start = start + ROUTE_FRAME_SEPARATOR.len_utf8();
-        let mut bounded_end = (after_start + MAX_INTERNAL_FRAME_BYTES).min(input.len());
-        while !input.is_char_boundary(bounded_end) {
-            bounded_end -= 1;
-        }
+        let bounded_end = bounded_frame_end(input, after_start, MAX_INTERNAL_FRAME_BYTES + 1);
         if let Some(close_rel) = input[after_start..bounded_end].find(ROUTE_FRAME_SEPARATOR) {
             let body = &input[after_start..after_start + close_rel];
             if FRAME_KINDS.iter().any(|kind| kind.accepts_body(body)) {
@@ -761,19 +850,9 @@ fn find_separated_frame(input: &str, from: usize) -> Option<(usize, usize)> {
 /// separators now spaces. The separated pass cannot see that, and the whole
 /// frame renders inside the user's bubble when the session is reopened.
 ///
-/// The body's own NEWLINES do survive that rewrite, which is load-bearing:
-/// [`unseparated_frame_end`] delimits a candidate by counting exactly three of
-/// them. Only the separators were observed to be rewritten — an agent that
-/// flattened newlines too would need a different anchor, not a wider one.
-///
-/// What stands in for the separators as evidence is the body itself: three
-/// lines that must re-render byte-for-byte from their own parsed contents,
-/// nonce and full instruction wording included. Prose that reproduces all of
-/// that was copied out of a frame, not typed. The residue an agent leaves in
-/// place of the separators is left to the callers' existing trims — it is
-/// whitespace, and the frames are always the last thing in the record. A body
-/// that a parser's own trim cut one newline short at the end of the text is
-/// the same body (see [`trimmed_frame_end`]).
+/// Fixed bodies still require their original three lines. Prompt context uses
+/// a nonce-matched footer and also survives LF to CRLF conversion. Whitespace
+/// an agent leaves in place of the separators is handled by the caller's trim.
 fn find_unseparated_frame(input: &str, from: usize) -> Option<(usize, usize)> {
     FRAME_KINDS
         .iter()
@@ -786,7 +865,30 @@ fn find_unseparated_frame_of(kind: FrameKind, input: &str, from: usize) -> Optio
     let mut search_from = from;
     while search_from < input.len() {
         let start = search_from + input[search_from..].find(prefix)?;
-        if let Some(end) = unseparated_frame_end(input, start, kind.max_bytes()) {
+        if let Some(context_kind) = kind.prompt_context_kind() {
+            let limit = bounded_frame_end(input, start, kind.max_bytes());
+            if let Some(length) = prompt_context_end(&input[start..limit], context_kind) {
+                let end = start + length;
+                let start = if start > from && input.as_bytes()[start - 1] == b'\x1e' {
+                    start - 1
+                } else {
+                    start
+                };
+                // Either separator can be dropped independently. Keep an RS
+                // that opens a following frame for that frame's own match.
+                let end = match input[end..].strip_prefix(ROUTE_FRAME_SEPARATOR) {
+                    Some(after)
+                        if !FRAME_KINDS
+                            .iter()
+                            .any(|kind| after.starts_with(kind.body_prefix())) =>
+                    {
+                        end + 1
+                    }
+                    _ => end,
+                };
+                return Some((start, end));
+            }
+        } else if let Some(end) = unseparated_frame_end(input, start, kind.max_bytes()) {
             if kind.accepts_body(&input[start..end]) {
                 return Some((start, end));
             }
@@ -828,10 +930,7 @@ fn trimmed_frame_end(input: &str, start: usize, max_bytes: usize) -> Option<usiz
 /// End of an unseparated candidate: the body is exactly three newline-terminated
 /// lines, so there is nothing to search for — the third newline IS the close.
 fn unseparated_frame_end(input: &str, start: usize, max_bytes: usize) -> Option<usize> {
-    let mut bounded_end = (start + max_bytes).min(input.len());
-    while !input.is_char_boundary(bounded_end) {
-        bounded_end -= 1;
-    }
+    let bounded_end = bounded_frame_end(input, start, max_bytes);
     let mut cursor = start;
     for _ in 0..3 {
         cursor += input.get(cursor..bounded_end)?.find('\n')? + 1;
@@ -839,7 +938,15 @@ fn unseparated_frame_end(input: &str, start: usize, max_bytes: usize) -> Option<
     Some(cursor)
 }
 
-/// Remove only complete frames that can be parsed and reproduced byte-for-byte.
+fn bounded_frame_end(input: &str, start: usize, max_bytes: usize) -> usize {
+    let mut end = start.saturating_add(max_bytes).min(input.len());
+    while !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Remove only complete frames that pass their kind's validation.
 /// Codeg scrubs the reserved separator from every prompt at ingress, so a frame
 /// that still round-trips can only have been appended at the final boundary —
 /// true for any agent's transcript, not just the one this was first written for.
@@ -853,21 +960,20 @@ pub(crate) fn strip_internal_frames(input: &str) -> String {
     let mut cursor = 0;
     while let Some((start, end)) = find_internal_frame(input, cursor) {
         let prefix = &input[cursor..start];
-        let prefix_end = if start > cursor
-            && input.as_bytes()[start - 1] == b'\n'
-            && !prefix.contains(ROUTE_FRAME_SEPARATOR)
-        {
-            start - 1
+        let prefix_end = if prefix.ends_with('\n') && !prefix.contains(ROUTE_FRAME_SEPARATOR) {
+            start - if prefix.ends_with("\r\n") { 2 } else { 1 }
         } else {
             start
         };
         output.push_str(&input[cursor..prefix_end]);
         cursor = end;
-        if prefix_end == start
-            && cursor < input.len()
-            && input.as_bytes().get(cursor) == Some(&b'\n')
-        {
-            cursor += 1;
+        if prefix_end == start {
+            let trailing = &input[cursor..];
+            cursor += if trailing.starts_with("\r\n") {
+                2
+            } else {
+                usize::from(trailing.starts_with('\n'))
+            };
         }
     }
     output.push_str(&input[cursor..]);
@@ -1056,6 +1162,110 @@ mod tests {
         match block {
             PromptInputBlock::Text { text } => text,
             _ => panic!("expected text block"),
+        }
+    }
+
+    #[test]
+    fn prompt_context_frames_survive_record_separator_and_newline_rewrites() {
+        let mut suffix = Vec::new();
+        append_group_chat_context(&mut suffix, "### 角色卡\n多行人设\n- 决策规则");
+        append_todo_sync(
+            &mut suffix,
+            "[Codeg TODO private sync]\n[G1] 目标\nTODO instructions",
+        );
+        assert_eq!(suffix.len(), 2);
+        for (block, kind) in suffix
+            .iter()
+            .zip([FrameKind::GroupChatContext, FrameKind::TodoSync])
+        {
+            let framed = text(block);
+            let bare = framed.trim_matches(ROUTE_FRAME_SEPARATOR);
+            assert!(bare.starts_with(kind.body_prefix()));
+            for recorded in [
+                framed.to_owned(),
+                bare.to_owned(),
+                bare.replace('\n', "\r\n").trim_end().to_owned(),
+                framed.replace('\n', "\r\n"),
+                framed
+                    .strip_prefix(ROUTE_FRAME_SEPARATOR)
+                    .unwrap()
+                    .to_owned(),
+                framed
+                    .strip_suffix(ROUTE_FRAME_SEPARATOR)
+                    .unwrap()
+                    .to_owned(),
+            ] {
+                assert!(contains_only_internal_frames(&recorded));
+                assert_eq!(
+                    strip_internal_frames(&format!("原话\r\n{recorded}")),
+                    "原话"
+                );
+            }
+        }
+        let stored = suffix
+            .iter()
+            .map(text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(ROUTE_FRAME_SEPARATOR, " ");
+        assert_eq!(
+            strip_internal_frames(&format!("原话 {stored}")).trim(),
+            "原话"
+        );
+    }
+
+    #[test]
+    fn prompt_context_frames_cover_large_multiline_payloads_without_detaching_their_bodies() {
+        for append in [append_group_chat_context, append_todo_sync] {
+            let near_64_kib = "人设信息\n".repeat(5000);
+            let mut suffix = Vec::new();
+            append(&mut suffix, &near_64_kib);
+            assert_eq!(suffix.len(), 1);
+            assert!(text(&suffix[0]).contains(&near_64_kib));
+            assert!(contains_only_internal_frames(
+                &text(&suffix[0]).replace('\n', "\r\n")
+            ));
+
+            let oversized = "专家说明与验收\n\n".repeat(25_000);
+            suffix.clear();
+            append(&mut suffix, &oversized);
+            assert!(suffix.len() >= 3);
+            let restored: String = suffix
+                .iter()
+                .map(|block| {
+                    let body = text(block).trim_matches(ROUTE_FRAME_SEPARATOR);
+                    let (header, rest) = body.split_once('\n').unwrap();
+                    let descriptor: FrameDescriptor = serde_json::from_str(header).unwrap();
+                    let close = prompt_context_footer(&descriptor.nonce);
+                    let payload_end = rest.rfind(&close).unwrap();
+                    &rest[..payload_end]
+                })
+                .collect();
+            assert_eq!(restored, oversized);
+            let recorded = suffix
+                .iter()
+                .map(|block| text(block).trim_matches(ROUTE_FRAME_SEPARATOR).trim_end())
+                .collect::<String>();
+            assert_eq!(strip_internal_frames(&format!("原话\n{recorded}")), "原话");
+        }
+    }
+
+    #[test]
+    fn prompt_context_lookalikes_need_the_matching_nonce_and_version() {
+        let mut blocks = Vec::new();
+        append_group_chat_context(&mut blocks, "private details\nwith a second line");
+        let valid = text(&blocks[0]);
+        let lookalikes = [
+            valid.replace("\"version\":1", "\"version\":9"),
+            valid.replace(
+                "\"codegInternalEnd\":\"",
+                "\"codegInternalEnd\":\"different-",
+            ),
+            "Example: {\"kind\":\"codeg_internal_todo_sync\",\"version\":1}\nSomething I typed"
+                .to_owned(),
+        ];
+        for input in lookalikes {
+            assert_eq!(strip_internal_frames(&input), input);
         }
     }
 

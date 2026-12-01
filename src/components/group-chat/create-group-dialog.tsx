@@ -1,4 +1,4 @@
-﻿import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useId, useState, type FormEvent } from "react"
 import { useTranslations } from "next-intl"
 import {
   Dialog,
@@ -8,11 +8,24 @@ import {
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Textarea } from "@/components/ui/textarea"
+import { DirectoryPathInput } from "@/components/shared/directory-path-input"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { getAgentLabel } from "@/lib/custom-agents"
-import { groupChatCreateRoom, groupChatListWorkbuddyTeams } from "@/lib/api"
-import { isSupportedGroupLeadAgent } from "@/lib/group-chat-prompt"
+import {
+  getDelegationSettings,
+  groupChatCreateRoom,
+  groupChatListWorkbuddyTeams,
+} from "@/lib/api"
+import {
+  createDefaultMemberSpec,
+  getDefaultGroupChatCollabRules,
+  getDefaultMemberProfile,
+  isSupportedGroupLeadAgent,
+  resolveEffectiveSinglePolicy,
+} from "@/lib/group-chat-prompt"
+import { joinFsPath } from "@/lib/path-utils"
 import type {
   AgentType,
   GroupChatRoom,
@@ -20,20 +33,18 @@ import type {
   SingleExecPolicy,
   WorkBuddyExpertTeamTemplate,
 } from "@/lib/types"
+import {
+  applyMemberProfileDraft,
+  GroupMemberProfileEditor,
+  type MemberProfileDraft,
+} from "./group-member-profile-editor"
 
 const defaults: AgentType[] = ["codex", "claude_code", "gemini"]
 const field = "block w-full rounded-md border bg-background p-2 text-sm"
-function persona(agentType: AgentType): GroupMemberSpec {
-  const name = getAgentLabel(agentType)
-  return {
-    id: agentType,
-    name,
-    agentType,
-    role: name,
-    strengths: [],
-    color: "neutral",
-    short: name.slice(0, 1),
-  }
+function wikiPreview(base: string, title: string, shortId: string): string {
+  const words = title.split(/[^\p{Alphabetic}\p{Number}]+/u).filter(Boolean)
+  const slug = [...words.join("-")].slice(0, 48).join("").replace(/-+$/, "")
+  return joinFsPath(base, `${slug || "room"}-${shortId}/`)
 }
 
 export function CreateGroupDialog({
@@ -44,8 +55,22 @@ export function CreateGroupDialog({
   onCreated: (room: GroupChatRoom) => void
 }) {
   const t = useTranslations()
-  const folders = useAppWorkspaceStore((s) => s.allFolders)
+  const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   const { agents } = useAcpAgents()
+  const wikiPathId = useId()
+  const [title, setTitle] = useState("")
+  const [folderId, setFolderId] = useState("")
+  const [customWikiDir, setCustomWikiDir] = useState("")
+  const folders = allFolders.filter((f) => f.kind !== "chat")
+  const folder = folders.find((f) => String(f.id) === folderId)
+  const wikiBase = folder
+    ? joinFsPath(folder.path, "Team_wiki")
+    : customWikiDir.trim()
+  const [rounds, setRounds] = useState("4")
+  const [rulesDraft, setRulesDraft] = useState<string | null>(null)
+  const [profileDrafts, setProfileDrafts] = useState<
+    Record<string, MemberProfileDraft>
+  >({})
   const choices = agents.length
     ? agents.filter((a) => a.enabled && a.available).map((a) => a.agent_type)
     : defaults
@@ -56,15 +81,70 @@ export function CreateGroupDialog({
   const [preferred, setPreferred] = useState<AgentType | null>(null)
   const eligible = selected.filter(isSupportedGroupLeadAgent)
   const team = selected.length === 1
+  const mode = team ? "team" : "group"
   const lead = team
     ? selected[0]
     : (eligible.find((a) => a === preferred) ?? eligible[0])
+  const [delegationEnabled, setDelegationEnabled] = useState<boolean | null>(
+    null
+  )
+  const leadHandlesTools = agents.find(
+    (agent) => agent.agent_type === lead
+  )?.host_tools_agent_mode
   const [templates, setTemplates] = useState<WorkBuddyExpertTeamTemplate[]>([])
   const [templateId, setTemplateId] = useState("")
   const template = templates.find((v) => v.id === templateId) ?? templates[0]
   const [policy, setPolicy] = useState<SingleExecPolicy>("hybrid")
+  const supportsDelegation = lead == null || isSupportedGroupLeadAgent(lead)
+  const roomPolicy =
+    !supportsDelegation && policy === "sub_acp" ? "in_session" : policy
+  const maxRounds = Number(rounds)
+  const validRounds =
+    Number.isInteger(maxRounds) && maxRounds >= 1 && maxRounds <= 8
+  const defaultRules = getDefaultGroupChatCollabRules(
+    mode,
+    resolveEffectiveSinglePolicy({
+      singleExecPolicy: roomPolicy,
+      lead: { agentType: lead ?? "codex" },
+    }),
+    validRounds ? maxRounds : 4
+  )
+  let roster: GroupMemberSpec[] = []
+  if (lead && !team) {
+    roster = [
+      createDefaultMemberSpec(lead, true),
+      ...selected
+        .filter((agent) => agent !== lead)
+        .map((agent) => createDefaultMemberSpec(agent, false)),
+    ]
+  }
+  if (lead && team && template) {
+    roster = [
+      {
+        ...template.lead,
+        agentType: lead,
+        persona:
+          template.lead.persona?.trim() ||
+          getDefaultMemberProfile(lead, true).persona,
+      },
+      ...template.members.map((member) => ({ ...member, agentType: lead })),
+    ]
+  }
+  const profileKey = (memberId: string) =>
+    team ? `template:${template?.id}:${memberId}` : `agent:${memberId}`
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  useEffect(() => {
+    let current = true
+    void getDelegationSettings()
+      .then((settings) => {
+        if (current) setDelegationEnabled(settings.enabled)
+      })
+      .catch(() => {})
+    return () => {
+      current = false
+    }
+  }, [])
   useEffect(() => {
     if (!team) return
     let current = true
@@ -77,26 +157,28 @@ export function CreateGroupDialog({
   }, [team])
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!lead || busy || (team && !template)) return
-    const data = new FormData(event.currentTarget)
-    const title = String(data.get("title")).trim()
-    if (!title) return
-    const folder = folders.find((f) => String(f.id) === data.get("folder"))
+    const roomTitle = title.trim()
+    if (!roster.length || busy || !roomTitle || !validRounds) return
+    const [leadSpec, ...members] = roster.map((member) =>
+      applyMemberProfileDraft(member, profileDrafts[profileKey(member.id)])
+    )
+    const collabRules = rulesDraft?.trim()
     setBusy(true)
     setError("")
     try {
       const room = await groupChatCreateRoom({
-        title,
-        mode: team ? "team" : "group",
+        title: roomTitle,
+        mode,
         folderId: folder?.id ?? null,
         workspacePath: folder?.path ?? null,
-        maxRounds: Number(data.get("rounds")),
-        singleExecPolicy: policy,
-        workbuddyTeamId: team ? template.id : null,
-        lead: team ? { ...template.lead, agentType: lead } : persona(lead),
-        members: team
-          ? template.members.map((m) => ({ ...m, agentType: lead }))
-          : selected.filter((a) => a !== lead).map(persona),
+        customWikiDir: folder ? null : customWikiDir.trim() || null,
+        collabRules:
+          collabRules && collabRules !== defaultRules ? collabRules : null,
+        maxRounds,
+        singleExecPolicy: roomPolicy,
+        workbuddyTeamId: team ? template?.id : null,
+        lead: leadSpec,
+        members,
       })
       onCreated(room)
     } catch (e) {
@@ -108,7 +190,7 @@ export function CreateGroupDialog({
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
       <DialogContent
         aria-describedby={undefined}
-        className="max-h-[85vh] overflow-auto"
+        className="max-h-[85vh] overflow-auto sm:max-w-xl"
       >
         <DialogHeader>
           <DialogTitle>{t("GroupChat.newRoom")}</DialogTitle>
@@ -116,20 +198,29 @@ export function CreateGroupDialog({
         <form onSubmit={create} className="space-y-4 text-sm">
           <label className="block">
             {t("GroupChat.roomTitle")}
-            <Input autoFocus required name="title" />
+            <Input
+              autoFocus
+              required
+              name="title"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
           </label>
           <div className="grid grid-cols-2 gap-3">
             <label>
               {t("GroupChat.workspace")}
-              <select className={field} name="folder">
+              <select
+                className={field}
+                name="folder"
+                value={folderId}
+                onChange={(e) => setFolderId(e.target.value)}
+              >
                 <option value="">{t("SystemSettings.none")}</option>
-                {folders
-                  .filter((f) => f.kind !== "chat")
-                  .map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.name}
-                    </option>
-                  ))}
+                {folders.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name}
+                  </option>
+                ))}
               </select>
             </label>
             <label>
@@ -140,9 +231,44 @@ export function CreateGroupDialog({
                 min={1}
                 max={8}
                 required
-                defaultValue={4}
+                value={rounds}
+                onChange={(e) => setRounds(e.target.value)}
               />
             </label>
+          </div>
+          <div className="space-y-1">
+            {folder ? (
+              <p className="text-xs text-muted-foreground">
+                {t("GroupChat.wikiProjectHint")}
+              </p>
+            ) : (
+              <>
+                <label htmlFor={wikiPathId}>{t("GroupChat.wikiPath")}</label>
+                <DirectoryPathInput
+                  id={wikiPathId}
+                  value={customWikiDir}
+                  onValueChange={setCustomWikiDir}
+                  placeholder={t("DirectoryBrowser.pathPlaceholder")}
+                  browseLabel={t("GroupChat.chooseFolder")}
+                  showBrowseLabel
+                  disabled={busy}
+                />
+              </>
+            )}
+            {wikiBase ? (
+              <div className="rounded-md border bg-muted/30 p-2 text-xs">
+                <span className="block text-muted-foreground">
+                  {t("GroupChat.wikiPathPreview")}
+                </span>
+                <code className="break-all">
+                  {wikiPreview(wikiBase, title, t("GroupChat.shortRoomId"))}
+                </code>
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {t("GroupChat.wikiLegacyHint")}
+              </p>
+            )}
           </div>
           <fieldset>
             <legend>{t("GroupChat.members")}</legend>
@@ -196,13 +322,18 @@ export function CreateGroupDialog({
                     {t("GroupChat.executionPolicy")}
                     <select
                       className={field}
-                      value={policy}
+                      value={roomPolicy}
                       onChange={(e) =>
                         setPolicy(e.target.value as SingleExecPolicy)
                       }
                     >
                       {["hybrid", "sub_acp", "in_session"].map((v) => (
-                        <option key={v}>{v}</option>
+                        <option
+                          key={v}
+                          disabled={v === "sub_acp" && !supportsDelegation}
+                        >
+                          {v}
+                        </option>
                       ))}
                     </select>
                   </label>
@@ -211,6 +342,7 @@ export function CreateGroupDialog({
                       Codex 自动采用同会话 SOP（in_session），避免并发写锁。
                     </p>
                   )}
+                  {!supportsDelegation && <p>{t("GroupChat.inSessionOnly")}</p>}
                 </>
               ) : (
                 <>
@@ -237,8 +369,78 @@ export function CreateGroupDialog({
               )}
             </div>
           )}
+          {lead && (leadHandlesTools || delegationEnabled === false) && (
+            <p className="rounded-md border bg-muted/30 p-2 text-sm">
+              {t(
+                leadHandlesTools
+                  ? "GroupChat.hostToolsDelegationUnavailable"
+                  : "GroupChat.delegationDisabled"
+              )}{" "}
+              {t("GroupChat.delegationAlternative")}
+            </p>
+          )}
+          {roster.length > 0 && (
+            <section
+              className="space-y-2"
+              aria-label={t("GroupChat.memberProfiles")}
+            >
+              {roster.map((member, index) => {
+                const key = profileKey(member.id)
+                return (
+                  <GroupMemberProfileEditor
+                    key={key}
+                    member={member}
+                    isLead={index === 0}
+                    draft={profileDrafts[key]}
+                    disabled={busy}
+                    onChange={(patch) =>
+                      setProfileDrafts((current) => ({
+                        ...current,
+                        [key]: { ...current[key], ...patch },
+                      }))
+                    }
+                    onReset={() =>
+                      setProfileDrafts((current) => ({ ...current, [key]: {} }))
+                    }
+                  />
+                )
+              })}
+            </section>
+          )}
+          <details className="rounded-md border">
+            <summary className="cursor-pointer p-2 font-medium">
+              <span>{t("GroupChat.rules")}</span>
+              <span className="block truncate ps-4 text-xs font-normal text-muted-foreground">
+                {(rulesDraft?.trim() || defaultRules)
+                  .split("\n", 1)[0]
+                  .replace(/^-\s+/, "")}
+              </span>
+            </summary>
+            <div className="space-y-2 border-t p-2">
+              <Textarea
+                aria-label={t("GroupChat.rules")}
+                rows={8}
+                className="field-sizing-fixed"
+                value={rulesDraft ?? defaultRules}
+                onChange={(e) => setRulesDraft(e.target.value)}
+                disabled={busy}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={busy}
+                onClick={() => setRulesDraft(null)}
+              >
+                {t("GroupChat.restoreDefaults")}
+              </Button>
+            </div>
+          </details>
           {error && <p role="alert">{error}</p>}
-          <Button type="submit" disabled={busy || !lead || (team && !template)}>
+          <Button
+            type="submit"
+            disabled={busy || !roster.length || !validRounds}
+          >
             {t("Folder.common.create")}
           </Button>
         </form>

@@ -21,6 +21,7 @@ import {
   Map as MapIcon,
   Menu,
   MessagesSquare,
+  PanelLeft,
   SquarePen,
   Users,
   Zap,
@@ -41,6 +42,10 @@ import {
 } from "@/components/conversations/sidebar-conversation-list"
 import { HarnessUpdatesBadge } from "@/components/harness/harness-updates-badge"
 import { LabelWithHint } from "@/components/layout/label-with-hint"
+import {
+  preloadWorkbenchRoute,
+  type LazyWorkbenchRouteId,
+} from "@/components/workbench/workbench-route-pages"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -151,6 +156,7 @@ function SidebarNavButton({
   leading,
   label,
   onClick,
+  preloadRoute,
   active,
   hint,
   trailing,
@@ -162,15 +168,21 @@ function SidebarNavButton({
   leading?: ReactNode
   label: string
   onClick: () => void
+  preloadRoute?: LazyWorkbenchRouteId
   active?: boolean
   /** Small text after the label: what the page holds. */
   hint?: string
   trailing?: ReactNode
 }) {
+  const preload = preloadRoute
+    ? () => preloadWorkbenchRoute(preloadRoute)
+    : undefined
   return (
     <button
       type="button"
       onClick={onClick}
+      onPointerEnter={preload}
+      onFocus={preload}
       title={label}
       aria-current={active ? "page" : undefined}
       className={cn(
@@ -204,6 +216,7 @@ export { useAssistantsBadge } from "@/components/personal-agent/use-assistants-b
 
 export function Sidebar() {
   const t = useTranslations("Folder.sidebar")
+  const tTitleBar = useTranslations("Folder.folderTitleBar")
   const { isOpen, toggle } = useSidebarContext()
   const { activeFolder } = useActiveFolder()
   const { openNewConversationTab, openChatModeTab } = useTabActions()
@@ -395,17 +408,27 @@ export function Sidebar() {
           // background image on, a border-border/50 hairline washes out against the
           // frosted shade, so it takes the boosted `ws-chrome-border` (like the
           // frosted status bar) to stay legible. Mobile (Drawer): keep the original
-          // title padding + a full-strength divider — mobile is unchanged.
+          // title padding and a full-strength divider.
           isMobile
             ? "border-b border-border pl-4"
             : "border-b border-border/50 ws-chrome-border pl-0"
         )}
       >
         {isMobile ? (
-          <div className="flex min-w-0 items-center gap-4">
+          <div className="flex min-w-0 items-center gap-2">
             <h2 className="truncate text-[0.875rem] font-bold tracking-[-0.00625rem] text-sidebar-foreground">
               {t("title")}
             </h2>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6 shrink-0 text-muted-foreground"
+              onClick={toggle}
+              title={tTitleBar("hideSidebar")}
+              aria-label={tTitleBar("hideSidebar")}
+            >
+              <PanelLeft aria-hidden="true" className="h-3.5 w-3.5" />
+            </Button>
           </div>
         ) : (
           // Reserve exactly the fixed left overlay's width so the view controls
@@ -649,6 +672,7 @@ export function Sidebar() {
             icon={Zap}
             label={t("automations")}
             active={routeId === "automations"}
+            preloadRoute="automations"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("automations")
@@ -667,6 +691,7 @@ export function Sidebar() {
             icon={ListTodo}
             label={t("tasks")}
             active={routeId === "tasks"}
+            preloadRoute="tasks"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("tasks")
@@ -687,6 +712,7 @@ export function Sidebar() {
             icon={NotebookPen}
             label={t("todo")}
             active={routeId === "todo"}
+            preloadRoute="todo"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("todo")
@@ -698,6 +724,7 @@ export function Sidebar() {
             icon={Users}
             label={t("groupChat")}
             active={routeId === "groupChat"}
+            preloadRoute="groupChat"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("groupChat")
@@ -709,6 +736,7 @@ export function Sidebar() {
             icon={LayoutTemplate}
             label={t("forge")}
             active={routeId === "forge"}
+            preloadRoute="forge"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("forge")
@@ -720,6 +748,7 @@ export function Sidebar() {
             icon={MapIcon}
             label={t("canvas")}
             active={routeId === "canvas"}
+            preloadRoute="canvas"
             onClick={() => {
               if (isMobile) toggle()
               // Coming from elsewhere returns to the canvas that was open;
@@ -738,6 +767,7 @@ export function Sidebar() {
             label={t("harness")}
             hint={t("harnessHint")}
             active={routeId === "harness"}
+            preloadRoute="harness"
             onClick={() => {
               if (isMobile) toggle()
               // Opens on the section the page was last on: which one that is

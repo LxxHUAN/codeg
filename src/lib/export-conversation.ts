@@ -6,8 +6,10 @@ import type {
   TurnUsage,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
+import { summarizePrivateFeedbackCheck } from "@/lib/feedback-check"
 import { downloadImage } from "@/lib/image-download"
 import { saveTextFile, type SaveFileResult } from "@/lib/save-file"
+import { stripCodegTodoBlocks } from "@/components/todo/todo-block-strip"
 import { toPng } from "html-to-image"
 
 /** Outcome of an export operation — see {@link SaveFileResult}. */
@@ -171,6 +173,44 @@ function formatToolContent(raw: string | null): string {
 // Content block formatters
 // ---------------------------------------------------------------------------
 
+function exportBlocks(turn: MessageTurn): ContentBlock[] {
+  if (turn.role !== "assistant") return turn.blocks
+  const result: ContentBlock[] = []
+  // Control blocks can span fragments, including a tool result in between.
+  // Offsets only count assistant text and preserve the original block order.
+  const { removedRanges = [] } = stripCodegTodoBlocks(
+    turn.blocks
+      .map((block) => (block.type === "text" ? block.text : ""))
+      .join(""),
+    false,
+    { preserveWhitespace: true }
+  )
+  if (!removedRanges.length) return turn.blocks
+  let offset = 0
+  let range = 0
+  for (const block of turn.blocks) {
+    if (block.type !== "text") {
+      result.push(block)
+      continue
+    }
+    const end = offset + block.text.length
+    let cursor = offset
+    let text = ""
+    while (range < removedRanges.length && removedRanges[range][0] < end) {
+      const [start, stop] = removedRanges[range]
+      if (start > cursor)
+        text += block.text.slice(cursor - offset, start - offset)
+      cursor = stop
+      if (stop > end) break
+      range++
+    }
+    if (cursor < end) text += block.text.slice(cursor - offset)
+    if (text || !block.text) result.push({ ...block, text })
+    offset = end
+  }
+  return result
+}
+
 function blocksToMarkdown(
   blocks: ContentBlock[],
   labels: ExportLabels
@@ -196,7 +236,10 @@ function blocksToMarkdown(
             .join("\n")}`
         }
         case "tool_result": {
-          const content = formatToolContent(block.output_preview)
+          const content = formatToolContent(
+            summarizePrivateFeedbackCheck(block.output_preview) ??
+              block.output_preview
+          )
           const label = block.is_error ? labels.toolError : labels.toolResult
           if (!content) return `> *${label}*`
           return `> *${label}:*\n>\n${content
@@ -246,7 +289,10 @@ function blocksToHtml(blocks: ContentBlock[], labels: ExportLabels): string {
           return `<details class="tool-use"><summary class="tool-summary">${escapeHtml(name)}</summary>${content ? `<div class="tool-content">${escapeHtml(content).replace(/\n/g, "<br>")}</div>` : ""}</details>`
         }
         case "tool_result": {
-          const content = formatToolContent(block.output_preview)
+          const content = formatToolContent(
+            summarizePrivateFeedbackCheck(block.output_preview) ??
+              block.output_preview
+          )
           const label = block.is_error ? labels.toolError : labels.toolResult
           return `<details class="tool-result ${block.is_error ? "error" : ""}"><summary class="tool-summary">${escapeHtml(label)}</summary>${content ? `<div class="tool-content">${escapeHtml(content).replace(/\n/g, "<br>")}</div>` : ""}</details>`
         }
@@ -448,7 +494,7 @@ export async function exportAsMarkdown(
     if (turn.duration_ms) meta.push(formatDuration(turn.duration_ms))
     if (meta.length > 0) parts.push(`*${meta.join(" · ")}*`)
     parts.push("")
-    parts.push(blocksToMarkdown(turn.blocks, labels))
+    parts.push(blocksToMarkdown(exportBlocks(turn), labels))
     parts.push("")
   }
 
@@ -468,7 +514,13 @@ export async function exportAsHtml(
   data: ExportConversationData
 ): Promise<ExportResult> {
   return saveTextFile({
-    content: buildHtmlDocument(data),
+    content: buildHtmlDocument({
+      ...data,
+      turns: data.turns.map((turn) => ({
+        ...turn,
+        blocks: exportBlocks(turn),
+      })),
+    }),
     suggestedName: makeExportFilename(data.summary.title, "html"),
     mimeType: "text/html",
     filterName: "HTML",

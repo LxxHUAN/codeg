@@ -1,17 +1,11 @@
 "use client"
 
 import { type ComponentType } from "react"
-import { useTranslations } from "next-intl"
 
-import { WorkbenchPageTitle } from "@/components/workbench/workbench-page-title"
 import { useHarnessView } from "@/contexts/harness-view-context"
 import type { HarnessSectionId } from "@/lib/harness-sections"
 import { DiscoverSection } from "./discover/discover-section"
-import {
-  HarnessSectionNav,
-  harnessPanelId,
-  harnessTabId,
-} from "./harness-section-nav"
+import { harnessPanelId, harnessTabId } from "./harness-section-nav"
 import { HarnessInstallDialogs } from "./install/harness-install-dialogs"
 import { McpSection } from "./mcp/mcp-section"
 import { PacksSection } from "./packs/packs-section"
@@ -24,31 +18,6 @@ const SECTION_VIEWS: Record<HarnessSectionId, ComponentType> = {
   skills: SkillsSection,
   plugins: PluginsSection,
   packs: PacksSection,
-}
-
-/** Page title rendered into the window-chrome strip above the page — the
- *  shared breadcrumb header, like every other workbench route — followed by
- *  the page's section tabs. */
-export function HarnessPageTitle() {
-  const t = useTranslations("Harness")
-  return (
-    <WorkbenchPageTitle
-      title={t("title")}
-      className="shrink"
-      trail={
-        <>
-          {/* Halfway between the title and the first tab's label: the
-              strip's 4px gap and this 10px before it, the gap and the tab's
-              own 10px after it. */}
-          <span
-            aria-hidden="true"
-            className="ms-2.5 h-4 w-px shrink-0 bg-border"
-          />
-          <HarnessSectionNav />
-        </>
-      }
-    />
-  )
 }
 
 /**

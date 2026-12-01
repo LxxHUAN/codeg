@@ -28,7 +28,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use crate::acp::delegation::transport::{read_frame, write_frame, MAX_FRAME_BYTES};
+pub use crate::ipc_frame::{read_frame, write_frame, MAX_FRAME_BYTES};
 
 fn no_modifiers(modifiers: &Modifiers) -> bool {
     modifiers.is_empty()

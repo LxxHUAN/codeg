@@ -29,6 +29,15 @@ function art(el: Element): SVGGElement {
   return el.querySelector(".pa-face-art") as SVGGElement
 }
 
+function mockVisibility(hiddenOnMount: boolean) {
+  const hidden = vi.spyOn(document, "hidden", "get")
+  hidden.mockReturnValue(hiddenOnMount)
+  return (value: boolean) => {
+    hidden.mockReturnValue(value)
+    act(() => document.dispatchEvent(new Event("visibilitychange")))
+  }
+}
+
 beforeEach(() => {
   motion.reduced = false
   vi.useFakeTimers()
@@ -112,6 +121,52 @@ describe("an assistant's face", () => {
     expect(el.hasAttribute("data-glance")).toBe(false)
     act(() => vi.advanceTimersByTime(1000))
     expect(art(el).innerHTML).toBe(still)
+  })
+
+  it("starts just one idle timer chain when a hidden page becomes visible", () => {
+    const setHidden = mockVisibility(true)
+    vi.spyOn(Math, "random").mockReturnValue(0.9)
+    const { container, unmount } = render(
+      <BotAvatar avatar={face} name="Dev" size={28} look="idle" />
+    )
+    act(() => vi.advanceTimersByTime(210))
+    expect(vi.getTimerCount()).toBe(0)
+
+    setHidden(false)
+    setHidden(false)
+    expect(vi.getTimerCount()).toBe(1)
+    act(() => vi.advanceTimersByTime(5229))
+    expect(root(container).hasAttribute("data-blink")).toBe(false)
+    act(() => vi.advanceTimersByTime(1))
+    expect(root(container).hasAttribute("data-blink")).toBe(true)
+    expect(vi.getTimerCount()).toBe(1)
+
+    unmount()
+    setHidden(true)
+    setHidden(false)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("cancels a pending glance timer immediately when the page is hidden", () => {
+    const setHidden = mockVisibility(false)
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const { container } = render(
+      <BotAvatar avatar={face} name="Dev" size={28} look="idle" />
+    )
+    act(() => vi.advanceTimersByTime(2800))
+    expect(root(container).getAttribute("data-glance")).toBe("left")
+    frames(24)
+    expect(vi.getTimerCount()).toBe(1)
+
+    setHidden(true)
+    expect(vi.getTimerCount()).toBe(0)
+    act(() => vi.advanceTimersByTime(10_000))
+    expect(vi.getTimerCount()).toBe(0)
+
+    setHidden(false)
+    expect(root(container).hasAttribute("data-glance")).toBe(false)
+    frames(24)
+    expect(vi.getTimerCount()).toBe(1)
   })
 
   it("stays still when given no look, and under reduced motion", () => {

@@ -4,6 +4,11 @@ import type { TodoConversationContext } from "@/lib/types"
 import { announceTodoChanged } from "./todo-shared"
 import { useConversationTodo } from "./use-conversation-todo"
 
+vi.mock("next-intl", () => {
+  const t = (key: string) => key
+  return { useTranslations: () => t }
+})
+
 const getContext = vi.fn<() => Promise<TodoConversationContext>>()
 const updateState = vi.fn<() => Promise<TodoConversationContext>>()
 

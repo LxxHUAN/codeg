@@ -64,7 +64,7 @@ import {
 import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { WorkbenchPageTitle } from "@/components/workbench/workbench-page-title"
+import { listenForWorkbenchChromeAction } from "@/components/workbench/workbench-chrome-action"
 import {
   FolderSelect,
   type FolderSelectOption,
@@ -558,11 +558,6 @@ export function repoWebUrl(remote: ForgeRemote): string {
   if (/^https?:\/\//i.test(url)) return url.replace(/\.git$/i, "")
   const origin = remote.web_origin ?? `https://${remote.server_host}`
   return `${origin.replace(/\/+$/, "")}/${remote.owner_repo}`
-}
-
-export function ForgePageTitle() {
-  const t = useTranslations("Forge")
-  return <WorkbenchPageTitle title={t("title")} />
 }
 
 /**
@@ -1211,11 +1206,13 @@ export function ForgePage({ embed }: { embed?: ForgePageEmbed } = {}) {
         cancelled = true
       }
     }
-    const open = () => setSettingsOpen(true)
-    window.addEventListener(OPEN_FORGE_SETTINGS_EVENT, open)
+    const unlisten = listenForWorkbenchChromeAction(
+      OPEN_FORGE_SETTINGS_EVENT,
+      () => setSettingsOpen(true)
+    )
     return () => {
       cancelled = true
-      window.removeEventListener(OPEN_FORGE_SETTINGS_EVENT, open)
+      unlisten()
     }
   }, [embedded])
 

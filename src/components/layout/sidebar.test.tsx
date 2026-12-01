@@ -34,9 +34,11 @@ import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
 // Stable spies + mutable active-folder, referenced from the hoisted mock
 // factories below (vi.mock is hoisted above imports).
 const spies = vi.hoisted(() => ({
+  toggleSidebar: vi.fn(),
   openNewConversationTab: vi.fn(),
   openChatModeTab: vi.fn(),
   setRoute: vi.fn(),
+  preloadWorkbenchRoute: vi.fn(),
   openConversations: vi.fn(),
   // The list's imperative handle, driven by the header buttons.
   scrollToActive: vi.fn(),
@@ -55,6 +57,7 @@ const spies = vi.hoisted(() => ({
   } | null,
 }))
 const mockState = vi.hoisted(() => ({
+  isMobile: false,
   activeFolder: { id: 7, path: "/x" } as { id: number; path: string } | null,
   // The personal agent waits on the owner (a question or a permission).
   personalAgentNeedsOwner: false,
@@ -64,6 +67,10 @@ const mockState = vi.hoisted(() => ({
   roster: null as unknown[] | null,
   // The workbench route the sidebar is told it is on.
   routeId: "conversations",
+}))
+
+vi.mock("@/components/workbench/workbench-route-pages", () => ({
+  preloadWorkbenchRoute: spies.preloadWorkbenchRoute,
 }))
 
 // The conversation list is irrelevant here — stub it so the test exercises only
@@ -99,7 +106,7 @@ vi.mock("@/components/conversations/conversation-tags-manager", () => ({
   openConversationTagsManager: spies.openConversationTagsManager,
 }))
 vi.mock("@/contexts/sidebar-context", () => ({
-  useSidebarContext: () => ({ isOpen: true, toggle: vi.fn() }),
+  useSidebarContext: () => ({ isOpen: true, toggle: spies.toggleSidebar }),
 }))
 vi.mock("@/contexts/active-folder-context", () => ({
   useActiveFolder: () => ({ activeFolder: mockState.activeFolder }),
@@ -151,7 +158,7 @@ vi.mock("@/hooks/use-shortcut-settings", () => ({
     shortcuts: { toggle_search: "mod+k", new_conversation: "mod+t" },
   }),
 }))
-vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }))
+vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => mockState.isMobile }))
 vi.mock("@/hooks/use-appearance", () => ({
   useZoomLevel: () => ({ zoomLevel: 100, setZoomLevel: () => {} }),
 }))
@@ -197,6 +204,30 @@ async function openViewOptionsGroup(
   await userEvent.click(screen.getByRole("button", { name: "View options" }))
   await userEvent.click(screen.getByRole("menuitem", { name: group }))
 }
+
+it("closes the mobile sidebar from the title row without adding a desktop button", () => {
+  spies.toggleSidebar.mockClear()
+  mockState.isMobile = true
+  try {
+    const mobile = renderSidebar()
+    const title = screen.getByRole("heading", { name: "Conversations" })
+    const button = within(title.parentElement!).getByRole("button", {
+      name: "Hide Sidebar",
+    })
+    expect(button).toHaveAttribute("title", "Hide Sidebar")
+    fireEvent.click(button)
+    expect(spies.toggleSidebar).toHaveBeenCalledTimes(1)
+    mobile.unmount()
+
+    mockState.isMobile = false
+    renderSidebar()
+    expect(
+      screen.queryByRole("button", { name: "Hide Sidebar" })
+    ).not.toBeInTheDocument()
+  } finally {
+    mockState.isMobile = false
+  }
+})
 
 describe("Sidebar — fixed nav region", () => {
   beforeEach(() => {
@@ -545,6 +576,25 @@ describe("Sidebar — Navigation item visibility", () => {
     expect(navRow(FORGE_ROW)).toBeTruthy()
   })
 
+  it.each([
+    ["automations", enMessages.Folder.sidebar.automations],
+    ["tasks", enMessages.Folder.sidebar.tasks],
+    ["todo", enMessages.Folder.sidebar.todo],
+    ["groupChat", enMessages.Folder.sidebar.groupChat],
+    ["forge", enMessages.Folder.sidebar.forge],
+    ["canvas", enMessages.Folder.sidebar.canvas],
+    ["harness", enMessages.Folder.sidebar.harness],
+  ])("preloads %s on pointer entry and focus", (route, label) => {
+    spies.preloadWorkbenchRoute.mockClear()
+    spies.setRoute.mockClear()
+    renderSidebar()
+    const row = screen.getByTitle(label)
+    fireEvent.pointerEnter(row)
+    fireEvent.focus(row)
+    expect(spies.preloadWorkbenchRoute.mock.calls).toEqual([[route], [route]])
+    expect(spies.setRoute).not.toHaveBeenCalled()
+  })
+
   it("hides a row when its menu toggle is switched off, and persists it", async () => {
     renderSidebar()
 
@@ -692,6 +742,7 @@ describe("Sidebar — Harness row", () => {
       "Automations",
       "To-dos",
       "TODO",
+      "Group Chat",
       "Repository panel",
       "Infinite Canvas",
       "Harness Engineering",

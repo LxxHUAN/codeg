@@ -55,6 +55,39 @@ function getSystemLocaleServerSnapshot(): string {
   return ""
 }
 
+let clientTimeZone: string | undefined
+
+function readClientTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone
+}
+
+function getTimeZoneSnapshot(): string {
+  return (clientTimeZone ??= readClientTimeZone())
+}
+
+// Use the same snapshot during export and hydration. The boot screen stays
+// visible while the provider picks up the client's preferences.
+function getTimeZoneServerSnapshot(): string {
+  return "UTC"
+}
+
+function subscribeTimeZone(onStoreChange: () => void) {
+  const refresh = () => {
+    clientTimeZone = readClientTimeZone()
+    onStoreChange()
+  }
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") refresh()
+  }
+  window.addEventListener("focus", refresh)
+  document.addEventListener("visibilitychange", onVisibilityChange)
+  refresh()
+  return () => {
+    window.removeEventListener("focus", refresh)
+    document.removeEventListener("visibilitychange", onVisibilityChange)
+  }
+}
+
 function persistLanguageSettings(settings: SystemLanguageSettings) {
   if (typeof window === "undefined") return
 
@@ -90,13 +123,11 @@ export function useAppI18n() {
 interface AppI18nProviderProps {
   children: React.ReactNode
   initialLocale?: IntlLocale
-  initialMessages?: AbstractIntlMessages
 }
 
 export function AppI18nProvider({
   children,
   initialLocale = "en",
-  initialMessages,
 }: AppI18nProviderProps) {
   const initialAppLocale = fromIntlLocale(initialLocale)
   const [languageSettings, setLanguageSettingsState] =
@@ -105,11 +136,14 @@ export function AppI18nProvider({
       language: initialAppLocale,
     })
   const [languageSettingsLoaded, setLanguageSettingsLoaded] = useState(false)
-  const [messages, setMessages] = useState<AbstractIntlMessages>(
-    initialMessages ?? getFallbackMessages()
-  )
-  const [messagesLocale, setMessagesLocale] = useState<AppLocale>(
-    initialMessages ? initialAppLocale : "en"
+  const [messages, setMessages] =
+    useState<AbstractIntlMessages>(getFallbackMessages)
+  const [messagesLocale, setMessagesLocale] = useState<AppLocale>("en")
+
+  const timeZone = useSyncExternalStore(
+    subscribeTimeZone,
+    getTimeZoneSnapshot,
+    getTimeZoneServerSnapshot
   )
 
   const systemLocaleSnapshot = useSyncExternalStore(
@@ -271,7 +305,11 @@ export function AppI18nProvider({
 
   return (
     <AppI18nContext.Provider value={contextValue}>
-      <NextIntlClientProvider locale={activeIntlLocale} messages={messages}>
+      <NextIntlClientProvider
+        locale={activeIntlLocale}
+        messages={messages}
+        timeZone={timeZone}
+      >
         {/* Radix components take their direction from context, not from the
             page: without this, every Tabs root stamps `dir="ltr"` on itself,
             so in Arabic whatever sits inside a tab (switches, rows, menus)

@@ -72,6 +72,8 @@ const h = vi.hoisted(() => {
     acpGetSessionSnapshot: vi.fn(),
     acpTouchConnection: vi.fn(),
     acpCancel: vi.fn(),
+    acpPrompt: vi.fn(),
+    acpSetConfigOption: vi.fn(),
     buildDelegationSeedEnvelopes: vi.fn(() => []),
     denormalizeSnapshot: vi.fn(),
     // Stable across renders so tests can assert on what the error handler
@@ -160,9 +162,9 @@ vi.mock("@/lib/api", () => ({
   acpConnect: h.acpConnect,
   acpDisconnect: h.acpDisconnect,
   acpGetSessionSnapshot: h.acpGetSessionSnapshot,
-  acpPrompt: vi.fn(),
+  acpPrompt: h.acpPrompt,
   acpSetMode: vi.fn(),
-  acpSetConfigOption: vi.fn(),
+  acpSetConfigOption: h.acpSetConfigOption,
   acpCancel: h.acpCancel,
   acpRespondPermission: vi.fn(),
   acpTouchConnection: h.acpTouchConnection,
@@ -257,6 +259,8 @@ beforeEach(() => {
   h.acpTouchConnection.mockResolvedValue(true)
   h.acpCancel.mockReset()
   h.acpCancel.mockResolvedValue(undefined)
+  h.acpPrompt.mockReset()
+  h.acpSetConfigOption.mockReset()
   h.tCalls.length = 0
   h.toastWarning.mockClear()
   h.toastError.mockClear()
@@ -1921,6 +1925,101 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
     expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
   })
 
+  it("forwards internal context separately from the visible ACP blocks", async () => {
+    await connectOwner()
+    const blocks = [{ type: "text", text: "Review the release" }] as const
+    const internalContext = "Group chat orchestration context"
+    await act(async () => {
+      expect(
+        await h.actions!.sendPrompt(TAB, [...blocks], {
+          folderId: 3,
+          conversationId: 42,
+          clientMessageId: "group-turn",
+          internalContext,
+        })
+      ).toBe(true)
+    })
+    expect(h.acpPrompt).toHaveBeenCalledWith(
+      "spawned-conn",
+      [...blocks],
+      3,
+      42,
+      "group-turn",
+      null,
+      null,
+      { internalContext }
+    )
+  })
+
+  it.each(["replaced", "disconnected"] as const)(
+    "rejects a connection-bound prompt if its connection is %s while a config write is pending",
+    async (failure) => {
+      await connectOwner()
+      emitAcpEvent(latestAttachHandlers(), {
+        connection_id: "spawned-conn",
+        seq: 1,
+        type: "status_changed",
+        status: "connected",
+      })
+      emitAcpEvent(latestAttachHandlers(), {
+        connection_id: "spawned-conn",
+        seq: 2,
+        type: "selectors_ready",
+      })
+      let finishConfigWrite!: () => void
+      h.acpSetConfigOption.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finishConfigWrite = resolve
+        })
+      )
+      let result!: Promise<boolean>
+      let configWrite!: Promise<void>
+      act(() => {
+        configWrite = h.actions!.setConfigOption(TAB, "model", "choice")
+        result = h.actions!.sendPrompt(TAB, [{ type: "text", text: "hello" }], {
+          expectedConnectionId: "spawned-conn",
+        })
+      })
+      expect(h.acpPrompt).not.toHaveBeenCalled()
+      if (failure === "replaced") {
+        h.acpConnect.mockResolvedValue("respawned-conn")
+        await act(async () => {
+          expect(await h.actions!.reconnect(TAB)).toBe(true)
+        })
+        emitAcpEvent(latestAttachHandlers(), {
+          connection_id: "respawned-conn",
+          seq: 1,
+          type: "status_changed",
+          status: "connected",
+        })
+        emitAcpEvent(latestAttachHandlers(), {
+          connection_id: "respawned-conn",
+          seq: 2,
+          type: "selectors_ready",
+        })
+        expect(h.store!.getConnection(TAB)).toMatchObject({
+          connectionId: "respawned-conn",
+          status: "connected",
+          selectorsReady: true,
+        })
+      } else {
+        emitAcpEvent(latestAttachHandlers(), {
+          connection_id: "spawned-conn",
+          seq: 3,
+          type: "status_changed",
+          status: "disconnected",
+        })
+        expect(h.store!.getConnection(TAB)?.status).toBe("disconnected")
+      }
+      await act(async () => {
+        finishConfigWrite()
+        await configWrite
+        await expect(result).resolves.toBe(false)
+      })
+      expect(h.acpPrompt).not.toHaveBeenCalled()
+    }
+  )
+
   it("rebuilds even when the backend no longer knows the connection", async () => {
     await connectOwner()
     // The single most important case for this button: the agent process is
@@ -3548,6 +3647,18 @@ describe("AcpConnectionsProvider liveMessage sink (mirror out of React)", () => 
     })
     return latestAttachHandlers()
   }
+
+  it("reports a completion owner only for its registered connection", async () => {
+    await connectOwner()
+    expect(h.actions!.hasTurnCompletionOwner("spawned-conn")).toBe(false)
+    const unregister = h.actions!.registerLiveMessageSink(TAB, () => {}, {
+      handlesTurnComplete: true,
+    })
+    expect(h.actions!.hasTurnCompletionOwner("spawned-conn")).toBe(true)
+    expect(h.actions!.hasTurnCompletionOwner("other-conn")).toBe(false)
+    unregister()
+    expect(h.actions!.hasTurnCompletionOwner("spawned-conn")).toBe(false)
+  })
 
   it("fires with isLive=true and a fresh non-null liveMessage when a turn starts", async () => {
     const handlers = await connectOwner()
@@ -9655,6 +9766,24 @@ describe("AIR session failures are told as notifications", () => {
     act(() => unregister())
     act(() => options.action!.onClick())
     expect(handler).not.toHaveBeenCalled()
+  })
+
+  it("offers only the recovery actions the owning view supports", async () => {
+    const handlers = await connectOwner()
+    const handler = vi.fn()
+    act(() => {
+      h.actions!.registerSessionFailureActions(TAB, handler, ["retry"])
+    })
+    startTurn(handlers)
+    emit(handlers, {
+      type: "session_failure",
+      record: failure({ actions: ["retry", "new_session"] }),
+    })
+    const options = toastOptions(h.toastError.mock.calls[0])
+    expect(options.action?.label).toBe("action.retry")
+    expect(options.cancel).toBeUndefined()
+    act(() => options.action!.onClick())
+    expect(handler).toHaveBeenCalledWith("retry")
   })
 
   it("tells one failed turn once — the typed record first, then codeg's verdict", async () => {

@@ -3,14 +3,22 @@
  * and its worktrees), a drill-down into one, and the hand-off to the full
  * Automations page for creating and editing.
  */
-import { render, screen } from "@testing-library/react"
+import { fireEvent, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { lazyWorkbenchPages } from "@/components/workbench/workbench-route-pages"
+import {
+  useWorkbenchRoute,
+  WorkbenchRouteProvider,
+} from "@/contexts/workbench-route-context"
 import enMessages from "@/i18n/messages/en.json"
 import type { Automation } from "@/lib/types"
-import { peekAutomationsFocus } from "@/lib/workbench-focus"
+import {
+  clearAutomationsFocus,
+  peekAutomationsFocus,
+} from "@/lib/workbench-focus"
 
 const scene = vi.hoisted(() => ({
   projectFolderId: 1 as number | null,
@@ -18,6 +26,8 @@ const scene = vi.hoisted(() => ({
   refetch: vi.fn(async () => {}),
   setRoute: vi.fn(),
   setOpen: vi.fn(),
+  loadPage: vi.fn(),
+  waitForPage: undefined as Promise<void> | undefined,
   mobile: false,
 }))
 
@@ -31,28 +41,33 @@ vi.mock("@/contexts/automations-view-context", () => ({
 vi.mock("@/hooks/use-active-project-folder", () => ({
   useActiveProjectFolderId: () => scene.projectFolderId,
 }))
-vi.mock("@/contexts/workbench-route-context", () => ({
-  useWorkbenchRoute: () => ({ setRoute: scene.setRoute }),
-}))
+vi.mock("@/contexts/workbench-route-context", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/contexts/workbench-route-context")>()
+  return {
+    ...actual,
+    useWorkbenchRoute: () =>
+      actual.useOptionalWorkbenchRoute() ?? { setRoute: scene.setRoute },
+  }
+})
 vi.mock("@/contexts/aux-panel-context", () => ({
   useAuxPanelContext: () => ({ setOpen: scene.setOpen }),
 }))
 vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => scene.mobile }))
 vi.mock("@/stores/app-workspace-store", () => {
-  const state = {
-    allFolders: [
-      {
-        id: 1,
-        name: "codeg",
-        alias: "Codeg",
-        parent_id: null,
-        kind: "regular",
-      },
-      // A worktree of project 1.
-      { id: 11, name: "codeg-wt", alias: null, parent_id: 1, kind: "regular" },
-      { id: 2, name: "site", alias: null, parent_id: null, kind: "regular" },
-    ],
-  }
+  const folders = [
+    {
+      id: 1,
+      name: "codeg",
+      alias: "Codeg",
+      parent_id: null,
+      kind: "regular",
+    },
+    // A worktree of project 1.
+    { id: 11, name: "codeg-wt", alias: null, parent_id: 1, kind: "regular" },
+    { id: 2, name: "site", alias: null, parent_id: null, kind: "regular" },
+  ]
+  const state = { allFolders: folders, folders, activeFolderId: 1 }
   const useStore = (selector: (s: typeof state) => unknown) => selector(state)
   return { useAppWorkspaceStore: useStore }
 })
@@ -63,7 +78,7 @@ vi.mock("@/lib/api", () => ({
 }))
 // The page's own row and detail are covered by its suite; here they only
 // expose the callbacks the tab wires.
-vi.mock("@/components/automations/automations-page", () => ({
+vi.mock("@/components/automations/automation-list-detail", () => ({
   AutomationListItem: ({
     automation,
     onSelect,
@@ -107,6 +122,20 @@ vi.mock("@/components/automations/automations-page", () => ({
     </div>
   ),
 }))
+vi.mock("@/components/automations/automations-page", async (importOriginal) => {
+  scene.loadPage()
+  await scene.waitForPage
+  return importOriginal<
+    typeof import("@/components/automations/automations-page")
+  >()
+})
+vi.mock("@/components/automations/automation-editor", () => ({
+  AutomationEditor: ({ automation }: { automation: Automation }) => (
+    <output data-testid="editor" data-folder={automation.root_folder_id}>
+      {automation.name}
+    </output>
+  ),
+}))
 
 import { automationRunNow } from "@/lib/api"
 import { AutomationsAuxTab } from "./aux-panel-automations-tab"
@@ -144,9 +173,16 @@ function Tab() {
   )
 }
 
+function AutomationsOverlay() {
+  const { routeId } = useWorkbenchRoute()
+  const Page = lazyWorkbenchPages.automations
+  return routeId === "automations" ? <Page /> : null
+}
+
 beforeEach(() => {
   scene.projectFolderId = 1
   scene.mobile = false
+  scene.waitForPage = undefined
   scene.setRoute.mockClear()
   scene.setOpen.mockClear()
   scene.refetch.mockClear()
@@ -158,6 +194,8 @@ beforeEach(() => {
     automation({ id: 10, name: "Folderless", root_folder_id: null }),
   ]
 })
+
+afterEach(() => clearAutomationsFocus(peekAutomationsFocus()))
 
 describe("AutomationsAuxTab", () => {
   it("lists the project's automations, its worktrees' included", () => {
@@ -207,6 +245,36 @@ describe("AutomationsAuxTab", () => {
       intent: "edit",
     })
     expect(scene.setRoute).toHaveBeenCalledWith("automations")
+  })
+
+  it("opens the worktree editor directly after loading the full page", async () => {
+    let release!: () => void
+    scene.waitForPage = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    try {
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <WorkbenchRouteProvider>
+            <AutomationsAuxTab />
+            <AutomationsOverlay />
+          </WorkbenchRouteProvider>
+        </NextIntlClientProvider>
+      )
+      expect(scene.loadPage).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole("button", { name: "edit 8" }))
+      expect(screen.getByRole("status")).toBeVisible()
+      expect(screen.queryByTestId("editor")).toBeNull()
+      expect(peekAutomationsFocus()?.intent).toBe("edit")
+
+      release()
+      const editor = await screen.findByTestId("editor")
+      expect(editor).toHaveTextContent("Worktree lint")
+      expect(editor).toHaveAttribute("data-folder", "11")
+      expect(peekAutomationsFocus()).toBeNull()
+    } finally {
+      release()
+    }
   })
 
   it("opens the full page from the detail on that automation", async () => {

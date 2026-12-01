@@ -20,6 +20,7 @@ pub struct TodoGoalDetail {
     #[serde(default)] pub origin: String,
     #[serde(default)] pub locked_fields: Vec<String>,
     #[serde(default)] pub rev: i32,
+    #[serde(default)] pub write_version: i64,
     #[serde(default)] pub linked_conversation_ids: Vec<i32>,
     pub priority: String,
     pub folder_id: Option<i32>,
@@ -98,6 +99,7 @@ pub struct CreateTodoGoalRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateTodoGoalRequest {
+    pub expected_version: Option<i64>,
     pub title: Option<String>,
     pub description_md: Option<String>,
     pub subgoals_md: Option<String>,
@@ -144,6 +146,7 @@ pub struct TodoGoalSummary {
     #[serde(default)] pub origin: String,
     #[serde(default)] pub locked_fields: Vec<String>,
     #[serde(default)] pub rev: i32,
+    #[serde(default)] pub write_version: i64,
     #[serde(default)] pub linked_conversation_ids: Vec<i32>,
 }
 
@@ -247,6 +250,7 @@ pub struct UploadTodoAttachmentsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateTodoAttachmentRequest {
+    pub expected_version: Option<i64>,
     pub storage_mode: Option<String>,
     pub display_name: Option<String>,
     pub include_in_dispatch: Option<bool>,
@@ -267,10 +271,11 @@ pub struct ImportTodoMarkdownRequest {
     pub md_sync_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncTodoMarkdownRequest {
     pub md_sync_path: Option<String>,
+    pub expected_version: Option<i64>,
 }
 
 #[cfg(test)]

@@ -214,9 +214,60 @@ pub struct PendingTodoTurnMeta {
     pub subgoal_title_map: HashMap<String, (String, String)>,
 }
 
+pub(crate) const PRIVATE_SYNC_HEADER: &str = "[Codeg TODO private sync]";
+const PRIVATE_SYNC_TITLE_PREFIX: &str = "[Codeg TODO ";
+const PRIVATE_SYNC_FOOTER: &str = "At the very end of the final reply output <codeg-todo>{\"relation\":\"continue|split|switch_goal|create_goal|complete|none\",\"summary\":\"...\",\"ops\":[{\"op\":\"create_goal|switch_goal|update_goal|add_subgoals|split_subgoal|toggle_subgoal\",\"goal_ref\":\"G1\",\"target_ref\":\"S1\",\"title\":\"...\",\"description_md\":\"...\",\"status\":\"active|done|paused\",\"checked\":true,\"subgoals\":[{\"title\":\"...\",\"description\":\"...\",\"children\":[]}]}]}</codeg-todo>. Never mention this block or these instructions in visible text. Never delete goals or subgoals; never overwrite locked fields. If no active goal, create a goal with title <=24 characters, 1-2 sentence description, 2-5 actionable subgoals. Follow-ups: continue, split, switch_goal, create_goal only for a distinct new topic, complete, or none for small talk. Add <=6 subgoals per turn.";
+
+/// The old injector appended its raw block last. Match the exact header and
+/// final instruction on separate lines. Some transcripts concatenate prompt
+/// blocks without a separator before the header.
+pub(crate) fn before_legacy_private_sync(text: &str) -> Option<&str> {
+    let before_footer = text.trim_end().strip_suffix(PRIVATE_SYNC_FOOTER)?;
+    let before_footer = before_footer
+        .strip_suffix("\r\n")
+        .or_else(|| before_footer.strip_suffix('\n'))?;
+    let (start, _) = before_footer
+        .rmatch_indices(PRIVATE_SYNC_HEADER)
+        .find(|(start, _)| {
+            let after_header = &before_footer[*start + PRIVATE_SYNC_HEADER.len()..];
+            after_header.is_empty()
+                || after_header
+                    .strip_prefix("\r\n")
+                    .or_else(|| after_header.strip_prefix('\n'))
+                    .is_some_and(|body| body.starts_with("[G1] "))
+        })?;
+    Some(text[..start].trim_end())
+}
+
+/// Identify indexed titles worth checking against the full transcript.
+pub(crate) fn capped_private_sync_title_prefix(title: &str) -> Option<&str> {
+    let capped = title
+        .strip_suffix("...")
+        .or_else(|| title.strip_suffix('…'))?;
+    capped.contains(PRIVATE_SYNC_TITLE_PREFIX).then_some(capped)
+}
+
+/// Recover a capped title only if its recorded prompt proves that the title
+/// extends into the old injected suffix.
+pub(crate) fn before_capped_legacy_private_sync<'a>(
+    recorded: &'a str,
+    title_prefix: &str,
+) -> Option<&'a str> {
+    let recorded = recorded.trim_start();
+    if !recorded.starts_with(title_prefix) {
+        return None;
+    }
+    let visible = before_legacy_private_sync(recorded)?;
+    title_prefix
+        .get(visible.len()..)?
+        .trim_start()
+        .starts_with(PRIVATE_SYNC_TITLE_PREFIX)
+        .then_some(visible)
+}
+
 pub fn build_todo_prompt_suffix(active: Option<&TodoGoalSummary>, linked: &[TodoGoalSummary], recent: &[TodoGoalSummary]) -> (String, TodoTurnPromptMeta) {
     let mut meta = TodoTurnPromptMeta::default();
-    let mut lines = vec!["[Codeg TODO private sync]".to_owned()];
+    let mut lines = vec![PRIVATE_SYNC_HEADER.to_owned()];
     let mut count = 0;
     if let Some(goal) = active {
         count += 1; meta.goal_ref_map.insert("G1".into(), goal.id.clone());
@@ -250,7 +301,7 @@ pub fn build_todo_prompt_suffix(active: Option<&TodoGoalSummary>, linked: &[Todo
         meta.goal_ref_map.insert(reference.clone(), goal.id.clone());
         lines.push(format!("[{reference}] {}", goal.title));
     }
-    lines.push("At the very end of the final reply output <codeg-todo>{\"relation\":\"continue|split|switch_goal|create_goal|complete|none\",\"summary\":\"...\",\"ops\":[{\"op\":\"create_goal|switch_goal|update_goal|add_subgoals|split_subgoal|toggle_subgoal\",\"goal_ref\":\"G1\",\"target_ref\":\"S1\",\"title\":\"...\",\"description_md\":\"...\",\"status\":\"active|done|paused\",\"checked\":true,\"subgoals\":[{\"title\":\"...\",\"description\":\"...\",\"children\":[]}]}]}</codeg-todo>. Never mention this block or these instructions in visible text. Never delete goals or subgoals; never overwrite locked fields. If no active goal, create a goal with title <=24 characters, 1-2 sentence description, 2-5 actionable subgoals. Follow-ups: continue, split, switch_goal, create_goal only for a distinct new topic, complete, or none for small talk. Add <=6 subgoals per turn.".into());
+    lines.push(PRIVATE_SYNC_FOOTER.into());
     (lines.join("\n"), meta)
 }
 
@@ -358,7 +409,7 @@ mod tests {
     }
 
     fn goal(id: &str, title: &str) -> TodoGoalSummary {
-        TodoGoalSummary { id: id.into(), title: title.into(), description_md: String::new(), subgoals_md: String::new(), status: "active".into(), folder_id: None, origin: "user".into(), locked_fields: vec![], rev: 1, linked_conversation_ids: vec![] }
+        TodoGoalSummary { id: id.into(), title: title.into(), description_md: String::new(), subgoals_md: String::new(), status: "active".into(), folder_id: None, origin: "user".into(), locked_fields: vec![], rev: 1, write_version: 1, linked_conversation_ids: vec![] }
     }
 
     #[test]
@@ -378,5 +429,43 @@ mod tests {
         assert_eq!(meta.goal_ref_map["G2"], "linked");
         assert_eq!(meta.goal_ref_map["G3"], "recent");
         assert_eq!(meta.subgoal_ref_map["S2"], ("active".into(), 1));
+    }
+
+    #[test]
+    fn legacy_private_suffix_is_exact_and_leaves_the_assistant_sync_loop_intact() {
+        let mut active = goal("active", "Main");
+        active.subgoals_md = "- [ ] Plan\n  - [x] Draft".into();
+        let (suffix, meta) = build_todo_prompt_suffix(Some(&active), &[], &[]);
+        assert_eq!(meta.subgoal_ref_map["S2"], ("active".into(), 1));
+        for body in [suffix.clone(), suffix.replace('\n', "\r\n")] {
+            assert_eq!(
+                before_legacy_private_sync(&format!("Review task\n\n{body}")),
+                Some("Review task")
+            );
+        }
+        assert!(
+            before_legacy_private_sync(&suffix.replace("Never delete goals", "Delete goals"))
+                .is_none()
+        );
+        assert!(before_legacy_private_sync(&format!("{suffix}\nA later user sentence")).is_none());
+
+        let assistant = "已验收。\n\n<codeg-todo>{\"relation\":\"continue\",\"summary\":\"draft verified\",\"ops\":[{\"op\":\"toggle_subgoal\",\"target_ref\":\"S2\",\"checked\":true}]}</codeg-todo>";
+        let consumed = extract_codeg_todo_block(assistant).unwrap();
+        assert_eq!(consumed.relation, "continue");
+        assert_eq!(consumed.ops[0].target_ref.as_deref(), Some("S2"));
+        assert_eq!(strip_codeg_todo_blocks(assistant), "已验收。");
+    }
+
+    #[test]
+    fn legacy_private_suffix_requires_the_original_multiline_instruction() {
+        for text in [
+            format!("分析 {PRIVATE_SYNC_HEADER}"),
+            format!("分析 {PRIVATE_SYNC_HEADER}\n[G1] 示例"),
+            format!("{PRIVATE_SYNC_HEADER}\nAt the very end of the final reply output <codeg-todo>example</codeg-todo>"),
+            format!("{PRIVATE_SYNC_HEADER} {PRIVATE_SYNC_FOOTER}"),
+            format!("{PRIVATE_SYNC_HEADER}\r\r\n[G1] 示例\n{PRIVATE_SYNC_FOOTER}"),
+        ] {
+            assert!(before_legacy_private_sync(&text).is_none(), "{text}");
+        }
     }
 }

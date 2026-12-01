@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import dynamic from "next/dynamic"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
@@ -22,6 +22,8 @@ import {
   todoUpdateGoal,
 } from "@/lib/api"
 import { saveTextFile } from "@/lib/save-file"
+import { isTodoVersionConflict, toErrorMessage } from "@/lib/app-error"
+import { getActiveTransportGeneration } from "@/lib/transport"
 import type {
   TodoConversationTurnEventItem,
   FolderDetail,
@@ -92,11 +94,15 @@ export function TodoGoalDetail({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [tag, setTag] = useState("")
   const [events, setEvents] = useState<TodoConversationTurnEventItem[]>([])
+  const backend = getActiveTransportGeneration()
+  const live = () => backend === getActiveTransportGeneration()
+  const ownChecklist = useRef<{ from: number; to: number } | null>(null)
   useEffect(() => {
     let active = true
     void todoListTurnEvents({ goalId: goal.id, limit: 20 })
       .then((items) => {
-        if (active) setEvents(items)
+        if (active && backend === getActiveTransportGeneration())
+          setEvents(items)
       })
       .catch((error) => {
         if (active) toast.error(String(error))
@@ -104,15 +110,39 @@ export function TodoGoalDetail({
     return () => {
       active = false
     }
-  }, [goal.id, eventsVersion])
+  }, [goal.id, eventsVersion, backend])
   const update = async (part: UpdateTodoGoalRequest) => {
+    if (!live()) return false
+    const original = goal.writeVersion
+    const previous = ownChecklist.current
+    const expected =
+      part.subgoalsMd !== undefined && previous?.from === original
+        ? previous?.to
+        : original
     try {
-      const next = await todoUpdateGoal(goal.id, part)
+      const next = await todoUpdateGoal(goal.id, {
+        ...part,
+        ...(expected !== undefined && { expectedVersion: expected }),
+      })
+      if (!live()) return false
+      if (
+        part.subgoalsMd !== undefined &&
+        part.subgoalsMd === next.subgoalsMd &&
+        original !== undefined &&
+        expected !== undefined &&
+        next.writeVersion === expected + 1
+      ) {
+        ownChecklist.current = { from: original, to: next.writeVersion }
+      }
       onChanged(next)
       announceTodoChanged({ goal: next, source: "todo-page" })
       return true
     } catch (error) {
-      toast.error(String(error))
+      if (!live()) return false
+      if (isTodoVersionConflict(error)) {
+        toast.error(t("goalWriteConflict"))
+        void refresh()
+      } else toast.error(toErrorMessage(error))
       return false
     }
   }
@@ -125,8 +155,10 @@ export function TodoGoalDetail({
     void update({ lockedFields: [...next] })
   }
   const refresh = async () => {
+    if (!live()) return
     try {
-      onChanged(await todoGetGoal(goal.id))
+      const next = await todoGetGoal(goal.id)
+      if (live()) onChanged(next)
     } catch (error) {
       toast.error(String(error))
     }
@@ -252,6 +284,7 @@ export function TodoGoalDetail({
             />
             <TodoAttachmentsSection
               goalId={goal.id}
+              writeVersion={goal.writeVersion}
               attachments={goal.attachments}
               onChanged={() => void refresh()}
             />
@@ -436,17 +469,26 @@ export function TodoGoalDetail({
                 <Button
                   size="sm"
                   onClick={async () => {
+                    if (!live()) return
                     try {
                       const updated = await todoSyncMarkdownNow(goal.id, {
                         mdSyncPath: goal.mdSyncPath,
+                        ...(goal.writeVersion !== undefined && {
+                          expectedVersion: goal.writeVersion,
+                        }),
                       })
+                      if (!live()) return
                       onChanged(updated)
                       announceTodoChanged({
                         source: "todo-page",
                         goal: updated,
                       })
                     } catch (error) {
-                      toast.error(String(error))
+                      if (!live()) return
+                      if (isTodoVersionConflict(error)) {
+                        toast.error(t("goalWriteConflict"))
+                        void refresh()
+                      } else toast.error(toErrorMessage(error))
                     }
                   }}
                 >
@@ -510,13 +552,22 @@ export function TodoGoalDetail({
               <Button
                 variant="destructive"
                 onClick={async () => {
+                  if (!live()) return
                   try {
-                    await todoDeleteGoal(goal.id)
-                    announceTodoChanged()
+                    await todoDeleteGoal(goal.id, goal.writeVersion)
+                    if (!live()) return
+                    announceTodoChanged({
+                      source: "todo-page",
+                      deletedGoalId: goal.id,
+                    })
                     onDeleted(goal.id)
                     setConfirmDelete(false)
                   } catch (error) {
-                    toast.error(String(error))
+                    if (!live()) return
+                    if (isTodoVersionConflict(error)) {
+                      toast.error(t("goalWriteConflict"))
+                      void refresh()
+                    } else toast.error(toErrorMessage(error))
                   }
                 }}
               >

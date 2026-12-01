@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "runtime-core")]
 use crate::acp::types::PermissionOptionInfo;
 
 /// The `--permissions` value of a run.
@@ -68,6 +69,7 @@ impl PermissionPolicy {
 
 /// What a policy does with one permission request.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "runtime-core")]
 pub enum PermissionDecision {
     /// Answer with this option.
     Answer { option_id: String, allowed: bool },
@@ -80,6 +82,7 @@ pub enum PermissionDecision {
 
 /// Decide a permission request under `policy`. `tool_kind` is the request's
 /// `tool_call.kind`, when it has one.
+#[cfg(feature = "runtime-core")]
 pub fn decide_permission(
     policy: PermissionPolicy,
     options: &[PermissionOptionInfo],
@@ -124,6 +127,7 @@ pub fn decide_permission(
 /// children answer by the same policy; a nested `codeg-cli` call made from
 /// inside the connection takes its depth and its policy ceiling from here.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "runtime-core")]
 pub struct CliRunTag {
     pub run_id: String,
     pub policy: PermissionPolicy,
@@ -137,12 +141,13 @@ pub struct CliRunTag {
 /// in against — so the codeg-mcp the connection is given offers
 /// `submit_result`. A delegated child inherits the tag alone.
 #[derive(Debug, Clone)]
+#[cfg(feature = "runtime-core")]
 pub struct RootSeed {
     pub tag: CliRunTag,
     pub output_schema: Option<std::sync::Arc<super::output_schema::OutputSchema>>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-core"))]
 mod tests {
     use super::*;
 

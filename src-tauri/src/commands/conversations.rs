@@ -2089,7 +2089,8 @@ pub async fn get_folder_conversation_with_live_core(
     // row a microsecond apart.
     let mut upserted = false;
     if !detail.summary.title_locked {
-        if let Some(parsed) = parsed_title.as_deref().map(str::trim) {
+        let visible_title = parsed_title.as_deref().map(crate::parsers::strip_for_title);
+        if let Some(parsed) = visible_title.as_deref().map(str::trim) {
             if !parsed.is_empty() && detail.summary.title.as_deref() != Some(parsed) {
                 match conversation_service::refresh_auto_title(
                     conn,

@@ -17,8 +17,22 @@ pub enum DbError {
     /// treat it as a benign no-op.
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("TODO goal {0} was changed by another writer")]
+    TodoVersionConflict(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+pub(crate) fn sqlite_extended_code(error: &sea_orm::DbErr) -> Option<i32> {
+    use sea_orm::{sqlx::Error, DbErr, RuntimeErr};
+
+    match error {
+        DbErr::Exec(RuntimeErr::SqlxError(Error::Database(error)))
+        | DbErr::Query(RuntimeErr::SqlxError(Error::Database(error))) => {
+            error.code()?.parse().ok()
+        }
+        _ => None,
+    }
 }
 
 impl Serialize for DbError {

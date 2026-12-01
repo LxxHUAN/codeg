@@ -894,10 +894,11 @@ pub(crate) fn displayed_session_title(raw: &str) -> Option<String> {
         // a Unicode space left after the marker never reaches the wire.
         visible = title.trim();
     }
-    if visible.is_empty() {
+    let visible = super::strip_for_title(visible);
+    if visible.trim().is_empty() {
         None
     } else {
-        Some(truncate_str(visible, 100))
+        Some(truncate_str(&visible, 100))
     }
 }
 

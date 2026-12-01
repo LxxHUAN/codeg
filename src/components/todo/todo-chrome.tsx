@@ -2,7 +2,11 @@
 
 import { Plus, Upload } from "lucide-react"
 import { useTranslations } from "next-intl"
-import { TODO_NEW_EVENT, TODO_IMPORT_EVENT } from "./todo-shared"
+import { useRef } from "react"
+import {
+  requestTodoChromeAction,
+  TODO_MARKDOWN_ACCEPT,
+} from "./todo-chrome-action"
 
 export function TodoPageTitle() {
   const t = useTranslations("Todo")
@@ -17,13 +21,14 @@ export function TodoChromeActions({
   iconClassName: string
 }) {
   const t = useTranslations("Todo")
+  const input = useRef<HTMLInputElement>(null)
   return (
     <>
       <button
         type="button"
         className={buttonClassName}
         title={t("newGoal")}
-        onClick={() => window.dispatchEvent(new Event(TODO_NEW_EVENT))}
+        onClick={() => requestTodoChromeAction({ type: "new" })}
       >
         <Plus className={iconClassName} />
       </button>
@@ -31,10 +36,22 @@ export function TodoChromeActions({
         type="button"
         className={buttonClassName}
         title={t("import")}
-        onClick={() => window.dispatchEvent(new Event(TODO_IMPORT_EVENT))}
+        onClick={() => input.current?.click()}
       >
         <Upload className={iconClassName} />
       </button>
+      {/* Open the picker during the click, even if the lazy page is not ready. */}
+      <input
+        ref={input}
+        type="file"
+        className="hidden"
+        accept={TODO_MARKDOWN_ACCEPT}
+        onChange={(e) => {
+          const file = e.target.files?.[0]
+          if (file) requestTodoChromeAction({ type: "import", file })
+          e.target.value = ""
+        }}
+      />
     </>
   )
 }

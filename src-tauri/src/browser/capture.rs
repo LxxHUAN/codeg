@@ -18,6 +18,7 @@
 //! milliseconds; the tool is called by an agent thinking about a page, not in
 //! a loop.
 
+#[cfg(feature = "runtime-core")]
 use image::{imageops::FilterType, DynamicImage, ImageFormat};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +45,7 @@ pub const CAPTURE_MAX_ENCODED_BYTES: usize = 3_500_000;
 
 /// Narrower than this and a screenshot shows nothing; the budget loop stops
 /// here rather than shrinking to a dot.
+#[cfg(feature = "runtime-core")]
 const CAPTURE_MIN_WIDTH: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -130,6 +132,7 @@ pub struct CaptureOutcome {
 
 /// A capture after cropping, scaling and encoding.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg(feature = "runtime-core")]
 pub struct Fitted {
     pub bytes: Vec<u8>,
     pub width: u32,
@@ -153,6 +156,7 @@ pub fn effective_max_width(requested: Option<u32>) -> u32 {
 /// coordinates. A clip that lands on no pixels — an element scrolled off, or
 /// a zero-area box — is an error, since an empty image would look like a
 /// blank page rather than a miss.
+#[cfg(feature = "runtime-core")]
 pub fn fit(
     encoded: &[u8],
     css_width: f64,
@@ -165,6 +169,7 @@ pub fn fit(
 
 /// [`fit`] with the encoded-size budget as a parameter, for the tests that
 /// want to see the loop turn without encoding megabytes of noise.
+#[cfg(feature = "runtime-core")]
 pub fn fit_within(
     encoded: &[u8],
     css_width: f64,
@@ -240,6 +245,7 @@ pub fn fit_within(
 }
 
 /// Scale the image down to `width` pixels wide, keeping its aspect; never up.
+#[cfg(feature = "runtime-core")]
 fn narrow_to(image: DynamicImage, width: u32) -> DynamicImage {
     if image.width() <= width {
         return image;
@@ -250,6 +256,7 @@ fn narrow_to(image: DynamicImage, width: u32) -> DynamicImage {
     image.resize_exact(width, height, FilterType::Triangle)
 }
 
+#[cfg(feature = "runtime-core")]
 fn encode(image: &DynamicImage, format: CaptureFormat) -> Result<Vec<u8>, String> {
     let mut out = std::io::Cursor::new(Vec::new());
     match format {
@@ -271,7 +278,7 @@ fn encode(image: &DynamicImage, format: CaptureFormat) -> Result<Vec<u8>, String
     Ok(out.into_inner())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-core"))]
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};

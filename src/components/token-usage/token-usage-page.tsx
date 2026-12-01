@@ -41,7 +41,6 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Progress } from "@/components/ui/progress"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { WorkbenchPageTitle } from "@/components/workbench/workbench-page-title"
 import { FolderAliasLabel } from "@/components/conversations/folder-alias-label"
 import { formatFolderLabelWithAlias } from "@/lib/folder-display"
 import {
@@ -194,13 +193,6 @@ const WEEKDAY_KEYS = [
 ] as const
 
 type BreakdownDim = "folder" | "agent" | "model"
-
-/** Page title in the window-chrome strip — the shared breadcrumb header, same
- *  as the Tasks and Automations routes. */
-export function TokenUsagePageTitle() {
-  const t = useTranslations("TokenUsage")
-  return <WorkbenchPageTitle title={t("title")} />
-}
 
 /** One cell of the connected stats strip under the hero. */
 function StatCell({

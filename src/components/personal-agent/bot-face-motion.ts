@@ -5,14 +5,13 @@
  *
  * A face is in the loop only while its pose changes: easing to a new look,
  * turning toward the pointer and back, glancing, or in a look that moves
- * (thinking, working; a done face's turn, a failed one's shake). At rest it
- * leaves the loop, and the loop stops when no face is in it. A face draws
- * again only when its pose has changed enough to show (`poseKey`), at most
- * some thirty times a second unless the pointer is on it, and not while it
- * is off screen; the loop sleeps with the window hidden, as frames do. While
- * only its eyes move (a glance) its body stays the page's drawing at rest
- * (`restFace`); turned, it is drawn whole, and back at rest it is the
- * page's again.
+ * (thinking, working; a done face's turn, a failed one's shake). At rest or
+ * off screen it leaves the loop, and the loop stops when no face is in it.
+ * On reentry it draws at the elapsed phase of its look. A face draws again
+ * only when its pose or look has changed, at most some thirty times a
+ * second unless the pointer is on it. The loop sleeps with the window
+ * hidden, as frames do. While only its eyes move (a glance), its body stays
+ * the page's drawing at rest (`restFace`). Turned, it is drawn whole.
  *
  * The hops, breaths and blinks are CSS (globals.css): they move the drawing
  * whole, and cost no drawing.
@@ -62,27 +61,32 @@ interface Face extends FaceMotionState {
   el: Element
   id: string
   ptr: readonly [number, number] | null
-  /** When its look began, in frame time (`-1`: at its next frame). */
+  /** When its look began, on the same clock as animation frames. */
   since: number
-  cur: FacePose | null
+  cur: FacePose
   drawnKey: string
   drawnAt: number
   steppedAt: number
-  visible: boolean
 }
 
 const active = new Set<Face>()
-let frame = 0
+let frame: number | null = null
 
 function wake(face: Face) {
   active.add(face)
-  if (!frame && typeof requestAnimationFrame === "function") {
+  if (frame === null && typeof requestAnimationFrame === "function") {
     frame = requestAnimationFrame(tick)
   }
 }
 
+function stopIfIdle() {
+  if (active.size || frame === null) return
+  cancelAnimationFrame(frame)
+  frame = null
+}
+
 function tick(now: number) {
-  frame = 0
+  frame = null
   for (const face of active) {
     if (step(face, now)) active.delete(face)
   }
@@ -91,16 +95,16 @@ function tick(now: number) {
 
 const ease = (k: number, dt: number) => 1 - Math.pow(1 - k, dt / (1000 / 60))
 
-/** One frame of a face; `true` once it is at rest (drawn as it is, or out
- *  of sight). */
-function step(face: Face, now: number): boolean {
+/** Draw a frame and report whether the pose has settled. */
+function step(face: Face, now: number, reentering = false): boolean {
   if (!face.el.isConnected) return true
-  if (face.since < 0) face.since = now
-  const t = (now - face.since) / 1000
+  const t = Math.max(0, now - face.since) / 1000
   const target = poseAt(face.shape, face.look, t, face.ptr, face.glance)
-  const dt = face.steppedAt ? Math.min(100, now - face.steppedAt) : 1000 / 60
+  const dt = face.steppedAt
+    ? Math.max(0, Math.min(100, now - face.steppedAt))
+    : 1000 / 60
   face.steppedAt = now
-  const cur = face.cur ?? target
+  const cur = reentering ? target : face.cur
   const e = ease(EASE_EYES, dt)
   const gx = cur.gx + (target.gx - cur.gx) * e
   const gy = cur.gy + (target.gy - cur.gy) * e
@@ -124,9 +128,14 @@ function step(face: Face, now: number): boolean {
   face.cur = settled
     ? target
     : { n, gx, gy, open: target.open, star: target.star }
-  if (!face.visible) return settled
-  if (!settled && !face.ptr && now - face.drawnAt < DRAW_EVERY_MS) return false
-  const key = poseKey(face.cur)
+  if (
+    !reentering &&
+    !settled &&
+    !face.ptr &&
+    now - face.drawnAt < DRAW_EVERY_MS
+  )
+    return false
+  const key = `${face.look}:${poseKey(face.cur)}`
   if (key !== face.drawnKey) {
     face.el.innerHTML = draw(face, face.cur)
     face.drawnKey = key
@@ -160,14 +169,21 @@ function seenBy(el: Element): Element {
 /** Start moving the face drawn in `el` (its drawing's ids from `id`). */
 export function startFaceMotion(el: Element, id: string): FaceMotion {
   let face: Face | null = null
+  let visible = true
   let gone = false
   const io =
     typeof IntersectionObserver === "function"
       ? new IntersectionObserver((entries) => {
           const entry = entries[entries.length - 1]
-          if (!face || !entry) return
-          face.visible = entry.isIntersecting
-          if (face.visible) wake(face)
+          if (gone || !entry || entry.isIntersecting === visible) return
+          visible = entry.isIntersecting
+          if (!face) return
+          if (!visible) {
+            active.delete(face)
+            stopIfIdle()
+          } else if (!step(face, performance.now(), true)) {
+            wake(face)
+          }
         })
       : null
   io?.observe(seenBy(el))
@@ -175,32 +191,31 @@ export function startFaceMotion(el: Element, id: string): FaceMotion {
     set(state, drawn) {
       if (gone) return
       if (!face) {
-        const rest = restPose(state.shape, drawn ?? state.look)
+        const drawnLook = drawn ?? state.look
+        const rest = restPose(state.shape, drawnLook)
         face = {
           ...state,
           el,
           id,
           ptr: null,
-          since: -1,
+          since: performance.now(),
           cur: rest,
-          drawnKey: poseKey(rest),
+          drawnKey: `${drawnLook}:${poseKey(rest)}`,
           drawnAt: 0,
           steppedAt: 0,
-          visible: true,
         }
         // What the page drew is the look it shows: unless it is another,
         // nothing to do until something moves it.
         if (
-          (drawn ?? state.look) !== state.look ||
-          isMoving(state.look, 0) ||
-          state.glance
+          visible &&
+          (drawnLook !== state.look || isMoving(state.look, 0) || state.glance)
         ) {
           wake(face)
         }
         return
       }
       const redraw = state.shape !== face.shape || state.small !== face.small
-      if (state.look !== face.look) face.since = -1
+      if (state.look !== face.look) face.since = performance.now()
       if (redraw) {
         // The page drew it anew, at its look's rest.
         face.cur = restPose(state.shape, drawn ?? state.look)
@@ -210,19 +225,20 @@ export function startFaceMotion(el: Element, id: string): FaceMotion {
       face.small = state.small
       face.look = state.look
       face.glance = state.glance
-      wake(face)
+      if (visible) wake(face)
     },
     aim(ptr) {
       if (!face || gone) return
       if (!ptr && !face.ptr) return
       face.ptr = ptr
-      wake(face)
+      if (visible) wake(face)
     },
     dispose() {
       gone = true
       io?.disconnect()
       if (face) active.delete(face)
       face = null
+      stopIfIdle()
     },
   }
 }
@@ -232,9 +248,8 @@ export function __activeFacesForTests(): number {
   return active.size
 }
 
-/** Test seam: an empty loop (a frame asked of a fake clock since gone
- *  never comes). */
+/** Test seam: empty the loop and cancel its pending frame. */
 export function __resetFaceMotionForTests(): void {
   active.clear()
-  frame = 0
+  stopIfIdle()
 }

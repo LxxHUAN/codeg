@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core"
 import { getCurrentEffectiveAppLocale } from "./i18n"
-import type { PromptRewindTarget } from "./api"
+import type { PromptContextOptions, PromptRewindTarget } from "./api"
 import type {
   AgentType,
   ConversationSummary,
@@ -25,6 +25,8 @@ import type {
   FolderLinkPlan,
   FolderLinkRequestItem,
   DbConversationSummary,
+  GroupChatBinding,
+  GroupChatSendReceipt,
   ImportResult,
   OpenedTab,
   OpenedTabsSnapshot,
@@ -128,7 +130,8 @@ export async function acpPrompt(
   conversationId: number | null = null,
   clientMessageId: string | null = null,
   rewind: PromptRewindTarget | null = null,
-  trackTodoGoal?: boolean | null
+  trackTodoGoal?: boolean | null,
+  options?: PromptContextOptions
 ): Promise<void> {
   return invoke("acp_prompt", {
     connectionId,
@@ -138,7 +141,21 @@ export async function acpPrompt(
     clientMessageId,
     rewind,
     trackTodoGoal: trackTodoGoal ?? null,
+    ...options,
   })
+}
+
+export function ensureGroupChatBinding(
+  roomId: string
+): Promise<GroupChatBinding> {
+  return invoke("ensure_group_chat_binding", { roomId })
+}
+
+export function getGroupChatSendReceipt(
+  roomId: string,
+  clientMessageId: string
+): Promise<GroupChatSendReceipt | null> {
+  return invoke("group_chat_send_receipt", { roomId, clientMessageId })
 }
 
 export async function acpSetMode(

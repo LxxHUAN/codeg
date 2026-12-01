@@ -238,15 +238,21 @@ export function TodoSubgoalsSection({
     },
     [draft, draftKey]
   )
+  if (draft !== null && draft === source) setDraft(null)
   useEffect(() => {
-    if (draft === source) editDraft(null)
-  }, [draft, source, editDraft])
+    try {
+      if (sessionStorage.getItem(draftKey) === source)
+        sessionStorage.removeItem(draftKey)
+    } catch {
+      /* In-memory drafts still work without storage. */
+    }
+  }, [draftKey, source])
   useEffect(() => {
     onDirtyChange?.(dirty || saving)
   }, [dirty, saving, onDirtyChange])
   if (md !== prevMd) {
     setPrevMd(md)
-    if (!queue.current.running && md !== source) {
+    if (!visualSaving && md !== source) {
       setSource(md)
       setBlocks(parseRows(md))
     }
@@ -276,6 +282,7 @@ export function TodoSubgoalsSection({
           toast.error(String(error))
         }
         if (pending.latest === null && persisted !== next) {
+          editDraft(next)
           setSource(persisted)
           setBlocks(parseRows(persisted))
         }

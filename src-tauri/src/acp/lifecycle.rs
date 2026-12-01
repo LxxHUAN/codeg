@@ -423,7 +423,7 @@ pub(crate) async fn handle_event(
             else {
                 return Ok(());
             };
-            let (conversation_id, last_text, claimed, pending_todo) = {
+            let (conversation_id, last_text, claimed) = {
                 let mut snap = state_arc.write().await;
                 // Re-entrant for this worker: a retry of this same envelope
                 // claims again and goes on. Only a CLI run's fallback that
@@ -433,7 +433,6 @@ pub(crate) async fn handle_event(
                     snap.conversation_id,
                     snap.last_assistant_text.clone(),
                     claimed,
-                    snap.pending_todo_turn.take(),
                 )
             };
             // No conversation row bound (defensive — should never happen in
@@ -454,24 +453,10 @@ pub(crate) async fn handle_event(
             } else {
                 Ok(())
             };
-            if stop_reason == "end_turn" {
-                if let Some(meta) = pending_todo {
-                    if meta.conversation_id != cid {
-                        tracing::warn!(conversation_id = cid, pending_conversation_id = meta.conversation_id, "Discarded stale TODO turn metadata");
-                    } else {
-                    if let Err(error) = crate::db::service::todo_service::apply_conversation_turn_todo_sync(
-                        db_conn, meta, last_text.as_deref(), &emitter
-                    ).await {
-                        tracing::warn!(conversation_id = cid, error = %error, "TODO turn sync failed");
-                    }
-                    }
-                } else {
-                    let turn_key = format!("skipped-turn-{}-{}", chrono::Utc::now().timestamp_millis(), envelope.seq);
-                    let _ = crate::db::service::todo_service::mark_conversation_turn_skipped(db_conn, cid, &turn_key).await;
-                }
-            }
             status_result?;
-            if !live { return Ok(()); }
+            if !live {
+                return Ok(());
+            }
 
             // If this conversation was spawned by a delegation, resolve the
             // pending broker call. The broker maps the outcome onto the
@@ -713,7 +698,6 @@ async fn handle_terminal_event(
     let Some(entry) = cache.remove(connection_id) else {
         return Ok(());
     };
-    entry.state.write().await.pending_todo_turn = None;
     let cid = entry.conversation_id;
     let changed = conversation_service::update_status_if(
         db_conn,

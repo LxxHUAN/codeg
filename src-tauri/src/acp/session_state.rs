@@ -303,7 +303,8 @@ pub struct SessionState {
     /// whatever became of the earlier card. Per-turn, like `active_tool_calls`.
     pub permission_matched_calls: BTreeSet<String>,
     pub pending_permission: Option<PendingPermissionState>,
-    pub pending_todo_turn: Option<crate::todo_sync::PendingTodoTurnMeta>,
+    pub(crate) pending_todo_turn: Option<super::todo_turn_queue::PendingTodoCompletion>,
+    pub(crate) group_prompt_in_flight: bool,
 
     /// The agent's in-flight `ask_user_question` (one set of multiple-choice
     /// questions awaiting the user's answer). Set by `QuestionRequest`, cleared
@@ -1011,6 +1012,25 @@ impl SessionState {
         }
     }
 
+    fn finish_todo_turn(&mut self, stop_reason: &str) {
+        let pending = self.pending_todo_turn.take();
+        if std::mem::take(&mut self.group_prompt_in_flight)
+            || stop_reason != "end_turn"
+            || self.status != ConnectionStatus::Prompting
+        {
+            return;
+        }
+        let Some(pending) = pending else {
+            return;
+        };
+        if Some(pending.conversation_id) != self.conversation_id {
+            tracing::warn!(pending_conversation_id = pending.conversation_id, "Discarded stale TODO turn metadata");
+            return;
+        }
+        let assistant_text = pending.meta.as_ref().and(self.last_assistant_text.as_ref()).cloned();
+        pending.enqueue(assistant_text);
+    }
+
     /// What this connection's Claude session requests all name in
     /// `_meta.claudeCode`.
     pub(crate) fn claude_session_options(&self) -> crate::acp::connection::ClaudeSessionOptions {
@@ -1045,6 +1065,7 @@ impl SessionState {
             permission_matched_calls: BTreeSet::new(),
             pending_permission: None,
             pending_todo_turn: None,
+            group_prompt_in_flight: false,
             pending_question: None,
             pending_plan_approval: None,
             ask_delegate: None,
@@ -1417,6 +1438,8 @@ impl SessionState {
                 ) {
                     // Remote Control ran in the agent CLI, which is gone.
                     self.remote_control = None;
+                    self.pending_todo_turn = None;
+                    self.group_prompt_in_flight = false;
                 }
                 self.status = status.clone();
             }
@@ -1806,6 +1829,9 @@ impl SessionState {
                 // A turn the agent started itself never held the gate; a set
                 // flag then belongs to a prompt admitted while it ran.
                 if !self.agent_initiated_turn {
+                    if self.turn_in_flight {
+                        self.finish_todo_turn(stop_reason);
+                    }
                     self.turn_in_flight = false;
                 }
                 self.agent_initiated_turn = false;
@@ -1923,6 +1949,7 @@ impl SessionState {
                 message,
                 code,
                 details,
+                terminal,
                 ..
             } => {
                 // Capture so post-mortem readers (probe path, debug
@@ -1935,6 +1962,10 @@ impl SessionState {
                     code: code.clone(),
                     details: details.clone(),
                 });
+                if *terminal {
+                    self.pending_todo_turn = None;
+                    self.group_prompt_in_flight = false;
+                }
             }
             AcpEvent::DelegationStarted {
                 parent_tool_use_id,

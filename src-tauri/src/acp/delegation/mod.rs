@@ -37,15 +37,23 @@
 //! task, never a second iteration on it (the tool takes no task text).
 
 pub mod assistants;
+#[cfg(feature = "runtime-core")]
 pub mod broker;
 pub mod companion;
+#[cfg(feature = "runtime-core")]
 pub mod depth;
+#[cfg(feature = "runtime-core")]
 pub mod event_emitter;
+#[cfg(feature = "runtime-core")]
 pub mod listener;
+#[cfg(feature = "runtime-core")]
 pub mod live_reply;
+#[cfg(feature = "runtime-core")]
 pub mod meta_writer;
 pub mod parent_watcher;
+#[cfg(feature = "runtime-core")]
 pub mod service;
+#[cfg(feature = "runtime-core")]
 pub mod spawner;
 pub mod transport;
 pub mod types;

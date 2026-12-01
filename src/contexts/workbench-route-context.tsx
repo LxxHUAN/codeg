@@ -10,7 +10,14 @@ import {
   type ReactNode,
 } from "react"
 
+import { clearPendingTodoChromeActions } from "@/components/todo/todo-chrome-action"
 import { getActiveRemoteConnectionId } from "@/lib/transport"
+import {
+  clearAutomationsFocus,
+  clearTasksFocus,
+  peekAutomationsFocus,
+  peekTasksFocus,
+} from "@/lib/workbench-focus"
 import { useWorkbenchRouteStore } from "@/stores/workbench-route-store"
 
 /**
@@ -119,8 +126,17 @@ export function WorkbenchRouteProvider({ children }: { children: ReactNode }) {
   )
   useEffect(() => keepHomeRoute(routeId), [routeId])
 
-  const setRoute = useCallback((id: WorkbenchRouteId) => setRouteId(id), [])
-  const openConversations = useCallback(() => setRouteId("conversations"), [])
+  const setRoute = useCallback((id: WorkbenchRouteId) => {
+    // A route can be left before its chunk arrives and consumes the hand-off.
+    if (id !== "automations") clearAutomationsFocus(peekAutomationsFocus())
+    if (id !== "tasks") clearTasksFocus(peekTasksFocus())
+    if (id !== "todo") clearPendingTodoChromeActions()
+    setRouteId(id)
+  }, [])
+  const openConversations = useCallback(
+    () => setRoute("conversations"),
+    [setRoute]
+  )
   // Told outside React too: the presence heartbeat reports the session in
   // front only while the conversations are what this window shows.
   useEffect(() => {

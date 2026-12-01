@@ -265,6 +265,19 @@ describe("background task row", () => {
 })
 
 describe("plan, plan-mode and feedback rows", () => {
+  const wikiPath = "D:\\work\\wiki\\index.md"
+  const wrapUpDelivery = [
+    "【立即收束 · 最高优先级】请立即收束房间「测试」的当前任务。",
+    "停止新派发和新角色阶段。使用当前已经完成的结果，停止等待仍在运行的成员。",
+    `更新 ${wikiPath}，输出最终结论、已获得的产物路径和仍未完成的事项。`,
+  ].join("\n")
+  const pullOutput = `Wall time: 0.0029 seconds\nOutput:\n${JSON.stringify({
+    count: 2,
+    feedback: [
+      { created_at: "2026-10-22T09:41:12Z", text: wrapUpDelivery },
+      { created_at: "2026-10-22T09:41:13Z", text: "Keep CSV working" },
+    ],
+  })}`
   const WORKFLOW = turn([
     toolUse("p1", "TodoWrite", {
       todos: [
@@ -294,6 +307,34 @@ describe("plan, plan-mode and feedback rows", () => {
     renderUi(<Round parts={parts(WORKFLOW)} />)
     const row = rowOf("1 feedback note")
     expect(within(row).getAllByText("Keep CSV working").length).toBe(2)
+  })
+
+  it("shows the short wrap-up label in both the Pull feedback header and detail", () => {
+    renderUi(
+      <Round
+        parts={parts(
+          turn([
+            toolUse("pull", "mcp__codeg-mcp__check_user_feedback", {}),
+            toolResult("pull", pullOutput),
+          ])
+        )}
+      />
+    )
+    const row = rowOf("2 feedback notes")
+    expect(within(row).getAllByText("立即收束")).toHaveLength(2)
+    expect(within(row).getByText("Keep CSV working")).toBeInTheDocument()
+    expect(row).not.toHaveTextContent("最高优先级")
+    expect(row).not.toHaveTextContent(wikiPath)
+  })
+
+  it("shows the wrap-up label in an unpaired tool result", () => {
+    renderUi(<Round parts={parts(turn([toolResult("pull", pullOutput)]))} />)
+    const row = rowOf("Result")
+    fireEvent.click(within(row).getByRole("button"))
+    expect(row).toHaveTextContent("立即收束")
+    expect(row).toHaveTextContent("Keep CSV working")
+    expect(row).not.toHaveTextContent("最高优先级")
+    expect(row).not.toHaveTextContent("index.md")
   })
 
   it("opens a submitted plan to the plan itself", () => {

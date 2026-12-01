@@ -308,7 +308,7 @@ async fn create_inner(
 }
 
 pub async fn update_status(
-    conn: &DatabaseConnection,
+    conn: &impl sea_orm::ConnectionTrait,
     conversation_id: i32,
     status: conversation::ConversationStatus,
 ) -> Result<(), DbError> {
@@ -329,7 +329,7 @@ pub async fn update_status(
 /// concurrent user-driven `completed` (or a prior `pending_review` from
 /// `TurnComplete`) cannot be silently overwritten.
 pub async fn update_status_if(
-    conn: &DatabaseConnection,
+    conn: &impl sea_orm::ConnectionTrait,
     conversation_id: i32,
     expected: conversation::ConversationStatus,
     new_status: conversation::ConversationStatus,
@@ -1633,10 +1633,17 @@ fn conv_to_summary(r: conversation::Model) -> DbConversationSummary {
         .ok()
         .and_then(|v| v.as_str().map(String::from))
         .unwrap_or_else(|| format!("{:?}", r.status));
+    let title = if r.title_locked {
+        r.title
+    } else {
+        r.title
+            .map(|title| crate::parsers::strip_for_title(&title))
+            .filter(|title| !title.trim().is_empty())
+    };
     DbConversationSummary {
         id: r.id,
         folder_id: r.folder_id,
-        title: r.title,
+        title,
         title_locked: r.title_locked,
         agent_type: parse_agent_type(&r.agent_type),
         status,

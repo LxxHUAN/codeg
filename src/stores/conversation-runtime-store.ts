@@ -172,6 +172,7 @@ export interface ConversationRuntimeSession {
 
   // Active session accumulated turns (promoted optimistic + completed streaming)
   localTurns: MessageTurn[]
+  groupChatTurnOutcomes?: Record<string, "interrupted" | "unseen">
 
   // Out-of-turn transcript overlay: async task-notification completions, the
   // agent's continued work after them, cron//loop autonomous turns — parsed
@@ -335,6 +336,8 @@ type Action =
        * it, and a late-resolving partial could momentarily replace it).
        */
       preserveLive?: boolean
+      reconcileGroupChat?: boolean
+      recoverGroupChatTurnId?: string
       /**
        * Live turns this response supersedes, by id. Set only by a fork: it
        * re-points the row at a session whose history stops at the chosen turn,
@@ -397,6 +400,7 @@ type Action =
   | {
       type: "COMPLETE_TURN"
       conversationId: number
+      groupChatOutcome?: "interrupted" | "unseen"
       /**
        * Optional authoritative liveMessage from the caller. `session.liveMessage`
        * is kept current by the connection dispatch's liveMessage sink (writes
@@ -451,6 +455,7 @@ type Action =
       conversationId: number
       turn: MessageTurn
       turnToken: string
+      historyTurnCount?: number
     }
   | {
       // Roll back an optimistic user turn that never reached the backend
@@ -2526,6 +2531,39 @@ function reducer(
         state.byConversationId.get(action.conversationId) ??
         createEmptySession(action.conversationId)
       const nextExternalId = action.detail.summary.external_id ?? null
+      const groupHistory = action.reconcileGroupChat
+        ? matchGroupChatHistory(
+            action.detail,
+            current,
+            action.recoverGroupChatTurnId
+          )
+        : undefined
+      const recoveredId = groupHistory?.recoveredId
+      const recoveredTurn = recoveredId
+        ? {
+            optimisticTurns: current.optimisticTurns.filter(
+              ({ id }) => id !== recoveredId
+            ),
+            liveMessage: null,
+            activeTurnToken: null,
+            syncState: "idle" as const,
+          }
+        : {}
+      if (groupHistory?.coverage === "partial") {
+        // A partial read must not append a second copy of a local prompt.
+        // Take any verified final reply in place and leave other rounds intact.
+        return updateSessionInState(
+          state,
+          action.conversationId,
+          (session) => ({
+            ...session,
+            ...recoveredTurn,
+            localTurns: groupHistory.supplemented ?? session.localTurns,
+            detailLoading: false,
+            detailError: null,
+          })
+        )
+      }
 
       // DB data is authoritative for completed turns. Normally clear all the
       // in-flight buffers (localTurns/optimisticTurns/liveMessage). Preserve
@@ -2555,6 +2593,9 @@ function reducer(
       const dropList = [
         ...(action.dropLiveTurnIds ?? []),
         ...(current.pendingDropLiveTurnIds ?? []),
+        ...(groupHistory?.coverage === "covered"
+          ? current.localTurns.map(({ id }) => id)
+          : []),
       ]
       const dropIds = dropList.length ? new Set(dropList) : null
 
@@ -2601,6 +2642,7 @@ function reducer(
             ? {}
             : { localTurns: [] }
           : { localTurns: [], optimisticTurns: [], liveMessage: null }),
+        ...recoveredTurn,
       }
       // Applied AFTER the blanket rules above so a fork's targeted removal
       // survives `preserveLive` (which is what a fork asks for: keep
@@ -2630,6 +2672,13 @@ function reducer(
         nextSession.localTurns.length < current.localTurns.length ||
         current.rebaseBatchOnNextLoad
       ) {
+        if (current.groupChatTurnOutcomes) {
+          nextSession.groupChatTurnOutcomes = Object.fromEntries(
+            Object.entries(current.groupChatTurnOutcomes).filter(([id]) =>
+              nextSession.localTurns.some((turn) => turn.id === id)
+            )
+          )
+        }
         nextSession.rebaseBatchOnNextLoad = false
         nextSession.pendingDropLiveTurnIds = undefined
         const capture = recaptureBatchStart(nextSession)
@@ -2767,11 +2816,7 @@ function reducer(
       // the already-promoted turns, producing a duplicated assistant
       // message in the timeline. If the session is already drained, the
       // turn is a no-op regardless of action.liveMessage.
-      if (
-        current.liveMessage === null &&
-        current.optimisticTurns.length === 0 &&
-        current.syncState === "idle"
-      ) {
+      if (!hasUnsettledTurn(current)) {
         // Surface the unexpected double-invocation so future regressions
         // are noticed in the console rather than silently swallowed.
         // Reaching this branch means an upstream guard (e.g. the bg
@@ -2875,9 +2920,21 @@ function reducer(
         )
       }
 
+      const groupPrompt = action.groupChatOutcome
+        ? current.optimisticTurns.find(({ id }) =>
+            id.startsWith(GROUP_CHAT_TURN_PREFIX)
+          )
+        : undefined
       return updateSessionInState(state, action.conversationId, () => ({
         ...current,
         localTurns: promoted,
+        ...(groupPrompt &&
+          action.groupChatOutcome && {
+            groupChatTurnOutcomes: {
+              ...current.groupChatTurnOutcomes,
+              [groupPrompt.id]: action.groupChatOutcome,
+            },
+          }),
         optimisticTurns: [],
         liveMessage: null,
         syncState: "idle",
@@ -3101,14 +3158,30 @@ function reducer(
     case "APPEND_OPTIMISTIC_TURN":
       return updateSessionInState(state, action.conversationId, (current) => {
         const capture = batchStartCapture(current, action.turn.id)
+        // The room's binding read can see a newer tail than the transcript view.
+        // A fresh batch must start after that tail, including identical prompts.
+        const bindingBoundary =
+          action.turn.id.startsWith(GROUP_CHAT_TURN_PREFIX) &&
+          current.localTurns.length === 0 &&
+          current.optimisticTurns.length === 0 &&
+          action.historyTurnCount != null &&
+          action.historyTurnCount > (capture.boundaryIndex ?? -1)
+            ? action.historyTurnCount
+            : undefined
         return {
           ...current,
           optimisticTurns: [...current.optimisticTurns, action.turn],
           syncState: "awaiting_persist",
           activeTurnToken: action.turnToken,
-          historyAssistantBaseline: capture.baseline,
-          batchBoundaryIndex: capture.boundaryIndex,
-          batchBoundaryPrefixHash: capture.boundaryHash,
+          historyAssistantBaseline:
+            bindingBoundary === undefined ? capture.baseline : null,
+          batchBoundaryIndex:
+            bindingBoundary ??
+            capture.boundaryIndex ??
+            action.historyTurnCount ??
+            null,
+          batchBoundaryPrefixHash:
+            bindingBoundary === undefined ? capture.boundaryHash : null,
         }
       })
 
@@ -3601,6 +3674,13 @@ function reducer(
 // Store wiring
 // ─────────────────────────────────────────────────────────────────────────
 
+interface DetailRefetchOptions {
+  preserveLive?: boolean
+  dropLiveTurnIds?: string[]
+  reconcileGroupChat?: boolean
+  recoverGroupChatTurnId?: string
+}
+
 export interface RuntimeActions {
   fetchDetail: (conversationId: number) => void
   /** Resolves once the fetch has landed (or failed, or been superseded) —
@@ -3608,8 +3688,8 @@ export interface RuntimeActions {
    *  place, such as the send after an edited message's rewind. */
   refetchDetail: (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
-  ) => Promise<void>
+    options?: DetailRefetchOptions
+  ) => Promise<DbConversationDetail | undefined>
   /**
    * Load one page of older history above the current window and prepend it
    * (reverse infinite scroll). No-op unless the loaded detail is windowed
@@ -3643,7 +3723,8 @@ export interface RuntimeActions {
   ) => () => void
   completeTurn: (
     conversationId: number,
-    liveMessage?: LiveMessage | null
+    liveMessage?: LiveMessage | null,
+    options?: { reconcileGroupChat?: boolean; groupChatUnseen?: boolean }
   ) => void
   /**
    * Record that the turn running in the conversations bound to agent session
@@ -3656,7 +3737,8 @@ export interface RuntimeActions {
   appendOptimisticTurn: (
     conversationId: number,
     turn: MessageTurn,
-    turnToken: string
+    turnToken: string,
+    historyTurnCount?: number
   ) => void
   removeOptimisticTurn: (conversationId: number, id: string) => void
   /** Drop the edited message and every turn after it from the view
@@ -3899,6 +3981,207 @@ const unseenTurnEnds = new Set<number>()
 const UNSEEN_TURN_RESYNC_DELAYS_MS = [0, 500, 1500, 3000, 6000, 10000] as const
 const unseenTurnResyncCancels = new Map<number, () => void>()
 
+export const GROUP_CHAT_TURN_PREFIX = "optimistic-group-chat-"
+
+function nextUserTurnIndex(turns: MessageTurn[], from: number): number {
+  while (from < turns.length && turns[from].role !== "user") from++
+  return from
+}
+
+function assistantReplyText(turns: MessageTurn[]): string {
+  return turns
+    .flatMap((turn) =>
+      turn.role === "assistant"
+        ? turn.blocks.flatMap((block) =>
+            block.type === "text" ? [block.text] : []
+          )
+        : []
+    )
+    .join("\n")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+function findGroupChatPrompt(
+  persisted: MessageTurn[],
+  from: number | undefined,
+  local: MessageTurn,
+  laterPrompts: MessageTurn[]
+): number {
+  const exact = persisted.findIndex(
+    (turn, i) =>
+      i >= (from ?? 0) && turn.role === "user" && turn.id === local.id
+  )
+  if (exact !== -1 || from === undefined) return exact
+
+  const key = userTurnContentKey(local)
+  const laterIds = new Set(laterPrompts.map(({ id }) => id))
+  const laterKeys = new Set(laterPrompts.map(userTurnContentKey))
+  for (
+    let i = nextUserTurnIndex(persisted, from);
+    i < persisted.length;
+    i = nextUserTurnIndex(persisted, i + 1)
+  ) {
+    const candidate = persisted[i]
+    // A stamped later prompt belongs to that round, even if its text repeats.
+    if (laterIds.has(candidate.id)) break
+    if (candidate.id.startsWith(GROUP_CHAT_TURN_PREFIX)) continue
+    const candidateKey = userTurnContentKey(candidate)
+    if (candidateKey === key) return i
+    if (laterKeys.has(candidateKey)) break
+  }
+  return -1
+}
+
+/**
+ * After completion the parser can assign different IDs to both messages.
+ * Match the original prompt at its recorded history position, then wait for
+ * the reply to cover the visible text we already streamed. A process-only
+ * snapshot can be replaced as soon as the persisted round has a public reply.
+ */
+function matchGroupChatHistory(
+  detail: DbConversationDetail,
+  session: ConversationRuntimeSession,
+  recoverGroupChatTurnId?: string
+): {
+  coverage: "separate" | "partial" | "covered"
+  supplemented?: MessageTurn[]
+  recoveredId?: string
+} {
+  const local = session.localTurns
+  const persisted = detail.turns
+  const pending = session.optimisticTurns.find((turn) =>
+    turn.id.startsWith(GROUP_CHAT_TURN_PREFIX)
+  )
+  const firstPrompt = local[0] ?? pending
+  if (!firstPrompt?.id.startsWith(GROUP_CHAT_TURN_PREFIX))
+    return { coverage: "separate" }
+  const anchor = (session.batchBoundaryIndex ?? -1) - turnsOffsetOf(detail)
+  const localRounds: MessageTurn[][] = []
+  for (let i = 0; i < local.length; ) {
+    const end = nextUserTurnIndex(local, i + 1)
+    localRounds.push(local.slice(i, end))
+    i = end
+  }
+  const prompts = localRounds.map(([prompt]) => prompt)
+  if (pending) prompts.push(pending)
+  let cursor = anchor >= 0 ? anchor : undefined
+  const diskStarts = prompts.map((prompt, i) => {
+    const found = findGroupChatPrompt(
+      persisted,
+      cursor,
+      prompt,
+      prompts.slice(i + 1)
+    )
+    if (found !== -1) cursor = found + 1
+    return found
+  })
+
+  let overlapping = false
+  let allCovered = true
+  let hasSupplement = false
+  const supplemented: MessageTurn[] = []
+  const useDiskReply = (prompt: MessageTurn, reply: MessageTurn[]) => {
+    hasSupplement = true
+    supplemented.push(
+      prompt,
+      ...reply.map((entry, index) => ({
+        ...entry,
+        id: `${prompt.id}-history-${index}`,
+        source_turn_id: entry.id,
+      }))
+    )
+  }
+  for (const [i, localRound] of localRounds.entries()) {
+    const diskIndex = diskStarts[i]
+    const localPrompt = localRound[0]
+    if (diskIndex === -1) {
+      allCovered = false
+      supplemented.push(...localRound)
+      continue
+    }
+    const prompt = persisted[diskIndex]
+    overlapping = true
+    const nextDiskIndex = nextUserTurnIndex(persisted, diskIndex + 1)
+    const diskRound = persisted.slice(diskIndex + 1, nextDiskIndex)
+    const diskReply = assistantReplyText(diskRound)
+    const localReply = assistantReplyText(localRound)
+    const outcome = session.groupChatTurnOutcomes?.[localPrompt.id]
+    const hasLocalActivity = localRound.some(
+      (entry) => entry.role === "assistant"
+    )
+    const hasDiskActivity = diskRound.some(
+      (entry) => entry.role === "assistant"
+    )
+    const endedWithoutReply =
+      !localReply &&
+      (diskRound.some(isTurnErrorTurn) ||
+        (outcome === "interrupted" &&
+          nextDiskIndex < persisted.length &&
+          (!hasLocalActivity || hasDiskActivity)))
+    const hasReply =
+      diskReply &&
+      (diskReply.includes(localReply) ||
+        // A missed completion can leave only a progress note in the live copy.
+        (outcome === "unseen" && !localReply.includes(diskReply)))
+    const covered =
+      prompt.id !== detail.in_flight_user_turn_id &&
+      (hasReply || endedWithoutReply)
+    // Until the later repeat is found, one unsigned disk prompt does not
+    // establish which of two identical requests generated the reply.
+    const unmatchedRepeat = prompts.some(
+      (entry, j) =>
+        j > i &&
+        diskStarts[j] === -1 &&
+        userTurnContentKey(entry) === userTurnContentKey(localPrompt)
+    )
+    const unambiguous = prompt.id === localPrompt.id || !unmatchedRepeat
+    allCovered &&= Boolean(covered && unambiguous)
+    if (covered && diskReply && diskReply !== localReply && unambiguous) {
+      useDiskReply(localPrompt, diskRound)
+    } else {
+      supplemented.push(...localRound)
+    }
+  }
+
+  const pendingStart = pending ? diskStarts[localRounds.length] : -1
+  let recoveredId: string | undefined
+  let holdPending = Boolean(pending && local.length > 0)
+  if (
+    pending &&
+    pendingStart >= 0 &&
+    detail.in_flight_user_turn_id !== pending.id
+  ) {
+    const reply = persisted.slice(
+      pendingStart + 1,
+      nextUserTurnIndex(persisted, pendingStart + 1)
+    )
+    // Only a reconnect can retire the pending round from a completed disk
+    // reply. A normal read can beat delivery of the live completion event.
+    if (
+      recoverGroupChatTurnId === pending.id &&
+      session.activeTurnToken === pending.id &&
+      !detail.in_flight_user_turn_id &&
+      assistantReplyText(reply)
+    ) {
+      recoveredId = pending.id
+      useDiskReply(pending, reply)
+      holdPending = false
+    } else {
+      holdPending = true
+    }
+  }
+  if (allCovered && !holdPending && (local.length > 0 || recoveredId))
+    return { coverage: "covered", recoveredId }
+  if (!overlapping && !holdPending && !recoveredId)
+    return { coverage: "separate" }
+  return {
+    coverage: "partial",
+    supplemented: hasSupplement ? supplemented : undefined,
+    recoveredId,
+  }
+}
+
 function cancelUnseenTurnResync(conversationId: number): void {
   unseenTurnResyncCancels.get(conversationId)?.()
 }
@@ -4036,6 +4319,14 @@ export function sessionHoldsActiveTurns(
     session.optimisticTurns.length > 0 ||
     session.liveMessage !== null ||
     session.localTurns.length > 0
+  )
+}
+
+export function hasUnsettledTurn(session: ConversationRuntimeSession): boolean {
+  return (
+    session.liveMessage !== null ||
+    session.optimisticTurns.length > 0 ||
+    session.syncState === "awaiting_persist"
   )
 }
 
@@ -4368,10 +4659,28 @@ function computeTimelinePrefix(
   // copy is actually in `detail.turns`, and only while the live stream holds
   // the round from before the interruption.
   const inFlightPromptId = session.detail?.in_flight_user_turn_id ?? null
+  const promotedGroupPrompt = inFlightPromptId?.startsWith(
+    GROUP_CHAT_TURN_PREFIX
+  )
+    ? session.localTurns.findIndex(
+        (turn) => turn.role === "user" && turn.id === inFlightPromptId
+      )
+    : -1
+  // The in-flight stamp may survive promotion until the writer flushes.
+  // The promoted group reply still stands in for that stamped partial.
+  const promotedGroupReply =
+    promotedGroupPrompt >= 0 &&
+    session.localTurns
+      .slice(
+        promotedGroupPrompt + 1,
+        nextUserTurnIndex(session.localTurns, promotedGroupPrompt + 1)
+      )
+      .some((turn) => turn.role === "assistant")
   // `liveShowsReply`, not `liveMessage !== null`: this hides a persisted
   // assistant turn because the live stream is showing that reply, so a live
   // message rendering nothing may not stand in for it.
-  const canSuppressInFlightPartial = !hasLiveOrLocalReply && liveShowsReply
+  const canSuppressInFlightPartial =
+    !hasLiveOrLocalReply && (liveShowsReply || promotedGroupReply)
   let inFlightPromptIdx = -1
   if (canSuppressInFlightPartial && inFlightPromptId !== null) {
     inFlightPromptIdx = persistedTurns.findIndex(
@@ -4835,8 +5144,8 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
 
   const refetchDetail = (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
-  ): Promise<void> => {
+    options?: DetailRefetchOptions
+  ): Promise<DbConversationDetail | undefined> => {
     // The session key is not always a fetchable DB id: a conversation started
     // as a new-chat draft keeps its virtual (negative) key for the tab's whole
     // life. Fetch with the bound DB row id (see `dbConversationId`) and store
@@ -4852,15 +5161,27 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     return fetchDetailWindowed(fetchId, session?.detail ?? null)
       .then((detail) => {
         if (!isLatestGeneration(conversationId, generation)) return
+        const recovering = options?.recoverGroupChatTurnId
+        const before = recovering
+          ? get().byConversationId.get(conversationId)
+          : undefined
         dispatch({
           type: "FETCH_DETAIL_SUCCESS",
           conversationId,
           detail,
           preserveLive: options?.preserveLive ?? false,
           dropLiveTurnIds: options?.dropLiveTurnIds,
+          reconcileGroupChat: options?.reconcileGroupChat,
+          recoverGroupChatTurnId: options?.recoverGroupChatTurnId,
         })
+        if (recovering && before?.activeTurnToken === recovering) {
+          const after = get().byConversationId.get(conversationId)
+          if (after?.activeTurnToken === null && after.localTurns.length > 0)
+            resyncUnseenTurnEnd(conversationId, true)
+        }
+        return detail
       })
-      .catch((error: unknown) => {
+      .catch((error: unknown): undefined => {
         if (!isLatestGeneration(conversationId, generation)) return
         dispatch({
           type: "FETCH_DETAIL_ERROR",
@@ -5157,7 +5478,10 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
   // down to that reply (`holdsUnseenTurnReply`); gives up, keeping the head as
   // before, when the transcript never gets there. Never sets `detailLoading`:
   // the head of the reply stays on screen while this reads.
-  const resyncUnseenTurnEnd = (conversationId: number): void => {
+  const resyncUnseenTurnEnd = (
+    conversationId: number,
+    reconcileGroupChat = false
+  ): void => {
     cancelUnseenTurnResync(conversationId)
     const session = get().byConversationId.get(conversationId)
     if (!session) return
@@ -5168,8 +5492,17 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // queued follow-up sent the moment this one settled) is in
     // `optimisticTurns` / `liveMessage`, and the commit keeps those.
     const promoted = session.localTurns
+    if (
+      reconcileGroupChat &&
+      !promoted[0]?.id.startsWith(GROUP_CHAT_TURN_PREFIX)
+    )
+      return
     const staleIds = new Set(promoted.map((t) => t.id))
     const batchBoundaryIndex = session.batchBoundaryIndex
+    const stillReconciles = (current: ConversationRuntimeSession) =>
+      reconcileGroupChat
+        ? current.localTurns[0]?.id === promoted[0].id
+        : holdsExactlyTurns(current.localTurns, staleIds)
 
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -5200,7 +5533,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       // Gone (tab closed), or `localTurns` no longer what the promotion left: a
       // load already replaced it (a reload), or a later turn was promoted on top
       // of it, which a read taken now would show twice.
-      if (!cur || !holdsExactlyTurns(cur.localTurns, staleIds)) {
+      if (!cur || !stillReconciles(cur)) {
         cancel()
         return
       }
@@ -5229,26 +5562,33 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
         .then((detail) => {
           if (cancelled) return
           const now = get().byConversationId.get(conversationId)
-          if (!now || !holdsExactlyTurns(now.localTurns, staleIds)) {
+          if (!now || !stillReconciles(now)) {
             cancel()
             return
           }
           // A later read owns the detail; this one may predate it.
-          if (
-            !isLatestGeneration(conversationId, generation) ||
-            !holdsUnseenTurnReply(detail, batchBoundaryIndex, promoted)
-          ) {
+          if (!isLatestGeneration(conversationId, generation)) {
             retry(n)
             return
           }
-          dispatch({
-            type: "FETCH_DETAIL_SUCCESS",
-            conversationId,
-            detail,
-            preserveLive: true,
-            dropLiveTurnIds: [...staleIds],
-          })
-          cancel()
+          const groupHistory = reconcileGroupChat
+            ? matchGroupChatHistory(detail, now)
+            : undefined
+          const ready = groupHistory
+            ? groupHistory.coverage === "covered"
+            : holdsUnseenTurnReply(detail, batchBoundaryIndex, promoted)
+          if (ready || groupHistory?.supplemented) {
+            dispatch({
+              type: "FETCH_DETAIL_SUCCESS",
+              conversationId,
+              detail,
+              preserveLive: true,
+              reconcileGroupChat,
+              dropLiveTurnIds: reconcileGroupChat ? undefined : [...staleIds],
+            })
+          }
+          if (ready) cancel()
+          else retry(n)
         })
         .catch(() => {
           if (!cancelled) retry(n)
@@ -5498,7 +5838,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     markOutOfTurnContent,
     syncViewerDetail,
     syncTurnMetadata,
-    completeTurn: (conversationId, liveMessage) => {
+    completeTurn: (conversationId, liveMessage, options) => {
       // Deliberately NO refetchDetail here (tried and reverted — see git
       // history). It used to exist
       // to fold a held-open turn's (claude-agent-acp v0.59.0's #870) content
@@ -5525,10 +5865,21 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       // Except for a turn that ended while this client was away: what it
       // promotes then is only the head of the reply, so the reply is read from
       // the transcript after all — polled until the read holds it, which is
-      // what the race above needs (see `unseenTurnEnds`).
+      // what the race above needs (see `unseenTurnEnds`). Group chat also
+      // uses a guarded read because its final reply may only arrive on disk.
       const unseen = unseenTurnEnds.delete(conversationId)
-      dispatch({ type: "COMPLETE_TURN", conversationId, liveMessage })
-      if (unseen) resyncUnseenTurnEnd(conversationId)
+      dispatch({
+        type: "COMPLETE_TURN",
+        conversationId,
+        liveMessage,
+        groupChatOutcome: options?.groupChatUnseen
+          ? "unseen"
+          : options?.reconcileGroupChat === false
+            ? "interrupted"
+            : undefined,
+      })
+      if (unseen || options?.reconcileGroupChat)
+        resyncUnseenTurnEnd(conversationId, options?.reconcileGroupChat)
     },
     markTurnEndUnseen: (externalId) => {
       for (const [conversationId, session] of get().byConversationId) {
@@ -5543,12 +5894,13 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
         unseenTurnEnds.add(conversationId)
       }
     },
-    appendOptimisticTurn: (conversationId, turn, turnToken) =>
+    appendOptimisticTurn: (conversationId, turn, turnToken, historyTurnCount) =>
       dispatch({
         type: "APPEND_OPTIMISTIC_TURN",
         conversationId,
         turn,
         turnToken,
+        historyTurnCount,
       }),
     removeOptimisticTurn: (conversationId, id) =>
       dispatch({ type: "REMOVE_OPTIMISTIC_TURN", conversationId, id }),
@@ -5693,6 +6045,24 @@ export function getRuntimeSession(
 
 // Sessions a view released on unmount, each waiting one task for its removal.
 const pendingSessionReleases = new Map<number, ReturnType<typeof setTimeout>>()
+const runtimeConsumers = new Map<number, number>()
+
+export function hasRuntimeConsumer(conversationId: number): boolean {
+  return runtimeConsumers.has(conversationId)
+}
+
+export function registerRuntimeConsumer(conversationId: number): () => void {
+  claimRuntimeSession(conversationId)
+  runtimeConsumers.set(
+    conversationId,
+    (runtimeConsumers.get(conversationId) ?? 0) + 1
+  )
+  return () => {
+    const consumers = runtimeConsumers.get(conversationId) ?? 0
+    if (consumers <= 1) runtimeConsumers.delete(conversationId)
+    else runtimeConsumers.set(conversationId, consumers - 1)
+  }
+}
 
 /**
  * Remove a runtime session once the current task is over, unless a view claims
@@ -5714,6 +6084,7 @@ export function releaseRuntimeSession(conversationId: number): void {
     conversationId,
     setTimeout(() => {
       pendingSessionReleases.delete(conversationId)
+      if (hasRuntimeConsumer(conversationId)) return
       useConversationRuntimeStore
         .getState()
         .actions.removeConversation(conversationId)

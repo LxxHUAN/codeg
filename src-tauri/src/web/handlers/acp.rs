@@ -223,6 +223,10 @@ pub struct AcpPromptParams {
     pub client_message_id: Option<String>,
     #[serde(default)]
     pub track_todo_goal: Option<bool>,
+    #[serde(default)]
+    pub internal_context: Option<String>,
+    #[serde(default)]
+    pub group_chat_context: Option<crate::models::group_chat::GroupChatPromptContext>,
     /// An edited message's rewind (see the Tauri command of the same name).
     #[serde(default)]
     pub rewind: Option<crate::acp::rewind::RewindTarget>,
@@ -232,38 +236,29 @@ pub async fn acp_prompt(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpPromptParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    let manager = &state.connection_manager;
-    let sent = match params.rewind {
-        Some(rewind) => {
-            manager
-                .send_prompt_linked_rewinding(
-                    &state.db,
-                    &params.connection_id,
-                    params.blocks,
-                    params.folder_id,
-                    params.conversation_id,
-                    params.client_message_id,
-                    rewind,
-                    params.track_todo_goal,
-                )
-                .await
-        }
-        None => {
-            manager
-                .send_prompt_linked_with_message_id(
-                    &state.db,
-                    &params.connection_id,
-                    params.blocks,
-                    params.folder_id,
-                    params.conversation_id,
-                    None,
-                    params.client_message_id,
-                    params.track_todo_goal,
-                )
-                .await
-        }
-    };
+    let sent = state
+        .connection_manager
+        .send_user_prompt(
+            &state.db,
+            &params.connection_id,
+            params.blocks,
+            params.folder_id,
+            params.conversation_id,
+            params.client_message_id,
+            params.rewind,
+            params.track_todo_goal,
+            params.internal_context,
+            params.group_chat_context.map(|context| crate::group_chat::GroupChatPromptSource {
+                data_dir: state.data_dir.clone(),
+                context,
+                web: true,
+            }),
+        )
+        .await;
     sent.map_err(|e| {
+        if let Some(error) = e.group_chat_not_sent_error() {
+            return error;
+        }
         let message = e.to_string();
         // A concurrent send while a turn is in flight is an expected,
         // recoverable condition (409), not a server fault (500). The
@@ -1789,13 +1784,25 @@ mod tests {
             "blocks": [{"type": "text", "text": "delegate this"}],
             "folderId": 7,
             "conversationId": 9,
-            "clientMessageId": "optimistic-1"
+            "clientMessageId": "optimistic-1",
+            "trackTodoGoal": false,
+            "internalContext": "group role\nworkflow"
         }))
         .unwrap();
 
         assert_eq!(params.connection_id, "conn-1");
         assert_eq!(params.folder_id, Some(7));
         assert_eq!(params.client_message_id.as_deref(), Some("optimistic-1"));
+        assert_eq!(params.track_todo_goal, Some(false));
+        assert_eq!(
+            params.internal_context.as_deref(),
+            Some("group role\nworkflow")
+        );
+        let legacy: AcpPromptParams = serde_json::from_value(serde_json::json!({
+            "connectionId": "conn-1", "blocks": [{"type": "text", "text": "legacy"}]
+        }))
+        .unwrap();
+        assert!(legacy.internal_context.is_none());
     }
 
     #[test]

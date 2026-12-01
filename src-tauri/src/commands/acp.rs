@@ -12802,48 +12802,44 @@ pub async fn acp_set_composer_mode(
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 #[allow(clippy::too_many_arguments)]
 pub async fn acp_prompt(
+    app: tauri::AppHandle,
     connection_id: String,
     blocks: Vec<PromptInputBlock>,
     folder_id: Option<i32>,
     conversation_id: Option<i32>,
     client_message_id: Option<String>,
     track_todo_goal: Option<bool>,
+    internal_context: Option<String>,
+    group_chat_context: Option<crate::models::group_chat::GroupChatPromptContext>,
     // An edited message: cut the session back to just before the message it
     // replaces, in the same step (see `crate::acp::rewind`).
     rewind: Option<crate::acp::rewind::RewindTarget>,
     db: State<'_, crate::db::AppDatabase>,
     manager: State<'_, ConnectionManager>,
 ) -> Result<(), AcpError> {
-    match rewind {
-        Some(rewind) => {
-            manager
-                .send_prompt_linked_rewinding(
-                    &db,
-                    &connection_id,
-                    blocks,
-                    folder_id,
-                    conversation_id,
-                    client_message_id,
-                    rewind,
-                    track_todo_goal,
-                )
-                .await?
-        }
-        None => {
-            manager
-                .send_prompt_linked_with_message_id(
-                    &db,
-                    &connection_id,
-                    blocks,
-                    folder_id,
-                    conversation_id,
-                    None,
-                    client_message_id,
-                    track_todo_goal,
-                )
-                .await?
-        }
+    let group_chat = match group_chat_context {
+        Some(context) => Some(crate::group_chat::GroupChatPromptSource {
+            data_dir: super::group_chat::data_dir(&app)
+                .map_err(|error| AcpError::GroupChatNotSent(error.message))?,
+            context,
+            web: false,
+        }),
+        None => None,
     };
+    manager
+        .send_user_prompt(
+            &db,
+            &connection_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            client_message_id,
+            rewind,
+            track_todo_goal,
+            internal_context,
+            group_chat,
+        )
+        .await?;
     // A person typed this in a codeg window: a dispatch they write in is
     // theirs from now on.
     crate::personal_agent::note_owner_prompt(&connection_id, conversation_id);

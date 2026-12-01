@@ -476,7 +476,7 @@ fn file_name_of(path: &str) -> String {
         .to_string()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "computer-helper"))]
 pub(crate) use windows_names::Com;
 
 /// Windows: the two places an application's name is read from (see the

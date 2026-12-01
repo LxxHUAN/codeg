@@ -15,11 +15,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::cli_run::output_schema::check_shape;
-use crate::cli_run::service::MAX_PROMPT_BYTES;
 use crate::cli_run::wire::{
-    capability, CancelReason, ErrorInfo, EventBody, EventsRequest, EventsResponse, PromptBlock,
-    ReserveResponse, RunEvent, StartRequest, StartResponse, Subtype,
+    capability, check_shape, CancelReason, ErrorInfo, EventBody, EventsRequest, EventsResponse,
+    PromptBlock, ReserveResponse, RunEvent, StartRequest, StartResponse, Subtype, MAX_PROMPT_BYTES,
 };
 use crate::cli_run::PermissionPolicy;
 

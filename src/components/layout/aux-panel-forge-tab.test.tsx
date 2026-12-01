@@ -15,6 +15,8 @@ const scene = vi.hoisted(() => ({
   active: true,
   projectFolderId: 1 as number | null,
   setRoute: vi.fn(),
+  loadPage: vi.fn(),
+  waitForPage: undefined as Promise<void> | undefined,
   /** Every `embed` the page was rendered with, and how many times it mounted. */
   embeds: [] as ForgePageEmbed[],
   mounts: 0,
@@ -30,6 +32,8 @@ vi.mock("@/contexts/workbench-route-context", () => ({
   useWorkbenchRoute: () => ({ setRoute: scene.setRoute }),
 }))
 vi.mock("@/components/forge/forge-page", async () => {
+  scene.loadPage()
+  await scene.waitForPage
   const { useEffect } = await import("react")
   return {
     ForgePage: ({ embed }: { embed: ForgePageEmbed }) => {
@@ -63,6 +67,7 @@ beforeEach(() => {
   Object.assign(scene, {
     active: true,
     projectFolderId: 1,
+    waitForPage: undefined,
     embeds: [],
     mounts: 0,
   })
@@ -70,13 +75,27 @@ beforeEach(() => {
 })
 
 describe("ForgeAuxTab", () => {
-  it("lists the active project's change requests", () => {
+  it("loads the embedded page when a project's tab is first opened", async () => {
+    expect(scene.loadPage).not.toHaveBeenCalled()
+    let release!: () => void
+    scene.waitForPage = new Promise<void>((resolve) => {
+      release = resolve
+    })
     render(<Tab />)
+    try {
+      expect(screen.getByRole("status")).toBeVisible()
+      expect(scene.embeds).toHaveLength(0)
+    } finally {
+      release()
+    }
+    await screen.findByRole("button", { name: "page:1:prs:on" })
     expect(last()).toMatchObject({ folderId: 1, tab: "prs", active: true })
+    expect(scene.loadPage).toHaveBeenCalledTimes(1)
   })
 
-  it("follows the conversation to another project while on screen", () => {
+  it("follows the conversation to another project while on screen", async () => {
     const { rerender } = render(<Tab />)
+    await screen.findByRole("button", { name: "page:1:prs:on" })
     scene.projectFolderId = 2
     rerender(<Tab />)
     expect(last()).toMatchObject({ folderId: 2, active: true })
@@ -84,8 +103,9 @@ describe("ForgeAuxTab", () => {
     expect(scene.mounts).toBe(2)
   })
 
-  it("stays put while hidden, then catches up on the way back", () => {
+  it("stays put while hidden, then catches up on the way back", async () => {
     const { rerender } = render(<Tab />)
+    await screen.findByRole("button", { name: "page:1:prs:on" })
     scene.active = false
     rerender(<Tab />)
     scene.projectFolderId = 2
@@ -102,8 +122,9 @@ describe("ForgeAuxTab", () => {
     expect(scene.mounts).toBe(2)
   })
 
-  it("shows the same list again when the project did not move", () => {
+  it("shows the same list again when the project did not move", async () => {
     const { rerender } = render(<Tab />)
+    await screen.findByRole("button", { name: "page:1:prs:on" })
     scene.active = false
     rerender(<Tab />)
     scene.active = true
@@ -113,10 +134,11 @@ describe("ForgeAuxTab", () => {
     expect(scene.mounts).toBe(1)
   })
 
-  it("opens the full repository panel on this project and tab", () => {
+  it("opens the full repository panel on this project and tab", async () => {
     render(<Tab />)
+    const open = await screen.findByRole("button", { name: "page:1:prs:on" })
     act(() => {
-      fireEvent.click(screen.getByRole("button", { name: "page:1:prs:on" }))
+      fireEvent.click(open)
     })
     expect(localStorage.getItem("forge:folderId")).toBe("1")
     expect(localStorage.getItem("workspace:forge-tab")).toBe("prs")

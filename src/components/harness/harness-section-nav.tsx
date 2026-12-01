@@ -4,10 +4,37 @@ import { useEffect, useRef, type KeyboardEvent } from "react"
 import { useTranslations } from "next-intl"
 import { Direction } from "radix-ui"
 
+import { WorkbenchPageTitle } from "@/components/workbench/workbench-page-title"
+
 import { useHarnessView } from "@/contexts/harness-view-context"
 import type { HarnessSectionId } from "@/lib/harness-sections"
 import { cn } from "@/lib/utils"
 import { useHarnessSectionCounts } from "./harness-section-counts"
+
+/** Page title rendered into the window-chrome strip above the page — the
+ *  shared breadcrumb header, like every other workbench route — followed by
+ *  the page's section tabs. */
+export function HarnessPageTitle() {
+  const t = useTranslations("Harness")
+  return (
+    <WorkbenchPageTitle
+      title={t("title")}
+      className="shrink"
+      trail={
+        <>
+          {/* Halfway between the title and the first tab's label: the
+              strip's 4px gap and this 10px before it, the gap and the tab's
+              own 10px after it. */}
+          <span
+            aria-hidden="true"
+            className="ms-2.5 h-4 w-px shrink-0 bg-border"
+          />
+          <HarnessSectionNav />
+        </>
+      }
+    />
+  )
+}
 
 /** The ids that tie a tab to its panel (`HarnessPage` draws the panel). */
 export const harnessTabId = (id: HarnessSectionId) => `harness-tab-${id}`

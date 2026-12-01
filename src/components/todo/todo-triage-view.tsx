@@ -2,6 +2,8 @@
 
 import { useState } from "react"
 import { useTranslations } from "next-intl"
+import { isTodoVersionConflict, toErrorMessage } from "@/lib/app-error"
+import { getActiveTransportGeneration } from "@/lib/transport"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
@@ -72,17 +74,24 @@ export function TodoTurnCard({
   const t = useTranslations("Todo")
   const [target, setTarget] = useState("")
   const [busy, setBusy] = useState(false)
+  const backend = getActiveTransportGeneration()
+  const live = () => backend === getActiveTransportGeneration()
   const goal = goals.find((g) => g.id === ev.goalId)
   const relation = (value: string) => {
     const key = todoRelationKey(value)
     return key ? t(key) : value
   }
   const run = async (action: () => Promise<void>) => {
+    if (!live()) return
     setBusy(true)
     try {
       await action()
     } catch (error) {
-      toast.error(String(error))
+      if (!live()) return
+      if (isTodoVersionConflict(error)) {
+        toast.error(t("goalWriteConflict"))
+        void onRefresh()
+      } else toast.error(toErrorMessage(error))
     } finally {
       setBusy(false)
     }
@@ -95,7 +104,11 @@ export function TodoTurnCard({
       if ([...fields].every((field) => locked.has(field))) continue
       const updated = await todoUpdateGoal(id, {
         lockedFields: [...new Set([...locked, ...fields])],
+        ...(affected.writeVersion !== undefined && {
+          expectedVersion: affected.writeVersion,
+        }),
       })
+      if (!live()) return
       onChanged?.(updated)
       announceTodoChanged({ source: "todo-page", goal: updated })
     }
@@ -160,6 +173,7 @@ export function TodoTurnCard({
             onClick={() =>
               void run(async () => {
                 await todoUndoConversationTurnEvent({ eventId: ev.id })
+                if (!live()) return
                 await onRefresh()
               })
             }
@@ -195,6 +209,7 @@ export function TodoTurnCard({
                   eventId: ev.id,
                   targetGoalId: target,
                 })
+                if (!live()) return
                 setTarget("")
                 await onRefresh()
               })

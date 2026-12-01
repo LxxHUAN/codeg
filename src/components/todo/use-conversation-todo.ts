@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import {
   todoGetConversationContext,
@@ -9,6 +10,11 @@ import {
   todoUpdateConversationState,
 } from "@/lib/api"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
+import {
+  getActiveTransportGeneration,
+  onActiveTransportChange,
+} from "@/lib/transport"
+import { toErrorMessage } from "@/lib/app-error"
 import {
   TODO_CONVERSATION_SYNC_EVENT,
   type TodoConversationContext,
@@ -23,6 +29,8 @@ export function useConversationTodo({
   conversationId: number | null
   enabled: boolean
 }) {
+  const t = useTranslations("Todo")
+  const [backend, setBackend] = useState(getActiveTransportGeneration)
   const [draftTracking, setDraftTracking] = useState({
     conversationId,
     enabled: true,
@@ -39,6 +47,21 @@ export function useConversationTodo({
   const reqGenRef = useRef(0)
   const pendingDraftOptOutRef = useRef<number | null>(null)
   const suppressSelfEventRef = useRef(false)
+  useEffect(
+    () =>
+      onActiveTransportChange(() => {
+        ++reqGenRef.current
+        mutatingRef.current = false
+        pendingRefreshRef.current = false
+        pendingDraftOptOutRef.current = null
+        setMutating(false)
+        setContext(null)
+        setDraftTracking({ conversationId: null, enabled: true })
+        setLoadFailure(null)
+        setBackend(getActiveTransportGeneration())
+      }),
+    []
+  )
   const announceOwnChange = useCallback((source?: string) => {
     suppressSelfEventRef.current = true
     try {
@@ -58,7 +81,12 @@ export function useConversationTodo({
     enabled && conversationId != null && current == null && !loadFailed
 
   const refresh = useCallback(async () => {
-    if (!enabled || conversationId == null) return
+    if (
+      !enabled ||
+      conversationId == null ||
+      backend !== getActiveTransportGeneration()
+    )
+      return
     pendingRefreshRef.current = false
     const generation = ++reqGenRef.current
     if (currentRef.current == null) setLoadFailure(null)
@@ -81,10 +109,10 @@ export function useConversationTodo({
     } catch (error) {
       if (generation === reqGenRef.current) {
         setLoadFailure(conversationId)
-        toast.error(String(error))
+        toast.error(toErrorMessage(error))
       }
     }
-  }, [conversationId, enabled])
+  }, [conversationId, enabled, backend])
 
   useEffect(() => {
     pendingRefreshRef.current = false
@@ -116,7 +144,28 @@ export function useConversationTodo({
     void subscribe<TodoConversationSyncEventPayload>(
       TODO_CONVERSATION_SYNC_EVENT,
       (payload) => {
-        if (payload.conversationId !== conversationId) return
+        if (
+          !alive ||
+          backend !== getActiveTransportGeneration() ||
+          payload.conversationId !== conversationId
+        )
+          return
+        if (
+          payload.reason === "turn_sync_timeout" ||
+          payload.reason === "turn_sync_failed"
+        ) {
+          toast.warning(
+            t(
+              payload.reason === "turn_sync_timeout"
+                ? "turnSyncTimeout"
+                : "turnSyncFailed"
+            ),
+            {
+              id: `todo-${conversationId}-${payload.reason}`,
+            }
+          )
+          return
+        }
         if (mutatingRef.current) pendingRefreshRef.current = true
         else void refresh()
         announceOwnChange("conversation-sync")
@@ -137,11 +186,12 @@ export function useConversationTodo({
       stopReconnect?.()
       window.removeEventListener(TODO_CHANGED_EVENT, handleLocalChange)
     }
-  }, [conversationId, enabled, refresh, announceOwnChange])
+  }, [conversationId, enabled, refresh, announceOwnChange, backend, t])
 
   const mutate = useCallback(
     async (action: () => Promise<TodoConversationContext>) => {
-      if (mutatingRef.current) return
+      if (mutatingRef.current || backend !== getActiveTransportGeneration())
+        return
       mutatingRef.current = true
       setMutating(true)
       const generation = ++reqGenRef.current
@@ -153,17 +203,20 @@ export function useConversationTodo({
           announceOwnChange()
         }
       } catch (error) {
-        toast.error(String(error))
+        if (backend === getActiveTransportGeneration())
+          toast.error(toErrorMessage(error))
       } finally {
-        mutatingRef.current = false
-        setMutating(false)
-        if (pendingRefreshRef.current) {
-          pendingRefreshRef.current = false
-          void refresh()
+        if (backend === getActiveTransportGeneration()) {
+          mutatingRef.current = false
+          setMutating(false)
+          if (pendingRefreshRef.current) {
+            pendingRefreshRef.current = false
+            void refresh()
+          }
         }
       }
     },
-    [announceOwnChange, refresh]
+    [announceOwnChange, refresh, backend]
   )
 
   const bindDraftConversation = useCallback(

@@ -9,6 +9,10 @@
 // (rust-lang/rust#159105).
 #![cfg_attr(debug_assertions, allow(linker_messages))]
 
+// The build script's frontend hash also invalidates the desktop bin when a new
+// frontend asset is added and the previous context did not include its path.
+const _: Option<&str> = option_env!("CODEG_BUILD_FRONTEND_SHA256");
+
 fn main() {
     // When called as a git credential helper, handle it immediately and exit.
     // This avoids starting the full Tauri GUI runtime.
@@ -21,5 +25,5 @@ fn main() {
         return;
     }
 
-    codeg_lib::run()
+    codeg_lib::run(tauri::generate_context!())
 }

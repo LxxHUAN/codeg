@@ -69,34 +69,63 @@
 //! - `indicator` — the strip above every window while anything is shared
 //! - `marker`    — the mark an action leaves where it landed
 
+#[cfg(any(feature = "computer-helper", feature = "runtime-core"))]
 pub mod agent;
+#[cfg(any(feature = "computer-helper", feature = "runtime-core"))]
 pub mod appident;
+#[cfg(feature = "runtime-core")]
 pub mod backend;
+#[cfg(any(feature = "computer-helper", feature = "runtime-core"))]
 pub mod driver;
+#[cfg(feature = "computer-helper")]
 pub mod helper;
+#[cfg(any(
+    feature = "computer-helper",
+    all(feature = "runtime-core", target_os = "macos")
+))]
+mod helper_data;
 pub mod keys;
+#[cfg(any(feature = "computer-helper", feature = "runtime-core"))]
 pub mod procinfo;
+#[cfg(any(feature = "computer-helper", feature = "runtime-core"))]
 pub mod protocol;
+#[cfg(feature = "runtime-core")]
 pub mod stop_shortcut;
+#[cfg(feature = "runtime-core")]
 pub mod targets;
 pub mod types;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "computer-helper", feature = "runtime-core")
+))]
 pub mod codesign;
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "computer-helper", feature = "runtime-core")
+))]
 pub mod launch_req;
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "computer-helper", feature = "runtime-core")
+))]
 pub mod spawn;
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "computer-helper", feature = "runtime-core")
+))]
 pub mod tcc;
 
 // codeg's side of the helper and the events it raises: the desktop app's,
 // and codeg-server's where the person who runs it lets it share the screen
 // it runs on (`CODEG_COMPUTER_USE`).
+#[cfg(feature = "runtime-core")]
 pub mod driver_admin;
+#[cfg(feature = "runtime-core")]
 pub mod events;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "runtime-core"))]
 pub mod helper_app;
+#[cfg(feature = "runtime-core")]
 pub mod local;
 
 // What only the desktop app has: a window above every other, the mark an

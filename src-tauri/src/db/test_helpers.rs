@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DbBackend, Statement};
 use sea_orm_migration::MigratorTrait;
 
 use crate::db::error::DbError;
@@ -36,6 +36,17 @@ pub async fn fresh_disk_db(dir: &Path) -> AppDatabase {
         .await
         .map_err(|e| DbError::Migration(e.to_string()))
         .expect("run migrations");
+    AppDatabase { conn }
+}
+
+/// WAL races need independent readers and writers. Run migrations on the
+/// one-connection pool first, then reopen with the runtime pool size.
+pub async fn fresh_wal_pool(dir: &Path) -> AppDatabase {
+    fresh_disk_db(dir).await.conn.close().await.expect("close migration pool");
+    let path = dir.join("source.db");
+    let mut options = ConnectOptions::new(format!("sqlite:{}?mode=rw", path.display()));
+    options.max_connections(5).sqlx_logging(false);
+    let conn = Database::connect(options).await.expect("open WAL test pool");
     AppDatabase { conn }
 }
 

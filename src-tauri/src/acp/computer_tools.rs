@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+pub use crate::computer::types::{ClipboardOp, SnapshotRequest, DEFAULT_SNAPSHOT_MAX_CHARS};
 use crate::computer::types::{
     ActDelivery, ActReport, AgentAppSummary, AgentScreen, AgentWindowSummary, ComputerActRequest,
     VerifyOutcome, VerifyRequest, WindowCapture, WindowSnapshot,
@@ -100,11 +101,6 @@ pub const ERROR_PAUSED: &str = "computer_paused";
 /// was under way was cut off. Nothing is shared again until they share it.
 pub const ERROR_STOPPED: &str = "computer_stopped";
 
-/// What a `computer_snapshot` asks for when the caller names no cap — the
-/// same default as `browser_snapshot`, for the same reason: the caller who
-/// names nothing is a model with a context window.
-pub const DEFAULT_SNAPSHOT_MAX_CHARS: usize = 40_000;
-
 /// The long edge of a screenshot when the caller names none: the driver's own
 /// default, and the size every current model accepts without resizing.
 pub const DEFAULT_MAX_DIMENSION: u32 = 1568;
@@ -161,14 +157,6 @@ impl ComputerLaunchOutcome {
             note: Some(note.into()),
         }
     }
-}
-
-/// What `computer_clipboard_read` / `computer_clipboard_write` ask.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum ClipboardOp {
-    Read,
-    Write { text: String },
 }
 
 /// What `computer_clipboard_read` / `computer_clipboard_write` answer.
@@ -593,23 +581,6 @@ impl ComputerCaptureOutcome {
             note: Some(note.into()),
         }
     }
-}
-
-/// What `computer_snapshot` asks for.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotRequest {
-    /// Cap on the returned tree in characters. `None` →
-    /// [`DEFAULT_SNAPSHOT_MAX_CHARS`]; `Some(0)` → no cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_chars: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_depth: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_elements: Option<u32>,
-    /// Keep only the lines mentioning this (and their ancestors).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query: Option<String>,
 }
 
 /// What `computer_snapshot` answers.

@@ -2,10 +2,10 @@
 
 import {
   useCallback,
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from "react"
@@ -20,6 +20,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import { cn, copyTextToClipboard } from "@/lib/utils"
 
 /** Vertical gap between the selection box and the bubble. */
@@ -34,6 +35,17 @@ const FLIP_BELOW_WITHIN = 40
 const OUT_OF_VIEW_SLACK = 4
 /** Width of the ask composer card, before the container caps it. */
 const ASK_WIDTH_REM = 32
+const CHROME_ACTION_SELECTOR =
+  "button:not(:disabled), a[href], [role='tab'], [role='button'], [role='link']"
+
+function subscribeDocumentVisibility(onChange: () => void) {
+  document.addEventListener("visibilitychange", onChange)
+  return () => document.removeEventListener("visibilitychange", onChange)
+}
+
+function readDocumentHidden(): boolean {
+  return document.hidden
+}
 
 /**
  * The element directly under `<body>` that holds `node` — the app shell for
@@ -147,10 +159,8 @@ interface SelectionActionBubbleProps {
  * and drops the selection; copy confirms with a toast, since the toolbar it
  * would otherwise confirm on is gone by then.
  *
- * Rendered IN-TREE (not portalled to `body`) on purpose. Inactive conversation
- * tabs stay mounted and are hidden with `visibility: hidden`, which is
- * inherited — an in-tree overlay disappears with its tab for free, while a
- * portalled one would keep floating over whatever the user switched to.
+ * The in-tree bubble stops tracking when its transcript, overlay host, or
+ * browser page is hidden. An open Ask composer keeps its draft in place.
  */
 export function SelectionActionBubble({
   containerRef,
@@ -162,6 +172,13 @@ export function SelectionActionBubble({
 }: SelectionActionBubbleProps) {
   const t = useTranslations("Folder.chat.messageList")
   const tCheck = useTranslations("MessageCheck")
+  const overlayHostHidden = useOverlayHostHidden()
+  const documentHidden = useSyncExternalStore(
+    subscribeDocumentVisibility,
+    readDocumentHidden,
+    () => false
+  )
+  const effectiveVisible = isVisible && !overlayHostHidden && !documentHidden
   const [state, setState] = useState<SelectionState>(NO_SELECTION)
   const stateRef = useRef<SelectionState>(NO_SELECTION)
   const bubbleRef = useRef<HTMLDivElement | null>(null)
@@ -264,7 +281,12 @@ export function SelectionActionBubble({
     return { kind: "visible", text, x, y, below, checkable }
   }, [containerRef])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!effectiveVisible) return
+
+    let pointerUpTimer: number | undefined
+    let outsideDismissTimer: number | undefined
+    let outsideAction: Element | null = null
     const insideBubble = (target: EventTarget | null) =>
       target instanceof Node && bubbleRef.current?.contains(target) === true
 
@@ -283,6 +305,9 @@ export function SelectionActionBubble({
       apply(measure())
     }
     const handlePointerDown = (event: PointerEvent) => {
+      outsideAction = null
+      window.clearTimeout(outsideDismissTimer)
+      outsideDismissTimer = undefined
       // Pressing our own buttons must not tear the bubble down before `click`.
       // Only the PRIMARY button is armed: a right-click inside the bubble is
       // followed by `contextmenu`, never by `click`, so arming there would
@@ -293,15 +318,24 @@ export function SelectionActionBubble({
         if ((event.button ?? 0) === 0) pressedInsideRef.current = true
         return
       }
-      // The composer's own overlays — its `@` panel, the mode menu, a tooltip —
-      // are portalled to `<body>`, outside the bubble: a press in one of them
-      // is still the user working in the composer, never a dismissal.
-      if (
-        askingRef.current &&
-        event.target instanceof Node &&
-        bodyChildOf(event.target) !== bodyChildOf(containerRef.current)
-      ) {
-        return
+      if (askingRef.current && event.target instanceof Node) {
+        const container = containerRef.current
+        // The composer's overlays portal to the body. Pressing them is part
+        // of editing the draft.
+        if (bodyChildOf(event.target) !== bodyChildOf(container)) return
+
+        // Conversation tabs and workbench buttons can hide this host on
+        // click. Give that activation a chance to preserve the draft before
+        // treating the gesture as an outside dismissal.
+        const action = elementOf(event.target)?.closest(CHROME_ACTION_SELECTOR)
+        if (
+          (event.button ?? 0) === 0 &&
+          action &&
+          !container?.contains(action)
+        ) {
+          outsideAction = action
+          return
+        }
       }
       pressedInsideRef.current = false
       draggingRef.current = true
@@ -312,12 +346,13 @@ export function SelectionActionBubble({
     }
     const handlePointerUp = (event: PointerEvent) => {
       draggingRef.current = false
-      if (insideBubble(event.target)) return
+      if (insideBubble(event.target) || askingRef.current) return
       // The browser finalises the selection after dispatching pointerup (a
       // double/triple click in particular), so read it on the next task.
-      window.setTimeout(() => {
-        if (draggingRef.current || askingRef.current) return
-        apply(measure())
+      window.clearTimeout(pointerUpTimer)
+      pointerUpTimer = window.setTimeout(() => {
+        pointerUpTimer = undefined
+        handleSelectionChange()
       }, 0)
     }
     // A cancelled press (scroll takeover, palm rejection) is never followed by a
@@ -325,14 +360,32 @@ export function SelectionActionBubble({
     // bubble. Release it here — this is the cancel path's whole job.
     const handlePointerCancel = (event: PointerEvent) => {
       pressedInsideRef.current = false
+      outsideAction = null
       handlePointerUp(event)
     }
     // The press-inside freeze ends the moment its `click` is dispatched — that
     // is the whole window it exists to bridge. Leaving it armed would strand the
     // bubble: the position tracker below honours the same flag, so after a copy
     // it would stop following the text it points at.
-    const handleClick = () => {
+    const handleClick = (event: MouseEvent) => {
       pressedInsideRef.current = false
+      const action = outsideAction
+      outsideAction = null
+      if (
+        !action ||
+        !(event.target instanceof Node) ||
+        !action.contains(event.target)
+      ) {
+        return
+      }
+      // Run after the target's click handler. Hiding the host cancels this
+      // timer in cleanup, while a click that leaves it visible dismisses Ask.
+      outsideDismissTimer = window.setTimeout(() => {
+        outsideDismissTimer = undefined
+        if (!askingRef.current) return
+        closeAsk()
+        apply(NO_SELECTION)
+      }, 0)
     }
 
     // Capture phase throughout: a handler deeper in the tree may stop
@@ -343,24 +396,30 @@ export function SelectionActionBubble({
     document.addEventListener("pointerup", handlePointerUp, true)
     document.addEventListener("pointercancel", handlePointerCancel, true)
     document.addEventListener("click", handleClick, true)
+    // The selection can survive hiding without another selectionchange event.
+    handleSelectionChange()
     return () => {
+      window.clearTimeout(pointerUpTimer)
+      window.clearTimeout(outsideDismissTimer)
+      draggingRef.current = false
+      pressedInsideRef.current = false
       document.removeEventListener("selectionchange", handleSelectionChange)
       document.removeEventListener("pointerdown", handlePointerDown, true)
       document.removeEventListener("pointerup", handlePointerUp, true)
       document.removeEventListener("pointercancel", handlePointerCancel, true)
       document.removeEventListener("click", handleClick, true)
     }
-  }, [apply, closeAsk, containerRef, measure])
+  }, [effectiveVisible, apply, closeAsk, containerRef, measure])
 
   // Keep the bubble glued to the selection while anything moves it: thread
   // scrolling, the window resizing, a sidebar animating, or new streamed content
   // reflowing the transcript above it. None of those fire `selectionchange`, and
   // a scroll listener alone misses the reflow cases — a frame loop covers them
-  // all while the transcript and its selection can be moved. Hidden tabs and
+  // all while the transcript and its selection can be moved. Hidden hosts and
   // the frozen Ask composer have no position to track.
   const live = state.kind !== "none"
-  useEffect(() => {
-    if (!live || !isVisible || asking) return
+  useLayoutEffect(() => {
+    if (!live || !effectiveVisible || asking) return
     let frame = requestAnimationFrame(function tick() {
       frame = requestAnimationFrame(tick)
       if (
@@ -373,7 +432,7 @@ export function SelectionActionBubble({
       apply(measure())
     })
     return () => cancelAnimationFrame(frame)
-  }, [live, isVisible, asking, apply, measure])
+  }, [live, effectiveVisible, asking, apply, measure])
 
   // The action handlers read the selection through `stateRef` rather than
   // `state`, so they stay referentially stable while the frame loop repositions
@@ -454,21 +513,28 @@ export function SelectionActionBubble({
   // composer takes focus (which collapses the page selection `measure` reads)
   // and before the first paint at the button row's position.
   //
-  // A measurement that no longer finds the selection is DISCARDED rather than
-  // applied: on touch there is no mousedown to preventDefault, so the tap that
-  // opened the composer has already dropped the selection — applying that would
-  // unmount the composer the user is about to type into.
+  // Keep the captured text if a touch drops the selection or the user makes a
+  // different selection while this composer is hidden.
   useLayoutEffect(() => {
-    if (!asking) return
+    if (!effectiveVisible || !asking) return
+    const current = stateRef.current
     const next = measure()
-    if (next.kind === "visible") apply(next)
-  }, [apply, asking, measure])
+    if (
+      current.kind === "visible" &&
+      next.kind === "visible" &&
+      next.text === current.text
+    ) {
+      apply(next)
+    }
+  }, [effectiveVisible, apply, asking, measure])
 
-  if (state.kind !== "visible") return null
+  if (state.kind !== "visible" || (!effectiveVisible && !asking)) return null
 
   return (
     <div
       ref={bubbleRef}
+      // Keep the Ask editor mounted so its typed question survives a hide.
+      hidden={!effectiveVisible}
       role={asking ? "dialog" : "toolbar"}
       aria-label={asking ? t("selectionAsk") : t("selectionActions")}
       className={cn(

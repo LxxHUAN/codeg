@@ -66,6 +66,7 @@ export type AppErrorCode =
   | "external_command_failed"
   | "window_operation_failed"
   | "task_execution_failed"
+  | "todo_version_conflict"
   | (string & {})
 
 export interface AppCommandError {
@@ -5433,6 +5434,7 @@ export interface TodoGoalDetail {
   origin?: string
   lockedFields?: string[]
   rev?: number
+  writeVersion?: number
   linkedConversationIds?: number[]
   descriptionMd: string
   subgoalsMd: string
@@ -5489,6 +5491,7 @@ export interface CreateTodoGoalRequest {
 }
 
 export interface UpdateTodoGoalRequest {
+  expectedVersion?: number
   title?: string
   descriptionMd?: string
   subgoalsMd?: string
@@ -5526,6 +5529,7 @@ export interface TodoGoalSummary {
   origin: string
   lockedFields: string[]
   rev: number
+  writeVersion?: number
   linkedConversationIds: number[]
 }
 
@@ -5609,6 +5613,7 @@ export interface UploadTodoAttachmentsRequest {
   rootFolderName: string | null
 }
 export interface UpdateTodoAttachmentRequest {
+  expectedVersion?: number
   storageMode?: "ref" | "copy"
   displayName?: string
   includeInDispatch?: boolean
@@ -5624,6 +5629,7 @@ export interface ImportTodoMarkdownRequest {
 }
 export interface SyncTodoMarkdownRequest {
   mdSyncPath: string | null
+  expectedVersion?: number
 }
 
 /** A saved task blueprint (global; the folder is picked at creation time).
@@ -9470,6 +9476,10 @@ export interface DeepSeekProviderRoutes {
 
 export type GroupChatMode = "group" | "team"
 export type SingleExecPolicy = "hybrid" | "sub_acp" | "in_session"
+export type GroupChatWikiLocation =
+  | "project_team_wiki"
+  | "custom_dir"
+  | "legacy"
 
 export interface GroupMemberSpec {
   id: string
@@ -9477,6 +9487,7 @@ export interface GroupMemberSpec {
   role: string
   agentType: AgentType
   strengths: string[]
+  persona?: string | null
   promptMd?: string | null
   color: string
   short: string
@@ -9491,12 +9502,41 @@ export interface GroupChatRoom {
   folderId?: number | null
   workspacePath?: string | null
   collabDir: string
+  wikiLocation?: GroupChatWikiLocation
+  collabRules?: string | null
   maxRounds: number
   singleExecPolicy: SingleExecPolicy
   workbuddyTeamId?: string | null
   conversationId?: number | null
   createdAt: string
   updatedAt: string
+}
+
+export interface GroupChatBinding {
+  room: GroupChatRoom
+  conversationId: number
+  folderId: number
+  workingDir: string
+  sessionId: string | null
+  firstTurn: boolean
+}
+
+export interface GroupChatPromptContext {
+  roomId: string
+  taskContent: string
+}
+
+export interface GroupChatSendReceipt {
+  conversationId: number
+  connectionId: string
+  status:
+    | "queued"
+    | "attempted"
+    | "received"
+    | "rejected"
+    | "not_sent"
+    | "delivery_unknown"
+  message?: string
 }
 
 export interface CreateGroupChatRoomRequest {
@@ -9506,6 +9546,8 @@ export interface CreateGroupChatRoomRequest {
   members: GroupMemberSpec[]
   folderId?: number | null
   workspacePath?: string | null
+  customWikiDir?: string | null
+  collabRules?: string | null
   maxRounds?: number
   singleExecPolicy?: SingleExecPolicy
   workbuddyTeamId?: string | null
@@ -9518,6 +9560,8 @@ export interface UpdateGroupChatRoomRequest {
   conversationId?: number
   lead?: GroupMemberSpec
   members?: GroupMemberSpec[]
+  /** Omit or pass null to keep the current rules. An empty string restores defaults. */
+  collabRules?: string | null
 }
 
 export interface WorkBuddyExpertTeamTemplate {

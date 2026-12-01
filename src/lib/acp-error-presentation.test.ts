@@ -72,6 +72,15 @@ describe("routeAcpError", () => {
     expect(routeAcpError("process_exited").opensAgentSettings).toBeFalsy()
   })
 
+  it("points handshake authentication failures to the agent's settings", () => {
+    expect(routeAcpError("agent_auth_required")).toEqual({
+      kind: "session",
+      level: "error",
+      rawAsDetail: false,
+      opensAgentSettings: true,
+    })
+  })
+
   it("carries the agent's account of an empty turn as the second line", () => {
     // The localized line only says the turn stopped; what the agent said (a
     // hook that blocked the prompt, …) would otherwise be lost.

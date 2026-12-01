@@ -137,6 +137,11 @@ pub enum AppErrorCode {
     /// connection (a second, concurrent send). Maps to HTTP 409 — an expected,
     /// recoverable condition in multi-client co-control, not a server fault.
     TurnInProgress,
+    /// The structured group prompt failed before its ACP command was queued.
+    GroupChatNotSent,
+    /// The room's conversation is already using a different ACP session.
+    GroupChatSessionChanged,
+    TodoVersionConflict,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
@@ -184,6 +189,9 @@ impl AppCommandError {
     }
 
     pub fn db(err: DbError) -> Self {
+        if matches!(err, DbError::TodoVersionConflict(_)) {
+            return Self::new(AppErrorCode::TodoVersionConflict, err.to_string());
+        }
         Self::new(AppErrorCode::DatabaseError, "Database operation failed")
             .with_detail(err.to_string())
     }

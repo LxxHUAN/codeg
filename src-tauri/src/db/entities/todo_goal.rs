@@ -15,6 +15,7 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub locked_fields_json: String,
     pub rev: i32,
+    pub write_version: i64,
     pub priority: String,
     pub folder_id: Option<i32>,
     pub color: String,

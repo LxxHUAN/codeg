@@ -4,8 +4,14 @@ const BLOCK_OR_TAG =
 
 export function stripCodegTodoBlocks(
   text: string,
-  isStreaming = false
-): { cleanText: string; hadTodoBlock: boolean; hasPendingTag: boolean } {
+  isStreaming = false,
+  { preserveWhitespace = false } = {}
+): {
+  cleanText: string
+  hadTodoBlock: boolean
+  hasPendingTag: boolean
+  removedRanges?: ReadonlyArray<readonly [number, number]>
+} {
   let hadTodoBlock = false
   let hasPendingTag = false
   const ranges: Array<[number, number]> = []
@@ -36,6 +42,20 @@ export function stripCodegTodoBlocks(
   }
 
   let cleanText = text
+  if (preserveWhitespace) {
+    let offset = 0
+    cleanText = ""
+    for (const [start, end] of ranges) {
+      cleanText += text.slice(offset, start)
+      offset = end
+    }
+    return {
+      cleanText: cleanText + text.slice(offset),
+      hadTodoBlock,
+      hasPendingTag,
+      removedRanges: ranges,
+    }
+  }
   for (const [start, end] of ranges.reverse()) {
     const left = cleanText.slice(0, start)
     const right = cleanText.slice(end)

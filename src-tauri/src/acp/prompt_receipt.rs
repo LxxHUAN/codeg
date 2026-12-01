@@ -46,6 +46,8 @@ pub trait PromptReceiptSink: Send + Sync {
     /// answering: an `Err` keeps the request from being written, and the
     /// connection ends the turn instead.
     async fn attempted(&self, op_id: &str) -> Result<(), String>;
+    /// A local failure proved the request was never published onto the wire.
+    async fn not_sent(&self, _op_id: &str, _reason: &str) {}
     /// The agent's side confirmed this request.
     async fn received(&self, op_id: &str, via: ReceiptVia);
 }
@@ -62,6 +64,10 @@ pub struct PromptReceipt {
 impl PromptReceipt {
     pub async fn attempted(&self) -> Result<(), String> {
         self.sink.attempted(&self.op_id).await
+    }
+
+    pub async fn not_sent(&self, reason: &str) {
+        self.sink.not_sent(&self.op_id, reason).await
     }
 
     pub async fn received(&self, via: ReceiptVia) {

@@ -22,41 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::types::{BrowserTabState, TabKind};
 
-/// How much of a tab an agent may have.
-///
-/// `Control` is defined here rather than with the package that will act on a
-/// page, because the level a person picks is the level they picked: a UI that
-/// could only offer `Read` today would have to re-ask everyone the day
-/// actions land, and a stored `control` that silently behaved as `read` would
-/// be worse. Nothing in this build asks for `Control` yet — `allows` is how
-/// the asking will be spelled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum GrantLevel {
-    #[default]
-    None,
-    Read,
-    Control,
-}
-
-impl GrantLevel {
-    /// Whether a tab at this level may be asked for something that needs
-    /// `required`.
-    pub fn allows(self, required: GrantLevel) -> bool {
-        self.rank() >= required.rank()
-    }
-
-    /// Written as a match, not as a derived `Ord`, so that adding a level
-    /// forces someone to say where it sits rather than inheriting a position
-    /// from where it happened to be typed.
-    fn rank(self) -> u8 {
-        match self {
-            GrantLevel::None => 0,
-            GrantLevel::Read => 1,
-            GrantLevel::Control => 2,
-        }
-    }
-}
+pub use super::grant::GrantLevel;
 
 /// What is answering on a loopback address.
 ///
@@ -499,9 +465,11 @@ pub fn revoke_if_departed(state: &mut BrowserTabState) -> Option<AgentGrant> {
 /// page load, and a tab nobody has shared contains no page-reading code at
 /// all — so the grant check is not the only thing standing between an agent
 /// and the page.
+#[cfg(feature = "runtime-core")]
 pub const AGENT_BUNDLE: &str = include_str!("js/agent.bundle.js");
 
 /// Name the bundle publishes in the isolated world.
+#[cfg(feature = "runtime-core")]
 pub const AGENT_GLOBAL: &str = "__codegAgent";
 
 /// What a caller asks a snapshot for.
@@ -578,6 +546,7 @@ pub struct PageSnapshot {
 /// like any other event — and that work belongs with the package that acts
 /// on refs, where a stale one costs a wrong click rather than a confusing
 /// tree.
+#[cfg(feature = "runtime-core")]
 pub fn epoch(generation: u64, nav_epoch: u64) -> String {
     format!("{generation}.{nav_epoch}")
 }
@@ -585,6 +554,7 @@ pub fn epoch(generation: u64, nav_epoch: u64) -> String {
 /// The sentinel [`probe_and_snapshot`] returns in place of a snapshot when
 /// the engine is not in this document yet. A bare string where a snapshot
 /// would be an object, so it cannot be mistaken for one.
+#[cfg(feature = "runtime-core")]
 pub const ENGINE_ABSENT: &str = "absent";
 
 /// `JSON.stringify(__codegAgent.snapshot({…}))`.
@@ -594,6 +564,7 @@ pub const ENGINE_ABSENT: &str = "absent";
 /// epoch is host-made and a cap is a number, so nothing here is dangerous
 /// today; it is built this way because the day one of them comes from
 /// somewhere else is not the day to discover it was string concatenation.
+#[cfg(feature = "runtime-core")]
 fn snapshot_call(request: &SnapshotRequest, epoch: &str) -> String {
     let options = serde_json::json!({
         "maxChars": request.max_chars,
@@ -609,6 +580,7 @@ fn snapshot_call(request: &SnapshotRequest, epoch: &str) -> String {
 /// every path that can replace a document, and being wrong about it produces
 /// a snapshot that fails for a reason the caller cannot act on. So: one round
 /// trip in the steady state, and one more on a cold document.
+#[cfg(feature = "runtime-core")]
 pub fn probe_and_snapshot(request: &SnapshotRequest, epoch: &str) -> String {
     format!(
         "typeof globalThis.{AGENT_GLOBAL} === 'undefined' ? {absent} : {call}",
@@ -630,6 +602,7 @@ pub fn probe_and_snapshot(request: &SnapshotRequest, epoch: &str) -> String {
 /// Deliberately not `eval`: a page's CSP has no say over an isolated world,
 /// but that is a claim about three engines' handling of a directive, and
 /// there is no reason to depend on it when a function body does the job.
+#[cfg(feature = "runtime-core")]
 pub fn install_and_snapshot(request: &SnapshotRequest, epoch: &str) -> String {
     format!(
         "(function(){{\n{AGENT_BUNDLE}\n;return {call};}})()",
@@ -836,6 +809,7 @@ pub fn ref_is_current(generation: &str, epoch: &str) -> bool {
 ///
 /// Not installed on this path. Installing is what a *read* does; an action
 /// with no snapshot behind it has nothing to act on.
+#[cfg(feature = "runtime-core")]
 pub fn act_call(request: &ActionRequest) -> String {
     format!(
         "typeof globalThis.{AGENT_GLOBAL} === 'undefined' ? {absent} : \
@@ -849,6 +823,7 @@ pub fn act_call(request: &ActionRequest) -> String {
 
 /// `JSON.stringify(__codegAgent.locate(generation, ref))`: where a pointer
 /// would have to land, for a platform that delivers its own.
+#[cfg(feature = "runtime-core")]
 pub fn locate_call(generation: &str, target: &str) -> String {
     format!(
         "typeof globalThis.{AGENT_GLOBAL} === 'undefined' ? {absent} : \
@@ -903,6 +878,7 @@ pub struct ViewportAnswer {
 /// `JSON.stringify(__codegAgent.rectOf(generation, ref))`: the element's
 /// visible box, for a capture cropped to it. [`ENGINE_ABSENT`] when no
 /// snapshot was ever taken in this document, which makes the ref stale.
+#[cfg(feature = "runtime-core")]
 pub fn rect_call(generation: &str, target: &str) -> String {
     format!(
         "typeof globalThis.{AGENT_GLOBAL} === 'undefined' ? {absent} : \
@@ -918,12 +894,13 @@ pub fn rect_call(generation: &str, target: &str) -> String {
 /// nothing in a page that was only ever screenshotted; the address is the
 /// world's, which the page cannot forge, and is what the host holds against
 /// the grant.
+#[cfg(feature = "runtime-core")]
 pub fn viewport_call() -> &'static str {
     "JSON.stringify({url: String(location.href), viewport: {width: window.innerWidth, \
      height: window.innerHeight, dpr: window.devicePixelRatio}})"
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-core"))]
 mod tests {
     use super::*;
     use crate::browser::types::{ChannelKind, SurfaceKind};

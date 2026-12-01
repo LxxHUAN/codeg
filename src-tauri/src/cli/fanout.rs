@@ -22,8 +22,7 @@ use serde_json::json;
 use tokio::sync::{watch, Semaphore};
 use tokio::time::Instant;
 
-use crate::cli_run::wire::{CancelReason, EventBody, RunEvent};
-use crate::cli_run::worktree::MAX_NAME;
+use crate::cli_run::wire::{CancelReason, EventBody, RunEvent, MAX_WORKTREE_NAME};
 use crate::cli_run::PermissionPolicy;
 
 use super::args::{GlobalArgs, OutputFormat, RunArgs, Target};
@@ -348,7 +347,7 @@ impl Job {
                 String::new()
             } else {
                 // One worktree per target, told apart by its number.
-                let room = MAX_NAME - 4;
+                let room = MAX_WORKTREE_NAME - 4;
                 format!("{}-{}", &name[..name.len().min(room)], self.index)
             }
         });

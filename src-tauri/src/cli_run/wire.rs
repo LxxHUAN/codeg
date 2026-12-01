@@ -14,8 +14,87 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::policy::PermissionPolicy;
+
+/// Prompt text (prompt + stdin) a run accepts.
+pub const MAX_PROMPT_BYTES: usize = 10 * 1024 * 1024;
+
+/// The fewest characters of a run id that a lookup by prefix accepts.
+pub const MIN_RUN_PREFIX: usize = 8;
+
+/// The longest NAME `--worktree=NAME` takes.
+pub const MAX_WORKTREE_NAME: usize = 64;
+
+/// Whether `name` can follow `cli/` in a branch name and a directory name
+/// alike: letters, digits, `.`, `_` and `-`, not starting with `.` or `-`.
+pub fn check_worktree_name(name: &str) -> Result<(), String> {
+    let well_formed = !name.is_empty()
+        && name.len() <= MAX_WORKTREE_NAME
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && !name.contains("..");
+    if well_formed {
+        Ok(())
+    } else {
+        Err(format!(
+            "--worktree={name:?}: a name is up to {MAX_WORKTREE_NAME} letters, digits, `.`, `_` and `-`, \
+             not starting with `.` or `-`"
+        ))
+    }
+}
+
+/// Set to `1` by `codeg-cli --standalone` for the server it starts: take the
+/// data directory exclusively, or not at all.
+pub const EXCLUSIVE_ENV: &str = "CODEG_REQUIRE_EXCLUSIVE_DATA_DIR";
+
+/// How a private server ends when another runtime is alive on its data
+/// directory: before any migration, any write. `EX_TEMPFAIL` of sysexits.
+pub const BUSY_EXIT_CODE: u8 = 75;
+
+/// Set to `1` by `codeg-cli --standalone` too: the server ends when its stdin
+/// does — when the `codeg-cli` that started it is gone, however it went, a
+/// `kill -9` included. No pid to watch, so none to mistake for another.
+pub const EXIT_ON_STDIN_EOF_ENV: &str = "CODEG_EXIT_ON_STDIN_EOF";
+
+/// The largest schema a run takes, compact: it goes with the tool's
+/// definition into every request the agent makes to its model.
+pub const MAX_OUTPUT_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// The checks that need no compiled schema — also made by `codeg-cli` before
+/// it sends one: a JSON object, at most [`MAX_OUTPUT_SCHEMA_BYTES`], whose
+/// root takes objects only.
+pub fn check_shape(schema: &Value) -> Result<(), String> {
+    let Some(root) = schema.as_object() else {
+        return Err("an output schema is a JSON object".into());
+    };
+    let size = serde_json::to_vec(schema).map(|b| b.len()).unwrap_or(0);
+    if size > MAX_OUTPUT_SCHEMA_BYTES {
+        return Err(format!(
+            "the output schema is {size} bytes; it may be {} KiB at most",
+            MAX_OUTPUT_SCHEMA_BYTES / 1024
+        ));
+    }
+    let takes_objects_only = match root.get("type") {
+        Some(Value::String(t)) => t == "object",
+        Some(Value::Array(types)) => types.len() == 1 && types[0] == "object",
+        _ => false,
+    };
+    if !takes_objects_only {
+        return Err(
+            "the output schema's root must say \"type\": \"object\": the result is \
+             handed in as a tool's arguments, which are an object. Put a list or a single \
+             value in a property of one"
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 /// Bumped only when the HTTP contract breaks. A single new feature is a new
 /// [`capability`] instead.
@@ -789,6 +868,20 @@ impl RunStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_must_suit_a_branch_and_a_directory() {
+        for good in ["review", "fix-1", "v2.0_rc", "a"] {
+            assert!(check_worktree_name(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "", "-x", ".x", "x.", "a..b", "x.lock", "a/b", "a b", "ü", "a\\b", "a:b",
+        ] {
+            assert!(check_worktree_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_worktree_name(&"a".repeat(MAX_WORKTREE_NAME)).is_ok());
+        assert!(check_worktree_name(&"a".repeat(MAX_WORKTREE_NAME + 1)).is_err());
+    }
 
     #[test]
     fn a_result_event_prints_as_the_shared_result_shape() {

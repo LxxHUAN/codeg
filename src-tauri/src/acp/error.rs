@@ -106,6 +106,10 @@ pub enum AcpError {
     /// keeps the editor open.
     #[error("edited message refused: {0}")]
     RewindRefused(String),
+    #[error("{0}")]
+    GroupChatNotSent(String),
+    #[error("The room is attached to another agent session. Reopen the bound session and retry.")]
+    GroupChatSessionChanged,
 }
 
 impl AcpError {
@@ -163,7 +167,23 @@ impl AcpError {
             Self::AgentRuntimeOutdated(_) => Some("agent_runtime_outdated"),
             Self::ConversationMoved { .. } => Some("conversation_moved"),
             Self::RewindRefused(_) => Some("rewind_refused"),
+            Self::GroupChatNotSent(_) => Some("group_chat_not_sent"),
+            Self::GroupChatSessionChanged => Some("group_chat_session_changed"),
             Self::Protocol(_) => None,
+        }
+    }
+
+    pub(crate) fn group_chat_not_sent_error(&self) -> Option<crate::app_error::AppCommandError> {
+        match self {
+            Self::GroupChatNotSent(message) => Some(crate::app_error::AppCommandError::new(
+                crate::app_error::AppErrorCode::GroupChatNotSent,
+                message.clone(),
+            )),
+            Self::GroupChatSessionChanged => Some(crate::app_error::AppCommandError::new(
+                crate::app_error::AppErrorCode::GroupChatSessionChanged,
+                self.to_string(),
+            )),
+            _ => None,
         }
     }
 }
@@ -173,6 +193,9 @@ impl Serialize for AcpError {
     where
         S: serde::Serializer,
     {
+        if let Some(error) = self.group_chat_not_sent_error() {
+            return error.serialize(serializer);
+        }
         serializer.serialize_str(&self.to_string())
     }
 }

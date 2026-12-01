@@ -1,5 +1,8 @@
 import { expect, it, vi } from "vitest"
 import {
+  acpPrompt,
+  ensureGroupChatBinding,
+  getGroupChatSendReceipt,
   groupChatCreateRoom,
   groupChatDeleteRoom,
   groupChatListRooms,
@@ -9,16 +12,25 @@ import {
   groupChatSyncTask,
   groupChatUpdateRoom,
 } from "./api"
+import * as tauri from "./tauri"
+import { TauriTransport } from "./transport/tauri-transport"
+import { WebTransport } from "./transport/web-transport"
 import type {
   CreateGroupChatRoomRequest,
   SyncGroupTaskRequest,
   UpdateGroupChatRoomRequest,
 } from "./types"
 
-const { call } = vi.hoisted(() => ({ call: vi.fn().mockResolvedValue(null) }))
-vi.mock("@/lib/transport", () => ({
-  getTransport: () => ({ call }),
+const { call, invoke, transport } = vi.hoisted(() => ({
+  call: vi.fn().mockResolvedValue(null),
+  invoke: vi.fn().mockResolvedValue(null),
+  transport: vi.fn(),
 }))
+vi.mock("@/lib/transport", () => ({
+  getTransport: () => transport() ?? { call },
+  isDesktop: () => false,
+}))
+vi.mock("@tauri-apps/api/core", () => ({ invoke }))
 
 it("passes the frozen group chat RPC names and camelCase payloads to transport", async () => {
   const id = "release"
@@ -32,6 +44,7 @@ it("passes the frozen group chat RPC names and camelCase payloads to transport",
       role: "Facilitator",
       agentType: "codex",
       strengths: ["Planning"],
+      persona: "Evidence-first facilitator",
       promptMd: null,
       color: "#333333",
       short: "LE",
@@ -39,11 +52,16 @@ it("passes the frozen group chat RPC names and camelCase payloads to transport",
     members: [],
     folderId: null,
     workspacePath: null,
+    customWikiDir: "/wiki",
+    collabRules: "Check the release criteria first.",
     maxRounds: 4,
     singleExecPolicy: "in_session",
     workbuddyTeamId: "workbuddy-team",
   }
-  const update: UpdateGroupChatRoomRequest = { conversationId: 231 }
+  const update: UpdateGroupChatRoomRequest = {
+    conversationId: 231,
+    collabRules: "",
+  }
   const sync: SyncGroupTaskRequest = { roomId: id, userQuery: "Review" }
 
   await groupChatListRooms()
@@ -58,7 +76,7 @@ it("passes the frozen group chat RPC names and camelCase payloads to transport",
   expect(call.mock.calls).toEqual([
     ["group_chat_list_rooms", {}],
     ["group_chat_create_room", { request: create }],
-    ["group_chat_update_room", { id, request: { conversationId: 231 } }],
+    ["group_chat_update_room", { id, request: update }],
     ["group_chat_delete_room", { id }],
     ["group_chat_list_workbuddy_teams", {}],
     ["group_chat_sync_task", { request: { roomId: id, userQuery: "Review" } }],
@@ -66,3 +84,162 @@ it("passes the frozen group chat RPC names and camelCase payloads to transport",
     ["group_chat_read_wiki_file", { roomId: id, relativePath }],
   ])
 })
+
+it("sends internal ACP context as a separate field through both transports", async () => {
+  const fetch = vi.fn().mockResolvedValue(new Response("null"))
+  vi.stubGlobal("fetch", fetch)
+  const blocks = [{ type: "text", text: "Original request" }] as const
+  const internalContext = "Internal roster and collaboration rules"
+  const payload = {
+    blocks,
+    connectionId: "acp-1",
+    folderId: 2,
+    conversationId: 3,
+    clientMessageId: "turn-1",
+    trackTodoGoal: null,
+    internalContext,
+  }
+  const send = (withContext: boolean) =>
+    acpPrompt(
+      "acp-1",
+      [...blocks],
+      2,
+      3,
+      "turn-1",
+      null,
+      null,
+      withContext ? { internalContext } : undefined
+    )
+  try {
+    transport.mockReturnValueOnce(new TauriTransport())
+    await send(true)
+    expect(invoke).toHaveBeenCalledWith("acp_prompt", payload)
+
+    transport.mockReturnValueOnce(new WebTransport("https://codeg.example"))
+    await send(true)
+    expect(fetch).toHaveBeenCalledWith(
+      "https://codeg.example/api/acp_prompt",
+      expect.objectContaining({ method: "POST" })
+    )
+    expect(JSON.parse(fetch.mock.lastCall?.[1].body)).toEqual(payload)
+
+    transport.mockReturnValueOnce(new TauriTransport())
+    await send(false)
+    expect(invoke.mock.lastCall?.[1]).not.toHaveProperty("internalContext")
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each(["desktop", "web"] as const)(
+  "binds, sends and queries the token with the same %s wire contract",
+  async (mode) => {
+    const fetch = vi.fn(async () => new Response("null"))
+    vi.stubGlobal("fetch", fetch)
+    const roomId = "room-4a"
+    const clientMessageId = "optimistic-group-chat-abc"
+    const target =
+      mode === "desktop"
+        ? new TauriTransport()
+        : new WebTransport("https://codeg.example")
+    const inspect = (command: string, payload: object) => {
+      if (mode === "desktop") {
+        expect(invoke.mock.lastCall).toEqual([command, payload])
+      } else {
+        const [url, request] = fetch.mock.lastCall as unknown as [
+          string,
+          RequestInit,
+        ]
+        expect(url).toBe(`https://codeg.example/api/${command}`)
+        expect(request.method).toBe("POST")
+        expect(JSON.parse(String(request.body))).toEqual(payload)
+      }
+    }
+    try {
+      transport.mockReturnValueOnce(target)
+      await ensureGroupChatBinding(roomId)
+      inspect("ensure_group_chat_binding", { roomId })
+
+      transport.mockReturnValueOnce(target)
+      const blocks = [{ type: "text" as const, text: "Review" }]
+      const groupChatContext = { roomId, taskContent: "Review" }
+      await acpPrompt("acp-group", blocks, 2, 3, clientMessageId, null, false, {
+        groupChatContext,
+      })
+      inspect("acp_prompt", {
+        connectionId: "acp-group",
+        blocks,
+        folderId: 2,
+        conversationId: 3,
+        clientMessageId,
+        trackTodoGoal: false,
+        groupChatContext,
+      })
+
+      transport.mockReturnValueOnce(target)
+      await getGroupChatSendReceipt(roomId, clientMessageId)
+      inspect("group_chat_send_receipt", { roomId, clientMessageId })
+
+      if (mode === "desktop") {
+        await tauri.ensureGroupChatBinding(roomId)
+        inspect("ensure_group_chat_binding", { roomId })
+        await tauri.getGroupChatSendReceipt(roomId, clientMessageId)
+        inspect("group_chat_send_receipt", { roomId, clientMessageId })
+        await tauri.acpPrompt(
+          "acp-group",
+          blocks,
+          2,
+          3,
+          clientMessageId,
+          null,
+          false,
+          {
+            groupChatContext,
+          }
+        )
+        expect(invoke.mock.lastCall?.[1]).toMatchObject({
+          groupChatContext,
+          trackTodoGoal: false,
+        })
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
+
+it.each(["desktop", "web"] as const)(
+  "preserves a definitive pre-enqueue group failure over %s",
+  async (mode) => {
+    const error = {
+      code: "group_chat_not_sent",
+      message: "Group chat receipt ledger unavailable",
+    }
+    if (mode === "desktop") {
+      invoke.mockRejectedValueOnce(error)
+      transport.mockReturnValueOnce(new TauriTransport())
+    } else {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => Response.json(error, { status: 409 }))
+      )
+      transport.mockReturnValueOnce(new WebTransport("https://codeg.example"))
+    }
+    try {
+      await expect(
+        acpPrompt(
+          "acp-group",
+          [{ type: "text", text: "Review" }],
+          2,
+          3,
+          "group-id",
+          null,
+          false,
+          { groupChatContext: { roomId: "room-4a", taskContent: "Review" } }
+        )
+      ).rejects.toEqual(error)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)

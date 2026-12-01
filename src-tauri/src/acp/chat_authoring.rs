@@ -21,12 +21,16 @@
 //!     pair of flags, read BOTH at MCP injection time and again at call time
 //!     (see the note on that type).
 
+#[cfg(feature = "runtime-core")]
 use std::path::PathBuf;
+#[cfg(feature = "runtime-core")]
 use std::sync::Arc;
 
+#[cfg(feature = "runtime-core")]
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "runtime-core")]
 use tokio::sync::RwLock;
 
 use crate::models::AutomationAction;
@@ -60,6 +64,7 @@ pub const MAX_ATTACHMENT_IMAGE_TOTAL_BYTES: u64 = 40 * 1024 * 1024;
 /// fields are hints for defaulting the target folder — an explicit
 /// `folder_path` on the spec wins over either.
 #[derive(Debug, Clone)]
+#[cfg(feature = "runtime-core")]
 pub struct AuthoringContext {
     /// The caller's current conversation (via `ParentSessionLookup`). `None`
     /// when the parent connection has no conversation yet.
@@ -173,6 +178,7 @@ impl AuthoringOutcome {
 /// decoupled from the DB and tests can stub it. Mirrors
 /// [`crate::acp::work_task_tools::WorkTaskToolAccess`].
 #[async_trait]
+#[cfg(feature = "runtime-core")]
 pub trait ChatAuthoringAccess: Send + Sync {
     async fn create_automation(
         &self,
@@ -192,6 +198,7 @@ pub trait ChatAuthoringAccess: Send + Sync {
 /// state and a scheduled automation goes on to spawn agents on its own, so the
 /// user opts in explicitly.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg(feature = "runtime-core")]
 pub struct ChatAuthoringConfig {
     pub automations_enabled: bool,
     pub work_tasks_enabled: bool,
@@ -207,10 +214,12 @@ pub struct ChatAuthoringConfig {
 /// setting off. For a tool that creates scheduled background work, "off" has to
 /// mean off right now, so the write path re-reads this handle.
 #[derive(Clone, Default)]
+#[cfg(feature = "runtime-core")]
 pub struct ChatAuthoringRuntimeConfig {
     inner: Arc<RwLock<ChatAuthoringConfig>>,
 }
 
+#[cfg(feature = "runtime-core")]
 impl ChatAuthoringRuntimeConfig {
     pub fn new() -> Self {
         Self::default()
@@ -236,6 +245,7 @@ impl ChatAuthoringRuntimeConfig {
 /// The host's IANA time zone (e.g. `Asia/Shanghai`), falling back to `UTC` when
 /// the platform can't report one. Used as the default zone for a scheduled
 /// automation so "every day at 9am" means 9am where the user actually is.
+#[cfg(feature = "runtime-core")]
 pub fn local_timezone() -> String {
     iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string())
 }
@@ -272,6 +282,7 @@ mod tests {
         assert!(v.get("note").is_some());
     }
 
+    #[cfg(feature = "runtime-core")]
     #[tokio::test]
     async fn runtime_config_round_trips_each_flag_independently() {
         let cfg = ChatAuthoringRuntimeConfig::new();
@@ -293,6 +304,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn local_timezone_is_non_empty() {
         assert!(!local_timezone().is_empty());

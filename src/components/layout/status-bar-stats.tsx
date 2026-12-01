@@ -5,7 +5,12 @@ import { useTranslations } from "next-intl"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useRemoteConnection } from "@/contexts/remote-connection-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
+import { preloadWorkbenchRoute } from "@/components/workbench/workbench-route-pages"
 import { cn } from "@/lib/utils"
+
+function preloadTokenUsage() {
+  preloadWorkbenchRoute("tokenUsage")
+}
 
 /**
  * The workspace-stats cluster at the left end of the status bar.
@@ -47,6 +52,8 @@ export function StatusBarStats() {
         <button
           type="button"
           onClick={() => setRoute("tokenUsage")}
+          onPointerEnter={preloadTokenUsage}
+          onFocus={preloadTokenUsage}
           title={t("openUsage")}
           className={cn(
             "flex items-center gap-1.5 transition-colors hover:text-foreground",

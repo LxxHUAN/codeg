@@ -28,7 +28,7 @@ import {
   useTasksTimeFilter,
 } from "@/lib/tasks-board-filter-storage"
 import { taskMatchesTimeRange } from "@/lib/tasks-time-filter"
-import { WorkbenchPageTitle } from "@/components/workbench/workbench-page-title"
+import { listenForWorkbenchChromeAction } from "@/components/workbench/workbench-chrome-action"
 import { FolderSelect } from "@/components/shared/folder-select"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -92,16 +92,6 @@ const ALL_STATUSES = "__all__"
  *  four sides instead of being packed tighter vertically than horizontally.
  *  pb-1 keeps the last card clear of the scroll area's edge. */
 const CARD_LIST_CLASS = "flex flex-col gap-4 pb-1"
-
-/** Page title rendered into the window-chrome strip above the page (the h-10
- *  band shared with the fixed corner overlays) — the shared breadcrumb header,
- *  nothing else. The page-level controls (view switch, task settings) sit in
- *  the window's top-right chrome cluster instead, next to the settings gear —
- *  see TasksChromeActions. */
-export function TasksPageTitle() {
-  const t = useTranslations("Tasks")
-  return <WorkbenchPageTitle title={t("title")} />
-}
 
 /**
  * The Tasks route page: toolbar (folder filter, keyword search, filter popover,
@@ -229,14 +219,14 @@ export function TasksPage() {
   )
 
   const [settingsOpen, setSettingsOpen] = useState(false)
-  // The settings entry lives in the chrome strip (TasksPageTitle), a separate
-  // tree branch — it asks this page (which owns the dialog + folder scope) to
-  // open via a window event.
-  useEffect(() => {
-    const open = () => setSettingsOpen(true)
-    window.addEventListener(OPEN_TASK_SETTINGS_EVENT, open)
-    return () => window.removeEventListener(OPEN_TASK_SETTINGS_EVENT, open)
-  }, [])
+  // The window chrome asks the page that owns the dialog and folder scope.
+  useEffect(
+    () =>
+      listenForWorkbenchChromeAction(OPEN_TASK_SETTINGS_EVENT, () =>
+        setSettingsOpen(true)
+      ),
+    []
+  )
 
   const visibleTasks = useMemo(
     () =>

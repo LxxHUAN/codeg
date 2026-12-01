@@ -6,7 +6,7 @@
  * the conversations (and is kept for next time). The real TabProvider, route
  * provider and route sync; the backend mocked as tab-context.test.tsx does.
  */
-import { act, cleanup, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { useEffect } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -16,6 +16,12 @@ import {
   WorkbenchRouteProvider,
 } from "@/contexts/workbench-route-context"
 import type { AgentType, FolderDetail, OpenedTab } from "@/lib/types"
+import {
+  peekAutomationsFocus,
+  peekTasksFocus,
+  requestAutomationsFocus,
+  requestTasksFocus,
+} from "@/lib/workbench-focus"
 import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
@@ -97,12 +103,25 @@ function tab(conversationId: number, isActive = false): OpenedTab {
 let tabs: ReturnType<typeof useTabContext> | null = null
 
 function Probe() {
-  const { routeId } = useWorkbenchRoute()
+  const { routeId, setRoute, openConversations } = useWorkbenchRoute()
   const ctx = useTabContext()
   useEffect(() => {
     tabs = ctx
   }, [ctx])
-  return <output data-testid="route">{routeId}</output>
+  return (
+    <>
+      <output data-testid="route">{routeId}</output>
+      <button type="button" onClick={() => setRoute("automations")}>
+        Automations route
+      </button>
+      <button type="button" onClick={() => setRoute("tasks")}>
+        Tasks route
+      </button>
+      <button type="button" onClick={openConversations}>
+        Conversations route
+      </button>
+    </>
+  )
 }
 
 function seedWorkspace(folders: FolderDetail[]) {
@@ -206,5 +225,41 @@ describe("opening on the view the window was left on", () => {
   it("opens on the conversations when they were shown last, as before", async () => {
     await start([tab(1, true)])
     expect(route()).toBe("conversations")
+  })
+
+  it("restores either home even when a temporary route was last on screen", async () => {
+    localStorage.setItem(LAST_VIEW, "personalAgent")
+    await start([tab(1, true)])
+    fireEvent.click(screen.getByRole("button", { name: "Automations route" }))
+    expect(route()).toBe("automations")
+    expect(localStorage.getItem(LAST_VIEW)).toBe("personalAgent")
+    cleanup()
+    await start([tab(1, true)])
+    expect(route()).toBe("personalAgent")
+
+    fireEvent.click(screen.getByRole("button", { name: "Conversations route" }))
+    fireEvent.click(screen.getByRole("button", { name: "Tasks route" }))
+    expect(route()).toBe("tasks")
+    expect(localStorage.getItem(LAST_VIEW)).toBe("conversations")
+    cleanup()
+    await start([tab(1, true)])
+    expect(route()).toBe("conversations")
+  })
+
+  it("discards the hand-off when the user leaves before the overlay mounts", async () => {
+    await start([tab(1, true)])
+    const automation = { folderId: 1, automationId: 7, intent: "edit" } as const
+    requestAutomationsFocus(automation)
+    fireEvent.click(screen.getByRole("button", { name: "Automations route" }))
+    expect(peekAutomationsFocus()).toBe(automation)
+
+    const tasks = { folderId: 2 }
+    requestTasksFocus(tasks)
+    fireEvent.click(screen.getByRole("button", { name: "Tasks route" }))
+    expect(peekAutomationsFocus()).toBeNull()
+    expect(peekTasksFocus()).toBe(tasks)
+
+    fireEvent.click(screen.getByRole("button", { name: "Conversations route" }))
+    expect(peekTasksFocus()).toBeNull()
   })
 })

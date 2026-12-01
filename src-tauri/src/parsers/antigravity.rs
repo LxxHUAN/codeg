@@ -2203,9 +2203,12 @@ fn project_steps_in(steps: &[Step], parent: Option<&str>) -> SessionParse {
             (None, None) => None,
         };
         if let Some(text) = prompt {
-            let Some(text) = text else {
+            let Some(mut text) = text else {
                 continue;
             };
+            if super::sanitize_text(&mut text) && text.trim().is_empty() {
+                continue;
+            }
             parsed
                 .first_user_text
                 .get_or_insert_with(|| title_from_user_text(&text));

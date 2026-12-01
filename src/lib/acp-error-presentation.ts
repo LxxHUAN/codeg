@@ -48,6 +48,12 @@ const DEFAULT_ROUTE: AcpErrorRoute = {
 }
 
 const ROUTES: Readonly<Record<string, AcpErrorRoute>> = {
+  agent_auth_required: {
+    kind: "session",
+    level: "error",
+    rawAsDetail: false,
+    opensAgentSettings: true,
+  },
   // The agent's own runtime is too old for the adapter codeg pins, so no
   // session opens until it is updated. The backend's message says which version
   // is needed and how to get it; the agent's settings panel is where to do it.
