@@ -36,6 +36,11 @@ export function getShellTransport(): Transport {
 }
 
 const _changeListeners = new Set<() => void>()
+let _transportGeneration = 0
+
+export function getActiveTransportGeneration(): number {
+  return _transportGeneration
+}
 
 /**
  * Hear when the transport `getTransport()` returns is swapped: a remote-
@@ -51,6 +56,7 @@ export function onActiveTransportChange(listener: () => void): () => void {
 }
 
 function transportChanged(): void {
+  _transportGeneration++
   for (const listener of [..._changeListeners]) {
     try {
       listener()

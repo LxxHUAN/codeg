@@ -472,14 +472,12 @@ function FaceAvatar({
   const [glance, setGlance] = useState<Glance | null>(null)
   useEffect(() => {
     if (!idle) return
-    const timers = new Set<ReturnType<typeof setTimeout>>()
-    let gone = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     const later = (ms: number, then: () => void) => {
-      const t = setTimeout(() => {
-        timers.delete(t)
-        if (!gone) then()
+      timer = setTimeout(() => {
+        timer = undefined
+        if (!document.hidden) then()
       }, ms)
-      timers.add(t)
     }
     const blink = (then: () => void) => {
       setIdleBlink(true)
@@ -490,10 +488,6 @@ function FaceAvatar({
     }
     const next = () => later(2800 + Math.random() * 2700, act)
     const act = () => {
-      if (typeof document !== "undefined" && document.hidden) {
-        next()
-        return
-      }
       if (Math.random() < 0.5) {
         const dirs: Glance[] = ["left", "right", "up"]
         setGlance(dirs[Math.floor(Math.random() * dirs.length)] ?? "left")
@@ -508,12 +502,29 @@ function FaceAvatar({
         })
       }
     }
-    next()
-    return () => {
-      gone = true
-      for (const t of timers) clearTimeout(t)
+    const cancel = () => {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    const reset = () => {
       setIdleBlink(false)
       setGlance(null)
+    }
+    const visibilityChanged = () => {
+      if (document.hidden) {
+        cancel()
+      } else if (timer === undefined) {
+        // Finish a paused blink or glance when its drawing can be seen.
+        reset()
+        next()
+      }
+    }
+    document.addEventListener("visibilitychange", visibilityChanged)
+    visibilityChanged()
+    return () => {
+      document.removeEventListener("visibilitychange", visibilityChanged)
+      cancel()
+      reset()
     }
   }, [idle])
 

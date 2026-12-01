@@ -42,6 +42,10 @@ import {
 } from "@/components/conversations/sidebar-conversation-list"
 import { HarnessUpdatesBadge } from "@/components/harness/harness-updates-badge"
 import { LabelWithHint } from "@/components/layout/label-with-hint"
+import {
+  preloadWorkbenchRoute,
+  type LazyWorkbenchRouteId,
+} from "@/components/workbench/workbench-route-pages"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -152,6 +156,7 @@ function SidebarNavButton({
   leading,
   label,
   onClick,
+  preloadRoute,
   active,
   hint,
   trailing,
@@ -163,15 +168,21 @@ function SidebarNavButton({
   leading?: ReactNode
   label: string
   onClick: () => void
+  preloadRoute?: LazyWorkbenchRouteId
   active?: boolean
   /** Small text after the label: what the page holds. */
   hint?: string
   trailing?: ReactNode
 }) {
+  const preload = preloadRoute
+    ? () => preloadWorkbenchRoute(preloadRoute)
+    : undefined
   return (
     <button
       type="button"
       onClick={onClick}
+      onPointerEnter={preload}
+      onFocus={preload}
       title={label}
       aria-current={active ? "page" : undefined}
       className={cn(
@@ -661,6 +672,7 @@ export function Sidebar() {
             icon={Zap}
             label={t("automations")}
             active={routeId === "automations"}
+            preloadRoute="automations"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("automations")
@@ -679,6 +691,7 @@ export function Sidebar() {
             icon={ListTodo}
             label={t("tasks")}
             active={routeId === "tasks"}
+            preloadRoute="tasks"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("tasks")
@@ -699,6 +712,7 @@ export function Sidebar() {
             icon={NotebookPen}
             label={t("todo")}
             active={routeId === "todo"}
+            preloadRoute="todo"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("todo")
@@ -710,6 +724,7 @@ export function Sidebar() {
             icon={Users}
             label={t("groupChat")}
             active={routeId === "groupChat"}
+            preloadRoute="groupChat"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("groupChat")
@@ -721,6 +736,7 @@ export function Sidebar() {
             icon={LayoutTemplate}
             label={t("forge")}
             active={routeId === "forge"}
+            preloadRoute="forge"
             onClick={() => {
               if (isMobile) toggle()
               setRoute("forge")
@@ -732,6 +748,7 @@ export function Sidebar() {
             icon={MapIcon}
             label={t("canvas")}
             active={routeId === "canvas"}
+            preloadRoute="canvas"
             onClick={() => {
               if (isMobile) toggle()
               // Coming from elsewhere returns to the canvas that was open;
@@ -750,6 +767,7 @@ export function Sidebar() {
             label={t("harness")}
             hint={t("harnessHint")}
             active={routeId === "harness"}
+            preloadRoute="harness"
             onClick={() => {
               if (isMobile) toggle()
               // Opens on the section the page was last on: which one that is

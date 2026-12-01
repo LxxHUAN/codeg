@@ -50,6 +50,7 @@ impl AgentDelegationDefaults {
 /// layering over them — an assistant runs exactly as it was configured;
 /// `instructions` are its work's standing instructions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(feature = "runtime-core")]
 pub struct DelegationAssistant {
     /// The assistant's row (`personal_agent.id`).
     pub id: i32,
@@ -66,6 +67,7 @@ pub struct DelegationAssistant {
     pub avatar: Option<crate::models::personal_agent_bots::BotAvatar>,
 }
 
+#[cfg(feature = "runtime-core")]
 impl DelegationAssistant {
     pub fn identity(&self) -> AssistantRef {
         AssistantRef {
@@ -210,6 +212,7 @@ pub struct AssistantRef {
 /// companion having to know the broker-internal `call_id`. `None` for non-MCP
 /// callers and tests that don't exercise the cancel path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg(feature = "runtime-core")]
 pub struct DelegationRequest {
     pub parent_connection_id: String,
     pub parent_conversation_id: i32,
@@ -243,6 +246,7 @@ pub struct DelegationRequest {
     pub asked: Option<DelegationTarget>,
 }
 
+#[cfg(feature = "runtime-core")]
 impl DelegationRequest {
     /// The target this call named — what its correlation key is built from,
     /// symmetric with the lifecycle's key over the same arguments.
@@ -273,6 +277,7 @@ impl DelegationRequest {
 /// one that originally delegated, but the same conversation row, which is what
 /// the ownership check scopes on (`ChildResumeContext::parent_id`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg(feature = "runtime-core")]
 pub struct ResumeDelegationRequest {
     pub parent_connection_id: String,
     pub parent_conversation_id: i32,

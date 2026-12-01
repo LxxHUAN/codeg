@@ -8,7 +8,8 @@ import { canvasListBoards } from "@/lib/api"
 import type { CanvasBoard, CanvasBoardSummary } from "@/lib/types"
 import { useCanvasBoardsStore } from "@/stores/canvas-boards-store"
 import { useCanvasStore } from "@/stores/canvas-store"
-import { CanvasPage, CanvasPageTitle } from "./canvas-page"
+import { CanvasPage } from "./canvas-page"
+import { CanvasPageTitle } from "./canvas-page-title"
 
 vi.mock("@/lib/api", () => ({
   canvasListBoards: vi.fn(),

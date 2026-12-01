@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from "react"
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react"
 import { useTranslations } from "next-intl"
 import { RefreshCw, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -15,6 +21,10 @@ import {
   getDefaultMemberProfile,
   resolveEffectiveSinglePolicy,
 } from "@/lib/group-chat-prompt"
+import {
+  getActiveRemoteConnectionId,
+  onActiveTransportChange,
+} from "@/lib/transport"
 import type {
   CollabWikiEntry,
   CollabWikiFilePreview,
@@ -27,6 +37,7 @@ import {
   GroupMemberProfileEditor,
   type MemberProfileDraft,
 } from "./group-member-profile-editor"
+import { editWikiDraft, EMPTY_WIKI_DRAFT, useWikiDrafts } from "./wiki-drafts"
 
 type SettingsTab = "members" | "rules"
 
@@ -54,15 +65,34 @@ export function CollabWikiPanel({
   const t = useTranslations()
   const [refresh, setRefresh] = useState(0)
   const [entries, setEntries] = useState<CollabWikiEntry[]>([])
-  const [preview, setPreview] = useState<CollabWikiFilePreview | null>(null)
   const [safe, setSafe] = useState(false)
   const [listError, setListError] = useState("")
-  const [fileError, setFileError] = useState("")
-  const [profileDrafts, setProfileDrafts] = useState<
-    Record<string, MemberProfileDraft>
-  >({})
-  const [rulesDraft, setRulesDraft] = useState<string | null>(null)
-  const [roundsDraft, setRoundsDraft] = useState<string | null>(null)
+  const remoteId = useSyncExternalStore(
+    onActiveTransportChange,
+    getActiveRemoteConnectionId,
+    () => null
+  )
+  // Each visit or refresh gets a new request identity, even on A → B → A.
+  const previewRequest = useMemo(
+    () => ({ remoteId, roomId: room.id, selected, revision, refresh }),
+    [remoteId, room.id, selected, revision, refresh]
+  )
+  const [previewResult, setPreviewResult] = useState<{
+    request: typeof previewRequest
+    preview?: CollabWikiFilePreview
+    error?: string
+  } | null>(null)
+  const currentPreview =
+    previewResult?.request === previewRequest ? previewResult : null
+  const preview = currentPreview?.preview
+  const fileError = currentPreview?.error
+  const draftKey = JSON.stringify([remoteId, room.workspacePath, room.id])
+  const draft = useWikiDrafts((drafts) => drafts[draftKey] ?? EMPTY_WIKI_DRAFT)
+  const {
+    profiles: profileDrafts,
+    rules: rulesDraft,
+    rounds: roundsDraft,
+  } = draft
   const [working, setWorking] = useState(false)
   const workingRef = useRef(false)
   const saving = savingRoom || working
@@ -70,13 +100,13 @@ export function CollabWikiPanel({
     tab: SettingsTab
     error?: string
   } | null>(null)
-  const roundsInput = roundsDraft ?? String(room.maxRounds)
+  const roundsInput = roundsDraft?.text ?? String(room.maxRounds)
   const maxRounds = Number(roundsInput)
   const roundsPatch = maxRounds === room.maxRounds ? {} : { maxRounds }
   const validRounds =
     Number.isInteger(maxRounds) && maxRounds >= 1 && maxRounds <= 8
   const rules =
-    rulesDraft ??
+    rulesDraft?.text ??
     (room.collabRules?.trim() ||
       getDefaultGroupChatCollabRules(
         room.mode,
@@ -96,33 +126,35 @@ export function CollabWikiPanel({
     return () => {
       current = false
     }
-  }, [room.id, revision, refresh])
+  }, [remoteId, room.id, revision, refresh])
   useEffect(() => {
+    const { roomId, selected } = previewRequest
+    if (!selected) return
     let current = true
-    if (selected)
-      groupChatReadWikiFile(room.id, selected)
-        .then((result) => {
-          if (current) {
-            setPreview(result)
-            setFileError("")
-            setSafe(false)
-          }
-        })
-        .catch((e) => {
-          if (current) {
-            setPreview(null)
-            setFileError(String(e))
-          }
-        })
+    groupChatReadWikiFile(roomId, selected)
+      .then((preview) => {
+        if (current) {
+          setPreviewResult({ request: previewRequest, preview })
+          setSafe(false)
+        }
+      })
+      .catch((error) => {
+        if (current) {
+          setPreviewResult({ request: previewRequest, error: String(error) })
+        }
+      })
     return () => {
       current = false
     }
-  }, [room.id, selected, revision, refresh])
+  }, [previewRequest])
 
   function editProfile(member: GroupMemberSpec, patch: MemberProfileDraft) {
-    setProfileDrafts((current) => ({
+    editWikiDraft(draftKey, (current) => ({
       ...current,
-      [member.id]: { ...current[member.id], ...patch },
+      profiles: {
+        ...current.profiles,
+        [member.id]: { ...current.profiles[member.id], ...patch },
+      },
     }))
   }
 
@@ -173,12 +205,22 @@ export function CollabWikiPanel({
   ) {
     return runSettingsAction(section, async () => {
       if (!(await onSaveRoom(request))) return
-      if (section === "members") {
-        setProfileDrafts({})
-      } else {
-        setRulesDraft(null)
-        setRoundsDraft(null)
-      }
+      editWikiDraft(draftKey, (current) =>
+        section === "members"
+          ? {
+              ...current,
+              profiles: Object.fromEntries(
+                Object.entries(current.profiles).filter(
+                  ([id, value]) => value !== profileDrafts[id]
+                )
+              ),
+            }
+          : {
+              ...current,
+              rules: current.rules === rulesDraft ? null : current.rules,
+              rounds: current.rounds === roundsDraft ? null : current.rounds,
+            }
+      )
       setNotice({ tab: section })
     })
   }
@@ -302,7 +344,7 @@ export function CollabWikiPanel({
                 member={member}
                 isLead={index === 0}
                 draft={profileDrafts[member.id]}
-                disabled={saving}
+                disabled={false}
                 onChange={(patch) => editProfile(member, patch)}
                 onReset={() => restoreProfile(member, index === 0)}
               />
@@ -325,7 +367,7 @@ export function CollabWikiPanel({
               void saveSettings("rules", {
                 ...roundsPatch,
                 ...(rulesDraft !== null
-                  ? { collabRules: rulesDraft.trim() }
+                  ? { collabRules: rulesDraft.text.trim() }
                   : {}),
               })
             }}
@@ -337,9 +379,14 @@ export function CollabWikiPanel({
                 min={1}
                 max={8}
                 required
-                disabled={saving}
                 value={roundsInput}
-                onChange={(event) => setRoundsDraft(event.target.value)}
+                onChange={(event) => {
+                  const text = event.target.value
+                  editWikiDraft(draftKey, (current) => ({
+                    ...current,
+                    rounds: { text },
+                  }))
+                }}
               />
             </label>
             <label className="block space-y-1 text-xs">
@@ -348,8 +395,13 @@ export function CollabWikiPanel({
                 rows={10}
                 className="field-sizing-fixed"
                 value={rules}
-                onChange={(event) => setRulesDraft(event.target.value)}
-                disabled={saving}
+                onChange={(event) => {
+                  const text = event.target.value
+                  editWikiDraft(draftKey, (current) => ({
+                    ...current,
+                    rules: { text },
+                  }))
+                }}
               />
             </label>
             <div className="flex flex-wrap gap-1">

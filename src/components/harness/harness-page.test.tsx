@@ -118,7 +118,8 @@ import {
 } from "@/contexts/workbench-route-context"
 import { useOpenHarness } from "@/hooks/use-open-harness"
 import type { HarnessOpenRequest } from "@/lib/harness-sections"
-import { HarnessPage, HarnessPageTitle } from "./harness-page"
+import { HarnessPage } from "./harness-page"
+import { HarnessPageTitle } from "./harness-section-nav"
 
 const SECTION_KEY = "workspace:harness-section"
 

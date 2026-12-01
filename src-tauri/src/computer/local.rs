@@ -188,7 +188,7 @@ async fn helper_to_run() -> Result<PathBuf, BackendError> {
     })?;
     #[cfg(target_os = "macos")]
     if let Some(app) = nested_helper_app(&shipped).map(Path::to_path_buf) {
-        let home = super::helper::driver_proc::helper_data_dir().ok_or_else(|| {
+        let home = super::helper_data::helper_data_dir().ok_or_else(|| {
             BackendError::Unavailable("no home directory for this account".into())
         })?;
         return tokio::task::spawn_blocking(move || copy_to_run(&app, &home))

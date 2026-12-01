@@ -1,7 +1,8 @@
 "use client"
 
 import { useCallback, useState } from "react"
-import { ForgePage } from "@/components/forge/forge-page"
+import { LazyForgePage } from "@/components/workbench/workbench-route-pages"
+import { WorkbenchRouteErrorBoundary } from "@/components/workbench/workbench-route-error-boundary"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useActiveProjectFolderId } from "@/hooks/use-active-project-folder"
 import { useAuxTabActive } from "@/hooks/use-aux-tab-active"
@@ -54,14 +55,15 @@ export function ForgeAuxTab({
     // Keyed by project: another repository is another list, not a page of
     // this one, so everything held about the old one — page number, filters,
     // the rows noted from writes — starts over with it.
-    <ForgePage
-      key={folderId}
-      embed={{
-        folderId,
-        tab: forgeTab,
-        active,
-        onOpenFullPage: openFullPage,
-      }}
-    />
+    <WorkbenchRouteErrorBoundary key={folderId}>
+      <LazyForgePage
+        embed={{
+          folderId,
+          tab: forgeTab,
+          active,
+          onOpenFullPage: openFullPage,
+        }}
+      />
+    </WorkbenchRouteErrorBoundary>
   )
 }

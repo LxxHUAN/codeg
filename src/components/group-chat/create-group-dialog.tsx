@@ -13,7 +13,11 @@ import { DirectoryPathInput } from "@/components/shared/directory-path-input"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { getAgentLabel } from "@/lib/custom-agents"
-import { groupChatCreateRoom, groupChatListWorkbuddyTeams } from "@/lib/api"
+import {
+  getDelegationSettings,
+  groupChatCreateRoom,
+  groupChatListWorkbuddyTeams,
+} from "@/lib/api"
 import {
   createDefaultMemberSpec,
   getDefaultGroupChatCollabRules,
@@ -81,6 +85,12 @@ export function CreateGroupDialog({
   const lead = team
     ? selected[0]
     : (eligible.find((a) => a === preferred) ?? eligible[0])
+  const [delegationEnabled, setDelegationEnabled] = useState<boolean | null>(
+    null
+  )
+  const leadHandlesTools = agents.find(
+    (agent) => agent.agent_type === lead
+  )?.host_tools_agent_mode
   const [templates, setTemplates] = useState<WorkBuddyExpertTeamTemplate[]>([])
   const [templateId, setTemplateId] = useState("")
   const template = templates.find((v) => v.id === templateId) ?? templates[0]
@@ -124,6 +134,17 @@ export function CreateGroupDialog({
     team ? `template:${template?.id}:${memberId}` : `agent:${memberId}`
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  useEffect(() => {
+    let current = true
+    void getDelegationSettings()
+      .then((settings) => {
+        if (current) setDelegationEnabled(settings.enabled)
+      })
+      .catch(() => {})
+    return () => {
+      current = false
+    }
+  }, [])
   useEffect(() => {
     if (!team) return
     let current = true
@@ -347,6 +368,16 @@ export function CreateGroupDialog({
                 </>
               )}
             </div>
+          )}
+          {lead && (leadHandlesTools || delegationEnabled === false) && (
+            <p className="rounded-md border bg-muted/30 p-2 text-sm">
+              {t(
+                leadHandlesTools
+                  ? "GroupChat.hostToolsDelegationUnavailable"
+                  : "GroupChat.delegationDisabled"
+              )}{" "}
+              {t("GroupChat.delegationAlternative")}
+            </p>
           )}
           {roster.length > 0 && (
             <section

@@ -2199,6 +2199,14 @@ pub fn build_router_with_srn(
             post(handlers::group_chat::group_chat_update_room),
         )
         .route(
+            "/ensure_group_chat_binding",
+            post(handlers::group_chat::ensure_group_chat_binding),
+        )
+        .route(
+            "/group_chat_send_receipt",
+            post(handlers::group_chat::group_chat_send_receipt),
+        )
+        .route(
             "/group_chat_delete_room",
             post(handlers::group_chat::group_chat_delete_room),
         )

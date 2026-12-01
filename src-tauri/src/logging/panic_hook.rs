@@ -47,9 +47,12 @@
 //! effort, and there is no `unwrap` on this path.
 
 use std::backtrace::Backtrace;
+#[cfg(feature = "runtime-core")]
 use std::io::Write;
 use std::panic::PanicHookInfo;
+#[cfg(feature = "runtime-core")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "runtime-core")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -96,9 +99,11 @@ const MAX_BACKTRACE_BYTES: usize = 16 * 1024;
 /// Per process, not per day: a panic hook must not read a clock it doesn't
 /// have to, and a process that panics 50 times has already said what it has to
 /// say.
+#[cfg(feature = "runtime-core")]
 const MAX_APPEND_BYTES: usize = 1024 * 1024;
 
 /// Bytes [`append_to_log_file`] has reserved against [`MAX_APPEND_BYTES`].
+#[cfg(feature = "runtime-core")]
 static APPENDED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// One captured panic.
@@ -162,8 +167,10 @@ impl PanicReport {
 /// Absent in the stderr-only modes (`codeg-mcp`, the `--supervise` supervisor,
 /// the credential helper), which have no file to append to; there the hook
 /// still emits its `tracing::error!` and stderr carries the record.
+#[cfg(feature = "runtime-core")]
 static FILE_SINK: OnceLock<FileSink> = OnceLock::new();
 
+#[cfg(feature = "runtime-core")]
 struct FileSink {
     dir: PathBuf,
     prefix: String,
@@ -175,6 +182,7 @@ struct FileSink {
 /// Called by [`crate::logging::init`] only after the appender was built
 /// successfully, so the directory is known to exist and the name reconstructed
 /// from these parts is the file actually being written.
+#[cfg(feature = "runtime-core")]
 pub(crate) fn set_log_file(dir: &Path, prefix: &str, suffix: &'static str) {
     let _ = FILE_SINK.set(FileSink {
         dir: dir.to_path_buf(),
@@ -187,6 +195,7 @@ pub(crate) fn set_log_file(dir: &Path, prefix: &str, suffix: &'static str) {
 /// was built (the stderr-only modes, a failed init, and tests, which never
 /// build one). The Settings page lists and opens this directory, so it shows
 /// the files actually being written whatever the environment says later.
+#[cfg(feature = "runtime-core")]
 pub(crate) fn log_file_dir() -> Option<&'static Path> {
     FILE_SINK.get().map(|sink| sink.dir.as_path())
 }
@@ -198,8 +207,7 @@ pub(crate) fn log_file_dir() -> Option<&'static Path> {
 ///
 /// Called from [`crate::logging::init`] as the last step of building the
 /// subscriber, which makes it the earliest point at which a panic record has
-/// somewhere to go. Every binary reaches it, since all five entry points build
-/// their subscriber through that one function.
+/// somewhere to go in both host runtimes and the MCP companion.
 pub fn install() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     if INSTALLED.set(()).is_err() {
@@ -236,10 +244,11 @@ fn capture(info: &PanicHookInfo<'_>) -> PanicReport {
     }
 }
 
-/// Write the report to both sinks.
+/// Emit the report, saving it to the runtime log when configured.
 fn write_report(report: &PanicReport) {
     // Durable first. See the module docs for why the tracing sink alone can
     // lose this line when the process is seconds from aborting.
+    #[cfg(feature = "runtime-core")]
     append_to_log_file(report);
     tracing::error!(
         target: PANIC_TARGET,
@@ -282,6 +291,7 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 /// Append the record to today's rolling log file, if there is one.
+#[cfg(feature = "runtime-core")]
 fn append_to_log_file(report: &PanicReport) {
     let Some(sink) = FILE_SINK.get() else {
         return;
@@ -327,6 +337,7 @@ fn append_to_log_file(report: &PanicReport) {
 
 /// What [`reserve_append`] decided about one record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "runtime-core")]
 enum Reservation {
     /// Room for it. Write and say nothing.
     Granted,
@@ -352,6 +363,7 @@ enum Reservation {
 ///
 /// Takes the counter as a parameter so the accounting itself is testable; the
 /// caller passes the process-global [`APPENDED_BYTES`].
+#[cfg(feature = "runtime-core")]
 fn reserve_append(spent: &AtomicUsize, len: usize) -> Reservation {
     let before = spent.fetch_add(len, Ordering::Relaxed);
     if before >= MAX_APPEND_BYTES {
@@ -372,6 +384,7 @@ fn reserve_append(spent: &AtomicUsize, len: usize) -> Reservation {
 ///
 /// Every step is deliberately swallowed: this runs inside a panic hook, where
 /// a second panic aborts immediately and loses the very record being written.
+#[cfg(feature = "runtime-core")]
 fn append_line(
     dir: &Path,
     prefix: &str,
@@ -500,6 +513,7 @@ mod tests {
     /// its own — otherwise a task that panics on every turn of a restart loop
     /// writes unbudgeted 20 KB records forever, which is the storm the budget
     /// exists to prevent.
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn the_append_budget_stops_the_file_growing_without_end() {
         let dir = tempfile::tempdir().unwrap();
@@ -543,6 +557,7 @@ mod tests {
     /// each caller a distinct `before`, so the records that fit are written
     /// once each and the boundary is crossed by exactly one of them, however
     /// many threads are dying at the same moment.
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn concurrent_reservations_spend_the_budget_exactly_once() {
         let spent = std::sync::Arc::new(AtomicUsize::new(0));
@@ -585,6 +600,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn append_line_creates_todays_file_and_appends_to_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -597,6 +613,7 @@ mod tests {
         assert_eq!(body, "first\nsecond\n");
     }
 
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn append_line_swallows_a_bad_destination_instead_of_panicking() {
         // A panic here would abort the process outright, so an unwritable

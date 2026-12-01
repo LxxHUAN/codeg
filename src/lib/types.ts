@@ -66,6 +66,7 @@ export type AppErrorCode =
   | "external_command_failed"
   | "window_operation_failed"
   | "task_execution_failed"
+  | "todo_version_conflict"
   | (string & {})
 
 export interface AppCommandError {
@@ -5429,6 +5430,7 @@ export interface TodoGoalDetail {
   origin?: string
   lockedFields?: string[]
   rev?: number
+  writeVersion?: number
   linkedConversationIds?: number[]
   descriptionMd: string
   subgoalsMd: string
@@ -5485,6 +5487,7 @@ export interface CreateTodoGoalRequest {
 }
 
 export interface UpdateTodoGoalRequest {
+  expectedVersion?: number
   title?: string
   descriptionMd?: string
   subgoalsMd?: string
@@ -5522,6 +5525,7 @@ export interface TodoGoalSummary {
   origin: string
   lockedFields: string[]
   rev: number
+  writeVersion?: number
   linkedConversationIds: number[]
 }
 
@@ -5605,6 +5609,7 @@ export interface UploadTodoAttachmentsRequest {
   rootFolderName: string | null
 }
 export interface UpdateTodoAttachmentRequest {
+  expectedVersion?: number
   storageMode?: "ref" | "copy"
   displayName?: string
   includeInDispatch?: boolean
@@ -5620,6 +5625,7 @@ export interface ImportTodoMarkdownRequest {
 }
 export interface SyncTodoMarkdownRequest {
   mdSyncPath: string | null
+  expectedVersion?: number
 }
 
 /** A saved task blueprint (global; the folder is picked at creation time).
@@ -9469,6 +9475,33 @@ export interface GroupChatRoom {
   conversationId?: number | null
   createdAt: string
   updatedAt: string
+}
+
+export interface GroupChatBinding {
+  room: GroupChatRoom
+  conversationId: number
+  folderId: number
+  workingDir: string
+  sessionId: string | null
+  firstTurn: boolean
+}
+
+export interface GroupChatPromptContext {
+  roomId: string
+  taskContent: string
+}
+
+export interface GroupChatSendReceipt {
+  conversationId: number
+  connectionId: string
+  status:
+    | "queued"
+    | "attempted"
+    | "received"
+    | "rejected"
+    | "not_sent"
+    | "delivery_unknown"
+  message?: string
 }
 
 export interface CreateGroupChatRoomRequest {

@@ -112,6 +112,62 @@ beforeEach(() => {
   vi.clearAllMocks()
 })
 
+it.each([
+  ["Markdown", exportAsMarkdown],
+  ["HTML", exportAsHtml],
+] as const)(
+  "strips only assistant TODO control blocks in %s",
+  async (format, exportConversation) => {
+    mockIsDesktop.mockReturnValue(true)
+    mockSave.mockResolvedValue("/out/conversation")
+    const data = makeData()
+    data.turns[0].blocks = [
+      { type: "text", text: "User <codeg-todo>user literal</codeg-todo>" },
+    ]
+    data.turns.push({
+      ...data.turns[0],
+      id: "t2",
+      role: "assistant",
+      blocks: [
+        { type: "text", text: "Before  \n\n<COdeg-to" },
+        {
+          type: "text",
+          text: 'do data-x="legacy">first secret</CODEG-TODO>\n\n    after<codeg-todo />\n<codeg-to',
+        },
+        {
+          type: "tool_result",
+          tool_use_id: "tool",
+          output_preview: "<codeg-todo>tool literal</codeg-todo>",
+          is_error: false,
+        },
+        {
+          type: "text",
+          text: "do>second secret</codeg-todo>Last</codeg-todo>  ",
+        },
+      ],
+    })
+
+    await exportConversation(data)
+
+    const { contents } = mockInvoke.mock.lastCall?.[1] as { contents: string }
+    for (const origin of ["user", "tool"]) {
+      expect(contents).toContain(
+        format === "Markdown"
+          ? `<codeg-todo>${origin} literal</codeg-todo>`
+          : `&lt;codeg-todo&gt;${origin} literal&lt;/codeg-todo&gt;`
+      )
+    }
+    expect(contents).not.toContain("first secret")
+    expect(contents).not.toContain("second secret")
+    expect(contents).not.toContain('data-x="legacy"')
+    expect(contents).toContain("    after")
+    expect(contents).toContain("Last  ")
+    expect(contents).toContain(
+      format === "Markdown" ? "Before  \n\n" : "Before  <br><br>"
+    )
+  }
+)
+
 // ---------------------------------------------------------------------------
 // exportAsMarkdown — the function that triggered issue #202.
 //

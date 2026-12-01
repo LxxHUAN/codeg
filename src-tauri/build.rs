@@ -2,6 +2,13 @@ fn main() {
     fingerprint_helper_sources();
     #[cfg(feature = "tauri-runtime")]
     {
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+            && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+            && std::env::var("PROFILE").as_deref() == Ok("release")
+        {
+            // The desktop ACP startup path needs more than the MSVC default reserve.
+            println!("cargo:rustc-link-arg-bin=codeg=/STACK:16777216");
+        }
         ensure_sidecar_placeholder();
         place_helper_for_development();
         tauri_build::build();
@@ -35,7 +42,13 @@ fn fingerprint_helper_sources() {
     }
 
     let mut files = Vec::new();
-    for source in ["src/computer", "src/bin/codeg_computer_helper.rs"] {
+    for source in [
+        "src/computer",
+        "src/bin/codeg_computer_helper.rs",
+        "src/browser/grant.rs",
+        "src/ipc_frame.rs",
+        "src/platform.rs",
+    ] {
         println!("cargo:rerun-if-changed={source}");
         collect(Path::new(source), &mut files);
     }

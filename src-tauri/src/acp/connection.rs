@@ -1022,6 +1022,8 @@ pub enum ConnectionCommand {
         /// request (see [`crate::acp::prompt_receipt`]). Rides the command for
         /// the same reason as `internal_suffix`. `None` for every other prompt.
         receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
+        /// Structured group chat sends are outside conversation TODO tracking.
+        group_prompt: bool,
     },
     SetMode {
         mode_id: String,
@@ -15002,6 +15004,48 @@ fn lost_the_connection(e: &agent_client_protocol::Error) -> bool {
     text.contains("response to ") && text.contains("never received")
 }
 
+fn prompt_failed_before_publication(error: &agent_client_protocol::Error) -> bool {
+    error.data.as_ref().and_then(serde_json::Value::as_str).is_some_and(|data| {
+        data == "failed to send outgoing request `session/prompt`"
+            || data == "failed to send outgoing request `session/prompt`: connection is no longer running"
+            || data.starts_with("failed to create untyped request for `session/prompt`: ")
+    })
+}
+
+async fn report_prompt_receipt_response(
+    receipt: &crate::acp::prompt_receipt::PromptReceipt,
+    result: &Result<agent_client_protocol::schema::v1::PromptResponse, agent_client_protocol::Error>,
+    group_prompt: bool,
+) {
+    use crate::acp::prompt_receipt::ReceiptVia;
+    use agent_client_protocol::schema::v1::ErrorCode;
+    match result {
+        Ok(_) => receipt.received(ReceiptVia::PromptResponse).await,
+        Err(error) if prompt_failed_before_publication(error) => {
+            receipt.not_sent(&error.to_string()).await;
+        }
+        Err(error) if group_prompt && error.code == ErrorCode::RequestCancelled => {
+            receipt.received(ReceiptVia::PromptResponse).await;
+        }
+        // A peer can answer with a malformed success payload. The SDK
+        // flattens its local decoder error into the same Result as a remote
+        // JSON-RPC rejection; treat the decoder signature as uncertain.
+        Err(error)
+            if group_prompt
+                && error.code == ErrorCode::ParseError
+                && error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("phase"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("deserialization") => {}
+        Err(error) if !lost_the_connection(error) => {
+            receipt.received(ReceiptVia::PromptRejected).await;
+        }
+        Err(_) => {}
+    }
+}
+
 /// How long `run_connection` holds back the error for a connection it has lost
 /// — see [`defer_to_connection_report`].
 const CONNECTION_LOSS_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -15840,6 +15884,7 @@ async fn run_conversation_loop(
                 internal_suffix,
                 reply_token,
                 receipt,
+                group_prompt,
             }) => {
                 // Fingerprint the outgoing prompt for the background watcher's
                 // foreground/out-of-turn classifier BEFORE the blocks are
@@ -15945,6 +15990,7 @@ async fn run_conversation_loop(
                 // closed just above can precede — and in the same critical
                 // section, so no event of another turn falls in between.
                 emit_with_state_built(state, emitter, |s| {
+                    s.group_prompt_in_flight = group_prompt;
                     if let Some(token) = reply_token {
                         if s.personal_agent {
                             s.reply_turns.open(token);
@@ -15955,6 +16001,49 @@ async fn run_conversation_loop(
                     })
                 })
                 .await;
+
+                // Check and publish the receipt before the wire request or any
+                // transcript/user-message projection of a refused prompt.
+                let cx = session.connection();
+                let sid = session.session_id().clone();
+                if let Some(receipt) = receipt.as_ref() {
+                    let attempted = if group_prompt && cx.is_incoming_closed() {
+                        let why = "The connection closed before writing the prompt";
+                        receipt.not_sent(why).await;
+                        Err(why.to_owned())
+                    } else {
+                        receipt.attempted().await
+                    };
+                    if let Err(why) = attempted {
+                        tracing::warn!(
+                            "[ACP][{conn_id}] a prompt was not written: its sender withdrew it ({why})"
+                        );
+                        emit_with_state(
+                            state,
+                            emitter,
+                            AcpEvent::Error {
+                                message: format!("The message was not sent: {why}"),
+                                agent_type: agent_type.to_string(),
+                                code: None,
+                                details: None,
+                                terminal: false,
+                            },
+                        )
+                        .await;
+                        drain_permissions_then_emit(
+                            perms,
+                            state,
+                            emitter,
+                            AcpEvent::TurnComplete {
+                                session_id: sid.0.to_string(),
+                                stop_reason: "rejected".into(),
+                                agent_type: agent_type.to_string(),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                }
 
                 // Broadcast the user's prompt to cross-client viewers BEFORE
                 // issuing the agent request. Emitting here (rather than at the
@@ -15984,11 +16073,6 @@ async fn run_conversation_loop(
                     (crate::turn_timings::now_epoch_ms(), prompt_sha, ord)
                 });
 
-                // Clone connection and session ID before entering the
-                // select loop so we can send CancelNotification without
-                // conflicting with session.read_update()'s mutable borrow.
-                let cx = session.connection();
-                let sid = session.session_id().clone();
                 // Record the prompt BEFORE sending, so the transcript's line
                 // order matches the wire order even if the agent replies
                 // instantly — and awaited, so the replay gate can never see
@@ -16004,52 +16088,6 @@ async fn run_conversation_loop(
                 // its reply says whether Remote Control is on.
                 cb_state.claude_remote_control = remote_control_command(agent_type, &prompt_blocks);
                 let turn_started_at_ms = crate::acp_transcript::now_epoch_ms();
-                // A sender that must be able to prove later whether this went
-                // out records "about to write it" now; refused, the request is
-                // never written and the turn ends here — as a rejected one,
-                // so every consumer settles it the way they settle a prompt
-                // the agent refused.
-                if let Some(receipt) = receipt.as_ref() {
-                    if let Err(why) = receipt.attempted().await {
-                        tracing::warn!(
-                            "[ACP][{conn_id}] a prompt was not written: its sender withdrew it ({why})"
-                        );
-                        emit_with_state(
-                            state,
-                            emitter,
-                            AcpEvent::Error {
-                                message: format!("The message was not sent: {why}"),
-                                agent_type: agent_type.to_string(),
-                                code: None,
-                                details: None,
-                                terminal: false,
-                            },
-                        )
-                        .await;
-                        record_turn_end(
-                            agent_type,
-                            &sid.0,
-                            "rejected",
-                            turn_started_at_ms,
-                            current_session_model_id(state).await,
-                            None,
-                            None,
-                        )
-                        .await;
-                        drain_permissions_then_emit(
-                            perms,
-                            state,
-                            emitter,
-                            AcpEvent::TurnComplete {
-                                session_id: sid.0.to_string(),
-                                stop_reason: "rejected".into(),
-                                agent_type: agent_type.to_string(),
-                            },
-                        )
-                        .await;
-                        continue;
-                    }
-                }
                 let prompt_request = PromptRequest::new(sid.clone(), prompt_blocks);
                 // Snapshot the stderr write position BEFORE the request is
                 // dispatched. An agent that fails the moment the prompt lands
@@ -16400,23 +16438,8 @@ async fn run_conversation_loop(
                             // The agent's own answer to THIS request: proof
                             // it got the prompt, whichever way it answered.
                             if let Some(receipt) = receipt.as_ref() {
-                                match &prompt_result {
-                                    Ok(_) => {
-                                        receipt
-                                            .received(
-                                                crate::acp::prompt_receipt::ReceiptVia::PromptResponse,
-                                            )
-                                            .await
-                                    }
-                                    Err(e) if !lost_the_connection(e) => {
-                                        receipt
-                                            .received(
-                                                crate::acp::prompt_receipt::ReceiptVia::PromptRejected,
-                                            )
-                                            .await
-                                    }
-                                    Err(_) => {}
-                                }
+                                report_prompt_receipt_response(receipt, &prompt_result, group_prompt)
+                                    .await;
                             }
                             let response = match prompt_result {
                                 Ok(response) => response,
@@ -17085,12 +17108,12 @@ async fn run_conversation_loop(
                                         }
                                         // The cancelled turn's answer is still
                                         // the agent's answer to this request.
-                                        if let (Ok(_), Some(receipt)) = (answer, receipt) {
-                                            receipt
-                                                .received(
-                                                    crate::acp::prompt_receipt::ReceiptVia::PromptResponse,
-                                                )
-                                                .await;
+                                        if let Some(receipt) = receipt {
+                                            if group_prompt || answer.is_ok() {
+                                                report_prompt_receipt_response(
+                                                    &receipt, &answer, group_prompt,
+                                                ).await;
+                                            }
                                         }
                                     });
                                     break;
@@ -38837,6 +38860,8 @@ mod tests {
         load_error: Option<serde_json::Value>,
         /// Advertise `session/resume` and answer it with this ACP error body.
         resume_error: Option<serde_json::Value>,
+        /// Answer session/prompt with a JSON-RPC rejection from the agent.
+        reject_prompt: bool,
     }
 
     /// An in-process agent for `run_connection`'s handshake. It reports each
@@ -38861,6 +38886,7 @@ mod tests {
                 fail_session_new,
                 load_error,
                 resume_error,
+                reject_prompt,
             } = script;
             let advertises_load = load_error.is_some();
             let advertises_resume = resume_error.is_some();
@@ -38981,6 +39007,11 @@ mod tests {
                                 })
                                 .collect();
                             let _ = prompt_seen.send(format!("session/prompt: {text}"));
+                            if reject_prompt {
+                                return responder.respond_with_error(
+                                    agent_client_protocol::Error::invalid_params(),
+                                );
+                            }
                             responder.respond(PromptResponse::new(StopReason::EndTurn))
                         },
                         on_receive_request!(),
@@ -39114,6 +39145,7 @@ mod tests {
                     internal_suffix: Vec::new(),
                     reply_token: None,
                     receipt: None,
+                    group_prompt: false,
                 })
                 .await
                 .expect("the connection is running");
@@ -39133,6 +39165,7 @@ mod tests {
                     internal_suffix: Vec::new(),
                     reply_token: None,
                     receipt: Some(receipt),
+                    group_prompt: false,
                 })
                 .await
                 .expect("the connection is running");
@@ -39363,6 +39396,46 @@ mod tests {
         let (ended, _) = run.ended().await;
         assert!(ended.is_ok(), "{ended:?}");
         agent.closed().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_receipt_identifies_the_agents_explicit_prompt_rejection() {
+        let (client_end, agent_end) = agent_client_protocol::Channel::duplex();
+        let mut agent = HandshakeAgent::start(agent_end, HandshakeScript {
+            reject_prompt: true,
+            ..Default::default()
+        });
+        let mut run = HandshakeRun::start(client_end).await;
+        assert_eq!(agent.next_request().await, "initialize");
+        assert_eq!(agent.next_request().await, "session/new");
+        agent.open_session.notify_one();
+        let (sink, receipt) = recording_receipt(false);
+        run.prompt_with_receipt("reject me", receipt).await;
+        assert_eq!(agent.next_request().await, "session/prompt: reject me");
+        assert_eq!(run.turn_ended_as().await, "rejected");
+        assert_eq!(
+            *sink.log.lock().unwrap(),
+            ["attempted pa-op-1", "received pa-op-1 prompt_rejected"],
+        );
+        run.cmd_tx.send(ConnectionCommand::Disconnect).await.unwrap();
+        let (ended, _) = run.ended().await;
+        assert!(ended.is_ok(), "{ended:?}");
+        agent.closed().await;
+    }
+
+    #[tokio::test]
+    async fn group_chat_receipt_distinguishes_invalid_response_and_cancellation_from_rejection() {
+        let (sink, receipt) = recording_receipt(false);
+        let invalid = agent_client_protocol::Error::parse_error()
+            .data(serde_json::json!({"phase": "deserialization", "json": {}}));
+        report_prompt_receipt_response(&receipt, &Err(invalid), true).await;
+        assert!(sink.log.lock().unwrap().is_empty());
+        report_prompt_receipt_response(
+            &receipt,
+            &Err(agent_client_protocol::Error::request_cancelled()),
+            true,
+        ).await;
+        assert_eq!(*sink.log.lock().unwrap(), ["received pa-op-1 prompt_response"]);
     }
 
     /// Reopen the session `s-old` with an agent following `script`, and return
@@ -50377,6 +50450,7 @@ mod tests {
                     internal_suffix: Vec::new(),
                     reply_token: None,
                     receipt: None,
+                    group_prompt: false,
                 })
                 .await
                 .expect("the loop is running");
@@ -51544,6 +51618,7 @@ mod tests {
                     internal_suffix: Vec::new(),
                     reply_token: None,
                     receipt: None,
+                    group_prompt: false,
                 })
                 .await
                 .expect("the loop is running");
@@ -51800,6 +51875,7 @@ mod tests {
                     internal_suffix: Vec::new(),
                     reply_token: None,
                     receipt: None,
+                    group_prompt: false,
                 })
                 .await
                 .expect("the loop is running");
@@ -52187,6 +52263,7 @@ mod tests {
                     internal_suffix: Vec::new(),
                     reply_token: None,
                     receipt: None,
+                    group_prompt: false,
                 })
                 .await
                 .expect("the loop is running");
@@ -52972,6 +53049,7 @@ mod tests {
                     internal_suffix: Vec::new(),
                     reply_token: None,
                     receipt: None,
+                    group_prompt: false,
                 })
                 .await
                 .expect("the loop is running");
@@ -53296,6 +53374,7 @@ mod tests {
                         internal_suffix: Vec::new(),
                         reply_token: None,
                         receipt: None,
+                        group_prompt: false,
                     })
                     .await
                     .expect("the loop is running");
@@ -53420,6 +53499,7 @@ mod tests {
             internal_suffix: Vec::new(),
             reply_token: None,
             receipt: None,
+            group_prompt: false,
         }
     }
 

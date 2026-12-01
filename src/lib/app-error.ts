@@ -87,6 +87,10 @@ export function isNotFoundError(error: unknown): boolean {
   return extractAppCommandError(error)?.code === "not_found"
 }
 
+export function isTodoVersionConflict(error: unknown): boolean {
+  return extractAppCommandError(error)?.code === "todo_version_conflict"
+}
+
 export function toErrorMessage(error: unknown): string {
   const appError = extractAppCommandError(error)
   if (appError) {

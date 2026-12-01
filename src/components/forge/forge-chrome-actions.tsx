@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button"
 import { useForgeRefreshStore } from "@/stores/forge-refresh-store"
 import { cn } from "@/lib/utils"
 import type { WorkbenchChromeActionsProps } from "@/components/workbench/workbench-content"
+import { useWorkbenchChromeActionReady } from "@/components/workbench/workbench-chrome-action"
+import { WorkbenchPageTitle } from "@/components/workbench/workbench-page-title"
 
 /** Fired by the chrome cluster's settings button; ForgePage owns the dialog,
  *  so the button just asks it to open. A window event rather than a store like
@@ -13,6 +15,11 @@ import type { WorkbenchChromeActionsProps } from "@/components/workbench/workben
  *  "nothing to configure yet" state for the button to read back, because the
  *  global row exists before any repository is picked. */
 export const OPEN_FORGE_SETTINGS_EVENT = "codeg:open-forge-settings"
+
+export function ForgePageTitle() {
+  const t = useTranslations("Forge")
+  return <WorkbenchPageTitle title={t("title")} />
+}
 
 /**
  * The forge route's entries in the window's top-right chrome cluster, drawn
@@ -32,6 +39,7 @@ export function ForgeChromeActions({
   const t = useTranslations("Forge")
   const refresh = useForgeRefreshStore((s) => s.refresh)
   const busy = useForgeRefreshStore((s) => s.busy)
+  const settingsReady = useWorkbenchChromeActionReady(OPEN_FORGE_SETTINGS_EVENT)
 
   return (
     <>
@@ -48,12 +56,11 @@ export function ForgeChromeActions({
       >
         <RefreshCw className={cn(iconClassName, busy && "animate-spin")} />
       </Button>
-      {/* Never disabled, unlike reload: the global row is always there to
-          change, even over a folder with no remote. */}
       <Button
         variant="ghost"
         size="icon"
         className={buttonClassName}
+        disabled={!settingsReady}
         onClick={() =>
           window.dispatchEvent(new Event(OPEN_FORGE_SETTINGS_EVENT))
         }

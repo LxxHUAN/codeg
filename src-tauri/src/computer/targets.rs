@@ -47,6 +47,7 @@ use super::protocol::{
     DriverTarget, ElementRef, ProcessRun, RawAct, RawApp, RawWindow, ScreenGeometry, WindowAction,
     WindowPoint,
 };
+pub use super::types::SCREEN_TARGET_ID;
 use super::types::{
     AgentAppRef, AgentTarget, AgentWindowSummary, ComputerActRequest, ElementTarget, PointTarget,
     Rect,
@@ -238,10 +239,6 @@ pub struct SharedApp {
     /// How many of its windows are shared with it now.
     pub windows: u32,
 }
-
-/// The id the entire screen goes by among targets: what an agent reads and
-/// points at while the person shares the screen as a whole.
-pub const SCREEN_TARGET_ID: &str = "d1";
 
 /// The entire screen, shared as a whole.
 #[derive(Debug, Clone)]

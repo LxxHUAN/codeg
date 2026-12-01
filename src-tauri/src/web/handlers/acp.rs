@@ -225,6 +225,8 @@ pub struct AcpPromptParams {
     pub track_todo_goal: Option<bool>,
     #[serde(default)]
     pub internal_context: Option<String>,
+    #[serde(default)]
+    pub group_chat_context: Option<crate::models::group_chat::GroupChatPromptContext>,
     /// An edited message's rewind (see the Tauri command of the same name).
     #[serde(default)]
     pub rewind: Option<crate::acp::rewind::RewindTarget>,
@@ -246,9 +248,17 @@ pub async fn acp_prompt(
             params.rewind,
             params.track_todo_goal,
             params.internal_context,
+            params.group_chat_context.map(|context| crate::group_chat::GroupChatPromptSource {
+                data_dir: state.data_dir.clone(),
+                context,
+                web: true,
+            }),
         )
         .await;
     sent.map_err(|e| {
+        if let Some(error) = e.group_chat_not_sent_error() {
+            return error;
+        }
         let message = e.to_string();
         // A concurrent send while a turn is in flight is an expected,
         // recoverable condition (409), not a server fault (500). The

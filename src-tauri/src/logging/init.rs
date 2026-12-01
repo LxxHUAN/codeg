@@ -4,40 +4,51 @@
 //! early as possible (to capture startup diagnostics) but the persisted level
 //! needs the database and the live-tail emitter needs `AppState`:
 //!
-//! 1. **Phase 1** — [`init_desktop`] / [`init_server`] / [`init_mcp`], called
-//!    as the first statement in each binary's entry point. Resolves the logs
-//!    dir from env (pure, no DB), installs the subscriber + [`crate::logging::
-//!    hub::LogHub`], and returns a [`LogGuard`] the caller holds for the
-//!    process lifetime so buffered file lines flush on a graceful exit.
+//! 1. **Phase 1** installs each binary's subscriber. The desktop app and
+//!    server resolve the log directory from the environment, start their
+//!    logging hub and hold a [`LogGuard`] to flush logs at exit. The MCP
+//!    companion uses a stderr-only subscriber.
 //! 2. **Phase 2** — [`apply_persisted_level`], once the DB is open: overrides
 //!    the default level from the `logging.level` KV value (unless `CODEG_LOG` /
 //!    `RUST_LOG` is set, which wins).
 //! 3. **Phase 3** — `LogHub::set_emitter`, once `AppState` exists: starts
 //!    `logs://appended` delivery to the viewer.
 
+#[cfg(feature = "runtime-core")]
 use std::path::Path;
 
+#[cfg(feature = "runtime-core")]
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
+#[cfg(feature = "runtime-core")]
 use tracing_appender::rolling::Rotation;
 use tracing_subscriber::filter::filter_fn;
-use tracing_subscriber::{fmt, prelude::*, reload, EnvFilter, Registry};
+#[cfg(feature = "runtime-core")]
+use tracing_subscriber::reload;
+use tracing_subscriber::{fmt, prelude::*, EnvFilter, Registry};
 
+#[cfg(feature = "runtime-core")]
 use crate::logging::budget::{self, BudgetedWriter};
+#[cfg(feature = "runtime-core")]
 use crate::logging::hub::LogHub;
+#[cfg(feature = "runtime-core")]
 use crate::logging::layer::BufferEmitLayer;
-use crate::logging::{LogLevel, LogSettings, LOGGING_LEVEL_KEY};
+#[cfg(feature = "runtime-core")]
+use crate::logging::LOGGING_LEVEL_KEY;
+use crate::logging::{LogLevel, LogSettings};
 
 /// Reload handle stored in [`LogHub`]. The wrapped `EnvFilter` is applied as a
 /// global filter on the registry, so swapping it changes the level for all
 /// three sinks (stderr, file, buffer) at once. The second type parameter is
 /// `Registry` because the reload layer is the first layer added — boxing later
 /// layers is therefore unnecessary.
+#[cfg(feature = "runtime-core")]
 pub type ReloadHandle = reload::Handle<EnvFilter, Registry>;
 
 /// Holds the non-blocking appender's `WorkerGuard`. Bind it in `main` (or the
 /// desktop `run()`); dropping it flushes and shuts down the writer thread.
 #[must_use = "hold the guard for the process lifetime so buffered logs flush on exit"]
 pub struct LogGuard {
+    #[cfg(feature = "runtime-core")]
     _guard: Option<WorkerGuard>,
 }
 
@@ -168,6 +179,7 @@ fn is_credential_dump_target(target: &str) -> bool {
 /// Scoped to the file layer alone, unlike [`is_credential_dump_target`]: stderr,
 /// the ring buffer and the Logs viewer's live tail have no synchronous copy and
 /// still need the event.
+#[cfg(feature = "runtime-core")]
 fn file_sink_has_own_copy(target: &str) -> bool {
     target == crate::logging::panic_hook::PANIC_TARGET
 }
@@ -404,7 +416,7 @@ fn is_valid_target(target: &str) -> bool {
 /// Build a reload handle not attached to any installed subscriber, for tests
 /// that construct a detached [`crate::logging::hub::LogHub`] without touching
 /// the process-global subscriber.
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(all(feature = "runtime-core", any(test, feature = "test-utils")))]
 pub fn detached_reload_handle() -> ReloadHandle {
     let (_layer, handle): (reload::Layer<EnvFilter, Registry>, ReloadHandle) =
         reload::Layer::new(build_env_filter(&LogSettings::default()));
@@ -414,6 +426,7 @@ pub fn detached_reload_handle() -> ReloadHandle {
 /// Extension on the rotated log files. Shared between the appender that writes
 /// them and [`budget::resume_point`], which has to reconstruct the current day's
 /// filename to measure it — they must not drift apart.
+#[cfg(feature = "runtime-core")]
 const LOG_FILE_SUFFIX: &str = "log";
 
 /// Retention for rotated daily files. A disk-bound necessity (daily files would
@@ -422,6 +435,7 @@ const LOG_FILE_SUFFIX: &str = "log";
 ///
 /// Note this bounds the number of **files**, not their size — a single day's
 /// file is bounded separately by [`crate::logging::budget`].
+#[cfg(feature = "runtime-core")]
 fn file_retention() -> usize {
     std::env::var("CODEG_LOG_MAX_FILES")
         .ok()
@@ -462,6 +476,7 @@ pub fn env_level_is_set() -> bool {
 /// starts in rather than beginning at zero — the appender re-opens an existing
 /// dated file in append mode, so a fresh count would hand out a whole new
 /// ceiling on every relaunch.
+#[cfg(feature = "runtime-core")]
 fn init_file_writer(dir: &Path, prefix: &str) -> Option<(NonBlocking, WorkerGuard)> {
     // Pre-subscriber bootstrap: the subscriber isn't installed yet, so these
     // diagnostics legitimately go straight to stderr rather than via tracing.
@@ -501,18 +516,13 @@ fn init_file_writer(dir: &Path, prefix: &str) -> Option<(NonBlocking, WorkerGuar
     Some(tracing_appender::non_blocking(budgeted))
 }
 
-/// Build and install the subscriber. `file_dir` is `None` for `codeg-mcp`
-/// (stderr only). Returns the reload handle and the appender guard.
-fn build_subscriber(
-    initial: LogLevel,
-    file_dir: Option<&Path>,
-    file_prefix: &str,
-) -> (ReloadHandle, Option<WorkerGuard>) {
+/// Build the filter before runtime preferences are loaded.
+fn startup_filter(initial: LogLevel) -> EnvFilter {
     // Explicit env wins at startup; otherwise the passed-in default. Phase 2
     // (apply_persisted_level) later overrides the default from the DB. Uses the
     // same `env_level_override` precedence as `env_level_is_set`, so a level
     // applied here is exactly the one the UI reports as env-locked.
-    let initial_filter = match env_level_override() {
+    match env_level_override() {
         // Even an explicit env override gets the standing target backstops, so
         // `RUST_LOG=debug` still can't re-open the kill_tree per-PID firehose.
         Some(s) => EnvFilter::builder().parse_lossy(env_override_directives(&s)),
@@ -522,13 +532,22 @@ fn build_subscriber(
             level: initial,
             targets: Vec::new(),
         }),
-    };
-    let (filter_layer, reload_handle) = reload::Layer::new(initial_filter);
+    }
+}
+
+/// Build the runtime subscriber and return its filter handle and appender guard.
+#[cfg(feature = "runtime-core")]
+fn build_subscriber(
+    initial: LogLevel,
+    file_dir: &Path,
+    file_prefix: &str,
+) -> (ReloadHandle, Option<WorkerGuard>) {
+    let (filter_layer, reload_handle) = reload::Layer::new(startup_filter(initial));
 
     // stderr fmt layer — MUST target stderr (not the default stdout): in
     // codeg-mcp stdout is the JSON-RPC channel, and elsewhere the migrated
     // eprintln! all went to stderr.
-    let file = file_dir.and_then(|dir| init_file_writer(dir, file_prefix));
+    let file = init_file_writer(file_dir, file_prefix);
 
     // The reloadable EnvFilter is added first, so it acts as a global filter
     // over every sibling layer; its reload handle's subscriber type is
@@ -573,12 +592,7 @@ fn build_subscriber(
         }
     };
 
-    // Last here, because the hook logs through the subscriber that was just
-    // installed. Early everywhere else: every binary builds its subscriber
-    // through this one function, so this single call covers the desktop app,
-    // the server, `codeg-mcp`, the supervisor and the credential helper, and it
-    // runs before any of them does real work.
-    crate::logging::panic_hook::install();
+    super::panic_hook::install();
 
     (reload_handle, guard)
 }
@@ -586,19 +600,22 @@ fn build_subscriber(
 /// Phase 1 for the desktop `codeg` binary: stderr + file (`codeg.<date>.log`) +
 /// buffer. Default level is env-or-`info`; [`apply_persisted_level`] refines it
 /// once the DB is open.
+#[cfg(feature = "runtime-core")]
 pub fn init_desktop() -> LogGuard {
     init_with_file("codeg")
 }
 
 /// Phase 1 for `codeg-server`: stderr + file (`codeg-server.<date>.log`) +
 /// buffer.
+#[cfg(feature = "runtime-core")]
 pub fn init_server() -> LogGuard {
     init_with_file("codeg-server")
 }
 
+#[cfg(feature = "runtime-core")]
 fn init_with_file(prefix: &str) -> LogGuard {
     let dir = crate::paths::codeg_logs_root();
-    let (reload, guard) = build_subscriber(LogLevel::default(), Some(&dir), prefix);
+    let (reload, guard) = build_subscriber(LogLevel::default(), &dir, prefix);
     LogHub::install(reload);
     // Under the `paths` target: the logging stack's own target is switched
     // off (`TARGET_BACKSTOPS`), and this is about where the files are.
@@ -616,11 +633,18 @@ fn init_with_file(prefix: &str) -> LogGuard {
 ///
 /// stderr (not stdout) is mandatory: in `codeg-mcp` and the credential helper,
 /// stdout is a protocol channel. No file appender: those modes are short-lived
-/// or multi-process and must not clobber a shared rolling file. No hub: nothing
-/// to buffer/emit, so `BufferEmitLayer` short-circuits.
+/// or multi-process and must not clobber a shared rolling file.
 pub fn init_stderr_only() -> LogGuard {
-    let (_reload, guard) = build_subscriber(LogLevel::default(), None, "");
-    LogGuard { _guard: guard }
+    Registry::default()
+        .with(startup_filter(LogLevel::default()))
+        .with(filter_fn(|meta| !is_credential_dump_target(meta.target())))
+        .with(fmt::layer().with_writer(std::io::stderr))
+        .init();
+    super::panic_hook::install();
+    LogGuard {
+        #[cfg(feature = "runtime-core")]
+        _guard: None,
+    }
 }
 
 /// Phase 1 for `codeg-mcp`. See [`init_stderr_only`].
@@ -631,6 +655,7 @@ pub fn init_mcp() -> LogGuard {
 /// Phase 2: override the default level from the persisted `logging.level` KV
 /// value, unless an explicit `CODEG_LOG` / `RUST_LOG` is set (env wins). No-op
 /// when no hub is installed (mcp) or the value is absent/unparseable.
+#[cfg(feature = "runtime-core")]
 pub async fn apply_persisted_level(conn: &sea_orm::DatabaseConnection) {
     if env_level_is_set() {
         return;
@@ -864,6 +889,7 @@ mod tests {
     /// so the file layer must skip it — otherwise every survivable panic (most
     /// of them: tokio catches panics in spawned tasks) is in the log twice.
     /// Scoped to that one target, and to that one sink.
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn the_file_sink_skips_only_the_record_the_panic_hook_already_wrote() {
         assert!(file_sink_has_own_copy(
@@ -940,6 +966,7 @@ mod tests {
     ///
     /// Built with the same layer stack `build_subscriber`'s file arm uses, so
     /// this exercises the wiring and not just the predicate.
+    #[cfg(feature = "runtime-core")]
     #[test]
     fn the_file_layer_alone_loses_the_record_the_hook_already_wrote() {
         use std::sync::{Arc, Mutex};

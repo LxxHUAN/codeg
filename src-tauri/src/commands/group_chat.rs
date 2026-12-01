@@ -6,13 +6,13 @@ use crate::{
     app_error::AppCommandError,
     group_chat::{self, run_blocking},
     models::group_chat::{
-        CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatRoom,
-        SyncGroupTaskRequest, SyncGroupTaskResponse, UpdateGroupChatRoomRequest,
-        WorkBuddyExpertTeamTemplate,
+        CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatBinding,
+        GroupChatRoom, GroupChatSendReceipt, SyncGroupTaskRequest, SyncGroupTaskResponse,
+        UpdateGroupChatRoomRequest, WorkBuddyExpertTeamTemplate,
     },
 };
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf, AppCommandError> {
+pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, AppCommandError> {
     let fallback = app
         .path()
         .app_data_dir()
@@ -45,6 +45,31 @@ pub async fn group_chat_update_room(
 ) -> Result<GroupChatRoom, AppCommandError> {
     let dir = data_dir(&app)?;
     run_blocking(move || group_chat::update_room(&dir, &id, request)).await
+}
+
+#[tauri::command]
+pub async fn ensure_group_chat_binding(
+    app: AppHandle,
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    room_id: String,
+) -> Result<GroupChatBinding, AppCommandError> {
+    let dir = data_dir(&app)?;
+    group_chat::ensure_group_chat_binding(
+        db.conn.clone(),
+        crate::web::event_bridge::EventEmitter::from_app(&app),
+        dir,
+        room_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn group_chat_send_receipt(
+    app: AppHandle,
+    room_id: String,
+    client_message_id: String,
+) -> Result<Option<GroupChatSendReceipt>, AppCommandError> {
+    group_chat::group_chat_send_receipt(data_dir(&app)?, room_id, client_message_id).await
 }
 
 #[tauri::command]

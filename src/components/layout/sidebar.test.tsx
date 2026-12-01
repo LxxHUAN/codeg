@@ -38,6 +38,7 @@ const spies = vi.hoisted(() => ({
   openNewConversationTab: vi.fn(),
   openChatModeTab: vi.fn(),
   setRoute: vi.fn(),
+  preloadWorkbenchRoute: vi.fn(),
   openConversations: vi.fn(),
   // The list's imperative handle, driven by the header buttons.
   scrollToActive: vi.fn(),
@@ -66,6 +67,10 @@ const mockState = vi.hoisted(() => ({
   roster: null as unknown[] | null,
   // The workbench route the sidebar is told it is on.
   routeId: "conversations",
+}))
+
+vi.mock("@/components/workbench/workbench-route-pages", () => ({
+  preloadWorkbenchRoute: spies.preloadWorkbenchRoute,
 }))
 
 // The conversation list is irrelevant here — stub it so the test exercises only
@@ -569,6 +574,25 @@ describe("Sidebar — Navigation item visibility", () => {
     expect(navRow("Automations")).toBeTruthy()
     expect(navRow("To-dos")).toBeTruthy()
     expect(navRow(FORGE_ROW)).toBeTruthy()
+  })
+
+  it.each([
+    ["automations", enMessages.Folder.sidebar.automations],
+    ["tasks", enMessages.Folder.sidebar.tasks],
+    ["todo", enMessages.Folder.sidebar.todo],
+    ["groupChat", enMessages.Folder.sidebar.groupChat],
+    ["forge", enMessages.Folder.sidebar.forge],
+    ["canvas", enMessages.Folder.sidebar.canvas],
+    ["harness", enMessages.Folder.sidebar.harness],
+  ])("preloads %s on pointer entry and focus", (route, label) => {
+    spies.preloadWorkbenchRoute.mockClear()
+    spies.setRoute.mockClear()
+    renderSidebar()
+    const row = screen.getByTitle(label)
+    fireEvent.pointerEnter(row)
+    fireEvent.focus(row)
+    expect(spies.preloadWorkbenchRoute.mock.calls).toEqual([[route], [route]])
+    expect(spies.setRoute).not.toHaveBeenCalled()
   })
 
   it("hides a row when its menu toggle is switched off, and persists it", async () => {

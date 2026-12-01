@@ -3,8 +3,6 @@ import type { TodoConversationTurnEventItem, TodoGoalDetail } from "@/lib/types"
 import { buildGoalExportFilename } from "./todo-markdown"
 
 export const TODO_CHANGED_EVENT = "todo://changed"
-export const TODO_NEW_EVENT = "todo://new"
-export const TODO_IMPORT_EVENT = "todo://import"
 export const TODO_SELECT_GOAL_EVENT = "codeg:todo-select-goal"
 const TODO_PENDING_GOAL_KEY = "codeg:pending-todo-goal"
 
@@ -24,6 +22,7 @@ export function consumePendingTodoGoalId(): string | null {
 export interface TodoChangedDetail {
   source?: string
   goal?: TodoGoalDetail
+  deletedGoalId?: string
 }
 
 export function announceTodoChanged(detail?: TodoChangedDetail) {

@@ -1,12 +1,16 @@
+#[cfg(feature = "runtime-core")]
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "runtime-core")]
 pub use crate::db::entities::automation::{IsolationMode, TriggerKind};
+#[cfg(feature = "runtime-core")]
 pub use crate::db::entities::automation_run::AutomationRunStatus;
 
 /// A saved, schedulable, replayable composer launch. Wire form mirrors
 /// `src/lib/types.ts` (`Automation`).
 #[derive(Debug, Clone, Serialize)]
+#[cfg(feature = "runtime-core")]
 pub struct AutomationInfo {
     pub id: i32,
     pub name: String,
@@ -34,6 +38,7 @@ pub struct AutomationInfo {
 /// One launch+settle of an automation. Wire form mirrors `AutomationRun` in
 /// `types.ts`. `connection_id` is intentionally omitted (internal correlation).
 #[derive(Debug, Clone, Serialize)]
+#[cfg(feature = "runtime-core")]
 pub struct AutomationRunInfo {
     pub id: i32,
     pub automation_id: i32,
@@ -53,6 +58,7 @@ pub struct AutomationRunInfo {
 /// Full create/update payload — the editor loads the whole automation and saves
 /// it back wholesale (a "saved composer" has no partial-patch semantics).
 #[derive(Debug, Clone, Deserialize)]
+#[cfg(feature = "runtime-core")]
 pub struct AutomationDraft {
     pub name: String,
     pub enabled: bool,
@@ -86,6 +92,7 @@ pub enum AutomationAction {
 /// path reads `action` + `prompt_blocks` + `mode_id` + `config_values`, the
 /// rest is display.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg(feature = "runtime-core")]
 pub struct AutomationConfig {
     #[serde(default)]
     pub action: AutomationAction,

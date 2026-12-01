@@ -25,6 +25,7 @@ import type {
   DbConversationDetail,
   EventEnvelope,
   GroupChatRoom,
+  GroupChatSendReceipt,
   MessageTurn,
 } from "@/lib/types"
 import {
@@ -43,6 +44,12 @@ const mock = vi.hoisted(() => ({
   createRoom: vi.fn(),
   deleteRoom: vi.fn(),
   sync: vi.fn(),
+  bind: vi.fn(),
+  getFolder: vi.fn(),
+  receipt: vi.fn(),
+  receiptStatus: "received" as GroupChatSendReceipt["status"],
+  snapshot: vi.fn(),
+  delegation: vi.fn(),
   update: vi.fn(),
   create: vi.fn(),
   chat: vi.fn(),
@@ -79,6 +86,11 @@ vi.mock("@/lib/api", () => ({
   groupChatDeleteRoom: mock.deleteRoom,
   groupChatSyncTask: mock.sync,
   groupChatUpdateRoom: mock.update,
+  ensureGroupChatBinding: mock.bind,
+  getFolder: mock.getFolder,
+  getGroupChatSendReceipt: mock.receipt,
+  acpGetSessionSnapshot: mock.snapshot,
+  getDelegationSettings: mock.delegation,
   createConversation: mock.create,
   createChatConversation: mock.chat,
   getFolderConversation: mock.history,
@@ -233,8 +245,8 @@ function emit(event: EventEnvelope) {
   for (const cb of mock.eventHandlers) cb(event)
 }
 
-function endTurn(stopReason = "end_turn", seq = 2, startIfNeeded = true) {
-  act(() => {
+async function endTurn(stopReason = "end_turn", seq = 2, startIfNeeded = true) {
+  await act(async () => {
     if (startIfNeeded && runtimeSession()?.syncState === "awaiting_persist")
       setConnection({ status: "prompting" })
     setConnection({ status: "connected" })
@@ -246,6 +258,17 @@ function endTurn(stopReason = "end_turn", seq = 2, startIfNeeded = true) {
       seq,
     })
   })
+}
+
+function binding(forRoom = room) {
+  return {
+    room: { ...forRoom, conversationId: 17 },
+    conversationId: 17,
+    folderId: forRoom.folderId ?? 8,
+    workingDir: forRoom.workspacePath ?? "D:/scratch",
+    firstTurn: true,
+    sessionId: null,
+  }
 }
 
 function history(
@@ -379,6 +402,29 @@ beforeEach(() => {
   mock.actions.sendPrompt.mockResolvedValue(true)
   mock.settings.mockResolvedValue(undefined)
   mock.sync.mockResolvedValue(undefined)
+  mock.bind.mockResolvedValue(binding())
+  mock.getFolder.mockImplementation(async (id: number) => ({
+    path: id === room.folderId ? "D:/project" : "D:/scratch",
+  }))
+  mock.receiptStatus = "received"
+  mock.receipt.mockImplementation(async (_: string, token: string) => {
+    const options = mock.actions.sendPrompt.mock.calls.find(
+      ([, , options]) => options?.clientMessageId === token
+    )?.[2]
+    return options
+      ? {
+          conversationId: options.conversationId,
+          connectionId: options.expectedConnectionId,
+          status: mock.receiptStatus,
+        }
+      : null
+  })
+  mock.snapshot.mockResolvedValue({
+    feedback: [],
+    feedback_tool_available: true,
+    native_steering_available: false,
+  })
+  mock.delegation.mockResolvedValue({ enabled: true })
   mock.create.mockResolvedValue(17)
   mock.chat.mockResolvedValue({
     conversationId: 17,
@@ -507,7 +553,7 @@ describe("group chat workbench", () => {
     expect(mock.update).toHaveBeenCalledTimes(1)
     toggleWiki()
     toggleWiki()
-    expect(screen.getByRole("textbox", { name: "协作规范" })).toBeDisabled()
+    expect(screen.getByRole("textbox", { name: "协作规范" })).toBeEnabled()
     expect(save()).toBeDisabled()
 
     fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
@@ -516,7 +562,7 @@ describe("group chat workbench", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
     await userEvent.click(screen.getByRole("tab", { name: "协作规范" }))
     const reopenedRules = screen.getByRole("textbox", { name: "协作规范" })
-    expect(reopenedRules).toBeDisabled()
+    expect(reopenedRules).toBeEnabled()
     expect(save()).toBeDisabled()
     fireEvent.click(save())
     expect(mock.update).toHaveBeenCalledTimes(1)
@@ -596,13 +642,13 @@ describe("group chat workbench", () => {
     )
   })
   it.each([true, false])(
-    "binds, syncs, and sends a first turn (workspace %s)",
+    "uses the server binding and sends a tracked operation without TODO tracking (workspace %s)",
     async (bound) => {
       const current = bound
         ? room
         : { ...room, folderId: null, workspacePath: null }
       mock.list.mockResolvedValue([current])
-      mock.update.mockResolvedValue({ ...current, conversationId: 17 })
+      mock.bind.mockResolvedValue(binding(current))
       mount()
       fireEvent.click(await screen.findByRole("button", { name: "@Reviewer" }))
       const input = screen.getByRole("textbox")
@@ -611,8 +657,11 @@ describe("group chat workbench", () => {
       await waitFor(() =>
         expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
       )
-      expect(bound ? mock.create : mock.chat).toHaveBeenCalledTimes(1)
-      expect(mock.update).toHaveBeenCalledWith(room.id, { conversationId: 17 })
+      expect(mock.bind).toHaveBeenCalledOnce()
+      expect(mock.bind).toHaveBeenCalledWith(room.id)
+      expect(mock.create).not.toHaveBeenCalled()
+      expect(mock.chat).not.toHaveBeenCalled()
+      expect(mock.update).not.toHaveBeenCalled()
       expect(mock.actions.connect).toHaveBeenCalledWith(
         "group-chat:engineering",
         "codex",
@@ -620,34 +669,37 @@ describe("group chat workbench", () => {
         undefined,
         17
       )
-      expect(mock.sync).toHaveBeenCalledWith({
-        roomId: room.id,
-        userQuery: "@Reviewer check",
-      })
-      expect(buildGroupChatInternalContext).toHaveBeenCalledWith(current, {
-        isFirstTurn: true,
-        mentionMemberIds: ["review"],
-      })
+      expect(mock.sync).not.toHaveBeenCalled()
+      expect(buildGroupChatInternalContext).toHaveBeenCalledWith(
+        binding(current).room,
+        {
+          isFirstTurn: true,
+          mentionMemberIds: ["review"],
+        }
+      )
       const [, blocks, options] = mock.actions.sendPrompt.mock.calls[0]
       expect(blocks).toEqual([{ type: "text", text: "@Reviewer check" }])
       expect(options).toMatchObject({
         expectedConnectionId: "acp-7",
         clientMessageId: runtimeSession()?.optimisticTurns[0].id,
         internalContext: expect.stringContaining("## 协作规则"),
+        groupChatContext: { roomId: room.id, taskContent: "@Reviewer check" },
+        trackTodoGoal: false,
       })
       expect(options?.internalContext).not.toContain("@Reviewer check")
       expect(runtimeSession()?.optimisticTurns[0].blocks).toEqual(blocks)
-      expect(mock.sync.mock.invocationCallOrder[0]).toBeLessThan(
-        mock.actions.sendPrompt.mock.invocationCallOrder[0]
+      expect(mock.receipt).toHaveBeenCalledWith(
+        room.id,
+        options?.clientMessageId
       )
       expect(screen.getByText("Transcript 17")).toBeInTheDocument()
-      endTurn()
+      await endTurn()
       fireEvent.change(input, { target: { value: "continue" } })
       fireEvent.click(screen.getByRole("button", { name: "发送" }))
       await waitFor(() =>
         expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
       )
-      expect(mock.update).toHaveBeenCalledTimes(1)
+      expect(mock.bind).toHaveBeenCalledTimes(1)
       expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
         expect.anything(),
         { isFirstTurn: false, mentionMemberIds: [] }
@@ -684,7 +736,7 @@ describe("group chat workbench", () => {
     expect(
       getTimelineTurns(17).filter(({ turn }) => turn.role === "user")
     ).toHaveLength(1)
-    endTurn()
+    await endTurn()
     expectSettled()
     expect(runtimeSession()?.liveMessage).toBeNull()
     mock.history.mockResolvedValue(
@@ -799,7 +851,7 @@ describe("group chat workbench", () => {
         reconcileGroupChat: true,
       })
     )
-    endTurn()
+    await endTurn()
     await waitFor(() =>
       expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
         token,
@@ -843,7 +895,7 @@ describe("group chat workbench", () => {
         },
       })
     )
-    endTurn("cancelled")
+    await endTurn("cancelled")
     submit("follow-up")
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
@@ -877,7 +929,7 @@ describe("group chat workbench", () => {
         },
       ])
     )
-    endTurn()
+    await endTurn()
     await waitFor(() =>
       expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
         "old-prompt",
@@ -923,7 +975,7 @@ describe("group chat workbench", () => {
           },
         })
       )
-      endTurn()
+      await endTurn()
       submit("second request")
       await waitFor(() =>
         expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
@@ -955,7 +1007,7 @@ describe("group chat workbench", () => {
       ]
       if (firstIsPartial) disk.push(secondReply)
       mock.history.mockResolvedValue(history(17, disk))
-      await act(async () => endTurn())
+      await endTurn()
       expect(
         getTimelineTurns(17).filter(({ turn }) => turn.role === "user")
       ).toHaveLength(2)
@@ -1005,7 +1057,7 @@ describe("group chat workbench", () => {
         },
       })
     )
-    endTurn("cancelled")
+    await endTurn("cancelled")
     submit("second request")
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
@@ -1049,7 +1101,7 @@ describe("group chat workbench", () => {
     expect(inFlight.filter(({ turn }) => turn.role === "user")).toHaveLength(2)
     expect(inFlight[inFlight.length - 1]?.phase).toBe("streaming")
 
-    endTurn()
+    await endTurn()
     await waitFor(() => {
       const turns = getTimelineTurns(17)
       expect(
@@ -1098,12 +1150,12 @@ describe("group chat workbench", () => {
     expect(await screen.findByText(/Review complete/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: /主理人 · Lead/ }))
     expect(screen.getByText("Transcript 17")).toBeInTheDocument()
-    fireEvent.click(screen.getByText(/^轮次 ·/))
+    fireEvent.click(screen.getByText(/^累计历史轮数/))
     fireEvent.click(screen.getByText("outputs/report.md"))
     expect(await screen.findByText("Final report")).toBeInTheDocument()
   })
   it("keeps the draft and retries the original binding after a write failure", async () => {
-    mock.update.mockRejectedValueOnce(new Error("binding failed"))
+    mock.bind.mockRejectedValueOnce(new Error("binding failed"))
     mount()
     const input = await screen.findByRole("textbox")
     fireEvent.change(input, { target: { value: "review" } })
@@ -1115,8 +1167,8 @@ describe("group chat workbench", () => {
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
     )
-    expect(mock.create).toHaveBeenCalledTimes(1)
-    expect(mock.update).toHaveBeenCalledTimes(2)
+    expect(mock.create).not.toHaveBeenCalled()
+    expect(mock.bind).toHaveBeenCalledTimes(2)
   })
   it("resumes the stored session and keeps feedback pending until consumed and the turn completes", async () => {
     mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
@@ -1135,7 +1187,8 @@ describe("group chat workbench", () => {
     )
     expect(mock.feedback).toHaveBeenCalledWith(
       "acp-7",
-      buildConvergeNowFeedback(room)
+      buildConvergeNowFeedback(room),
+      undefined
     )
     expect(await screen.findByText(/待主 Agent 读取/)).toBeInTheDocument()
     expect(screen.queryByText("已收束")).toBeNull()
@@ -1152,7 +1205,7 @@ describe("group chat workbench", () => {
       messages.LiveFeedback.delivered
     )
     const before = mock.wiki.mock.calls.length
-    endTurn()
+    await endTurn()
     expect(screen.getByRole("status")).toHaveTextContent("已收束")
     expect(mock.wiki.mock.calls.length).toBe(before + 1)
   })
@@ -1166,11 +1219,13 @@ describe("group chat workbench", () => {
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
     )
-    expect(mock.sync).toHaveBeenCalledWith({
+    expect(
+      mock.actions.sendPrompt.mock.lastCall?.[2]?.groupChatContext
+    ).toEqual({
       roomId: room.id,
-      userQuery: "@Reviewer\ncheck this",
+      taskContent: "@Reviewer\ncheck this",
     })
-    expect(buildGroupChatInternalContext).toHaveBeenCalledWith(room, {
+    expect(buildGroupChatInternalContext).toHaveBeenCalledWith(binding().room, {
       isFirstTurn: true,
       mentionMemberIds: ["review"],
     })
@@ -1240,9 +1295,9 @@ describe("group chat workbench", () => {
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
     )
-    expect(mock.sync).toHaveBeenCalledTimes(1)
+    expect(mock.sync).not.toHaveBeenCalled()
     expect(runtimeSession()?.syncState).toBe("awaiting_persist")
-    endTurn()
+    await endTurn()
     expectSettled()
   })
 
@@ -1261,7 +1316,7 @@ describe("group chat workbench", () => {
     expect(mock.sync).not.toHaveBeenCalled()
     await act(async () => finishConnect())
     expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
-    endTurn()
+    await endTurn()
   })
 
   it.each([
@@ -1311,24 +1366,216 @@ describe("group chat workbench", () => {
     }
   })
 
-  it("rechecks the connection after the task write before creating an optimistic turn", async () => {
-    let finishWrite: () => void = () => {}
-    mock.sync.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          finishWrite = resolve
-        })
-    )
+  it("restores the original draft when the queued send reports task.md publication failed", async () => {
+    mock.receiptStatus = "queued"
     mount()
     await screen.findByRole("textbox")
-    const input = submit("review before a reconnect")
-    await waitFor(() => expect(mock.sync).toHaveBeenCalledTimes(1))
-    act(() => setConnection({ connectionId: "replacement" }))
-    await act(async () => finishWrite())
-    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    const input = submit("review after a write failure")
+    await waitFor(() => expect(mock.receipt).toHaveBeenCalledTimes(1))
+    const token = mock.actions.sendPrompt.mock.lastCall?.[2]?.clientMessageId
+    mock.receipt.mockResolvedValueOnce({
+      conversationId: 17,
+      connectionId: "acp-7",
+      status: "not_sent",
+      message: "task.md write failed",
+    })
+    await endTurn("rejected")
+    expect(mock.receipt).toHaveBeenLastCalledWith(room.id, token)
+    expect(mock.sync).not.toHaveBeenCalled()
+    expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
     expect(getTimelineTurns(17)).toEqual([])
     expectSettled()
-    expect(input).toHaveValue("review before a reconnect")
+    expect(input).toHaveValue("review after a write failure")
+    expect(screen.getByRole("alert")).toHaveTextContent("task.md write failed")
+  })
+
+  it("queries after disconnect with the same token and never resends a delivery-unknown request", async () => {
+    mock.receiptStatus = "attempted"
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("possibly delivered")
+    await waitFor(() => expect(mock.receipt).toHaveBeenCalledTimes(1))
+    const token = mock.actions.sendPrompt.mock.lastCall?.[2]?.clientMessageId
+    await act(async () => setConnection({ status: "disconnected" }))
+    expect(screen.getByRole("alert")).toHaveTextContent(/送达状态未确认/)
+    expect(input).toHaveValue("")
+    expect(mock.receipt).toHaveBeenLastCalledWith(room.id, token)
+    mock.receiptStatus = "delivery_unknown"
+    fireEvent.click(screen.getByRole("button", { name: "查询发送回执" }))
+    await waitFor(() => expectSettled())
+    expect(screen.getByRole("alert")).toHaveTextContent(/送达状态未确认/)
+    expect(input).toHaveValue("")
+    expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+  })
+
+  it("restores the draft on a definitive pre-enqueue failure even without a receipt", async () => {
+    mock.actions.sendPrompt.mockRejectedValueOnce({
+      code: "group_chat_not_sent",
+      message: "The receipt ledger could not be opened",
+    })
+    mock.receipt.mockResolvedValue(null)
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("Keep this draft")
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The receipt ledger could not be opened"
+    )
+    expectSettled()
+    expect(input).toHaveValue("Keep this draft")
+    expect(input).toBeEnabled()
+    expect(mock.receipt).not.toHaveBeenCalled()
+  })
+
+  it("unlocks the composer on Stop while the agent's cancellation receipt is still in flight", async () => {
+    mock.receiptStatus = "attempted"
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("Stop this operation")
+    await waitFor(() => expect(mock.receipt).toHaveBeenCalledTimes(1))
+    await endTurn("cancelled")
+    expect(input).toBeEnabled()
+    expect(input).toHaveValue("")
+    expectSettled()
+    expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+  })
+
+  it("refreshes a stale first connection and only resends when the user submits the draft again", async () => {
+    mock.actions.sendPrompt.mockRejectedValueOnce({
+      code: "group_chat_session_changed",
+      message: "Another window bound the room",
+    })
+    mock.history.mockImplementation(async (id: number) => {
+      const detail = history(id)
+      detail.summary.external_id = "winning-session"
+      return detail
+    })
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("Keep my request")
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Another window bound the room"
+    )
+    expect(input).toHaveValue("Keep my request")
+    expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole("button", { name: "发送" }))
+    await waitFor(() =>
+      expect(mock.actions.connect).toHaveBeenLastCalledWith(
+        roomKey,
+        "codex",
+        "D:/project",
+        "winning-session",
+        17
+      )
+    )
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    )
+  })
+
+  it("reopens a workspace-only room using its bound scratch directory", async () => {
+    mock.list.mockResolvedValue([
+      { ...room, folderId: null, conversationId: 17 },
+    ])
+    mock.history.mockImplementation(async (id: number) => {
+      const detail = history(id)
+      detail.summary.folder_id = 8
+      return detail
+    })
+    mount()
+    await waitFor(() =>
+      expect(mock.actions.connect).toHaveBeenCalledWith(
+        roomKey,
+        "codex",
+        "D:/scratch",
+        "existing",
+        17
+      )
+    )
+  })
+
+  it("uses the other window's existing conversation and association state returned by binding", async () => {
+    mock.bind.mockResolvedValue({
+      ...binding(),
+      room: { ...room, conversationId: 99 },
+      conversationId: 99,
+      firstTurn: false,
+      sessionId: "other-window-session",
+    })
+    mount()
+    await screen.findByRole("textbox")
+    submit("continue this room")
+    await waitFor(() =>
+      expect(mock.actions.connect).toHaveBeenCalledWith(
+        roomKey,
+        "codex",
+        "D:/project",
+        "other-window-session",
+        99
+      )
+    )
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledWith(
+        roomKey,
+        expect.any(Array),
+        expect.objectContaining({ conversationId: 99 })
+      )
+    )
+    expect(buildGroupChatInternalContext).toHaveBeenCalledWith(
+      expect.objectContaining({ conversationId: 99 }),
+      { isFirstTurn: false, mentionMemberIds: [] }
+    )
+  })
+
+  it("gates wrap-up on the current connection and a live feedback channel while leaving Stop available", async () => {
+    mock.snapshot.mockResolvedValue({
+      feedback: [],
+      feedback_tool_available: false,
+      native_steering_available: true,
+    })
+    mount()
+    await screen.findByRole("textbox")
+    act(() => setConnection({ status: "prompting" }))
+    expect(
+      await screen.findByRole("button", { name: "立即收束" })
+    ).toBeEnabled()
+    mock.snapshot.mockResolvedValue({
+      feedback: [],
+      feedback_tool_available: false,
+      native_steering_available: false,
+    })
+    await act(async () =>
+      emit({
+        type: "feedback_consumed",
+        connection_id: "acp-7",
+        delivered_at: "",
+        ids: ["other-view"],
+        seq: 2,
+      })
+    )
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "立即收束" })
+      ).not.toBeInTheDocument()
+    )
+    const stop = messages.Folder.chat.asyncTasks.stop
+    expect(screen.getByRole("button", { name: stop })).toBeEnabled()
+
+    mock.snapshot.mockResolvedValue({
+      feedback: [],
+      feedback_tool_available: true,
+      native_steering_available: false,
+    })
+    act(() =>
+      setConnection({ connectionId: "replacement", status: "prompting" })
+    )
+    expect(
+      await screen.findByRole("button", { name: "立即收束" })
+    ).toBeEnabled()
+    act(() => setConnection({ isViewer: true }))
+    expect(
+      screen.queryByRole("button", { name: "立即收束" })
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: stop })).toBeEnabled()
   })
 
   it("joins a connection attempt while the old connection still shows an error", async () => {
@@ -1357,7 +1604,7 @@ describe("group chat workbench", () => {
       )
     )
     expect(mock.actions.connect).not.toHaveBeenCalled()
-    endTurn()
+    await endTurn()
     expectSettled()
   })
 
@@ -1367,7 +1614,7 @@ describe("group chat workbench", () => {
       lead: { ...room.lead, agentType: "gemini" as const },
     }
     mock.list.mockResolvedValue([gemini])
-    mock.update.mockResolvedValue({ ...gemini, conversationId: 17 })
+    mock.bind.mockResolvedValue(binding(gemini))
     mock.actions.connect.mockImplementationOnce(async () => {
       setConnection({
         agentType: "gemini",
@@ -1567,11 +1814,13 @@ describe("group chat workbench", () => {
       await waitFor(() =>
         expect(runtimeSession()?.syncState).toBe("awaiting_persist")
       )
+      mock.receiptStatus = "not_sent"
       await act(async () => finishSend())
       expect(await screen.findByRole("alert")).toBeInTheDocument()
       expectSettled()
       expect(getTimelineTurns(17)).toEqual([])
       expect(input).toHaveValue("review again")
+      mock.receiptStatus = "received"
       fireEvent.click(screen.getByRole("button", { name: "发送" }))
       await waitFor(() =>
         expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
@@ -1580,7 +1829,7 @@ describe("group chat workbench", () => {
         expect.anything(),
         { isFirstTurn: true, mentionMemberIds: [] }
       )
-      endTurn()
+      await endTurn()
     }
   )
 
@@ -1593,10 +1842,12 @@ describe("group chat workbench", () => {
     )
     expect(input).toHaveValue("")
     fireEvent.change(input, { target: { value: "newer draft" } })
+    mock.receiptStatus = "not_sent"
     await act(async () => setConnection(null))
     expectSettled()
     expect(getTimelineTurns(17)).toEqual([])
     expect(input).toHaveValue("newer draft")
+    mock.receiptStatus = "received"
     fireEvent.click(screen.getByRole("button", { name: "发送" }))
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
@@ -1612,7 +1863,7 @@ describe("group chat workbench", () => {
       expect.anything(),
       { isFirstTurn: true, mentionMemberIds: [] }
     )
-    endTurn()
+    await endTurn()
   })
 
   it.each(["disconnected", "connected"] as const)(
@@ -1632,6 +1883,7 @@ describe("group chat workbench", () => {
       }
       act(() => setConnection({ status: "prompting", liveMessage: live }))
       expect(runtimeSession()?.liveMessage).toEqual(live)
+      mock.receiptStatus = "not_sent"
       await act(async () => setConnection({ status }))
       expectSettled()
       expect(runtimeSession()?.liveMessage).toBeNull()
@@ -1664,6 +1916,7 @@ describe("group chat workbench", () => {
         })
       )
       page.unmount()
+      mock.receiptStatus = "not_sent"
       setConnection({ status, liveMessage: null })
       expect(runtimeSession()?.syncState).toBe("awaiting_persist")
       mount()
@@ -1738,7 +1991,7 @@ describe("group chat workbench", () => {
     expect(JSON.stringify(mock.actions.sendPrompt.mock.lastCall)).toContain(
       "从下一个未使用的轮次编号继续"
     )
-    endTurn()
+    await endTurn()
   })
 
   it.each(["第一轮", "继续"])(
@@ -1761,7 +2014,7 @@ describe("group chat workbench", () => {
           },
         })
       )
-      endTurn()
+      await endTurn()
       submit("继续")
       await waitFor(() =>
         expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
@@ -1811,7 +2064,7 @@ describe("group chat workbench", () => {
         },
       })
     )
-    endTurn()
+    await endTurn()
     submit("继续")
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
@@ -1972,6 +2225,7 @@ describe("group chat workbench", () => {
     const input = await screen.findByRole("textbox")
     expect(input).toBeDisabled()
     expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    mock.receiptStatus = "not_sent"
     await act(async () => rejectDispatch(new Error("dispatch refused")))
     expect(input).toHaveValue("retry the pending dispatch")
     expect(input).toBeEnabled()
@@ -2011,7 +2265,7 @@ describe("group chat workbench", () => {
       },
     ])
     expect(received()[0].phase).not.toBe("streaming")
-    endTurn()
+    await endTurn()
     expect(received()).toHaveLength(1)
     expect(getInput()).toHaveValue("design draft")
     fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
@@ -2032,6 +2286,7 @@ describe("group chat workbench", () => {
       expect(runtimeSession()?.syncState).toBe("awaiting_persist")
     )
     fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    mock.receiptStatus = "not_sent"
     await act(async () =>
       setConnection({ status: "error", error: "connection broke" })
     )
@@ -2055,7 +2310,7 @@ describe("group chat workbench", () => {
       )
       act(() => setConnection({ status: "prompting" }))
       act(() => complete(17))
-      endTurn()
+      await endTurn()
       expectSettled()
       expect(complete).toHaveBeenCalledTimes(1)
       expect(getInput()).toBeEnabled()
@@ -2071,17 +2326,17 @@ describe("group chat workbench", () => {
     await waitFor(() =>
       expect(runtimeSession()?.syncState).toBe("awaiting_persist")
     )
-    endTurn("cancelled")
+    await endTurn("cancelled")
     submit("second turn")
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
     )
-    endTurn("cancelled", 3, false)
+    await endTurn("cancelled", 3, false)
     expect(runtimeSession()?.syncState).toBe("awaiting_persist")
     expect(runtimeSession()?.optimisticTurns[0].blocks).toEqual([
       { type: "text", text: "second turn" },
     ])
-    endTurn("end_turn", 4)
+    await endTurn("end_turn", 4)
     expectSettled()
   })
 
@@ -2102,7 +2357,7 @@ describe("group chat workbench", () => {
     )
     act(() => setConnection({ status: "prompting" }))
     fireEvent.click(screen.getByRole("button", { name: "立即收束" }))
-    endTurn("cancelled")
+    await endTurn("cancelled")
     submit("second turn")
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
@@ -2110,7 +2365,7 @@ describe("group chat workbench", () => {
     act(() => setConnection({ status: "prompting" }))
     await act(async () => feedbackDelivered())
     expect(screen.getByRole("button", { name: "立即收束" })).toBeEnabled()
-    endTurn("end_turn", 3)
+    await endTurn("end_turn", 3)
     expect(screen.queryByText("已收束")).not.toBeInTheDocument()
   })
 
@@ -2139,7 +2394,7 @@ describe("group chat workbench", () => {
         },
       })
     )
-    endTurn("error", 3, false)
+    await endTurn("error", 3, false)
     expect(runtimeSession()?.liveMessage).toBeNull()
     expect(
       getTimelineTurns(17).filter((entry) => entry.turn.role === "assistant")
@@ -2178,7 +2433,9 @@ describe("group chat workbench", () => {
         },
       })
     )
-    endTurn("auth_required")
+    mock.receiptStatus = "rejected"
+    await endTurn("auth_required")
+    mock.receiptStatus = "received"
     expectSettled()
     expect(runtimeSession()?.liveMessage).toBeNull()
     expect(getTimelineTurns(17)).toEqual([])
@@ -2207,9 +2464,11 @@ describe("group chat workbench", () => {
     expect(mock.actions.sendPrompt.mock.lastCall?.[2]).toMatchObject({
       expectedConnectionId: "authenticated",
     })
-    expect(mock.sync).toHaveBeenLastCalledWith({
+    expect(
+      mock.actions.sendPrompt.mock.lastCall?.[2]?.groupChatContext
+    ).toEqual({
       roomId: room.id,
-      userQuery: "@Reviewer\ncheck access",
+      taskContent: "@Reviewer\ncheck access",
     })
     expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
       expect.anything(),
@@ -2227,7 +2486,7 @@ describe("group chat workbench", () => {
         },
       })
     )
-    endTurn()
+    await endTurn()
     expectSettled()
     expect(runtimeSession()?.syncState).toBe("idle")
     expect(getTimelineTurns(17).map(({ turn }) => turn.blocks)).toEqual([

@@ -418,6 +418,29 @@ pub struct BrowserClosedPayload {
     pub request_id: Option<String>,
 }
 
+/// Which of the three tab tools is being asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BrowserTabOp {
+    /// Open a new tab on this address, in the foreground.
+    Open { url: String },
+    /// Point an existing tab at this address.
+    Navigate { tab_id: String, url: String },
+    /// Close an existing tab.
+    Close { tab_id: String },
+}
+
+impl BrowserTabOp {
+    /// The tab the op names, for a refusal that has to name one before the
+    /// access impl is reached.
+    pub fn tab_id(&self) -> Option<&str> {
+        match self {
+            Self::Open { .. } => None,
+            Self::Navigate { tab_id, .. } | Self::Close { tab_id } => Some(tab_id),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

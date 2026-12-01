@@ -63,6 +63,45 @@ pub struct GroupChatRoom {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatBinding {
+    pub room: GroupChatRoom,
+    pub conversation_id: i32,
+    pub folder_id: i32,
+    pub working_dir: String,
+    pub session_id: Option<String>,
+    pub first_turn: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatPromptContext {
+    pub room_id: String,
+    pub task_content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupChatSendStatus {
+    Queued,
+    Attempted,
+    Received,
+    Rejected,
+    NotSent,
+    DeliveryUnknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatSendReceipt {
+    pub conversation_id: i32,
+    pub connection_id: String,
+    pub status: GroupChatSendStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateGroupChatRoomRequest {

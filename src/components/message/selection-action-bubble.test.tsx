@@ -21,6 +21,7 @@ vi.mock("sonner", () => ({
 }))
 
 import { SelectionActionBubble } from "./selection-action-bubble"
+import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
 import enMessages from "@/i18n/messages/en.json"
 
 // The container's box. jsdom does no layout, so every rect the component reads
@@ -165,10 +166,12 @@ function Harness({
   onQuote,
   onAsk,
   isVisible = true,
+  overlayHostHidden = false,
 }: {
   onQuote?: (text: string) => void
   onAsk?: (selection: string, question: string) => void
   isVisible?: boolean
+  overlayHostHidden?: boolean
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const renderAskComposer = onAsk
@@ -184,15 +187,25 @@ function Harness({
         style={isVisible ? undefined : { visibility: "hidden" }}
       >
         <p data-testid="para">hello world</p>
-        <SelectionActionBubble
-          containerRef={ref}
-          isVisible={isVisible}
-          onQuote={onQuote}
-          renderAskComposer={renderAskComposer}
-        />
+        <OverlayHostHiddenProvider hidden={overlayHostHidden}>
+          <SelectionActionBubble
+            containerRef={ref}
+            isVisible={isVisible}
+            onQuote={onQuote}
+            renderAskComposer={renderAskComposer}
+          />
+        </OverlayHostHiddenProvider>
       </div>
     </NextIntlClientProvider>
   )
+}
+
+function mockPageVisibility() {
+  const readHidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false)
+  return (hidden: boolean) => {
+    readHidden.mockReturnValue(hidden)
+    act(() => document.dispatchEvent(new Event("visibilitychange")))
+  }
 }
 
 /** Select `text`, open the ask composer, and hand back its input. */
@@ -273,27 +286,207 @@ afterEach(() => {
 })
 
 describe("SelectionActionBubble", () => {
-  it("pauses per-frame layout reads while its mounted tab is hidden", () => {
+  it.each(["conversation tab", "overlay host", "page"] as const)(
+    "pauses selection work while the %s is hidden and remeasures on its return",
+    (source) => {
+      vi.useFakeTimers()
+      try {
+        const setPageHidden = mockPageVisibility()
+        const { rerender } = render(<Harness />)
+        const paragraph = screen.getByTestId("para")
+        const readRect = mockSelection(paragraph, "hello")
+        selectionChanged()
+        expect(screen.getByRole("toolbar")).toHaveStyle({ top: "92px" })
+
+        // Leave both the animation frame and the pointer-up reading queued.
+        firePointer("pointerup", paragraph)
+        expect(vi.getTimerCount()).toBe(2)
+        if (source === "page") {
+          setPageHidden(true)
+        } else {
+          rerender(
+            <Harness
+              isVisible={source !== "conversation tab"}
+              overlayHostHidden={source === "overlay host"}
+            />
+          )
+        }
+        expect(vi.getTimerCount()).toBe(0)
+        expect(screen.queryByRole("toolbar")).toBeNull()
+
+        readRect.mockClear()
+        readRect.mockReturnValue({ ...SELECTION_RECT, top: 240, bottom: 260 })
+        selectionChanged()
+        firePointer("pointerdown", paragraph)
+        firePointer("pointerup", paragraph)
+        expect(vi.getTimerCount()).toBe(0)
+        act(() => vi.advanceTimersByTime(80))
+        expect(readRect).not.toHaveBeenCalled()
+
+        if (source === "page") {
+          setPageHidden(false)
+        } else {
+          rerender(<Harness />)
+        }
+        expect(screen.getByRole("toolbar")).toHaveStyle({ top: "132px" })
+
+        // Streaming can reflow the selection without firing another event.
+        readRect.mockReturnValue({ ...SELECTION_RECT, top: 260, bottom: 280 })
+        act(() => vi.advanceTimersToNextFrame())
+        expect(screen.getByRole("toolbar")).toHaveStyle({ top: "152px" })
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it("remeasures when a conversation returns after hiding during a drag", () => {
+    const { rerender } = render(<Harness />)
+    const paragraph = screen.getByTestId("para")
+    firePointer("pointerdown", paragraph)
+    mockSelection(paragraph, "hello")
+    selectionChanged()
+    expect(screen.queryByRole("toolbar")).toBeNull()
+
+    rerender(<Harness overlayHostHidden />)
+    rerender(<Harness />)
+
+    expect(screen.getByRole("toolbar")).toBeVisible()
+  })
+
+  it("cancels the animation frame and queued pointer-up reading on unmount", () => {
     vi.useFakeTimers()
     try {
-      const { container, rerender } = render(<Harness />)
-      const readRect = mockSelection(
-        container.querySelector("[data-testid=para]"),
-        "hello"
-      )
+      const { unmount } = render(<Harness />)
+      const paragraph = screen.getByTestId("para")
+      const readRect = mockSelection(paragraph, "hello")
       selectionChanged()
-      const initialTop = screen.getByRole("toolbar").style.top
-      rerender(<Harness isVisible={false} />)
-      readRect.mockClear()
-      readRect.mockReturnValue({ ...SELECTION_RECT, top: 240, bottom: 260 })
+      firePointer("pointerup", paragraph)
+      expect(vi.getTimerCount()).toBe(2)
 
+      unmount()
+
+      expect(vi.getTimerCount()).toBe(0)
+      readRect.mockClear()
       act(() => vi.advanceTimersByTime(80))
       expect(readRect).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
-      rerender(<Harness />)
-      act(() => vi.advanceTimersByTime(80))
-      expect(readRect).toHaveBeenCalled()
-      expect(screen.getByRole("toolbar").style.top).not.toBe(initialTop)
+  it("preserves the open Ask draft until both its host and the page are visible", () => {
+    const onAsk = vi.fn()
+    const setPageHidden = mockPageVisibility()
+    const { container, rerender } = render(<Harness onAsk={onAsk} />)
+    const input = openAskComposer(container, "original selection")
+    fireEvent.change(input, { target: { value: "What does this mean?" } })
+
+    rerender(<Harness onAsk={onAsk} overlayHostHidden />)
+    expect(screen.queryByRole("dialog")).toBeNull()
+    setPageHidden(true)
+    rerender(<Harness onAsk={onAsk} />)
+    expect(screen.queryByRole("dialog")).toBeNull()
+
+    const paragraph = screen.getByTestId("para")
+    firePointer("pointerdown", paragraph)
+    mockSelection(paragraph, "a different selection")
+    selectionChanged()
+    setPageHidden(false)
+
+    expect(screen.getByRole("textbox", { name: "Question" })).toHaveValue(
+      "What does this mean?"
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Send question" }))
+    expect(onAsk).toHaveBeenCalledWith(
+      "original selection",
+      "What does this mean?"
+    )
+  })
+
+  it.each(["conversation tab", "workbench route"] as const)(
+    "preserves the Ask draft when a pointer click switches the %s",
+    (destination) => {
+      const onAsk = vi.fn()
+      const isTab = destination === "conversation tab"
+      const Control = isTab ? "div" : "button"
+      function Workspace() {
+        const [away, setAway] = useState(false)
+        return (
+          <>
+            <Control
+              role={isTab ? "tab" : undefined}
+              onClick={() => setAway(true)}
+            >
+              <span>Switch away</span>
+            </Control>
+            <Control
+              role={isTab ? "tab" : undefined}
+              onClick={() => setAway(false)}
+            >
+              <span>Return to conversation</span>
+            </Control>
+            <Harness
+              onAsk={onAsk}
+              isVisible={!isTab || !away}
+              overlayHostHidden={away}
+            />
+          </>
+        )
+      }
+
+      vi.useFakeTimers()
+      try {
+        const { container } = render(<Workspace />)
+        const input = openAskComposer(container, "original selection")
+        fireEvent.change(input, { target: { value: "Question in progress" } })
+        mockSelection(null, "")
+
+        // The tab and route controls activate on click, after document capture
+        // has seen the pointer down. Exercise that ordering.
+        const away = screen.getByText("Switch away")
+        firePointer("pointerdown", away)
+        firePointer("pointerup", away)
+        fireEvent.click(away)
+        act(() => vi.runOnlyPendingTimers())
+        expect(screen.queryByRole("dialog")).toBeNull()
+
+        const back = screen.getByText("Return to conversation")
+        firePointer("pointerdown", back)
+        firePointer("pointerup", back)
+        fireEvent.click(back)
+        expect(screen.getByRole("textbox", { name: "Question" })).toHaveValue(
+          "Question in progress"
+        )
+        fireEvent.click(screen.getByRole("button", { name: "Send question" }))
+        expect(onAsk).toHaveBeenCalledWith(
+          "original selection",
+          "Question in progress"
+        )
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it("dismisses the draft after an outside control is clicked without navigating away", () => {
+    vi.useFakeTimers()
+    try {
+      const { container } = render(
+        <>
+          <button type="button">Outside action</button>
+          <Harness onAsk={vi.fn()} />
+        </>
+      )
+      openAskComposer(container)
+
+      const action = screen.getByRole("button", { name: "Outside action" })
+      firePointer("pointerdown", action)
+      firePointer("pointerup", action)
+      fireEvent.click(action)
+      act(() => vi.runOnlyPendingTimers())
+
+      expect(screen.queryByRole("dialog")).toBeNull()
     } finally {
       vi.useRealTimers()
     }

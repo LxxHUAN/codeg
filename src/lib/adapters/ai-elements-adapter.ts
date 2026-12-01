@@ -2829,6 +2829,13 @@ export interface MessageTurnAdapter {
     streamingIndices?: Set<number>,
     inProgressToolCallIdsByIndex?: Map<number, Set<string>>
   ): AdaptedMessage[]
+  adaptTurn(
+    turn: MessageTurn,
+    text: AdapterMessageText,
+    isStreaming: boolean,
+    inProgress?: Set<string>
+  ): AdaptedMessage
+  retainTurnIds(seen: ReadonlySet<string>): void
   clear(): void
 }
 
@@ -2859,88 +2866,94 @@ export function createMessageTurnAdapter(): MessageTurnAdapter {
   const cache = new Map<string, TurnCacheEntry>()
   const goalObjectiveHints = new Map<string, readonly string[]>()
 
+  function adaptTurn(
+    turn: MessageTurn,
+    text: AdapterMessageText,
+    isStreaming: boolean,
+    inProgress?: Set<string>
+  ): AdaptedMessage {
+    const live = isStreaming || inProgress !== undefined
+    const running = inProgressKey(turn, inProgress)
+    const hints = goalObjectiveHints.get(turn.id)
+    const blocksLen = turn.blocks.length
+
+    const cached = cache.get(turn.id)
+    if (
+      cached &&
+      cached.text === text &&
+      cached.blocks === turn.blocks &&
+      cached.blocksLen === blocksLen &&
+      cached.timestamp === turn.timestamp &&
+      cached.role === turn.role &&
+      cached.usage === turn.usage &&
+      cached.duration_ms === turn.duration_ms &&
+      cached.model === turn.model &&
+      cached.completed_at === turn.completed_at &&
+      cached.source_turn_id === turn.source_turn_id &&
+      cached.isStreaming === isStreaming &&
+      cached.inProgressKey === running &&
+      (!live || cached.hints === hints)
+    ) {
+      return cached.adapted
+    }
+
+    const adapted = adaptMessageTurn(turn, text, isStreaming, inProgress, hints)
+
+    const objectives = collectGoalObjectives(adapted.content)
+    if (objectives.length > 0) {
+      goalObjectiveHints.set(
+        turn.id,
+        mergeGoalObjectiveHints(hints, objectives)
+      )
+    }
+
+    cache.set(turn.id, {
+      text,
+      blocks: turn.blocks,
+      blocksLen,
+      timestamp: turn.timestamp,
+      role: turn.role,
+      usage: turn.usage,
+      duration_ms: turn.duration_ms,
+      model: turn.model,
+      completed_at: turn.completed_at,
+      source_turn_id: turn.source_turn_id,
+      isStreaming,
+      inProgressKey: running,
+      hints,
+      adapted,
+    })
+    return adapted
+  }
+
+  function retainTurnIds(seen: ReadonlySet<string>) {
+    if (cache.size > seen.size) {
+      for (const id of cache.keys()) {
+        if (!seen.has(id)) cache.delete(id)
+      }
+    }
+    if (goalObjectiveHints.size > seen.size) {
+      for (const id of goalObjectiveHints.keys()) {
+        if (!seen.has(id)) goalObjectiveHints.delete(id)
+      }
+    }
+  }
+
   return {
+    adaptTurn,
+    retainTurnIds,
     adapt(turns, text, streamingIndices, inProgressToolCallIdsByIndex) {
       const seen = new Set<string>()
-      const out: AdaptedMessage[] = new Array(turns.length)
-
-      for (let i = 0; i < turns.length; i += 1) {
-        const turn = turns[i]
+      const out = turns.map((turn, i) => {
         seen.add(turn.id)
-        const isStreaming = streamingIndices?.has(i) ?? false
-        const inProgress = inProgressToolCallIdsByIndex?.get(i)
-        const live = isStreaming || inProgress !== undefined
-        const running = inProgressKey(turn, inProgress)
-        const hints = goalObjectiveHints.get(turn.id)
-        const blocksLen = turn.blocks.length
-
-        const cached = cache.get(turn.id)
-        if (
-          cached &&
-          cached.text === text &&
-          cached.blocks === turn.blocks &&
-          cached.blocksLen === blocksLen &&
-          cached.timestamp === turn.timestamp &&
-          cached.role === turn.role &&
-          cached.usage === turn.usage &&
-          cached.duration_ms === turn.duration_ms &&
-          cached.model === turn.model &&
-          cached.completed_at === turn.completed_at &&
-          cached.source_turn_id === turn.source_turn_id &&
-          cached.isStreaming === isStreaming &&
-          cached.inProgressKey === running &&
-          (!live || cached.hints === hints)
-        ) {
-          out[i] = cached.adapted
-          continue
-        }
-
-        const adapted = adaptMessageTurn(
+        return adaptTurn(
           turn,
           text,
-          isStreaming,
-          inProgress,
-          hints
+          streamingIndices?.has(i) ?? false,
+          inProgressToolCallIdsByIndex?.get(i)
         )
-        out[i] = adapted
-
-        const objectives = collectGoalObjectives(adapted.content)
-        if (objectives.length > 0) {
-          goalObjectiveHints.set(
-            turn.id,
-            mergeGoalObjectiveHints(hints, objectives)
-          )
-        }
-
-        cache.set(turn.id, {
-          text,
-          blocks: turn.blocks,
-          blocksLen,
-          timestamp: turn.timestamp,
-          role: turn.role,
-          usage: turn.usage,
-          duration_ms: turn.duration_ms,
-          model: turn.model,
-          completed_at: turn.completed_at,
-          source_turn_id: turn.source_turn_id,
-          isStreaming,
-          inProgressKey: running,
-          hints,
-          adapted,
-        })
-      }
-
-      if (cache.size > seen.size) {
-        for (const id of cache.keys()) {
-          if (!seen.has(id)) cache.delete(id)
-        }
-      }
-      if (goalObjectiveHints.size > seen.size) {
-        for (const id of goalObjectiveHints.keys()) {
-          if (!seen.has(id)) goalObjectiveHints.delete(id)
-        }
-      }
-
+      })
+      retainTurnIds(seen)
       return out
     },
     clear() {

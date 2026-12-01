@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
-use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
+use chrono::{DateTime, Utc};
+use sea_orm::{sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
 use crate::db::entities::{automation, automation_run, conversation, todo_attachment, todo_conversation_state as state, todo_conversation_turn_event as event, todo_goal as goal, todo_goal_conversation as link, work_task};
@@ -11,6 +10,7 @@ use crate::db::AppDatabase;
 use crate::models::todo::*;
 use crate::todo_sync::{self, PendingTodoTurnMeta};
 use crate::web::event_bridge::{emit_event, EventEmitter};
+use super::{goal_write_error, markdown, save_goal};
 
 fn json<T: Serialize>(value: &T) -> Result<String, DbError> {
     serde_json::to_string(value).map_err(|e| DbError::Validation(e.to_string()))
@@ -19,13 +19,18 @@ pub(super) fn parse_locked_fields(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_else(|_| vec!["title".into(), "description_md".into(), "subgoals_md".into(), "status".into()])
 }
 fn summary(row: &goal::Model, ids: Vec<i32>) -> TodoGoalSummary {
-    TodoGoalSummary { id: row.id.clone(), title: row.title.clone(), description_md: row.description_md.clone(), subgoals_md: row.subgoals_md.clone(), status: row.status.clone(), folder_id: row.folder_id, origin: row.origin.clone(), locked_fields: parse_locked_fields(&row.locked_fields_json), rev: row.rev, linked_conversation_ids: ids }
+    TodoGoalSummary { id: row.id.clone(), title: row.title.clone(), description_md: row.description_md.clone(), subgoals_md: row.subgoals_md.clone(), status: row.status.clone(), folder_id: row.folder_id, origin: row.origin.clone(), locked_fields: parse_locked_fields(&row.locked_fields_json), rev: row.rev, write_version: row.write_version, linked_conversation_ids: ids }
 }
 fn item(row: event::Model, title: Option<String>) -> TodoConversationTurnEventItem {
     TodoConversationTurnEventItem { id: row.id, conversation_id: row.conversation_id, conversation_title: None, turn_key: row.turn_key, goal_id: row.goal_id, goal_title: title, relation: row.relation, source: row.source, summary: row.summary, ops: serde_json::from_str(&row.ops_json).unwrap_or_default(), skipped_locked: serde_json::from_str(&row.skipped_locked_json).unwrap_or_default(), reverted_at: row.reverted_at, created_at: row.created_at }
 }
 fn emit(emitter: Option<&EventEmitter>, cid: i32, active: Option<String>, event_id: Option<String>) {
     if let Some(emitter) = emitter { emit_event(emitter, "todo://conversation-sync", TodoConversationSyncEventPayload { conversation_id: cid, active_goal_id: active, event_id, reason: None }); }
+}
+pub(crate) fn emit_turn_sync_status(emitter: &EventEmitter, conversation_id: i32, reason: &str) {
+    emit_event(emitter, "todo://conversation-sync", TodoConversationSyncEventPayload {
+        conversation_id, active_goal_id: None, event_id: None, reason: Some(reason.to_owned()),
+    });
 }
 pub async fn linked_goal_conversation_ids(db: &AppDatabase, goal_id: &str) -> Result<Vec<i32>, DbError> {
     Ok(link::Entity::find().filter(link::Column::GoalId.eq(goal_id)).all(&db.conn).await?
@@ -55,7 +60,7 @@ pub async fn is_conversation_todo_eligible<C: ConnectionTrait>(db: &C, conversat
         && automation_run::Entity::find().filter(automation_run::Column::ConversationId.eq(conversation_id)).one(db).await?.is_none()
         && automation::Entity::find().filter(automation::Column::LastRunConversationId.eq(conversation_id)).one(db).await?.is_none())
 }
-async fn linked_rows(db: &DatabaseConnection, cid: i32) -> Result<Vec<goal::Model>, DbError> {
+async fn linked_rows<C: ConnectionTrait>(db: &C, cid: i32) -> Result<Vec<goal::Model>, DbError> {
     let links = link::Entity::find().filter(link::Column::ConversationId.eq(cid)).order_by_asc(link::Column::CreatedAt).all(db).await?;
     if links.is_empty() { return Ok(Vec::new()); }
     let goal_ids: Vec<String> = links.iter().map(|l| l.goal_id.clone()).collect();
@@ -65,7 +70,7 @@ async fn linked_rows(db: &DatabaseConnection, cid: i32) -> Result<Vec<goal::Mode
     Ok(links.into_iter().filter_map(|l| goals.remove(&l.goal_id)).collect())
 }
 
-pub(super) async fn conversation_ids_by_goal(db: &DatabaseConnection, ids: &[String]) -> Result<HashMap<String, Vec<i32>>, DbError> {
+pub(super) async fn conversation_ids_by_goal<C: ConnectionTrait>(db: &C, ids: &[String]) -> Result<HashMap<String, Vec<i32>>, DbError> {
     let mut linked: HashMap<_, Vec<_>> = HashMap::new();
     if ids.is_empty() { return Ok(linked); }
     for row in link::Entity::find().filter(link::Column::GoalId.is_in(ids.iter().cloned())).all(db).await? {
@@ -74,7 +79,7 @@ pub(super) async fn conversation_ids_by_goal(db: &DatabaseConnection, ids: &[Str
     Ok(linked)
 }
 
-async fn fill_goal_titles(db: &DatabaseConnection, events: &mut [TodoConversationTurnEventItem]) -> Result<(), DbError> {
+async fn fill_goal_titles<C: ConnectionTrait>(db: &C, events: &mut [TodoConversationTurnEventItem]) -> Result<(), DbError> {
     let ids = events.iter().filter_map(|e| e.goal_id.clone()).collect::<HashSet<_>>();
     if ids.is_empty() { return Ok(()); }
     let titles: HashMap<String, String> = goal::Entity::find().select_only()
@@ -113,18 +118,29 @@ pub async fn list_turn_events(db: &DatabaseConnection, query: Option<TodoTurnEve
 }
 
 pub async fn get_conversation_context(db: &DatabaseConnection, conversation_id: i32) -> Result<TodoConversationContext, DbError> {
-    let eligible = is_conversation_todo_eligible(db, conversation_id).await?;
-    let state_row = state::Entity::find_by_id(conversation_id).one(db).await?;
-    let rows = linked_rows(db, conversation_id).await?;
+    let txn = db.begin().await?;
+    let eligible = is_conversation_todo_eligible(&txn, conversation_id).await?;
+    let state_row = state::Entity::find_by_id(conversation_id).one(&txn).await?;
+    let rows = linked_rows(&txn, conversation_id).await?;
     let goal_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-    let mut ids = conversation_ids_by_goal(db, &goal_ids).await?;
+    let mut ids = conversation_ids_by_goal(&txn, &goal_ids).await?;
     let linked_goals = rows.iter().map(|row| summary(row, ids.remove(&row.id).unwrap_or_default())).collect();
     let mut recent_events: Vec<_> = event::Entity::find().filter(event::Column::ConversationId.eq(conversation_id))
-        .order_by_desc(event::Column::CreatedAt).limit(20).all(db).await?.into_iter().map(|r| item(r, None)).collect();
-    fill_goal_titles(db, &mut recent_events).await?;
+        .order_by_desc(event::Column::CreatedAt).limit(20).all(&txn).await?.into_iter().map(|r| item(r, None)).collect();
+    fill_goal_titles(&txn, &mut recent_events).await?;
+    txn.commit().await?;
     Ok(TodoConversationContext { conversation_id, eligible, tracking_enabled: state_row.as_ref().map_or(eligible, |r| r.tracking_enabled), active_goal_id: state_row.and_then(|r| r.active_goal_id), linked_goals, recent_events })
 }
 pub async fn update_conversation_state(db: &DatabaseConnection, req: UpdateConversationTodoStateRequest, emitter: Option<&EventEmitter>) -> Result<TodoConversationContext, DbError> {
+    let txn = db.begin().await?;
+    let cid = req.conversation_id;
+    let active = save_conversation_state(&txn, req).await?;
+    txn.commit().await?;
+    emit(emitter, cid, active, None);
+    get_conversation_context(db, cid).await
+}
+
+async fn save_conversation_state<C: ConnectionTrait>(db: &C, req: UpdateConversationTodoStateRequest) -> Result<Option<String>, DbError> {
     if !is_conversation_todo_eligible(db, req.conversation_id).await? { return Err(DbError::Validation("Conversation is not eligible for TODO tracking".into())); }
     let old = state::Entity::find_by_id(req.conversation_id).one(db).await?;
     let active = req.active_goal_id.unwrap_or_else(|| old.as_ref().and_then(|r| r.active_goal_id.clone()));
@@ -136,26 +152,43 @@ pub async fn update_conversation_state(db: &DatabaseConnection, req: UpdateConve
     let tracking = req.tracking_enabled.unwrap_or_else(|| old.as_ref().map_or(true, |r| r.tracking_enabled));
     if let Some(old) = old { let mut m: state::ActiveModel = old.into(); m.active_goal_id = Set(active.clone()); m.tracking_enabled = Set(tracking); m.updated_at = Set(Utc::now()); m.update(db).await?; }
     else { state::ActiveModel { conversation_id: Set(req.conversation_id), tracking_enabled: Set(tracking), active_goal_id: Set(active.clone()), last_synced_turn_key: Set(None), updated_at: Set(Utc::now()) }.insert(db).await?; }
-    emit(emitter, req.conversation_id, active, None);
-    get_conversation_context(db, req.conversation_id).await
+    Ok(active)
 }
-async fn ensure_link<C: sea_orm::ConnectionTrait>(db: &C, cid: i32, goal_id: &str, primary: bool) -> Result<bool, DbError> {
-    if link::Entity::find().filter(link::Column::ConversationId.eq(cid)).filter(link::Column::GoalId.eq(goal_id)).one(db).await?.is_some() { return Ok(false); }
+
+async fn bump_goal_for_link<C: ConnectionTrait>(db: &C, id: &str) -> Result<(), DbError> {
+    goal::Entity::update_many().filter(goal::Column::Id.eq(id))
+        .col_expr(goal::Column::WriteVersion, Expr::col(goal::Column::WriteVersion).add(1))
+        .exec(db).await.map_err(|error| goal_write_error(error, id))?;
+    Ok(())
+}
+
+async fn ensure_link<C: ConnectionTrait>(db: &C, cid: i32, goal_id: &str, primary: bool) -> Result<Option<CreatedLinkSnapshot>, DbError> {
+    if link::Entity::find().filter(link::Column::ConversationId.eq(cid)).filter(link::Column::GoalId.eq(goal_id)).one(db).await?.is_some() { return Ok(None); }
     let now = Utc::now();
-    link::ActiveModel { id: Set(uuid::Uuid::new_v4().to_string()), goal_id: Set(goal_id.into()), conversation_id: Set(cid), role: Set(if primary { "primary" } else { "participant" }.into()), created_at: Set(now), updated_at: Set(now) }.insert(db).await?;
-    Ok(true)
+    let id = uuid::Uuid::new_v4().to_string();
+    link::ActiveModel { id: Set(id.clone()), goal_id: Set(goal_id.into()), conversation_id: Set(cid), role: Set(if primary { "primary" } else { "participant" }.into()), created_at: Set(now), updated_at: Set(now) }.insert(db).await.map_err(|error| goal_write_error(error, goal_id))?;
+    bump_goal_for_link(db, goal_id).await?;
+    Ok(Some(CreatedLinkSnapshot::Exact { goal_id: goal_id.into(), conversation_id: cid, link_id: id }))
 }
 pub async fn link_conversation_goal(db: &DatabaseConnection, req: LinkConversationGoalRequest, emitter: Option<&EventEmitter>) -> Result<TodoConversationContext, DbError> {
-    if !is_conversation_todo_eligible(db, req.conversation_id).await? { return Err(DbError::Validation("Conversation is not eligible".into())); }
-    if goal::Entity::find_by_id(req.goal_id.clone()).one(db).await?.is_none() { return Err(DbError::NotFound(format!("TODO goal {}", req.goal_id))); }
-    let primary = linked_rows(db, req.conversation_id).await?.is_empty();
-    ensure_link(db, req.conversation_id, &req.goal_id, primary).await?;
-    if req.set_active.unwrap_or(primary) { update_conversation_state(db, UpdateConversationTodoStateRequest { conversation_id: req.conversation_id, tracking_enabled: None, active_goal_id: Some(Some(req.goal_id)) }, emitter).await }
-    else { let context = get_conversation_context(db, req.conversation_id).await?; emit(emitter, req.conversation_id, context.active_goal_id.clone(), None); Ok(context) }
+    let txn = db.begin().await?;
+    let cid = req.conversation_id;
+    if !is_conversation_todo_eligible(&txn, cid).await? { return Err(DbError::Validation("Conversation is not eligible".into())); }
+    if goal::Entity::find_by_id(&req.goal_id).one(&txn).await?.is_none() { return Err(DbError::NotFound(format!("TODO goal {}", req.goal_id))); }
+    let primary = linked_rows(&txn, cid).await?.is_empty();
+    ensure_link(&txn, cid, &req.goal_id, primary).await?;
+    if req.set_active.unwrap_or(primary) {
+        save_conversation_state(&txn, UpdateConversationTodoStateRequest { conversation_id: cid, tracking_enabled: None, active_goal_id: Some(Some(req.goal_id)) }).await?;
+    }
+    txn.commit().await?;
+    let context = get_conversation_context(db, cid).await?;
+    emit(emitter, cid, context.active_goal_id.clone(), None);
+    Ok(context)
 }
 pub async fn unlink_conversation_goal(db: &DatabaseConnection, req: UnlinkConversationGoalRequest, emitter: Option<&EventEmitter>) -> Result<TodoConversationContext, DbError> {
     let txn = db.begin().await?;
-    link::Entity::delete_many().filter(link::Column::ConversationId.eq(req.conversation_id)).filter(link::Column::GoalId.eq(req.goal_id.clone())).exec(&txn).await?;
+    let removed = link::Entity::delete_many().filter(link::Column::ConversationId.eq(req.conversation_id)).filter(link::Column::GoalId.eq(req.goal_id.clone())).exec(&txn).await.map_err(|error| goal_write_error(error, &req.goal_id))?;
+    if removed.rows_affected > 0 { bump_goal_for_link(&txn, &req.goal_id).await?; }
     if let Some(old) = state::Entity::find_by_id(req.conversation_id).one(&txn).await? {
         if old.active_goal_id.as_deref() == Some(&req.goal_id) { let mut m: state::ActiveModel = old.into(); m.active_goal_id = Set(None); m.updated_at = Set(Utc::now()); m.update(&txn).await?; }
     }
@@ -164,7 +197,8 @@ pub async fn unlink_conversation_goal(db: &DatabaseConnection, req: UnlinkConver
     emit(emitter, req.conversation_id, context.active_goal_id.clone(), None);
     Ok(context)
 }
-pub async fn prepare_conversation_turn_todo_injection(
+#[cfg(test)]
+async fn prepare_conversation_turn_todo_injection(
     db: &DatabaseConnection,
     emitter: Option<&EventEmitter>,
     cid: i32,
@@ -173,6 +207,31 @@ pub async fn prepare_conversation_turn_todo_injection(
     first_prompt_title: Option<String>,
     user_prompt_preview: Option<String>,
 ) -> Result<Option<(String, PendingTodoTurnMeta)>, DbError> {
+    if configure_turn_tracking(db, emitter, cid, track_todo_goal).await? != Some(true) {
+        return Ok(None);
+    }
+    build_turn_injection(db, cid, turn_key, first_prompt_title, user_prompt_preview).await
+}
+
+pub(crate) async fn should_wait_for_turn_tracking(
+    db: &DatabaseConnection,
+    cid: i32,
+    requested: Option<bool>,
+) -> Result<bool, DbError> {
+    if requested == Some(false) || !is_conversation_todo_eligible(db, cid).await? { return Ok(false); }
+    Ok(match requested {
+        Some(enabled) => enabled,
+        None => state::Entity::find_by_id(cid).one(db).await?.is_none_or(|row| row.tracking_enabled),
+    })
+}
+
+/// None means this conversation is outside TODO tracking altogether.
+pub(crate) async fn configure_turn_tracking<C: ConnectionTrait>(
+    db: &C,
+    emitter: Option<&EventEmitter>,
+    cid: i32,
+    track_todo_goal: Option<bool>,
+) -> Result<Option<bool>, DbError> {
     if !is_conversation_todo_eligible(db, cid).await? {
         return Ok(None);
     }
@@ -193,8 +252,18 @@ pub async fn prepare_conversation_turn_todo_injection(
         }
         _ => {}
     }
-    if !enabled { return Ok(None); }
+    Ok(Some(enabled))
+}
+
+pub(crate) async fn build_turn_injection(
+    db: &DatabaseConnection,
+    cid: i32,
+    turn_key: String,
+    first_prompt_title: Option<String>,
+    user_prompt_preview: Option<String>,
+) -> Result<Option<(String, PendingTodoTurnMeta)>, DbError> {
     let context = get_conversation_context(db, cid).await?;
+    if !context.eligible || !context.tracking_enabled { return Ok(None); }
     let mut linked = context.linked_goals;
     let active = context.active_goal_id.as_ref().and_then(|id| linked.iter().position(|g| &g.id == id)).map(|idx| linked.remove(idx));
     let folder_id = conversation::Entity::find_by_id(cid).one(db).await?.map(|r| r.folder_id);
@@ -220,15 +289,18 @@ pub async fn prepare_conversation_turn_todo_injection(
 }
 
 pub async fn mark_conversation_turn_skipped(db: &DatabaseConnection, conversation_id: i32, turn_key: &str) -> Result<(), DbError> {
-    if !is_conversation_todo_eligible(db, conversation_id).await? { return Ok(()); }
-    if let Some(row) = state::Entity::find_by_id(conversation_id).one(db).await? {
-        if row.last_synced_turn_key.is_none() {
-            let mut m: state::ActiveModel = row.into();
-            m.last_synced_turn_key = Set(Some(format!("skipped:{turn_key}")));
-            m.updated_at = Set(Utc::now());
-            m.update(db).await?;
-        }
-    }
+    let txn = db.begin().await?;
+    if !is_conversation_todo_eligible(&txn, conversation_id).await? { return Ok(()); }
+    txn.execute(Statement::from_sql_and_values(DbBackend::Sqlite,
+        "INSERT INTO todo_conversation_turn_receipt (conversation_id, turn_key) VALUES (?, ?) ON CONFLICT DO NOTHING",
+        [conversation_id.into(), turn_key.to_owned().into()],
+    )).await?;
+    state::Entity::update_many().filter(state::Column::ConversationId.eq(conversation_id))
+        .filter(state::Column::LastSyncedTurnKey.is_null())
+        .col_expr(state::Column::LastSyncedTurnKey, Expr::value(format!("skipped:{turn_key}")))
+        .col_expr(state::Column::UpdatedAt, Expr::value(Utc::now()))
+        .exec(&txn).await?;
+    txn.commit().await?;
     Ok(())
 }
 
@@ -237,7 +309,30 @@ struct BeforeGoalSnapshot { id: String, title: String, description_md: String, s
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CreatedGoalSnapshot { goal_id: String, final_turn_rev: i32 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct BeforeSnapshot { previous_active_goal_id: Option<String>, after_active_goal_id: Option<String>, touched_goals: Vec<BeforeGoalSnapshot>, created_goals: Vec<CreatedGoalSnapshot>, created_links: Vec<(String, i32)> }
+struct BeforeSnapshot { previous_active_goal_id: Option<String>, after_active_goal_id: Option<String>, touched_goals: Vec<BeforeGoalSnapshot>, created_goals: Vec<CreatedGoalSnapshot>, created_links: Vec<CreatedLinkSnapshot> }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum CreatedLinkSnapshot {
+    Exact { goal_id: String, conversation_id: i32, link_id: String },
+    Legacy(String, i32),
+}
+
+impl CreatedLinkSnapshot {
+    fn pair(&self) -> (&str, i32) {
+        match self {
+            Self::Exact { goal_id, conversation_id, .. } | Self::Legacy(goal_id, conversation_id) => (goal_id, *conversation_id),
+        }
+    }
+
+    fn owns(&self, live: &link::Model, event_created_at: DateTime<Utc>) -> bool {
+        self.pair() == (live.goal_id.as_str(), live.conversation_id) && match self {
+            Self::Exact { link_id, .. } => live.id == *link_id,
+            // A tie cannot establish which operation created the live row.
+            Self::Legacy(..) => live.created_at < event_created_at,
+        }
+    }
+}
 fn snapshot_goal(snapshot: &mut BeforeSnapshot, row: &goal::Model) {
     if snapshot.created_goals.iter().any(|g| g.goal_id == row.id) { return; }
     if !snapshot.touched_goals.iter().any(|g| g.id == row.id) { snapshot.touched_goals.push(BeforeGoalSnapshot { id: row.id.clone(), title: row.title.clone(), description_md: row.description_md.clone(), subgoals_md: row.subgoals_md.clone(), status: row.status.clone(), locked_fields_json: row.locked_fields_json.clone(), before_rev: Some(row.rev), after_rev: row.rev }); }
@@ -247,24 +342,53 @@ fn resolve_goal(reference: Option<&str>, active: &Option<String>, refs: &HashMap
     refs.get(reference).cloned().or_else(|| linked_ids.contains(reference).then(|| reference.to_owned()))
 }
 fn trim_title(text: &str) -> String { text.trim().chars().take(24).collect::<String>().trim().to_owned() }
-async fn sync_markdown_best_effort(db: &DatabaseConnection, ids: &HashSet<String>) {
-    for id in ids {
-        let Some(row) = goal::Entity::find_by_id(id.clone()).one(db).await.ok().flatten() else { continue; };
-        if !row.md_sync_enabled { continue; }
-        let Some(path) = row.md_sync_path.as_deref() else { continue; };
-        let app = crate::db::AppDatabase { conn: db.clone() };
-        if let Ok(detail) = super::get_goal(&app, id).await {
-            if let Err(error) = crate::todo_fs::atomic_write_markdown(Path::new(path), &crate::todo_fs::build_goal_markdown(&detail)) { tracing::warn!(goal_id = %id, error = %error, "TODO markdown sync failed"); }
+fn spawn_markdown(db: &DatabaseConnection, ids: HashSet<String>, emitter: Option<&EventEmitter>) {
+    if ids.is_empty() { return; }
+    let db = db.clone();
+    let emitter = emitter.cloned();
+    tokio::spawn(async move {
+        for id in ids {
+            markdown::publish_best_effort(&db, &id, emitter.as_ref()).await;
         }
+    });
+}
+
+pub(crate) struct CommittedTodoTurn {
+    event: TodoConversationTurnEventItem,
+    changed: HashSet<String>,
+}
+
+impl CommittedTodoTurn {
+    pub(crate) fn after_commit(self, db: &DatabaseConnection, emitter: &EventEmitter) {
+        emit(Some(emitter), self.event.conversation_id, self.event.goal_id, Some(self.event.id));
+        spawn_markdown(db, self.changed, Some(emitter));
     }
 }
 
-pub async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: PendingTodoTurnMeta, assistant_text: Option<&str>, emitter: &EventEmitter) -> Result<Option<TodoConversationTurnEventItem>, DbError> {
+#[cfg(test)]
+async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: PendingTodoTurnMeta, assistant_text: Option<&str>, emitter: &EventEmitter) -> Result<Option<TodoConversationTurnEventItem>, DbError> {
+    Ok(commit_conversation_turn_todo(db, &meta, assistant_text).await?.map(|committed| {
+        let item = committed.event.clone();
+        committed.after_commit(db, emitter);
+        item
+    }))
+}
+
+pub(crate) async fn commit_conversation_turn_todo(db: &DatabaseConnection, meta: &PendingTodoTurnMeta, assistant_text: Option<&str>) -> Result<Option<CommittedTodoTurn>, DbError> {
     let txn = db.begin().await?;
     if !is_conversation_todo_eligible(&txn, meta.conversation_id).await? { return Ok(None); }
     if event::Entity::find().filter(event::Column::ConversationId.eq(meta.conversation_id)).filter(event::Column::TurnKey.eq(meta.turn_key.clone())).one(&txn).await?.is_some() { return Ok(None); }
     let Some(state_row) = state::Entity::find_by_id(meta.conversation_id).one(&txn).await? else { return Ok(None); };
-    if !state_row.tracking_enabled { return Ok(None); }
+    // Only a turn admitted with a TODO context has metadata. A later toggle
+    // controls future turns and must not discard this queued turn's patch.
+    if state_row.last_synced_turn_key.as_deref() == Some(format!("skipped:{}", meta.turn_key).as_str()) { return Ok(None); }
+    if state_row.last_synced_turn_key.as_deref() == Some(meta.turn_key.as_str())
+        || txn.query_one(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "SELECT 1 FROM todo_conversation_turn_receipt WHERE conversation_id = ? AND turn_key = ?",
+            [meta.conversation_id.into(), meta.turn_key.clone().into()],
+        )).await?.is_some() {
+        return Ok(None);
+    }
     let is_first_synced_turn = state_row.last_synced_turn_key.is_none();
     let Some(conv) = conversation::Entity::find_by_id(meta.conversation_id).one(&txn).await? else { return Ok(None); };
     let patch = assistant_text.and_then(todo_sync::extract_codeg_todo_block);
@@ -278,7 +402,7 @@ pub async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pe
     let mut changed: HashSet<String> = HashSet::new();
     let mut ops = Vec::new();
     let mut skipped_locked = Vec::new();
-    let refs = meta.goal_ref_map;
+    let refs = &meta.goal_ref_map;
     let mut linked_ids: HashSet<String> = link::Entity::find().filter(link::Column::ConversationId.eq(meta.conversation_id)).all(&txn).await?.into_iter().map(|row| row.goal_id).collect();
     let mut added_budget = 6;
     let mut created_budget = 2;
@@ -293,25 +417,25 @@ pub async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pe
                     let id = uuid::Uuid::new_v4().to_string();
                     let mut blocks = Vec::new();
                     todo_sync::append_subgoals(&mut blocks, &id, None, &op.subgoals, &HashMap::new(), &HashMap::new(), &mut added_budget);
-                    let row = goal::ActiveModel { id: Set(id.clone()), title: Set(title.clone()), description_md: Set(op.description_md.unwrap_or_default()), subgoals_md: Set(todo_sync::serialize_subgoals_md(&blocks)), status: Set("active".into()), origin: Set("agent".into()), locked_fields_json: Set("[]".into()), rev: Set(1), priority: Set("medium".into()), folder_id: Set(Some(conv.folder_id)), color: Set("#3b82f6".into()), due_date: Set(None), pinned: Set(false), tags_json: Set("[]".into()), md_sync_enabled: Set(false), md_sync_path: Set(None), md_last_synced_at: Set(None), sort_order: Set(0), created_at: Set(now), updated_at: Set(now) }.insert(&txn).await?;
+                    let row = goal::ActiveModel { id: Set(id.clone()), title: Set(title.clone()), description_md: Set(op.description_md.unwrap_or_default()), subgoals_md: Set(todo_sync::serialize_subgoals_md(&blocks)), status: Set("active".into()), origin: Set("agent".into()), locked_fields_json: Set("[]".into()), rev: Set(1), write_version: Set(1), priority: Set("medium".into()), folder_id: Set(Some(conv.folder_id)), color: Set("#3b82f6".into()), due_date: Set(None), pinned: Set(false), tags_json: Set("[]".into()), md_sync_enabled: Set(false), md_sync_path: Set(None), md_last_synced_at: Set(None), sort_order: Set(0), created_at: Set(now), updated_at: Set(now) }.insert(&txn).await?;
                     let primary = link::Entity::find().filter(link::Column::ConversationId.eq(meta.conversation_id)).one(&txn).await?.is_none();
-                    ensure_link(&txn, meta.conversation_id, &id, primary).await?;
-                    snapshot.created_links.push((id.clone(), meta.conversation_id)); snapshot.created_goals.push(CreatedGoalSnapshot { goal_id: id.clone(), final_turn_rev: row.rev });
+                    snapshot.created_links.extend(ensure_link(&txn, meta.conversation_id, &id, primary).await?);
+                    snapshot.created_goals.push(CreatedGoalSnapshot { goal_id: id.clone(), final_turn_rev: row.rev });
                     linked_ids.insert(id.clone());
                     active = Some(id.clone());
                     changed.insert(id.clone());
                     ops.push(TodoTurnOpSummary { op: "create_goal".into(), goal_id: Some(id), goal_title: Some(title), detail: String::new() });
                 }
                 "switch_goal" => {
-                    let Some(id) = resolve_goal(op.goal_ref.as_deref(), &None, &refs, &linked_ids) else { continue; };
+                    let Some(id) = resolve_goal(op.goal_ref.as_deref(), &None, refs, &linked_ids) else { continue; };
                     if goal::Entity::find_by_id(id.clone()).one(&txn).await?.is_none() { continue; }
-                    if ensure_link(&txn, meta.conversation_id, &id, false).await? { snapshot.created_links.push((id.clone(), meta.conversation_id)); linked_ids.insert(id.clone()); }
+                    if let Some(created) = ensure_link(&txn, meta.conversation_id, &id, false).await? { snapshot.created_links.push(created); linked_ids.insert(id.clone()); }
                     if active.as_deref() != Some(&id) { active = Some(id.clone()); }
                     let title = goal::Entity::find_by_id(id.clone()).one(&txn).await?.map(|r| r.title);
                     ops.push(TodoTurnOpSummary { op: "switch_goal".into(), goal_id: Some(id), goal_title: title, detail: String::new() });
                 }
                 "update_goal" | "add_subgoals" | "split_subgoal" | "toggle_subgoal" => {
-                    let Some(id) = resolve_goal(op.goal_ref.as_deref(), &active, &refs, &linked_ids) else { continue; };
+                    let Some(id) = resolve_goal(op.goal_ref.as_deref(), &active, refs, &linked_ids) else { continue; };
                     if link::Entity::find().filter(link::Column::ConversationId.eq(meta.conversation_id)).filter(link::Column::GoalId.eq(id.clone())).one(&txn).await?.is_none() { continue; }
                     let Some(old) = goal::Entity::find_by_id(id.clone()).one(&txn).await? else { continue; };
                     let locked = parse_locked_fields(&old.locked_fields_json);
@@ -342,7 +466,8 @@ pub async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pe
                     }
                     if modified {
                         snapshot_goal(&mut snapshot, &old);
-                        row.rev = Set(old.rev + 1); row.updated_at = Set(Utc::now()); row.update(&txn).await?;
+                        row.rev = Set(old.rev + 1); row.updated_at = Set(Utc::now());
+                        save_goal(&txn, &id, old.write_version, row).await?;
                         changed.insert(id.clone());
                         ops.push(TodoTurnOpSummary { op: op.op.clone(), goal_id: Some(id), goal_title: Some(old.title), detail: if fields.is_empty() { op.target_ref.or(op.parent_ref).unwrap_or_default() } else { fields.join(", ") } });
                     }
@@ -357,16 +482,20 @@ pub async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pe
         let title = trim_title(seed);
         let title = if title.is_empty() { "会话目标".to_owned() } else { title };
         let id = uuid::Uuid::new_v4().to_string(); let now = Utc::now();
-        goal::ActiveModel { id: Set(id.clone()), title: Set(title.clone()), description_md: Set(meta.user_prompt_preview.unwrap_or_default()), subgoals_md: Set(String::new()), status: Set("active".into()), origin: Set("system".into()), locked_fields_json: Set("[]".into()), rev: Set(1), priority: Set("medium".into()), folder_id: Set(Some(conv.folder_id)), color: Set("#3b82f6".into()), due_date: Set(None), pinned: Set(false), tags_json: Set("[]".into()), md_sync_enabled: Set(false), md_sync_path: Set(None), md_last_synced_at: Set(None), sort_order: Set(0), created_at: Set(now), updated_at: Set(now) }.insert(&txn).await?;
-        ensure_link(&txn, meta.conversation_id, &id, true).await?;
-        snapshot.created_links.push((id.clone(), meta.conversation_id)); snapshot.created_goals.push(CreatedGoalSnapshot { goal_id: id.clone(), final_turn_rev: 1 });
+        goal::ActiveModel { id: Set(id.clone()), title: Set(title.clone()), description_md: Set(meta.user_prompt_preview.clone().unwrap_or_default()), subgoals_md: Set(String::new()), status: Set("active".into()), origin: Set("system".into()), locked_fields_json: Set("[]".into()), rev: Set(1), write_version: Set(1), priority: Set("medium".into()), folder_id: Set(Some(conv.folder_id)), color: Set("#3b82f6".into()), due_date: Set(None), pinned: Set(false), tags_json: Set("[]".into()), md_sync_enabled: Set(false), md_sync_path: Set(None), md_last_synced_at: Set(None), sort_order: Set(0), created_at: Set(now), updated_at: Set(now) }.insert(&txn).await?;
+        snapshot.created_links.extend(ensure_link(&txn, meta.conversation_id, &id, true).await?);
+        snapshot.created_goals.push(CreatedGoalSnapshot { goal_id: id.clone(), final_turn_rev: 1 });
         active = Some(id.clone()); changed.insert(id.clone());
         relation = "fallback_create".into(); source = "fallback".into(); summary_text = title.clone();
         ops.push(TodoTurnOpSummary { op: "create_goal".into(), goal_id: Some(id), goal_title: Some(title), detail: "Turn 1 fallback".into() });
     }
     if ops.is_empty() && skipped_locked.is_empty() && active == state_row.active_goal_id {
+        txn.execute(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "INSERT INTO todo_conversation_turn_receipt (conversation_id, turn_key) VALUES (?, ?)",
+            [meta.conversation_id.into(), meta.turn_key.clone().into()],
+        )).await?;
         let mut m: state::ActiveModel = state_row.into();
-        m.last_synced_turn_key = Set(Some(meta.turn_key));
+        m.last_synced_turn_key = Set(Some(meta.turn_key.clone()));
         m.updated_at = Set(Utc::now());
         m.update(&txn).await?;
         txn.commit().await?;
@@ -386,22 +515,26 @@ pub async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pe
     for before in &mut snapshot.touched_goals {
         if let Some(row) = goal::Entity::find_by_id(before.id.clone()).one(&txn).await? { before.after_rev = row.rev; }
     }
-    let event_id = uuid::Uuid::new_v4().to_string();
-    let event_goal = active.clone();
-    let row = event::ActiveModel { id: Set(event_id.clone()), conversation_id: Set(meta.conversation_id), turn_key: Set(meta.turn_key), goal_id: Set(event_goal.clone()), relation: Set(relation), source: Set(source), summary: Set(summary_text), ops_json: Set(json(&ops)?), skipped_locked_json: Set(json(&skipped_locked)?), before_snapshot_json: Set(json(&snapshot)?), reverted_at: Set(None), created_at: Set(Utc::now()) }.insert(&txn).await?;
+    let title = if let Some(id) = &active { goal::Entity::find_by_id(id).one(&txn).await?.map(|r| r.title) } else { None };
+    let row = event::ActiveModel { id: Set(uuid::Uuid::new_v4().to_string()), conversation_id: Set(meta.conversation_id), turn_key: Set(meta.turn_key.clone()), goal_id: Set(active), relation: Set(relation), source: Set(source), summary: Set(summary_text), ops_json: Set(json(&ops)?), skipped_locked_json: Set(json(&skipped_locked)?), before_snapshot_json: Set(json(&snapshot)?), reverted_at: Set(None), created_at: Set(Utc::now()) }.insert(&txn).await?;
     txn.commit().await?;
-    sync_markdown_best_effort(db, &changed).await;
-    emit(Some(emitter), meta.conversation_id, active, Some(event_id));
-    let title = if let Some(id) = &event_goal { goal::Entity::find_by_id(id.clone()).one(db).await?.map(|r| r.title) } else { None };
-    Ok(Some(item(row, title)))
+    Ok(Some(CommittedTodoTurn { event: item(row, title), changed }))
 }
 
 struct SettledMutations {
     changed: HashSet<String>,
+    deleted: HashSet<String>,
     remaining_touched_goals: Vec<BeforeGoalSnapshot>,
     remaining_created_goals: Vec<CreatedGoalSnapshot>,
-    remaining_created_links: Vec<(String, i32)>,
+    remaining_created_links: Vec<CreatedLinkSnapshot>,
 }
+
+async fn only_owned_links<C: ConnectionTrait>(db: &C, id: &str, owner: &event::Model, snapshot: &BeforeSnapshot) -> Result<bool, DbError> {
+    let links = link::Entity::find().filter(link::Column::GoalId.eq(id)).all(db).await?;
+    // Check every surviving link before allowing the goal's cascading delete.
+    Ok(links.iter().all(|live| snapshot.created_links.iter().any(|created| created.owns(live, owner.created_at))))
+}
+
 async fn settle_turn_mutations<C: sea_orm::ConnectionTrait>(db: &C, row: &event::Model, snapshot: &BeforeSnapshot) -> Result<SettledMutations, DbError> {
     let cid = row.conversation_id;
     let other_events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).filter(event::Column::Id.ne(row.id.clone())).filter(event::Column::RevertedAt.is_null()).all(db).await?;
@@ -414,7 +547,7 @@ async fn settle_turn_mutations<C: sea_orm::ConnectionTrait>(db: &C, row: &event:
         if let Ok(before) = serde_json::from_str::<BeforeSnapshot>(&other.before_snapshot_json) {
             for goal in before.touched_goals { other_referenced_goals.insert(goal.id); }
             for goal in before.created_goals { other_referenced_goals.insert(goal.goal_id); }
-            for (id, _) in before.created_links { other_referenced_goals.insert(id); }
+            for link in before.created_links { other_referenced_goals.insert(link.pair().0.to_owned()); }
         }
     }
     let mut changed = HashSet::new();
@@ -423,44 +556,50 @@ async fn settle_turn_mutations<C: sea_orm::ConnectionTrait>(db: &C, row: &event:
         if let Some(current) = goal::Entity::find_by_id(before.id.clone()).one(db).await? {
             // A later manual edit increments rev. Preserve it during undo.
             if current.rev != before.after_rev { remaining_touched_goals.push(before.clone()); continue; }
+            let version = current.write_version;
             let mut m: goal::ActiveModel = current.into();
-            m.title = Set(before.title.clone()); m.description_md = Set(before.description_md.clone()); m.subgoals_md = Set(before.subgoals_md.clone()); m.status = Set(before.status.clone()); m.locked_fields_json = Set(before.locked_fields_json.clone()); m.rev = Set(before.before_rev.unwrap_or_else(|| before.after_rev.saturating_sub(1))); m.updated_at = Set(Utc::now()); m.update(db).await?;
+            m.title = Set(before.title.clone()); m.description_md = Set(before.description_md.clone()); m.subgoals_md = Set(before.subgoals_md.clone()); m.status = Set(before.status.clone()); m.locked_fields_json = Set(before.locked_fields_json.clone()); m.rev = Set(before.before_rev.unwrap_or_else(|| before.after_rev.saturating_sub(1))); m.updated_at = Set(Utc::now());
+            save_goal(db, &before.id, version, m).await?;
             changed.insert(before.id.clone());
         }
     }
     let mut remaining_created_goals = Vec::new();
+    let mut deleted = HashSet::new();
     for created in &snapshot.created_goals {
         let id = &created.goal_id;
         if let Some(current) = goal::Entity::find_by_id(id.clone()).one(db).await? {
-            let other_link = link::Entity::find().filter(link::Column::GoalId.eq(id.clone())).filter(link::Column::ConversationId.ne(cid)).one(db).await?.is_some();
             let attachment_count = todo_attachment::Entity::find().filter(todo_attachment::Column::GoalId.eq(id.clone())).count(db).await?;
-            if current.rev == created.final_turn_rev && attachment_count == 0 && !other_link && !other_referenced_goals.contains(id) {
-                goal::Entity::delete_by_id(id.clone()).exec(db).await?;
+            if current.rev == created.final_turn_rev && attachment_count == 0
+                && !other_referenced_goals.contains(id) && only_owned_links(db, id, row, snapshot).await? {
+                goal::Entity::delete_by_id(id.clone()).exec(db).await.map_err(|error| goal_write_error(error, id))?;
+                deleted.insert(id.clone());
             } else {
                 remaining_created_goals.push(created.clone());
-                if !other_referenced_goals.contains(id) {
-                    link::Entity::delete_many().filter(link::Column::ConversationId.eq(cid)).filter(link::Column::GoalId.eq(id.clone())).exec(db).await?;
-                }
             }
         }
     }
     let mut remaining_created_links = Vec::new();
-    for (id, link_cid) in &snapshot.created_links {
+    for created in &snapshot.created_links {
+        let (id, link_cid) = created.pair();
         if other_referenced_goals.contains(id) {
-            remaining_created_links.push((id.clone(), *link_cid));
-        } else {
-            link::Entity::delete_many().filter(link::Column::ConversationId.eq(*link_cid)).filter(link::Column::GoalId.eq(id.clone())).exec(db).await?;
+            remaining_created_links.push(created.clone());
+        } else if let Some(live) = link::Entity::find().filter(link::Column::ConversationId.eq(link_cid)).filter(link::Column::GoalId.eq(id)).one(db).await? {
+            if created.owns(&live, row.created_at) {
+                link::Entity::delete_by_id(live.id).exec(db).await.map_err(|error| goal_write_error(error, id))?;
+                bump_goal_for_link(db, id).await?;
+                changed.insert(id.to_owned());
+            }
         }
     }
-    Ok(SettledMutations { changed, remaining_touched_goals, remaining_created_goals, remaining_created_links })
+    Ok(SettledMutations { changed, deleted, remaining_touched_goals, remaining_created_goals, remaining_created_links })
 }
 
-async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event::Model, snapshot: &BeforeSnapshot, keep: Option<&str>) -> Result<(), DbError> {
+async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event::Model, snapshot: &BeforeSnapshot, keep: Option<&str>, deleted: &mut HashSet<String>) -> Result<(), DbError> {
     let cid = row.conversation_id;
     let mut referenced = HashSet::new();
     if let Some(id) = &row.goal_id { referenced.insert(id.clone()); }
     referenced.extend(snapshot.touched_goals.iter().map(|g| g.id.clone()));
-    for (id, _) in &snapshot.created_links { referenced.insert(id.clone()); }
+    referenced.extend(snapshot.created_links.iter().map(|link| link.pair().0.to_owned()));
     if let Some(id) = keep { referenced.remove(id); }
     let events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).all(db).await?;
     for earlier in events.iter().filter(|e| e.reverted_at.is_some() && e.id != row.id) {
@@ -470,25 +609,14 @@ async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event:
             let Some(current) = goal::Entity::find_by_id(id.clone()).one(db).await? else { continue; };
             if current.rev != created.final_turn_rev { continue; }
             if todo_attachment::Entity::find().filter(todo_attachment::Column::GoalId.eq(id.clone())).count(db).await? != 0 { continue; }
-            let links = link::Entity::find().filter(link::Column::GoalId.eq(id.clone()));
-            let other_conv_links = links.clone().filter(link::Column::ConversationId.ne(cid)).count(db).await?;
-            if other_conv_links != 0 { continue; }
             let referenced_by_live_event = events.iter().filter(|e| e.reverted_at.is_none() && e.id != row.id).any(|e| {
                 e.goal_id.as_deref() == Some(id.as_str())
                     || serde_json::from_str::<Vec<TodoTurnOpSummary>>(&e.ops_json).map(|ops| ops.iter().any(|op| op.goal_id.as_deref() == Some(id.as_str()))).unwrap_or(true)
-                    || serde_json::from_str::<BeforeSnapshot>(&e.before_snapshot_json).map(|snap| snap.touched_goals.iter().any(|g| &g.id == id) || snap.created_goals.iter().any(|g| &g.goal_id == id) || snap.created_links.iter().any(|(goal_id, _)| goal_id == id)).unwrap_or(true)
+                    || serde_json::from_str::<BeforeSnapshot>(&e.before_snapshot_json).map(|snap| snap.touched_goals.iter().any(|g| &g.id == id) || snap.created_goals.iter().any(|g| &g.goal_id == id) || snap.created_links.iter().any(|link| link.pair().0 == id)).unwrap_or(true)
             });
-            if referenced_by_live_event { continue; }
-            if let Some(existing) = links.filter(link::Column::ConversationId.eq(cid)).one(db).await? {
-                // A later link with the same pair may have been added manually.
-                if existing.created_at > earlier.created_at
-                    || !before.created_links.iter().any(|(gid, link_cid)| gid == id && *link_cid == cid)
-                {
-                    continue;
-                }
-                link::Entity::delete_by_id(existing.id).exec(db).await?;
-            }
-            goal::Entity::delete_by_id(id.clone()).exec(db).await?;
+            if referenced_by_live_event || !only_owned_links(db, id, earlier, &before).await? { continue; }
+            goal::Entity::delete_by_id(id.clone()).exec(db).await.map_err(|error| goal_write_error(error, id))?;
+            deleted.insert(id.clone());
         }
     }
     Ok(())
@@ -502,8 +630,8 @@ pub async fn undo_conversation_turn_event(db: &DatabaseConnection, event_id: &st
     let snapshot: BeforeSnapshot = serde_json::from_str(&row.before_snapshot_json).map_err(|e| DbError::Validation(e.to_string()))?;
     let other_events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).filter(event::Column::Id.ne(row.id.clone())).filter(event::Column::RevertedAt.is_null()).all(&txn).await?;
     let has_newer_active_event = other_events.iter().any(|other| other.created_at > row.created_at || (other.created_at == row.created_at && other.id > row.id));
-    let settled = settle_turn_mutations(&txn, &row, &snapshot).await?;
-    delete_deferred_reverted_goals(&txn, &row, &snapshot, None).await?;
+    let mut settled = settle_turn_mutations(&txn, &row, &snapshot).await?;
+    delete_deferred_reverted_goals(&txn, &row, &snapshot, None, &mut settled.deleted).await?;
     if let Some(current) = state::Entity::find_by_id(cid).one(&txn).await? {
         let current_linked = if let Some(id) = &current.active_goal_id { link::Entity::find().filter(link::Column::ConversationId.eq(cid)).filter(link::Column::GoalId.eq(id.clone())).one(&txn).await?.is_some() } else { false };
         if (!has_newer_active_event && (current.active_goal_id == snapshot.after_active_goal_id || !current_linked)) || (current.active_goal_id.is_some() && !current_linked) {
@@ -518,7 +646,8 @@ pub async fn undo_conversation_turn_event(db: &DatabaseConnection, event_id: &st
     }
     let mut m: event::ActiveModel = row.into(); m.reverted_at = Set(Some(Utc::now())); m.update(&txn).await?;
     txn.commit().await?;
-    sync_markdown_best_effort(db, &settled.changed).await;
+    for id in settled.deleted { emit_goal_changed_sync_for_conversations(emitter, &id, "goal_deleted", &[cid]); }
+    spawn_markdown(db, settled.changed, emitter);
     let context = get_conversation_context(db, cid).await?;
     emit(emitter, cid, context.active_goal_id.clone(), Some(event_id.to_owned()));
     Ok(context)
@@ -539,20 +668,20 @@ pub async fn rebind_conversation_turn_event(db: &DatabaseConnection, req: Rebind
     if snapshot.created_goals.iter().any(|created| created.goal_id == req.target_goal_id) {
         return Err(DbError::Validation("cannot rebind to a goal created by the same turn".into()));
     }
-    let settled = settle_turn_mutations(&txn, &row, &snapshot).await?;
-    delete_deferred_reverted_goals(&txn, &row, &snapshot, Some(&req.target_goal_id)).await?;
+    let mut settled = settle_turn_mutations(&txn, &row, &snapshot).await?;
+    delete_deferred_reverted_goals(&txn, &row, &snapshot, Some(&req.target_goal_id), &mut settled.deleted).await?;
     snapshot.touched_goals = settled.remaining_touched_goals;
     snapshot.created_goals = settled.remaining_created_goals;
     snapshot.created_links = settled.remaining_created_links;
-    if ensure_link(&txn, cid, &req.target_goal_id, false).await? {
-        snapshot.created_links.push((req.target_goal_id.clone(), cid));
-    }
+    snapshot.created_links.extend(ensure_link(&txn, cid, &req.target_goal_id, false).await?);
+    settled.changed.insert(req.target_goal_id.clone());
     snapshot.after_active_goal_id = Some(req.target_goal_id.clone());
     let ops = vec![TodoTurnOpSummary { op: "rebind".into(), goal_id: Some(req.target_goal_id.clone()), goal_title: Some(target.title.clone()), detail: String::new() }];
     let mut m: event::ActiveModel = row.into(); m.goal_id = Set(Some(req.target_goal_id.clone())); m.relation = Set("rebind".into()); m.source = Set("manual".into()); m.summary = Set(format!("Rebound to {}", target.title)); m.before_snapshot_json = Set(json(&snapshot)?); m.ops_json = Set(json(&ops)?); m.skipped_locked_json = Set("[]".into()); m.update(&txn).await?;
     if let Some(current) = state::Entity::find_by_id(cid).one(&txn).await? { let mut m: state::ActiveModel = current.into(); m.active_goal_id = Set(Some(req.target_goal_id.clone())); m.updated_at = Set(Utc::now()); m.update(&txn).await?; }
     txn.commit().await?;
-    sync_markdown_best_effort(db, &settled.changed).await;
+    for id in settled.deleted { emit_goal_changed_sync_for_conversations(emitter, &id, "goal_deleted", &[cid]); }
+    spawn_markdown(db, settled.changed, emitter);
     emit(emitter, cid, Some(req.target_goal_id), Some(req.event_id));
     get_conversation_context(db, cid).await
 }
@@ -731,6 +860,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn todo_later_tracking_toggle_does_not_discard_an_admitted_turn() {
+        let (db, cid) = setup().await;
+        let (_, admitted) = prepare_conversation_turn_todo_injection(&db.conn, None, cid, Some(true), "admitted".into(), None, None)
+            .await.unwrap().unwrap();
+        configure_turn_tracking(&db.conn, None, cid, Some(false)).await.unwrap();
+        let committed = apply_conversation_turn_todo_sync(&db.conn, admitted, None, &EventEmitter::Noop).await.unwrap().unwrap();
+        assert_eq!(committed.turn_key, "admitted");
+        assert!(!get_conversation_context(&db.conn, cid).await.unwrap().tracking_enabled);
+        mark_conversation_turn_skipped(&db.conn, cid, "skipped-later").await.unwrap();
+        configure_turn_tracking(&db.conn, None, cid, Some(true)).await.unwrap();
+        let create = r#"<codeg-todo>{"relation":"create_goal","ops":[{"op":"create_goal","title":"Duplicate"}]}</codeg-todo>"#;
+        assert!(apply_conversation_turn_todo_sync(&db.conn, meta(cid, "skipped-later", HashMap::new()), Some(create), &EventEmitter::Noop).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn invalid_first_turn_ops_create_fallback_goal() {
         let (db, cid) = setup().await;
         let result = apply_conversation_turn_todo_sync(
@@ -862,9 +1006,124 @@ mod tests {
         let refs = HashMap::from([("G1".into(), id.clone())]);
         let first = turn(&db, meta(cid, "first", refs.clone()), r#"<codeg-todo>{"relation":"continue","ops":[{"op":"update_goal","goal_ref":"G1","title":"First"}]}</codeg-todo>"#).await;
         let second = turn(&db, meta(cid, "second", refs), r#"<codeg-todo>{"relation":"continue","ops":[{"op":"update_goal","goal_ref":"G1","title":"Second"}]}</codeg-todo>"#).await;
+        let latest = goal::Entity::find_by_id(&id).one(&db.conn).await.unwrap().unwrap();
         undo_conversation_turn_event(&db.conn, &second.id, None).await.unwrap();
+        let once = goal::Entity::find_by_id(&id).one(&db.conn).await.unwrap().unwrap();
+        assert_eq!(once.rev, latest.rev - 1);
+        assert_eq!(once.write_version, latest.write_version + 1);
         undo_conversation_turn_event(&db.conn, &first.id, None).await.unwrap();
-        assert_eq!(goal::Entity::find_by_id(id).one(&db.conn).await.unwrap().unwrap().title, "Before");
+        let twice = goal::Entity::find_by_id(id).one(&db.conn).await.unwrap().unwrap();
+        assert_eq!(twice.title, "Before");
+        assert_eq!(twice.rev, once.rev - 1);
+        assert_eq!(twice.write_version, once.write_version + 1);
+    }
+
+    #[tokio::test]
+    async fn todo_undo_rebind_and_deferred_cleanup_keep_manually_recreated_links() {
+        for action in ["undo", "rebind", "deferred"] {
+            let (db, cid) = setup().await;
+            let created = turn(&db, meta(cid, "original", HashMap::new()), "fallback").await;
+            let id = created.goal_id.clone().unwrap();
+            let target = if action == "rebind" {
+                turn(&db, meta(cid, "other", HashMap::new()), r#"<codeg-todo>{"relation":"create_goal","ops":[{"op":"create_goal","title":"Other"}]}</codeg-todo>"#).await.goal_id
+            } else { None };
+            let later = if action == "deferred" {
+                let next = turn(&db, meta(cid, "later", HashMap::from([("G1".into(), id.clone())])), r#"<codeg-todo>{"relation":"continue","ops":[{"op":"update_goal","goal_ref":"G1","title":"Later"}]}</codeg-todo>"#).await;
+                undo_conversation_turn_event(&db.conn, &created.id, None).await.unwrap();
+                Some(next.id)
+            } else { None };
+            let original = link::Entity::find().filter(link::Column::GoalId.eq(&id)).one(&db.conn).await.unwrap().unwrap();
+            let initial_version = goal::Entity::find_by_id(&id).one(&db.conn).await.unwrap().unwrap().write_version;
+            unlink_conversation_goal(&db.conn, UnlinkConversationGoalRequest { conversation_id: cid, goal_id: id.clone() }, None).await.unwrap();
+            link_conversation_goal(&db.conn, LinkConversationGoalRequest { conversation_id: cid, goal_id: id.clone(), set_active: Some(false) }, None).await.unwrap();
+            let recreated = link::Entity::find().filter(link::Column::GoalId.eq(&id)).one(&db.conn).await.unwrap().unwrap();
+            assert_ne!(recreated.id, original.id);
+            assert_eq!(goal::Entity::find_by_id(&id).one(&db.conn).await.unwrap().unwrap().write_version, initial_version + 2);
+            // Equal creation times would fool pair-and-time matching. The
+            // new snapshot identifies the original row by its actual id.
+            let mut link: link::ActiveModel = recreated.clone().into();
+            link.created_at = Set(original.created_at);
+            link.update(&db.conn).await.unwrap();
+
+            if let Some(target_goal_id) = target {
+                rebind_conversation_turn_event(&db.conn, RebindConversationTurnEventRequest { event_id: created.id, target_goal_id }, None).await.unwrap();
+            } else {
+                undo_conversation_turn_event(&db.conn, later.as_deref().unwrap_or(&created.id), None).await.unwrap();
+            }
+            assert!(goal::Entity::find_by_id(&id).one(&db.conn).await.unwrap().is_some(), "{action}");
+            assert!(link::Entity::find_by_id(recreated.id).one(&db.conn).await.unwrap().is_some(), "{action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn todo_agent_undo_and_rebind_publish_markdown_and_advance_goal_versions() {
+        use std::time::Duration;
+        let (db, cid) = setup().await;
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("source.md");
+        let target_path = dir.path().join("target.md");
+        let create = |title: &str, path: &std::path::Path| serde_json::from_value::<CreateTodoGoalRequest>(serde_json::json!({
+            "title": title, "mdSyncEnabled": true, "mdSyncPath": path,
+        })).unwrap();
+        let source = super::super::create_goal(&db, dir.path(), create("Original", &source_path)).await.unwrap();
+        let target = super::super::create_goal(&db, dir.path(), create("Target", &target_path)).await.unwrap();
+        link_conversation_goal(&db.conn, LinkConversationGoalRequest {
+            conversation_id: cid, goal_id: source.id.clone(), set_active: Some(true),
+        }, None).await.unwrap();
+        let ready = |path: std::path::PathBuf, title: &'static str| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !std::fs::read_to_string(&path).is_ok_and(|content| content.contains(title)) {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }).await.unwrap();
+        };
+        let agent_change = r#"<codeg-todo>{"relation":"continue","ops":[{"op":"update_goal","goal_ref":"G1","title":"Agent change"}]}</codeg-todo>"#;
+        let refs = HashMap::from([("G1".into(), source.id.clone())]);
+        let edit = turn(&db, meta(cid, "one", refs.clone()), agent_change).await;
+        ready(source_path.clone(), "Agent change").await;
+        let modified = super::super::get_goal(&db, &source.id).await.unwrap();
+        assert_eq!(modified.write_version, source.write_version + 2);
+        undo_conversation_turn_event(&db.conn, &edit.id, None).await.unwrap();
+        ready(source_path.clone(), "Original").await;
+        let restored = super::super::get_goal(&db, &source.id).await.unwrap();
+        assert_eq!(restored.rev, source.rev);
+        assert_eq!(restored.write_version, modified.write_version + 1);
+        assert!(restored.md_last_synced_at > source.md_last_synced_at);
+
+        let edit = turn(&db, meta(cid, "two", refs), agent_change).await;
+        ready(source_path.clone(), "Agent change").await;
+        rebind_conversation_turn_event(&db.conn, RebindConversationTurnEventRequest {
+            event_id: edit.id, target_goal_id: target.id.clone(),
+        }, None).await.unwrap();
+        ready(source_path, "Original").await;
+        let new_linked = super::super::get_goal(&db, &target.id).await.unwrap();
+        assert_eq!(new_linked.write_version, target.write_version + 1);
+        assert_eq!(new_linked.linked_conversation_ids, [cid]);
+        let after = super::super::get_goal(&db, &source.id).await.unwrap();
+        assert_eq!(after.rev, restored.rev);
+        assert_eq!(after.write_version, restored.write_version + 2);
+    }
+
+    #[tokio::test]
+    async fn todo_legacy_undo_links_require_a_strictly_earlier_creation_time() {
+        for ambiguous in [false, true] {
+            let (db, cid) = setup().await;
+            let created = turn(&db, meta(cid, "legacy", HashMap::new()), "fallback").await;
+            let id = created.goal_id.unwrap();
+            let original = event::Entity::find_by_id(&created.id).one(&db.conn).await.unwrap().unwrap();
+            let mut snapshot: BeforeSnapshot = serde_json::from_str(&original.before_snapshot_json).unwrap();
+            snapshot.created_links = vec![CreatedLinkSnapshot::Legacy(id.clone(), cid)];
+            let row = link::Entity::find().filter(link::Column::GoalId.eq(&id)).one(&db.conn).await.unwrap().unwrap();
+            let mut row: link::ActiveModel = row.into();
+            row.created_at = Set(if ambiguous { original.created_at } else { original.created_at - chrono::TimeDelta::seconds(1) });
+            row.update(&db.conn).await.unwrap();
+            let mut event: event::ActiveModel = original.into();
+            event.before_snapshot_json = Set(json(&snapshot).unwrap());
+            event.update(&db.conn).await.unwrap();
+            undo_conversation_turn_event(&db.conn, &created.id, None).await.unwrap();
+            assert_eq!(goal::Entity::find_by_id(&id).one(&db.conn).await.unwrap().is_some(), ambiguous);
+            assert_eq!(link::Entity::find().filter(link::Column::GoalId.eq(&id)).one(&db.conn).await.unwrap().is_some(), ambiguous);
+        }
     }
 
     #[tokio::test]
@@ -961,10 +1220,9 @@ mod tests {
         model.locked_fields_json = Set("{bad".into());
         model.update(&db.conn).await.unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
-        let updated = super::super::update_goal(&db, dir.path(), &id, UpdateTodoGoalRequest {
+        let updated = super::super::update_goal(&db, &id, UpdateTodoGoalRequest {
             pinned: Some(true), ..Default::default()
-        }).await.unwrap();
+        }, None, None).await.unwrap();
         assert_eq!(updated.locked_fields, vec!["title", "description_md", "subgoals_md", "status"]);
         let persisted = goal::Entity::find_by_id(id).one(&db.conn).await.unwrap().unwrap();
         assert_eq!(parse_locked_fields(&persisted.locked_fields_json), updated.locked_fields);

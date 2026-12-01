@@ -10,10 +10,8 @@
 use std::path::{Path, PathBuf};
 
 use super::service::CliError;
+pub use super::wire::{check_worktree_name as check_name, MAX_WORKTREE_NAME as MAX_NAME};
 use super::wire::WorktreeInfo;
-
-/// The longest NAME `--worktree=NAME` takes.
-pub const MAX_NAME: usize = 64;
 
 /// A worktree made for a run.
 #[derive(Debug, Clone)]
@@ -33,28 +31,6 @@ impl RunWorktree {
             path: self.root.to_string_lossy().into_owned(),
             branch: self.branch.clone(),
         }
-    }
-}
-
-/// Whether `name` can follow `cli/` in a branch name and a directory name
-/// alike: letters, digits, `.`, `_` and `-`, not starting with `.` or `-`.
-pub fn check_name(name: &str) -> Result<(), String> {
-    let well_formed = !name.is_empty()
-        && name.len() <= MAX_NAME
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        && !name.starts_with(['.', '-'])
-        && !name.ends_with('.')
-        && !name.ends_with(".lock")
-        && !name.contains("..");
-    if well_formed {
-        Ok(())
-    } else {
-        Err(format!(
-            "--worktree={name:?}: a name is up to {MAX_NAME} letters, digits, `.`, `_` and `-`, \
-             not starting with `.` or `-`"
-        ))
     }
 }
 
@@ -449,20 +425,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::repository;
     use super::*;
-
-    #[test]
-    fn a_name_must_suit_a_branch_and_a_directory() {
-        for good in ["review", "fix-1", "v2.0_rc", "a"] {
-            assert!(check_name(good).is_ok(), "{good}");
-        }
-        for bad in [
-            "", "-x", ".x", "x.", "a..b", "x.lock", "a/b", "a b", "ü", "a\\b", "a:b",
-        ] {
-            assert!(check_name(bad).is_err(), "{bad:?}");
-        }
-        assert!(check_name(&"a".repeat(MAX_NAME)).is_ok());
-        assert!(check_name(&"a".repeat(MAX_NAME + 1)).is_err());
-    }
 
     #[tokio::test]
     async fn a_worktree_is_made_next_to_the_repository_on_its_own_branch() {

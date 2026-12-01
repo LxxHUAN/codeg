@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::cli_run::service::MIN_RUN_PREFIX;
+use crate::cli_run::wire::MIN_RUN_PREFIX;
 use crate::cli_run::wire::{
     capability, CancelReason, EventBody, FindRequest, FindResponse, GetRequest, GetResponse,
     RunEvent, RunState, RunStatus, Subtype, STILL_RUNNING_EXIT_CODE,

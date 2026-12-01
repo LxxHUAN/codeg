@@ -58,10 +58,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
 
 use crate::acp::chat_authoring::{NewAutomationSpec, NewWorkTaskSpec};
-use crate::acp::question::QuestionSpec;
+use crate::acp::question_protocol::QuestionSpec;
+pub use crate::ipc_frame::{read_frame, write_frame, MAX_FRAME_BYTES};
 
 /// One delegation call's worth of input forwarded from the companion to the
 /// main process. The main process re-validates `token` and maps
@@ -192,6 +194,9 @@ pub struct BrokerAskRequest {
     pub for_input: Option<String>,
 }
 
+/// Largest number of compacted turns the session-info RPC returns.
+pub const MAX_SESSION_MESSAGES: u32 = 200;
+
 /// Resolve a session the user referenced (`codeg://session/<id>`) into its
 /// metadata + stats, optionally with its recent messages. Backs the
 /// `get_session_info` MCP tool. Authenticated by the same per-launch `token`; the
@@ -205,7 +210,7 @@ pub struct BrokerSessionRequest {
     pub session_id: i32,
     /// How many of the most recent turns to include as compacted text. `None` /
     /// `0` → metadata only (no transcript parse); a positive value is clamped to
-    /// [`crate::acp::session_info::MAX_SESSION_MESSAGES`] by the resolver.
+    /// [`MAX_SESSION_MESSAGES`] by the resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_messages: Option<u32>,
 }
@@ -377,7 +382,7 @@ pub struct BrokerBrowserEvalRequest {
 pub struct BrokerBrowserTabOpRequest {
     pub token: String,
     #[serde(flatten)]
-    pub op: crate::acp::browser_tools::BrowserTabOp,
+    pub op: crate::browser::types::BrowserTabOp,
 }
 
 /// List the running applications. Backs `computer_list_apps`. Token-scoped
@@ -406,7 +411,7 @@ pub struct BrokerComputerLaunchRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerComputerClipboardRequest {
     pub token: String,
-    pub op: crate::acp::computer_tools::ClipboardOp,
+    pub op: crate::computer::types::ClipboardOp,
 }
 
 /// List the normal windows, or one process's. Backs `computer_list_windows`.
@@ -434,7 +439,7 @@ pub struct BrokerComputerSnapshotRequest {
     pub token: String,
     pub target_id: String,
     #[serde(default)]
-    pub request: crate::acp::computer_tools::SnapshotRequest,
+    pub request: crate::computer::types::SnapshotRequest,
 }
 
 /// Predicates checked against one shared window. Backs `computer_verify`.
@@ -540,50 +545,6 @@ pub struct BrokerListAssistantsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerResponse {
     pub outcome: Value,
-}
-
-/// Maximum allowed frame size, 16 MiB. Guards against a misbehaving peer
-/// allocating gigabytes when reading the length prefix.
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
-/// Write one length-prefixed JSON frame.
-pub async fn write_frame<W, T>(stream: &mut W, value: &T) -> io::Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-    T: Serialize,
-{
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("encode: {e}")))?;
-    let len: u32 = bytes
-        .len()
-        .try_into()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame > u32::MAX"))?;
-    stream.write_all(&len.to_le_bytes()).await?;
-    stream.write_all(&bytes).await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-/// Read one length-prefixed JSON frame. Rejects frames larger than
-/// [`MAX_FRAME_BYTES`].
-pub async fn read_frame<R, T>(stream: &mut R) -> io::Result<T>
-where
-    R: AsyncReadExt + Unpin,
-    T: for<'de> Deserialize<'de>,
-{
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > MAX_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("frame {len} bytes exceeds cap {MAX_FRAME_BYTES}"),
-        ));
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).await?;
-    serde_json::from_slice(&body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("decode: {e}")))
 }
 
 /// When the listener is checked on during a round trip that has not answered

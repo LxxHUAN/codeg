@@ -387,47 +387,66 @@ function* roleSections(text: string) {
 // running acknowledgement sentence as the result text.
 const DELEGATION_ACK = /^Delegation (?:successful|resumed)\. task_id=[\w-]+/
 
-/** Project a room transcript oldest first. Polls and confirmed resumes attach
- * by broker task id, across message boundaries and batched status groups. */
-export function extractRoundProjections(
-  messages: readonly AdaptedMessage[],
-  room: GroupChatRoom
-): GroupChatRoundProjection[] {
-  const rounds = new Map<number, GroupChatRoundProjection>()
+type DetachedResult = Extract<AdaptedContentPart, { type: "tool-result" }>
+type ProjectionRoom = Pick<
+  GroupChatRoom,
+  "id" | "mode" | "lead" | "members" | "collabDir"
+>
+
+function projectionParts(message: AdaptedMessage): AdaptedContentPart[] {
+  return message.role === "assistant" || message.role === "tool"
+    ? [...transcriptParts(message.content)]
+    : []
+}
+
+/** A fold over the transcript. Each operation can be rewound so that a live
+ * replacement never mutates a snapshot already handed to React. */
+function createRoundProjection(room: ProjectionRoom) {
+  const rounds = new Map<number, GroupChatContribution[]>()
   const byTask = new Map<
     string,
-    { round: number; entry: GroupChatContribution; settled: boolean }
+    {
+      round: number
+      index: number
+      entry: GroupChatContribution
+      settled: boolean
+    }
   >()
   const roster = new Map(
     [room.lead, ...room.members].map((member) => [member.id, member])
   )
-  const turns = messages
-    .filter(({ role }) => role === "assistant" || role === "tool")
-    .map(({ id, role, content }) => ({
-      id,
-      role,
-      parts: [...transcriptParts(content)],
-    }))
-  // Most result blocks are already paired by the message adapter. A result
-  // stored in another message can still be joined by its original tool id.
-  const detachedResults = new Map<
-    string,
-    Extract<AdaptedContentPart, { type: "tool-result" }>
-  >()
-  for (const { parts } of turns) {
-    for (const part of parts) {
-      if (part.type === "tool-result") {
-        detachedResults.set(part.toolCallId, part)
-      }
-    }
-  }
+  const undo: (() => void)[] = []
+  const dirty = new Set<number>()
+  const publishedRounds = new Map<number, GroupChatRoundProjection>()
+  let published: GroupChatRoundProjection[] = []
+
   const append = (round: number, entry: GroupChatContribution) => {
-    let projection = rounds.get(round)
-    if (!projection) {
-      projection = { round, contributions: [] }
-      rounds.set(round, projection)
+    let contributions = rounds.get(round)
+    if (!contributions) {
+      contributions = []
+      rounds.set(round, contributions)
     }
-    projection.contributions.push(entry)
+    const index = contributions.length
+    contributions.push(entry)
+    dirty.add(round)
+    undo.push(() => {
+      contributions.pop()
+      if (!contributions.length) rounds.delete(round)
+      dirty.add(round)
+    })
+    return index
+  }
+
+  function setTask(
+    id: string,
+    task: NonNullable<ReturnType<typeof byTask.get>>
+  ) {
+    const previous = byTask.get(id)
+    undo.push(() => {
+      if (previous) byTask.set(id, previous)
+      else byTask.delete(id)
+    })
+    byTask.set(id, task)
   }
 
   const recordDelegation = (
@@ -533,12 +552,12 @@ export function extractRoundProjections(
       entry.resultText,
       report.text
     )
-    append(header.round, entry)
+    const index = append(header.round, entry)
     const settled =
       terminalMeta ||
       (!acknowledged && outcome?.kind === "outcome") ||
       (ended !== null && report.status !== "unknown")
-    if (taskId) byTask.set(taskId, { round: header.round, entry, settled })
+    if (taskId) setTask(taskId, { round: header.round, index, entry, settled })
   }
 
   const applyPoll = (
@@ -546,53 +565,42 @@ export function extractRoundProjections(
     tool: "get_delegation_status" | "cancel_delegation"
   ) => {
     for (const row of buildDelegationTaskRows([part])) {
-      const task = row.taskId ? byTask.get(row.taskId) : undefined
+      if (!row.taskId) continue
+      const task = byTask.get(row.taskId)
       if (!task) continue
-      const { entry } = task
+      const { round, index, entry: previous } = task
+      const entry = {
+        ...previous,
+        artifactPaths: [...previous.artifactPaths],
+        outputPaths: [...previous.outputPaths],
+      }
       const { report } = row
       entry.childConversationId ??= report.childConversationId
       entry.durationMs = report.durationMs ?? entry.durationMs
       addWikiPaths(entry, room.collabDir, ...row.results)
 
-      const ended = taskEnding(report)
-      // A restored terminal result can be newer than polls in its transcript.
-      // A status snapshot or a lookup after eviction cannot reopen that run.
-      if (task.settled && (!ended || report.status === "unknown")) continue
-      if (report.status === "running") {
-        entry.status = report.blockedOn ? "waiting" : "running"
-      } else if (ended) {
-        entry.status = ended.status
-        entry.errorCode = ended.errorCode ?? null
-        task.settled = report.status !== "unknown"
-      } else if (
-        report.text &&
-        row.badge.status === "ok" &&
-        !isUnsettledToolCall(part)
-      ) {
-        // A content-only poll may drop the structured terminal status.
-        // A tool transport error alone gives no outcome for the child.
-        let errorCode: "unknown" | "canceled" | null = null
-        if (report.text.startsWith("Unknown task id —")) errorCode = "unknown"
-        if (report.text.startsWith("canceled: ")) errorCode = "canceled"
-        if (tool === "cancel_delegation" && !errorCode) continue
-        entry.status = errorCode ? "err" : "ok"
-        entry.errorCode = errorCode
-        task.settled = errorCode !== "unknown"
-      } else {
-        continue
-      }
-      if (report.text && report.status !== "unknown") {
-        entry.resultText = report.text
-      }
+      const settled = applyPollOutcome(entry, task.settled, row, part, tool)
+      const contributions = rounds.get(round)!
+      contributions[index] = entry
+      dirty.add(round)
+      undo.push(() => {
+        contributions[index] = previous
+        dirty.add(round)
+      })
+      setTask(row.taskId, { round, index, entry, settled })
     }
   }
 
-  for (const { id, role, parts } of turns) {
+  function apply(
+    { id, role }: AdaptedMessage,
+    parts: readonly AdaptedContentPart[],
+    detachedResult: (id: string) => DetachedResult | undefined
+  ) {
     const texts: string[] = []
     for (const item of parts) {
       if (item.type === "text") texts.push(item.text)
       if (item.type !== "tool-call") continue
-      const result = detachedResults.get(item.toolCallId)
+      const result = detachedResult(item.toolCallId)
       const part: AdaptedToolCallPart =
         item.output == null && result
           ? {
@@ -623,9 +631,9 @@ export function extractRoundProjections(
       }
     }
 
-    if (role !== "assistant" || room.mode !== "team") continue
+    if (role !== "assistant" || room.mode !== "team") return
     const text = texts.join("\n")
-    if (!text.includes("[Round")) continue
+    if (!text.includes("[Round")) return
     // Also read sections in rooms that have changed execution policy since
     // their earlier turns. The heading is the evidence for an in-session role.
     for (const { header, index, lines } of roleSections(text)) {
@@ -651,5 +659,207 @@ export function extractRoundProjections(
     }
   }
 
-  return [...rounds.values()].sort((a, b) => a.round - b.round)
+  return {
+    apply,
+    mark: () => undo.length,
+    rewind(mark: number) {
+      while (undo.length > mark) undo.pop()!()
+    },
+    read() {
+      if (!dirty.size) return published
+      for (const round of dirty) {
+        const contributions = rounds.get(round)
+        if (contributions) {
+          publishedRounds.set(round, {
+            round,
+            contributions: [...contributions],
+          })
+        } else {
+          publishedRounds.delete(round)
+        }
+      }
+      dirty.clear()
+      published = [...publishedRounds.values()].sort(
+        (a, b) => a.round - b.round
+      )
+      return published
+    },
+  }
+}
+
+function applyPollOutcome(
+  entry: GroupChatContribution,
+  settled: boolean,
+  { report, badge }: ReturnType<typeof buildDelegationTaskRows>[number],
+  part: AdaptedToolCallPart,
+  tool: "get_delegation_status" | "cancel_delegation"
+): boolean {
+  const ended = taskEnding(report)
+  // A restored terminal result can be newer than polls in its transcript.
+  // A status snapshot or a lookup after eviction cannot reopen that run.
+  if (settled && (!ended || report.status === "unknown")) return settled
+  if (report.status === "running") {
+    entry.status = report.blockedOn ? "waiting" : "running"
+  } else if (ended) {
+    entry.status = ended.status
+    entry.errorCode = ended.errorCode ?? null
+    settled = report.status !== "unknown"
+  } else if (
+    report.text &&
+    badge.status === "ok" &&
+    !isUnsettledToolCall(part)
+  ) {
+    // Content-only polls may lack a structured status. A tool transport
+    // error alone gives no outcome for the child.
+    let errorCode: "unknown" | "canceled" | null = null
+    if (report.text.startsWith("Unknown task id —")) errorCode = "unknown"
+    if (report.text.startsWith("canceled: ")) errorCode = "canceled"
+    if (tool === "cancel_delegation" && !errorCode) return settled
+    entry.status = errorCode ? "err" : "ok"
+    entry.errorCode = errorCode
+    settled = errorCode !== "unknown"
+  } else {
+    return settled
+  }
+  if (report.text && report.status !== "unknown") entry.resultText = report.text
+  return settled
+}
+
+/** Project a room transcript oldest first. Polls and confirmed resumes attach
+ * by broker task id, across message boundaries and batched status groups. */
+export function extractRoundProjections(
+  messages: readonly AdaptedMessage[],
+  room: GroupChatRoom
+): GroupChatRoundProjection[] {
+  const turns = messages.map(projectionParts)
+  const results = new Map<string, DetachedResult>()
+  for (const parts of turns) {
+    for (const part of parts) {
+      if (part.type === "tool-result") results.set(part.toolCallId, part)
+    }
+  }
+  const projection = createRoundProjection(room)
+  for (const [index, message] of messages.entries()) {
+    projection.apply(message, turns[index], (id) => results.get(id))
+  }
+  return projection.read()
+}
+
+interface CachedRoundTurn {
+  message: AdaptedMessage
+  parts: AdaptedContentPart[]
+  mark: number
+}
+
+function sameDetachedResult(
+  a: DetachedResult | undefined,
+  b: DetachedResult | undefined
+) {
+  return (
+    a?.output === b?.output &&
+    a?.state === b?.state &&
+    a?.errorText === b?.errorText
+  )
+}
+
+/** Keep the projected prefix and replay from the first changed message.
+ * An unpaired result can arrive after its tool call. Winner changes in that
+ * index rewind as far as the first call that uses it, including later polls
+ * and resumes, so the resulting chronology matches a full replay. */
+export function createRoundProjectionCache() {
+  const history: CachedRoundTurn[] = []
+  const results = new Map<string, DetachedResult[]>()
+  const firstUnpairedCall = new Map<string, number>()
+  let room: ProjectionRoom | undefined
+  let projection: ReturnType<typeof createRoundProjection>
+  const detachedResult = (id: string) => {
+    const stack = results.get(id)
+    return stack?.[stack.length - 1]
+  }
+
+  return {
+    project(messages: readonly AdaptedMessage[], nextRoom: ProjectionRoom) {
+      if (
+        room?.id !== nextRoom.id ||
+        room.mode !== nextRoom.mode ||
+        room.lead !== nextRoom.lead ||
+        room.members !== nextRoom.members ||
+        room.collabDir !== nextRoom.collabDir
+      ) {
+        room = nextRoom
+        projection = createRoundProjection(nextRoom)
+        history.length = 0
+        results.clear()
+        firstUnpairedCall.clear()
+      }
+      let first = 0
+      while (
+        first < history.length &&
+        history[first].message === messages[first]
+      ) {
+        first++
+      }
+      const mark = history[first]?.mark ?? projection.mark()
+      const previousResults = new Map<string, DetachedResult | undefined>()
+      const remember = (id: string) => {
+        if (!previousResults.has(id))
+          previousResults.set(id, detachedResult(id))
+      }
+      for (let i = history.length - 1; i >= first; i--) {
+        for (const part of history[i].parts) {
+          if (part.type === "tool-result") {
+            const id = part.toolCallId
+            remember(id)
+            const stack = results.get(id)!
+            stack.pop()
+            if (!stack.length) results.delete(id)
+          } else if (
+            part.type === "tool-call" &&
+            firstUnpairedCall.get(part.toolCallId) === i
+          ) {
+            firstUnpairedCall.delete(part.toolCallId)
+          }
+        }
+      }
+      history.length = first
+      for (let i = first; i < messages.length; i++) {
+        const message = messages[i]
+        const parts = projectionParts(message)
+        for (const part of parts) {
+          if (part.type === "tool-result") {
+            const id = part.toolCallId
+            remember(id)
+            const stack = results.get(id)
+            if (stack) stack.push(part)
+            else results.set(id, [part])
+          } else if (
+            part.type === "tool-call" &&
+            part.output == null &&
+            !firstUnpairedCall.has(part.toolCallId)
+          ) {
+            firstUnpairedCall.set(part.toolCallId, i)
+          }
+        }
+        history.push({ message, parts, mark: 0 })
+      }
+
+      let replay = first
+      for (const [id, before] of previousResults) {
+        const call = firstUnpairedCall.get(id)
+        if (
+          call !== undefined &&
+          !sameDetachedResult(before, detachedResult(id))
+        ) {
+          replay = Math.min(replay, call)
+        }
+      }
+      projection.rewind(replay === first ? mark : history[replay].mark)
+      for (let i = replay; i < history.length; i++) {
+        const turn = history[i]
+        turn.mark = projection.mark()
+        projection.apply(turn.message, turn.parts, detachedResult)
+      }
+      return projection.read()
+    },
+  }
 }

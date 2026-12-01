@@ -52,6 +52,7 @@ import {
   acpFindConnectionForConversation,
   openSettingsWindow,
   type PromptRewindTarget,
+  type PromptContextOptions,
 } from "@/lib/api"
 import { denormalizeSnapshot } from "@/lib/snapshot-denormalize"
 import { buildDelegationSeedEnvelopes } from "@/lib/delegation-seed"
@@ -3805,14 +3806,13 @@ export interface AcpActionsValue {
   sendPrompt(
     contextKey: string,
     blocks: PromptInputBlock[],
-    opts?: {
+    opts?: PromptContextOptions & {
       folderId?: number | null
       conversationId?: number | null
       clientMessageId?: string | null
       expectedConnectionId?: string
       rewind?: PromptRewindTarget | null
       trackTodoGoal?: boolean | null
-      internalContext?: string
     }
   ): Promise<boolean>
   setMode(contextKey: string, modeId: string): Promise<void>
@@ -8860,14 +8860,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     async (
       contextKey: string,
       blocks: PromptInputBlock[],
-      opts?: {
+      opts?: PromptContextOptions & {
         folderId?: number | null
         conversationId?: number | null
         clientMessageId?: string | null
         expectedConnectionId?: string
         rewind?: PromptRewindTarget | null
         trackTodoGoal?: boolean | null
-        internalContext?: string
       }
     ) => {
       // Cut-off taken synchronously: only the setters already in flight.
@@ -8907,9 +8906,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           opts?.clientMessageId ?? null,
           opts?.rewind ?? null,
           opts?.trackTodoGoal ?? null,
-          opts?.internalContext === undefined
+          opts?.internalContext === undefined &&
+            opts?.groupChatContext === undefined
             ? undefined
-            : { internalContext: opts.internalContext }
+            : {
+                ...(opts.internalContext !== undefined
+                  ? { internalContext: opts.internalContext }
+                  : {}),
+                ...(opts.groupChatContext !== undefined
+                  ? { groupChatContext: opts.groupChatContext }
+                  : {}),
+              }
         )
       } catch (e) {
         // Same reasoning as `cancel`: the backend disowning this id proves the

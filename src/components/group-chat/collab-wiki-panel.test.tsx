@@ -11,11 +11,13 @@ import { useState } from "react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import messages from "@/i18n/messages/zh-CN.json"
 import type {
+  CollabWikiFilePreview,
   GroupChatRoom,
   GroupMemberSpec,
   UpdateGroupChatRoomRequest,
 } from "@/lib/types"
 import { CollabWikiPanel } from "./collab-wiki-panel"
+import { useWikiDrafts } from "./wiki-drafts"
 
 const mock = vi.hoisted(() => ({
   list: vi.fn(),
@@ -90,12 +92,12 @@ function mount(initialTab: string, initialRoom = room) {
       />
     )
   }
-  render(
+  const view = render(
     <NextIntlClientProvider locale="zh-CN" messages={messages}>
       <View />
     </NextIntlClientProvider>
   )
-  return onRoomUpdated
+  return Object.assign(onRoomUpdated, { unmount: view.unmount })
 }
 
 function member(name: string) {
@@ -107,6 +109,8 @@ function member(name: string) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  useWikiDrafts.setState({}, true)
+  mock.update.mockReset()
   mock.list.mockResolvedValue([])
   mock.teams.mockResolvedValue([
     {
@@ -123,7 +127,171 @@ beforeEach(() => {
   )
 })
 
+describe("group chat Wiki preview", () => {
+  function mountPreview() {
+    function renderPreview(current: GroupChatRoom, path: string, revision = 0) {
+      return (
+        <NextIntlClientProvider locale="zh-CN" messages={messages}>
+          <CollabWikiPanel
+            room={current}
+            savingRoom={false}
+            onSaveRoom={async () => true}
+            onClose={vi.fn()}
+            revision={revision}
+            selected={path}
+            onSelect={vi.fn()}
+            tab="wiki"
+            onTab={vi.fn()}
+          />
+        </NextIntlClientProvider>
+      )
+    }
+    const request =
+      vi.fn<(roomId: string, path: string) => Promise<CollabWikiFilePreview>>()
+    const pending: {
+      roomId: string
+      path: string
+      finish: (content: string) => void
+      fail: (error: Error) => void
+    }[] = []
+    request.mockImplementation(
+      (roomId, path) =>
+        new Promise((resolve, reject) => {
+          pending.push({
+            roomId,
+            path,
+            finish: (content) =>
+              resolve({
+                relativePath: path,
+                kind: "markdown",
+                fullPath: `/${roomId}/${path}`,
+                sizeBytes: content.length,
+                truncated: false,
+                content,
+              }),
+            fail: reject,
+          })
+        })
+    )
+    mock.read.mockImplementation(request)
+    const view = render(renderPreview(room, "task.md"))
+    return {
+      pending,
+      change(current: GroupChatRoom, path: string, revision = 0) {
+        view.rerender(renderPreview(current, path, revision))
+      },
+    }
+  }
+
+  it("clears previous room content even when the filename is the same", async () => {
+    const { pending, change } = mountPreview()
+    await act(() => pending[0].finish("room A task"))
+    expect(screen.getByText("room A task")).toBeInTheDocument()
+
+    const other = { ...room, id: "other-room" }
+    change(other, "task.md")
+    expect(pending[1]).toMatchObject({ roomId: other.id, path: "task.md" })
+    expect(screen.queryByText("room A task")).not.toBeInTheDocument()
+    await act(() => pending[1].finish("room B task"))
+    expect(screen.getByText("room B task")).toBeInTheDocument()
+  })
+
+  it("drops late successes and errors after changing room, file, and generation", async () => {
+    const { pending, change } = mountPreview()
+    change({ ...room, id: "other-room" }, "task.md")
+    change(room, "index.md")
+    change(room, "task.md")
+    change(room, "task.md", 1)
+    await act(() => pending[4].finish("current task"))
+    await act(() => {
+      pending[3].finish("old revision")
+      pending[2].finish("old file")
+      pending[1].fail(new Error("old room error"))
+      pending[0].finish("old visit")
+    })
+    expect(screen.getByText("current task")).toBeInTheDocument()
+    expect(
+      screen.queryByText(/old revision|old file|old room error|old visit/)
+    ).not.toBeInTheDocument()
+  })
+})
+
 describe("group chat Wiki settings", () => {
+  it("keeps drafts through Wiki unmounts and isolates rooms and workspaces", () => {
+    const first = mount("rules", { ...room, workspacePath: "/workspace-a" })
+    fireEvent.change(screen.getByRole("textbox", { name: "协作规范" }), {
+      target: { value: "Working rules" },
+    })
+    fireEvent.change(screen.getByRole("spinbutton"), {
+      target: { value: "6" },
+    })
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "成员" }), {
+      button: 0,
+    })
+    fireEvent.change(member(lead.name).getByLabelText("人设"), {
+      target: { value: "Working profile" },
+    })
+    first.unmount()
+
+    const other = mount("rules", {
+      ...room,
+      workspacePath: "/workspace-a",
+      id: "other-room",
+    })
+    expect(screen.getByRole("textbox", { name: "协作规范" })).not.toHaveValue(
+      "Working rules"
+    )
+    other.unmount()
+    const anotherWorkspace = mount("rules", {
+      ...room,
+      workspacePath: "/workspace-b",
+    })
+    expect(screen.getByRole("spinbutton")).toHaveValue(4)
+    anotherWorkspace.unmount()
+
+    mount("rules", { ...room, workspacePath: "/workspace-a" })
+    expect(screen.getByRole("textbox", { name: "协作规范" })).toHaveValue(
+      "Working rules"
+    )
+    expect(screen.getByRole("spinbutton")).toHaveValue(6)
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "成员" }), {
+      button: 0,
+    })
+    expect(member(lead.name).getByLabelText("人设")).toHaveValue(
+      "Working profile"
+    )
+  })
+
+  it("clears the version submitted and retains edits made during a save", async () => {
+    let finish!: (request: UpdateGroupChatRoomRequest) => void
+    mock.update.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    const page = mount("rules")
+    const rules = screen.getByRole("textbox", { name: "协作规范" })
+    fireEvent.change(rules, { target: { value: "Submitted" } })
+    fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "6" } })
+    fireEvent.click(screen.getByRole("button", { name: "保存规则" }))
+    expect(mock.update).toHaveBeenCalledWith(room.id, {
+      collabRules: "Submitted",
+      maxRounds: 6,
+    })
+    fireEvent.change(rules, { target: { value: "Newer draft" } })
+    await act(async () => finish({ collabRules: "Submitted", maxRounds: 6 }))
+    expect(screen.getByRole("status")).toHaveTextContent("协作规则已保存")
+    expect(rules).toHaveValue("Newer draft")
+    expect(screen.getByRole("button", { name: "保存规则" })).toBeEnabled()
+    page.unmount()
+    // Remount with the saved server values to prove the newer draft remains.
+    mount("rules", { ...room, collabRules: "Submitted", maxRounds: 7 })
+    expect(screen.getByRole("textbox", { name: "协作规范" })).toHaveValue(
+      "Newer draft"
+    )
+    expect(screen.getByRole("spinbutton")).toHaveValue(7)
+  })
   it("saves the host and expert profiles without changing the bound host or role card", async () => {
     const onRoomUpdated = mount("members")
     const host = member(lead.name)
@@ -148,9 +316,11 @@ describe("group chat Wiki settings", () => {
       ],
     }
     await waitFor(() =>
-      expect(mock.update).toHaveBeenCalledWith(room.id, updated)
+      expect(onRoomUpdated).toHaveBeenCalledWith(
+        expect.objectContaining(updated)
+      )
     )
-    expect(onRoomUpdated).toHaveBeenCalledWith(expect.objectContaining(updated))
+    expect(mock.update).toHaveBeenCalledWith(room.id, updated)
     expect(screen.getByRole("status")).toHaveTextContent("成员配置已保存")
     fireEvent.click(host.getByRole("button", { name: "恢复默认" }))
     await waitFor(() =>

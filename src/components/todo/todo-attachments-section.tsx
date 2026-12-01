@@ -3,6 +3,8 @@
 import { useRef, useState } from "react"
 import { FileText, Folder, Image as ImageIcon, Trash2 } from "lucide-react"
 import { useTranslations } from "next-intl"
+import { isTodoVersionConflict, toErrorMessage } from "@/lib/app-error"
+import { getActiveTransportGeneration } from "@/lib/transport"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
@@ -68,10 +70,12 @@ function TreeNode({
 
 export function TodoAttachmentsSection({
   goalId,
+  writeVersion,
   attachments,
   onChanged,
 }: {
   goalId: string
+  writeVersion?: number
   attachments: TodoAttachmentInfo[]
   onChanged: () => void
 }) {
@@ -83,17 +87,26 @@ export function TodoAttachmentsSection({
   const [busy, setBusy] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const folderInput = useRef<HTMLInputElement>(null)
+  const backend = getActiveTransportGeneration()
+  const live = () => backend === getActiveTransportGeneration()
+  const version =
+    writeVersion === undefined ? {} : { expectedVersion: writeVersion }
   const changed = () => {
     announceTodoChanged()
     onChanged()
   }
   const run = async (action: () => Promise<unknown>) => {
+    if (!live()) return
     setBusy(true)
     try {
       await action()
-      changed()
+      if (live()) changed()
     } catch (error) {
-      toast.error(String(error))
+      if (!live()) return
+      if (isTodoVersionConflict(error)) {
+        toast.error(t("goalWriteConflict"))
+        onChanged()
+      } else toast.error(toErrorMessage(error))
     } finally {
       setBusy(false)
     }
@@ -101,7 +114,7 @@ export function TodoAttachmentsSection({
   const upload = (files: FileList | File[], rootFolderName: string | null) =>
     run(async () => {
       const uploads = await filesToTodoUploads(files, rootFolderName)
-      if (uploads.length)
+      if (uploads.length && live())
         await todoUploadAttachmentFiles(goalId, {
           files: uploads,
           rootFolderName,
@@ -227,6 +240,7 @@ export function TodoAttachmentsSection({
               onChange={(e) =>
                 void run(() =>
                   todoUpdateAttachment(a.id, {
+                    ...version,
                     includeInDispatch: e.target.checked,
                   })
                 )
@@ -259,6 +273,7 @@ export function TodoAttachmentsSection({
               onClick={() =>
                 void run(() =>
                   todoUpdateAttachment(a.id, {
+                    ...version,
                     storageMode: a.storageMode === "ref" ? "copy" : "ref",
                   })
                 )
@@ -276,7 +291,9 @@ export function TodoAttachmentsSection({
             <button
               type="button"
               aria-label={t("delete")}
-              onClick={() => void run(() => todoDeleteAttachment(a.id))}
+              onClick={() =>
+                void run(() => todoDeleteAttachment(a.id, writeVersion))
+              }
             >
               <Trash2 className="size-4" />
             </button>

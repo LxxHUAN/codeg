@@ -195,19 +195,16 @@ pub fn parse_goal_markdown(raw: &str) -> Result<ParsedTodoMarkdown, DbError> {
     })
 }
 
-pub fn atomic_write_markdown(path: &Path, content: &str) -> Result<(), DbError> {
+pub fn prepare_markdown(path: &Path, content: &str) -> Result<tempfile::NamedTempFile, DbError> {
+    use std::io::Write;
+
     validate_markdown_sync_path(path)?;
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
-    result.map_err(DbError::Io)
+    let parent = path.parent().ok_or_else(|| DbError::Validation("Missing Markdown parent directory".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(content.as_bytes())?;
+    file.as_file().sync_all()?;
+    Ok(file)
 }
 
 pub fn validate_markdown_sync_path(path: &Path) -> Result<(), DbError> {

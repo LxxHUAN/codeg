@@ -1,46 +1,80 @@
 import { fireEvent, render, screen, within } from "@testing-library/react"
-import { describe, expect, it, vi } from "vitest"
+import { NextIntlClientProvider } from "next-intl"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+
+import enMessages from "@/i18n/messages/en.json"
 
 // The registry is what is under test, not the pages it points at — each is
 // replaced by a marker, which also keeps their data layers out of the test.
-vi.mock("@/components/automations/automations-page", () => ({
-  AutomationsPage: () => <div>PAGE automations</div>,
+const loaders = vi.hoisted(() => ({
+  imported: vi.fn(),
+  waitForAutomations: undefined as Promise<void> | undefined,
+}))
+vi.mock("@/components/automations/automations-page", async () => {
+  loaders.imported("automations")
+  await loaders.waitForAutomations
+  return {
+    AutomationsPage: () => <div>PAGE automations</div>,
+  }
+})
+vi.mock("@/components/automations/automations-chrome", () => ({
   AutomationsPageTitle: () => <div>TITLE automations</div>,
 }))
-vi.mock("@/components/tasks/tasks-page", () => ({
-  TasksPage: () => <div>PAGE tasks</div>,
+vi.mock("@/components/tasks/tasks-page", () => {
+  loaders.imported("tasks")
+  return {
+    TasksPage: () => <div>PAGE tasks</div>,
+  }
+})
+vi.mock("@/components/tasks/tasks-page-title", () => ({
   TasksPageTitle: () => <div>TITLE tasks</div>,
 }))
 vi.mock("@/components/tasks/tasks-chrome-actions", () => ({
   TasksChromeActions: () => <div>ACTIONS tasks</div>,
 }))
-const { loadTodoPage } = vi.hoisted(() => ({ loadTodoPage: vi.fn() }))
 vi.mock("@/components/todo/todo-page", () => {
-  loadTodoPage()
+  loaders.imported("todo")
   return { TodoPage: () => <div>PAGE todo</div> }
 })
 vi.mock("@/components/todo/todo-chrome", () => ({
   TodoPageTitle: () => <div>TITLE todo</div>,
   TodoChromeActions: () => <div>ACTIONS todo</div>,
 }))
-vi.mock("@/components/group-chat/group-chat-page", () => ({
-  GroupChatPage: () => <div>PAGE groupChat</div>,
+vi.mock("@/components/group-chat/group-chat-page", () => {
+  loaders.imported("groupChat")
+  return {
+    GroupChatPage: () => <div>PAGE groupChat</div>,
+  }
+})
+vi.mock("@/components/group-chat/group-chat-page-title", () => ({
   GroupChatPageTitle: () => <div>TITLE groupChat</div>,
-  GroupChatChromeActions: () => <div>ACTIONS groupChat</div>,
 }))
-vi.mock("@/components/forge/forge-page", () => ({
-  ForgePage: () => <div>PAGE forge</div>,
-  ForgePageTitle: () => <div>TITLE forge</div>,
-}))
+vi.mock("@/components/forge/forge-page", () => {
+  loaders.imported("forge")
+  return {
+    ForgePage: () => <div>PAGE forge</div>,
+  }
+})
 vi.mock("@/components/forge/forge-chrome-actions", () => ({
   ForgeChromeActions: () => <div>ACTIONS forge</div>,
+  ForgePageTitle: () => <div>TITLE forge</div>,
 }))
-vi.mock("@/components/token-usage/token-usage-page", () => ({
-  TokenUsagePage: () => <div>PAGE tokenUsage</div>,
+vi.mock("@/components/token-usage/token-usage-page", () => {
+  loaders.imported("tokenUsage")
+  return {
+    TokenUsagePage: () => <div>PAGE tokenUsage</div>,
+  }
+})
+vi.mock("@/components/token-usage/token-usage-page-title", () => ({
   TokenUsagePageTitle: () => <div>TITLE tokenUsage</div>,
 }))
-vi.mock("@/components/canvas/canvas-page", () => ({
-  CanvasPage: () => <div>PAGE canvas</div>,
+vi.mock("@/components/canvas/canvas-page", () => {
+  loaders.imported("canvas")
+  return {
+    CanvasPage: () => <div>PAGE canvas</div>,
+  }
+})
+vi.mock("@/components/canvas/canvas-page-title", () => ({
   CanvasPageTitle: () => <div>TITLE canvas</div>,
 }))
 vi.mock("@/components/personal-agent/personal-agent-page", () => ({
@@ -51,8 +85,13 @@ vi.mock("@/components/personal-agent/personal-agent-page", () => ({
 vi.mock("@/components/harness/harness-chrome-actions", () => ({
   HarnessChromeActions: () => <div>ACTIONS harness</div>,
 }))
-vi.mock("@/components/harness/harness-page", () => ({
-  HarnessPage: () => <div>PAGE harness</div>,
+vi.mock("@/components/harness/harness-page", () => {
+  loaders.imported("harness")
+  return {
+    HarnessPage: () => <div>PAGE harness</div>,
+  }
+})
+vi.mock("@/components/harness/harness-section-nav", () => ({
   HarnessPageTitle: () => <div>TITLE harness</div>,
 }))
 
@@ -68,6 +107,8 @@ import {
   WorkbenchRouteStrip,
   useHasWorkbenchRouteStrip,
 } from "./workbench-content"
+import { preloadWorkbenchRoute } from "./workbench-route-pages"
+import { WorkbenchRouteErrorBoundary } from "./workbench-route-error-boundary"
 
 const FULL_PAGE_ROUTES: WorkbenchRouteId[] = [
   "personalAgent",
@@ -98,32 +139,108 @@ function HasStrip() {
 
 function renderWorkbench(routes: WorkbenchRouteId[]) {
   return render(
-    <WorkbenchRouteProvider>
-      {routes.map((route) => (
-        <Go key={route} to={route} />
-      ))}
-      <HasStrip />
-      <div data-testid="strip">
-        <WorkbenchRouteStrip />
-      </div>
-      <div data-testid="actions">
-        <WorkbenchRouteChromeActions buttonClassName="" iconClassName="" />
-      </div>
-      <div data-testid="page">
-        <WorkbenchRoutePage />
-      </div>
-    </WorkbenchRouteProvider>
+    <NextIntlClientProvider locale="en" messages={enMessages}>
+      <WorkbenchRouteProvider>
+        {routes.map((route) => (
+          <Go key={route} to={route} />
+        ))}
+        <HasStrip />
+        <div data-testid="strip">
+          <WorkbenchRouteStrip />
+        </div>
+        <div data-testid="actions">
+          <WorkbenchRouteChromeActions buttonClassName="" iconClassName="" />
+        </div>
+        <div data-testid="page">
+          <WorkbenchRoutePage />
+        </div>
+      </WorkbenchRouteProvider>
+    </NextIntlClientProvider>
   )
 }
 
 describe("workbench route registry", () => {
+  beforeEach(() => localStorage.clear())
+
   it("renders nothing over the conversation workspace", () => {
     renderWorkbench([])
 
     expect(screen.getByTestId("page").textContent).toBe("")
     expect(screen.getByTestId("strip").textContent).toBe("")
     expect(screen.getByTestId("has-strip").textContent).toBe("false")
-    expect(loadTodoPage).not.toHaveBeenCalled()
+    expect(loaders.imported).not.toHaveBeenCalled()
+  })
+
+  it("renders the restored personal agent immediately", () => {
+    localStorage.setItem("workspace:last-view:local", "personalAgent")
+    renderWorkbench([])
+    expect(screen.getByText("PAGE personalAgent")).toBeVisible()
+    expect(screen.getByText("TITLE personalAgent")).toBeVisible()
+    expect(loaders.imported).not.toHaveBeenCalled()
+  })
+
+  it("keeps the title mounted during a cold navigation without preloading", async () => {
+    let resolve!: () => void
+    loaders.waitForAutomations = new Promise<void>((done) => {
+      resolve = done
+    })
+    try {
+      renderWorkbench(["automations"])
+      expect(loaders.imported).not.toHaveBeenCalledWith("automations")
+
+      fireEvent.click(screen.getByText("go automations"))
+      const title = screen.getByText("TITLE automations")
+      expect(title).toBeVisible()
+      expect(screen.getByRole("status")).toBeInTheDocument()
+      expect(screen.queryByText("PAGE automations")).toBeNull()
+
+      resolve()
+      expect(await screen.findByText("PAGE automations")).toBeVisible()
+      expect(screen.getByText("TITLE automations")).toBe(title)
+      expect(screen.queryByRole("status")).toBeNull()
+    } finally {
+      resolve()
+    }
+  })
+
+  it("preloads a route module without changing the current view", async () => {
+    renderWorkbench(["canvas"])
+    preloadWorkbenchRoute("canvas")
+    await vi.waitFor(() =>
+      expect(loaders.imported).toHaveBeenCalledWith("canvas")
+    )
+    expect(screen.getByTestId("page")).toBeEmptyDOMElement()
+    expect(screen.getByTestId("strip")).toBeEmptyDOMElement()
+    fireEvent.click(screen.getByText("go canvas"))
+    expect(await screen.findByText("PAGE canvas")).toBeVisible()
+  })
+
+  it("contains a route load failure alongside the conversation surface", () => {
+    const failure = new Error("Route chunk unavailable")
+    function FailedPage(): never {
+      throw failure
+    }
+    const caught = vi.fn()
+    const view = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <div data-testid="conversation">Live conversation</div>
+        <WorkbenchRouteErrorBoundary>
+          <FailedPage />
+        </WorkbenchRouteErrorBoundary>
+      </NextIntlClientProvider>,
+      { onCaughtError: caught }
+    )
+    const conversation = screen.getByTestId("conversation")
+    expect(screen.getByRole("alert")).toHaveTextContent(failure.message)
+    expect(caught).toHaveBeenCalledWith(failure, expect.anything())
+
+    view.rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <div data-testid="conversation">Next streamed text</div>
+      </NextIntlClientProvider>
+    )
+    expect(screen.getByTestId("conversation")).toBe(conversation)
+    expect(conversation).toHaveTextContent("Next streamed text")
   })
 
   it.each(FULL_PAGE_ROUTES)(
@@ -141,14 +258,14 @@ describe("workbench route registry", () => {
     }
   )
 
-  it("swaps the page when the route changes, and clears it on the way back", () => {
+  it("swaps the page when the route changes, and clears it on the way back", async () => {
     renderWorkbench(["harness", "tasks", "conversations"])
 
     fireEvent.click(screen.getByText("go harness"))
-    expect(screen.getByTestId("page").textContent).toBe("PAGE harness")
+    expect(await screen.findByText("PAGE harness")).toBeVisible()
 
     fireEvent.click(screen.getByText("go tasks"))
-    expect(screen.getByTestId("page").textContent).toBe("PAGE tasks")
+    expect(await screen.findByText("PAGE tasks")).toBeVisible()
 
     fireEvent.click(screen.getByText("go conversations"))
     expect(screen.getByTestId("page").textContent).toBe("")
@@ -164,7 +281,7 @@ describe("workbench route registry", () => {
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS tasks")
 
     fireEvent.click(screen.getByText("go groupChat"))
-    expect(screen.getByTestId("actions").textContent).toBe("ACTIONS groupChat")
+    expect(screen.getByTestId("actions").textContent).toBe("")
 
     fireEvent.click(screen.getByText("go todo"))
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS todo")

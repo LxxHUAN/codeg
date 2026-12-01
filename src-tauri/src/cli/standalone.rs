@@ -23,8 +23,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::Instant;
 
 use crate::cli_run::discovery;
-use crate::cli_run::wire::Subtype;
-use crate::runtime_lock;
+use crate::cli_run::wire::{Subtype, BUSY_EXIT_CODE, EXCLUSIVE_ENV, EXIT_ON_STDIN_EOF_ENV};
 
 use super::connect::{self, CandidateState, Env, Level};
 use super::Failure;
@@ -96,8 +95,8 @@ impl Standalone {
             .env("CODEG_PORT", "0")
             .env("CODEG_TOKEN", crate::cli_run::hello::random_hex(32))
             .env("CODEG_BRIDGE_PORTS", "off")
-            .env(runtime_lock::EXCLUSIVE_ENV, "1")
-            .env(runtime_lock::EXIT_ON_STDIN_EOF_ENV, "1")
+            .env(EXCLUSIVE_ENV, "1")
+            .env(EXIT_ON_STDIN_EOF_ENV, "1")
             // Its own, not the one of a codeg this command may run inside.
             .env_remove(discovery::ENDPOINT_FILE_ENV)
             .env_remove("CODEG_SUPERVISED")
@@ -176,7 +175,7 @@ impl Standalone {
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Err(match status.code() {
-                    Some(code) if code == i32::from(runtime_lock::BUSY_EXIT_CODE) => Failure::new(
+                    Some(code) if code == i32::from(BUSY_EXIT_CODE) => Failure::new(
                         Subtype::ErrorRuntimeUnavailable,
                         "data_dir_in_use",
                         format!(

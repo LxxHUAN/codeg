@@ -75,8 +75,11 @@ export const todoUpdateGoal = (
   request: UpdateTodoGoalRequest
 ): Promise<TodoGoalDetail> =>
   getTransport().call("todo_update_goal", { id, request })
-export const todoDeleteGoal = (id: string): Promise<void> =>
-  getTransport().call("todo_delete_goal", { id })
+export const todoDeleteGoal = (
+  id: string,
+  expectedVersion?: number
+): Promise<void> =>
+  getTransport().call("todo_delete_goal", { id, expectedVersion })
 export const todoAddAttachmentPaths = (
   goalId: string,
   request: AddTodoAttachmentPathsRequest
@@ -92,8 +95,11 @@ export const todoUpdateAttachment = (
   request: UpdateTodoAttachmentRequest
 ): Promise<TodoAttachmentInfo> =>
   getTransport().call("todo_update_attachment", { id, request })
-export const todoDeleteAttachment = (id: string): Promise<void> =>
-  getTransport().call("todo_delete_attachment", { id })
+export const todoDeleteAttachment = (
+  id: string,
+  expectedVersion?: number
+): Promise<void> =>
+  getTransport().call("todo_delete_attachment", { id, expectedVersion })
 export const todoReadAttachmentTree = (
   id: string
 ): Promise<TodoAttachmentTreeNode> =>
@@ -136,7 +142,10 @@ import type {
   CollabWikiEntry,
   CollabWikiFilePreview,
   CreateGroupChatRoomRequest,
+  GroupChatBinding,
+  GroupChatPromptContext,
   GroupChatRoom,
+  GroupChatSendReceipt,
   SyncGroupTaskRequest,
   SyncGroupTaskResponse,
   UpdateGroupChatRoomRequest,
@@ -518,6 +527,11 @@ export interface PromptRewindTarget {
   text: string
 }
 
+export interface PromptContextOptions {
+  internalContext?: string
+  groupChatContext?: GroupChatPromptContext
+}
+
 export async function acpPrompt(
   connectionId: string,
   blocks: PromptInputBlock[],
@@ -526,7 +540,7 @@ export async function acpPrompt(
   clientMessageId: string | null = null,
   rewind: PromptRewindTarget | null = null,
   trackTodoGoal?: boolean | null,
-  options?: { internalContext?: string }
+  options?: PromptContextOptions
 ): Promise<void> {
   try {
     await getTransport().call("acp_prompt", {
@@ -544,6 +558,9 @@ export async function acpPrompt(
       trackTodoGoal: trackTodoGoal ?? null,
       ...(options?.internalContext !== undefined
         ? { internalContext: options.internalContext }
+        : {}),
+      ...(options?.groupChatContext !== undefined
+        ? { groupChatContext: options.groupChatContext }
         : {}),
     })
   } catch (e) {
@@ -7951,6 +7968,17 @@ export const groupChatUpdateRoom = (
   request: UpdateGroupChatRoomRequest
 ): Promise<GroupChatRoom> =>
   getTransport().call("group_chat_update_room", { id, request })
+
+export const ensureGroupChatBinding = (
+  roomId: string
+): Promise<GroupChatBinding> =>
+  getTransport().call("ensure_group_chat_binding", { roomId })
+
+export const getGroupChatSendReceipt = (
+  roomId: string,
+  clientMessageId: string
+): Promise<GroupChatSendReceipt | null> =>
+  getTransport().call("group_chat_send_receipt", { roomId, clientMessageId })
 
 export const groupChatDeleteRoom = (id: string): Promise<void> =>
   getTransport().call("group_chat_delete_room", { id })

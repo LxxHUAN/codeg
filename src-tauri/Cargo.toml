@@ -23,6 +23,10 @@ crate-type = ["rlib"]
 [features]
 default = ["tauri-runtime", "browser-child"]
 tauri-runtime = [
+    "runtime-core",
+    "dep:block2",
+    "dep:mac-notification-sys",
+    "dep:objc2-web-kit",
     "dep:tauri",
     "dep:tauri-plugin-opener",
     "dep:tauri-plugin-dialog",
@@ -44,32 +48,139 @@ tauri-runtime = [
     "dep:gtk",
     "dep:javascriptcore-rs",
 ]
+# Host services shared by the desktop app and the standalone server.
+runtime-core = [
+    "dep:aes-gcm",
+    "dep:agent-client-protocol",
+    "dep:argon2",
+    "dep:async-trait",
+    "dep:async_zip",
+    "dep:axum",
+    "dep:base64",
+    "dep:boon",
+    "dep:bzip2",
+    "dep:chrono",
+    "dep:chrono-tz",
+    "dep:core-foundation",
+    "dep:core-foundation-sys",
+    "dep:cron",
+    "dep:dirs",
+    "dep:flate2",
+    "dep:futures",
+    "dep:futures-lite",
+    "dep:futures-util",
+    "dep:hmac",
+    "dep:http",
+    "dep:http-body",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:iana-time-zone",
+    "dep:if-addrs",
+    "dep:ignore",
+    "dep:image",
+    "dep:include_dir",
+    "dep:jsonc-parser",
+    "dep:junction",
+    "dep:kill_tree",
+    "dep:minisign-verify",
+    "dep:notify",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+    "dep:percent-encoding",
+    "dep:portable-pty",
+    "dep:prost",
+    "dep:qrcode",
+    "dep:rand",
+    "dep:regex",
+    "dep:reqwest",
+    "dep:ring",
+    "dep:rusqlite",
+    "dep:sea-orm",
+    "dep:sea-orm-migration",
+    "dep:semver",
+    "dep:serde_yaml",
+    "dep:sha1",
+    "dep:sha2",
+    "dep:tar",
+    "dep:tempfile",
+    "dep:thiserror",
+    "dep:tokio-tungstenite",
+    "dep:tokio-util",
+    "dep:toml",
+    "dep:toml_edit",
+    "dep:tower-http",
+    "dep:tower-service",
+    "dep:tracing",
+    "dep:tracing-appender",
+    "dep:tracing-subscriber",
+    "dep:url",
+    "dep:urlencoding",
+    "dep:uuid",
+    "dep:walkdir",
+    "dep:which",
+    "dep:zip",
+    "dep:zstd",
+    "tokio/signal",
+    "tracing-subscriber/json",
+]
 # Exposes test scaffolding (`AppState::new_for_test`, `EventEmitter::test_web_only`,
 # `ConnectionManager::insert_test_connection`, parser `with_base_dir`, the
 # `db::test_helpers` module) for integration tests in `tests/*.rs`. Without
 # this feature the items are physically uncompiled in release builds. It
 # also builds the four standalone binaries below, so the test and lint runs
 # cover them.
-test-utils = ["computer-helper", "server-bin", "mcp-bin", "cli-bin"]
+test-utils = ["runtime-core", "computer-helper", "server-bin", "mcp-bin", "cli-bin"]
 # The `codeg-computer-helper` binary. Off unless asked for: the Tauri CLI puts
 # every binary target whose features are on into a bundle, and the copy
 # `tauri build` would compile is not the helper that ships. That is the one
 # `prepare-sidecars` builds with this feature — a sidecar, and on macOS an app
 # of its own (see `tauri.macos.conf.json`).
-computer-helper = ["dep:x11rb"]
+computer-helper = [
+    "dep:base64",
+    "dep:core-foundation",
+    "dep:core-foundation-sys",
+    "dep:dirs",
+    "dep:image",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+    "dep:sha2",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:x11rb",
+]
 # The `codeg-server` binary. Off unless asked for, for the same reason: the
 # desktop app serves its web interface from its own process and has no use
 # for a second server, so it must not ship one (70–90 MB) in its bundle.
-server-bin = []
+server-bin = ["runtime-core"]
 # The `codeg-cli` binary: the headless client of a running codeg (`codeg-cli
 # run …`). Off unless asked for, like the other sidecars: the copy that ships
 # in the desktop bundle is the one `prepare-sidecars` builds.
-cli-bin = ["dep:clap"]
+cli-bin = [
+    "dep:clap",
+    "dep:dirs",
+    "dep:hmac",
+    "dep:rand",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:uuid",
+    "dep:which",
+    "tokio/signal",
+]
 # The `codeg-mcp` binary, likewise: the companion that ships is the sidecar
 # `prepare-sidecars` builds without the desktop features, and the copy `tauri
 # build` would compile — with them, WebKit and all — would replace it in the
 # bundle.
-mcp-bin = []
+mcp-bin = [
+    "dep:chrono",
+    "dep:futures-util",
+    "dep:thiserror",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:uuid",
+]
 # Built-in browser. `browser-child` compiles the embedded surface: a wry child
 # webview created directly through tauri-runtime-wry's re-exported `wry`
 # (`WebViewBuilder::build_as_child`), which is exactly how tauri-runtime-wry
@@ -153,29 +264,30 @@ tauri = { version = "2.12", features = ["tray-icon", "devtools"], optional = tru
 tauri-runtime-wry = { version = "2.12", optional = true, default-features = false }
 tauri-plugin-opener = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
-async-trait = "0.1"
+async-trait = { version = "0.1", optional = true }
 # `codeg-cli`'s argument parser (feature `cli-bin`).
 clap = { version = "4.5", features = ["derive", "env"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Keep object order in structured CLI output and companion replies in every build.
+serde_json = { version = "1", features = ["preserve_order"] }
 # The JSON Schema a `codeg-cli --output-schema` run's result is checked against
 # (drafts 4 to 2020-12). Rather than `jsonschema`: it brings three small crates
 # this tree lacks, where `jsonschema` brings a dozen and turns on serde_json's
 # `float_roundtrip` for everything; and its patterns run on the `regex` crate,
 # in linear time.
-boon = "0.6"
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
+boon = { version = "0.6", optional = true }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+chrono-tz = { version = "0.10", optional = true }
 # Host IANA zone name (e.g. `Asia/Shanghai`) — chrono only exposes the offset.
 # Already in the tree as a chrono/clock dependency; named here so the
 # chat-authoring default timezone can use it directly.
-iana-time-zone = "0.1"
-cron = "0.12"
-thiserror = "2"
-dirs = "6"
-if-addrs = "0.13"
-walkdir = "2"
-ignore = "0.4"
+iana-time-zone = { version = "0.1", optional = true }
+cron = { version = "0.12", optional = true }
+thiserror = { version = "2", optional = true }
+dirs = { version = "6", optional = true }
+if-addrs = { version = "0.13", optional = true }
+walkdir = { version = "2", optional = true }
+ignore = { version = "0.4", optional = true }
 # The official ACP runtime (the `sacp` crate was upstreamed into it and renamed).
 # Stable protocol v1 only: `unstable_protocol_v2` is deliberately left off, so
 # `initialize` goes out as codeg writes it, at protocol version 1, and the
@@ -187,35 +299,35 @@ ignore = "0.4"
 # Session Compaction RFDs are stable since schema 1.11.) No default features:
 # codeg runs an agent through its own transport (`acp/agent_process.rs`), not
 # the crate's `process`/`stdio` ones.
-agent-client-protocol = { version = "3.4.0", features = ["unstable_session_fork", "unstable_end_turn_token_usage"] }
-tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt", "net", "rt-multi-thread"] }
-uuid = { version = "1", features = ["v4"] }
+agent-client-protocol = { version = "3.4.0", features = ["unstable_session_fork", "unstable_end_turn_token_usage"], optional = true }
+tokio = { version = "1", features = ["process", "io-std", "io-util", "sync", "macros", "rt", "net", "rt-multi-thread", "time"] }
+uuid = { version = "1", features = ["v4"], optional = true }
 # Version-5 UUIDs (browser profile data-store identifiers) by hand: uuid's
 # own `v5` feature would pull a second SHA-1 crate next to this one.
-sha1 = "0.10"
-futures = "0.3"
-futures-lite = "2"
+sha1 = { version = "0.10", optional = true }
+futures = { version = "0.3", optional = true }
+futures-lite = { version = "2", optional = true }
 # gzip/brotli: send Accept-Encoding and transparently decompress on the
 # remote-workspace proxy path, matching the server's CompressionLayer.
-reqwest = { version = "0.12", features = ["stream", "json", "multipart", "gzip", "brotli"] }
-flate2 = "1"
-bzip2 = "0.5"
+reqwest = { version = "0.12", features = ["stream", "json", "multipart", "gzip", "brotli"], optional = true }
+flate2 = { version = "1", optional = true }
+bzip2 = { version = "0.5", optional = true }
 # DeepSeek Harness session logs (`~/.dsh/sessions/**/session.jsonl.zstd`) are a
 # sequence of complete Zstandard frames appended per write batch; the parser
 # only decodes (`zstd::stream::decode_all` walks concatenated frames to EOF).
-zstd = "0.13"
-tar = "0.4"
-zip = "2"
-regex = "1"
-portable-pty = "0.8"
-urlencoding = "2"
+zstd = { version = "0.13", optional = true }
+tar = { version = "0.4", optional = true }
+zip = { version = "2", optional = true }
+regex = { version = "1", optional = true }
+portable-pty = { version = "0.8", optional = true }
+urlencoding = { version = "2", optional = true }
 # WHATWG URL parsing outside the desktop runtime. `tauri::Url` is this same
 # crate, but tauri is not in the server build and `browser::service_url` is
 # (the terminal that prints a dev server's address exists in both).
-url = "2"
+url = { version = "2", optional = true }
 fix-path-env = { git = "https://github.com/tauri-apps/fix-path-env-rs", version = "0.0.0", optional = true }
-sea-orm = { version = "1.1", features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
-sea-orm-migration = { version = "1.1", features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
+sea-orm = { version = "1.1", features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"], optional = true }
+sea-orm-migration = { version = "1.1", features = ["sqlx-sqlite", "runtime-tokio-rustls"], optional = true }
 # Synchronous read-only access to agent-native SQLite session stores (the
 # Cursor parser reads ~/.cursor/chats/*/store.db from the sync AgentParser
 # trait, where sqlx's async pool doesn't fit). Pinned to the rusqlite line
@@ -224,63 +336,63 @@ sea-orm-migration = { version = "1.1", features = ["sqlx-sqlite", "runtime-tokio
 # `backup` = the online page-copy API, used to snapshot a third-party agent's
 # session store into a self-contained single file. Pure Rust-side feature; it
 # does not move libsqlite3-sys off the version sqlx-sqlite links.
-rusqlite = { version = "0.32", features = ["backup"] }
-toml = "0.8"
+rusqlite = { version = "0.32", features = ["backup"], optional = true }
+toml = { version = "0.8", optional = true }
 # Format-preserving TOML editing for surgical scalar merges into user config
 # files (e.g. the Grok settings panel writing [ui]/[models] keys without
 # clobbering comments/layout). Already in the lock tree via `toml` 0.8.
-toml_edit = "0.19"
-serde_yaml = "0.9"
-notify = "6"
-base64 = "0.22"
-kill_tree = { version = "0.2", features = ["tokio"] }
-which = "7"
+toml_edit = { version = "0.19", optional = true }
+serde_yaml = { version = "0.9", optional = true }
+notify = { version = "6", optional = true }
+base64 = { version = "0.22", optional = true }
+kill_tree = { version = "0.2", features = ["tokio"], optional = true }
+which = { version = "7", optional = true }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"], optional = true }
-axum = { version = "0.8", features = ["ws", "multipart"] }
-async_zip = { version = "0.0.18", features = ["tokio", "deflate"] }
-tower-http = { version = "0.6", features = ["fs", "cors", "compression-gzip", "compression-br"] }
+axum = { version = "0.8", features = ["ws", "multipart"], optional = true }
+async_zip = { version = "0.0.18", features = ["tokio", "deflate"], optional = true }
+tower-http = { version = "0.6", features = ["fs", "cors", "compression-gzip", "compression-br"], optional = true }
 # Direct deps (already in the graph via axum) so the compression predicate can
 # name the exact types tower-http's `Predicate` trait is defined over.
-http = "1"
-percent-encoding = "2"
-http-body = "1"
-tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+http = { version = "1", optional = true }
+percent-encoding = { version = "2", optional = true }
+http-body = { version = "1", optional = true }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"], optional = true }
 # Direct deps (already in the graph via reqwest) so a remote workspace's
 # WebSockets dial through the TCP connector its HTTP requests use, Happy
 # Eyeballs included — see `remote_proxy::connect_remote_ws`.
-hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"], optional = true }
 # Already in the graph via reqwest; named so the Harness catalog client can
 # tell a pooled connection the server closed under a request
 # (`hyper::Error::is_incomplete_message`) from any other failure, and send
 # that idempotent request once more — see `harness::client::connection_dropped`.
-hyper = "1"
-tower-service = "0.3"
-futures-util = "0.3"
-tokio-util = { version = "0.7", features = ["io", "rt", "compat"] }
-prost = "0.13"
-rand = "0.8"
-qrcode = "0.14"
-image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg", "gif"] }
-include_dir = "0.7"
-sha2 = "0.10"
+hyper = { version = "1", optional = true }
+tower-service = { version = "0.3", optional = true }
+futures-util = { version = "0.3", optional = true }
+tokio-util = { version = "0.7", features = ["io", "rt", "compat"], optional = true }
+prost = { version = "0.13", optional = true }
+rand = { version = "0.8", optional = true }
+qrcode = { version = "0.14", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg", "gif"], optional = true }
+include_dir = { version = "0.7", optional = true }
+sha2 = { version = "0.10", optional = true }
 # HMAC-SHA256 over a forge webhook's body (GitHub / Gitea signatures) with a
 # constant-time check. Already in the lock tree as a transitive dependency.
-hmac = "0.12"
+hmac = { version = "0.12", optional = true }
 # RS256 / ES256 signature checks for the opt-in proxy-JWT authentication
 # (`web/proxy_auth.rs`). Already in the lock tree through rustls.
-ring = "0.17"
-aes-gcm = { version = "0.10", features = ["stream"] }
-argon2 = "0.5"
-tempfile = "3"
+ring = { version = "0.17", optional = true }
+aes-gcm = { version = "0.10", features = ["stream"], optional = true }
+argon2 = { version = "0.5", optional = true }
+tempfile = { version = "3", optional = true }
 # The line tauri-plugin-updater verifies with, so the server's self-update
 # (`update::verify`) accepts exactly the signatures the desktop updater does —
 # 0.3 rejects a non-canonical Ed25519 `S`.
-minisign-verify = "0.3"
-semver = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry", "std"] }
-tracing-appender = "0.2"
-jsonc-parser = { version = "0.34.0", features = ["cst", "serde"] }
+minisign-verify = { version = "0.3", optional = true }
+semver = { version = "1", optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry", "std"], optional = true }
+tracing-appender = { version = "0.2", optional = true }
+jsonc-parser = { version = "0.34.0", features = ["cst", "serde"], optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-window-state = { version = "2", optional = true }
@@ -302,23 +414,23 @@ tauri-plugin-autostart = { version = "2", optional = true }
 tauri-plugin-global-shortcut = { version = "2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mac-notification-sys = "0.6"
+mac-notification-sys = { version = "0.6", optional = true }
 # Built-in browser macOS shim (isolated world, world-scoped eval, snapshots,
 # back/forward). Versions track the ones wry 0.57 uses so the types line up
 # with the handles wry hands out.
-objc2 = "0.6"
-block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSDictionary", "NSError", "NSObject", "NSArray", "NSValue", "NSURLRequest", "NSURL", "NSEnumerator", "NSObjCRuntime", "NSGeometry", "NSRange", "NSThread", "NSDate", "NSSet", "NSProcessInfo", "NSUUID", "NSURLError"] }
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKUserScript", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKFrameInfo", "WKSnapshotConfiguration", "WKFindConfiguration", "WKFindResult", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKUIDelegate", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKContentRuleList", "WKContentRuleListStore"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSView", "NSWindow", "NSApplication"] }
+objc2 = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSDictionary", "NSError", "NSObject", "NSArray", "NSValue", "NSURLRequest", "NSURL", "NSEnumerator", "NSObjCRuntime", "NSGeometry", "NSRange", "NSThread", "NSDate", "NSSet", "NSProcessInfo", "NSUUID", "NSURLError"], optional = true }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKUserScript", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKFrameInfo", "WKSnapshotConfiguration", "WKFindConfiguration", "WKFindResult", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKUIDelegate", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKContentRuleList", "WKContentRuleListStore"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSView", "NSWindow", "NSApplication"], optional = true }
 # Computer use: code-signature checks (Security.framework) between codeg, the
 # helper and the driver. Both already in the lock tree via security-framework.
-core-foundation = "0.10"
-core-foundation-sys = "0.8"
+core-foundation = { version = "0.10", optional = true }
+core-foundation-sys = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Com", "Win32_System_Ole", "Win32_System_StationsAndDesktops", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Power"] }
-junction = "1"
+junction = { version = "1", optional = true }
 # Built-in browser Windows shim (isolated world over CDP, world-scoped eval,
 # snapshots, find, history, the sign-in identity, the subframe fence, and the
 # workspace window's own resize hook — see `shim::windows::hold_resize_hook`,

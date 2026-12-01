@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest"
+import { vi } from "vitest"
 import type {
   AdaptedMessage,
   AdaptedToolCallPart,
 } from "@/lib/adapters/ai-elements-adapter"
 import type { AgentType, GroupChatRoom, GroupMemberSpec } from "@/lib/types"
+import * as toolNames from "@/lib/tool-call-normalization"
 import {
   buildConvergeNowFeedback,
   buildGroupChatInternalContext,
   createDefaultMemberSpec,
+  createRoundProjectionCache,
   extractRoundProjections,
   getDefaultGroupChatCollabRules,
   getDefaultMemberProfile,
@@ -301,6 +304,107 @@ describe("parseRoundRoleHeader", () => {
     "[Round #1 | Role: author\n]",
     "[Round #1 | Role: author",
   ])("rejects %j", (text) => expect(parseRoundRoleHeader(text)).toBeNull())
+})
+
+describe("incremental round projections", () => {
+  it("matches full replay while reusing a long history across streamed text", () => {
+    const team = { ...room, mode: "team" as const }
+    const history = Array.from({ length: 240 }, (_, i) =>
+      message(
+        `m${i}`,
+        delegate(`call-${i}`, `[Round #${i + 1} | Role: author]`, {
+          output: envelope({ status: "running", task_id: `task-${i}` }),
+        })
+      )
+    )
+    const tail = Array.from({ length: 40 }, (_, i) =>
+      message("live", {
+        type: "text",
+        text: `### [Round #241 | Role: author]\n${"a".repeat(i + 1)}`,
+      })
+    )
+    const visit = vi.spyOn(toolNames, "normalizeToolName")
+    try {
+      const reference = tail.map((turn) =>
+        extractRoundProjections([...history, turn], team)
+      )
+      const fullVisits = visit.mock.calls.length
+      visit.mockClear()
+      const cache = createRoundProjectionCache()
+      const initial = cache.project(history, team)
+      const incremental = tail.map((turn) =>
+        cache.project([...history, turn], team)
+      )
+      expect(incremental).toEqual(reference)
+      expect(incremental.every((rounds) => rounds[0] === initial[0])).toBe(true)
+      expect(fullVisits).toBe(9600)
+      expect(visit).toHaveBeenCalledTimes(240)
+    } finally {
+      visit.mockRestore()
+    }
+  })
+
+  it("replays earlier calls and later polls when a detached result appears, is replaced, or disappears", () => {
+    const launch = message(
+      "launch",
+      delegate("d", "[Round #2 | Role: author]", {
+        state: "input-available",
+        toolStatus: "pending",
+      })
+    )
+    const poll = message(
+      "polls",
+      tool("p", "get_delegation_status", {
+        output: envelope({
+          tasks: [
+            { task_id: "task-a", status: "completed", text: "outputs/a.md" },
+            { task_id: "task-b", status: "failed", text: "outputs/b.md" },
+          ],
+        }),
+      })
+    )
+    const resume = message(
+      "resume",
+      tool("r", "resume_delegation", {
+        input: JSON.stringify({ task_id: "task-a" }),
+        output: "Delegation resumed. task_id=task-a.",
+      })
+    )
+    function detached(id: string, taskId: string): AdaptedMessage {
+      return {
+        ...message(id, {
+          type: "tool-result",
+          toolCallId: "d",
+          state: "output-available",
+          output: envelope({ status: "running", task_id: taskId }),
+        }),
+        role: "tool",
+      }
+    }
+    const resultA = detached("result-a", "task-a")
+    const resultB = detached("result-b", "task-b")
+    const cache = createRoundProjectionCache()
+    const versions = [
+      [launch, poll, resume],
+      [launch, poll, resume, resultA],
+      [launch, poll, resume, resultA, resultB],
+      [launch, poll, resume, resultA],
+      [launch, resume],
+      [resultB, launch, poll],
+      [resultA, launch, poll, resume],
+    ]
+    const snapshots = versions.map((turns) => cache.project(turns, room))
+    expect(snapshots).toEqual(
+      versions.map((turns) => extractRoundProjections(turns, room))
+    )
+    expect(snapshots[1][0].contributions).toMatchObject([
+      { taskId: "task-a", status: "ok", outputPaths: ["outputs/a.md"] },
+      { taskId: "task-a", status: "running" },
+    ])
+    expect(snapshots[2][0].contributions).toMatchObject([
+      { taskId: "task-b", status: "err", outputPaths: ["outputs/b.md"] },
+    ])
+  })
 })
 
 describe("extractRoundProjections", () => {

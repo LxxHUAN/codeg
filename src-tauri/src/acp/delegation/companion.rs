@@ -71,11 +71,10 @@ use crate::acp::delegation::transport::{
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerFeedbackRequest,
     BrokerListAssistantsRequest, BrokerRequest, BrokerResponse, BrokerResultSchemaRequest,
     BrokerResumeTaskRequest, BrokerSessionRequest, BrokerStatusRequest, BrokerSubmitResultRequest,
-    BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply,
+    BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply, MAX_SESSION_MESSAGES,
 };
 use crate::acp::delegation::assistants::{roster_for_schema, AssistantRosterEntry};
-use crate::acp::question::parse_questions;
-use crate::acp::session_info::MAX_SESSION_MESSAGES;
+use crate::acp::question_protocol::parse_questions;
 use crate::models::AutomationAction;
 
 /// Upper bound on one broker-side cancel round-trip. Bounds both
@@ -2851,8 +2850,8 @@ pub fn browser_eval_request(
 pub fn browser_tab_op(
     name: &str,
     arguments: &Value,
-) -> Result<crate::acp::browser_tools::BrowserTabOp, String> {
-    use crate::acp::browser_tools::BrowserTabOp;
+) -> Result<crate::browser::types::BrowserTabOp, String> {
+    use crate::browser::types::BrowserTabOp;
     let text = |key: &str| -> Result<String, String> {
         match arguments.get(key) {
             Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_string()),
@@ -3370,7 +3369,7 @@ pub fn computer_capture_request(arguments: &Value) -> Result<(String, Option<u32
 /// `browser_snapshot`: absent is the default, 0 is "no cap".
 pub fn computer_snapshot_request(
     arguments: &Value,
-) -> Result<(String, crate::acp::computer_tools::SnapshotRequest), String> {
+) -> Result<(String, crate::computer::types::SnapshotRequest), String> {
     let tool = "computer_snapshot";
     let target_id = computer_target_id(arguments, tool)?;
     let query = match arguments.get("query") {
@@ -3380,7 +3379,7 @@ pub fn computer_snapshot_request(
     };
     Ok((
         target_id,
-        crate::acp::computer_tools::SnapshotRequest {
+        crate::computer::types::SnapshotRequest {
             max_chars: computer_optional_u32(arguments, tool, "maxChars")?.map(|n| n as usize),
             max_depth: computer_optional_u32(arguments, tool, "maxDepth")?.filter(|n| *n > 0),
             max_elements: computer_optional_u32(arguments, tool, "maxElements")?.filter(|n| *n > 0),
@@ -3636,7 +3635,7 @@ pub fn render_computer_capture_result(outcome: &Value) -> Value {
         .and_then(Value::as_str)
         .map(|t| format!(" \"{t}\""))
         .unwrap_or_default();
-    let text = if s("targetId") == crate::computer::targets::SCREEN_TARGET_ID {
+    let text = if s("targetId") == crate::computer::types::SCREEN_TARGET_ID {
         format!(
             "Screenshot of the entire screen ({}) — a {}×{} px image of the screen, {:.0}×{:.0} \
              in desktop coordinates. What is never shared — codeg's own windows, the \
@@ -3877,8 +3876,8 @@ const MAX_CLIPBOARD_TEXT: usize = 100_000;
 fn computer_clipboard_op(
     tool: &str,
     arguments: &Value,
-) -> Result<crate::acp::computer_tools::ClipboardOp, String> {
-    use crate::acp::computer_tools::ClipboardOp;
+) -> Result<crate::computer::types::ClipboardOp, String> {
+    use crate::computer::types::ClipboardOp;
     let takes: &[&str] = if tool == "computer_clipboard_write" {
         &["text"]
     } else {
@@ -7495,7 +7494,7 @@ mod tests {
     /// address", which reads like the site's fault.
     #[test]
     fn the_tab_tools_take_a_non_empty_string_for_each_argument() {
-        use crate::acp::browser_tools::BrowserTabOp;
+        use crate::browser::types::BrowserTabOp;
         assert_eq!(
             browser_tab_op("browser_open_tab", &json!({ "url": " https://example.com/ " })).unwrap(),
             BrowserTabOp::Open {
@@ -7908,7 +7907,7 @@ mod tests {
     /// A clipboard read takes nothing; a write takes its text, and only that.
     #[test]
     fn clipboard_tools_parse_strictly() {
-        use crate::acp::computer_tools::ClipboardOp;
+        use crate::computer::types::ClipboardOp;
         assert_eq!(
             computer_clipboard_op("computer_clipboard_read", &json!({})),
             Ok(ClipboardOp::Read)

@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest"
 import {
   acpPrompt,
+  ensureGroupChatBinding,
+  getGroupChatSendReceipt,
   groupChatCreateRoom,
   groupChatDeleteRoom,
   groupChatListRooms,
@@ -10,6 +12,7 @@ import {
   groupChatSyncTask,
   groupChatUpdateRoom,
 } from "./api"
+import * as tauri from "./tauri"
 import { TauriTransport } from "./transport/tauri-transport"
 import { WebTransport } from "./transport/web-transport"
 import type {
@@ -127,3 +130,116 @@ it("sends internal ACP context as a separate field through both transports", asy
     vi.unstubAllGlobals()
   }
 })
+
+it.each(["desktop", "web"] as const)(
+  "binds, sends and queries the token with the same %s wire contract",
+  async (mode) => {
+    const fetch = vi.fn(async () => new Response("null"))
+    vi.stubGlobal("fetch", fetch)
+    const roomId = "room-4a"
+    const clientMessageId = "optimistic-group-chat-abc"
+    const target =
+      mode === "desktop"
+        ? new TauriTransport()
+        : new WebTransport("https://codeg.example")
+    const inspect = (command: string, payload: object) => {
+      if (mode === "desktop") {
+        expect(invoke.mock.lastCall).toEqual([command, payload])
+      } else {
+        const [url, request] = fetch.mock.lastCall as unknown as [
+          string,
+          RequestInit,
+        ]
+        expect(url).toBe(`https://codeg.example/api/${command}`)
+        expect(request.method).toBe("POST")
+        expect(JSON.parse(String(request.body))).toEqual(payload)
+      }
+    }
+    try {
+      transport.mockReturnValueOnce(target)
+      await ensureGroupChatBinding(roomId)
+      inspect("ensure_group_chat_binding", { roomId })
+
+      transport.mockReturnValueOnce(target)
+      const blocks = [{ type: "text" as const, text: "Review" }]
+      const groupChatContext = { roomId, taskContent: "Review" }
+      await acpPrompt("acp-group", blocks, 2, 3, clientMessageId, null, false, {
+        groupChatContext,
+      })
+      inspect("acp_prompt", {
+        connectionId: "acp-group",
+        blocks,
+        folderId: 2,
+        conversationId: 3,
+        clientMessageId,
+        trackTodoGoal: false,
+        groupChatContext,
+      })
+
+      transport.mockReturnValueOnce(target)
+      await getGroupChatSendReceipt(roomId, clientMessageId)
+      inspect("group_chat_send_receipt", { roomId, clientMessageId })
+
+      if (mode === "desktop") {
+        await tauri.ensureGroupChatBinding(roomId)
+        inspect("ensure_group_chat_binding", { roomId })
+        await tauri.getGroupChatSendReceipt(roomId, clientMessageId)
+        inspect("group_chat_send_receipt", { roomId, clientMessageId })
+        await tauri.acpPrompt(
+          "acp-group",
+          blocks,
+          2,
+          3,
+          clientMessageId,
+          null,
+          false,
+          {
+            groupChatContext,
+          }
+        )
+        expect(invoke.mock.lastCall?.[1]).toMatchObject({
+          groupChatContext,
+          trackTodoGoal: false,
+        })
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
+
+it.each(["desktop", "web"] as const)(
+  "preserves a definitive pre-enqueue group failure over %s",
+  async (mode) => {
+    const error = {
+      code: "group_chat_not_sent",
+      message: "Group chat receipt ledger unavailable",
+    }
+    if (mode === "desktop") {
+      invoke.mockRejectedValueOnce(error)
+      transport.mockReturnValueOnce(new TauriTransport())
+    } else {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => Response.json(error, { status: 409 }))
+      )
+      transport.mockReturnValueOnce(new WebTransport("https://codeg.example"))
+    }
+    try {
+      await expect(
+        acpPrompt(
+          "acp-group",
+          [{ type: "text", text: "Review" }],
+          2,
+          3,
+          "group-id",
+          null,
+          false,
+          { groupChatContext: { roomId: "room-4a", taskContent: "Review" } }
+        )
+      ).rejects.toEqual(error)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)

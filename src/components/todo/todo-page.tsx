@@ -17,11 +17,7 @@ import {
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import {
-  todoImportMarkdown,
-  todoListTurnEvents,
-  todoUpdateGoal,
-} from "@/lib/api"
+import { todoImportMarkdown, todoUpdateGoal } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import type {
   TodoGoalDetail as TodoGoalDetailModel,
@@ -29,6 +25,9 @@ import type {
   UpdateTodoGoalRequest,
 } from "@/lib/types"
 import { useTodoGoalSync } from "./use-todo-goal-sync"
+import { useTodoTriageEvents } from "./use-todo-triage-events"
+import { isTodoVersionConflict, toErrorMessage } from "@/lib/app-error"
+import { getActiveTransportGeneration } from "@/lib/transport"
 import { Button } from "@/components/ui/button"
 import {
   CommandDialog,
@@ -49,6 +48,11 @@ import { TodoGoalList } from "./todo-goal-list"
 import { TodoGoalDetail } from "./todo-goal-detail"
 import { TodoNewGoalDialog } from "./todo-new-goal-dialog"
 import {
+  listenForTodoChromeActions,
+  TODO_MARKDOWN_ACCEPT,
+  type TodoChromeAction,
+} from "./todo-chrome-action"
+import {
   announceTodoChanged,
   loadReviewedTurnEvents,
   saveReviewedTurnEvents,
@@ -61,21 +65,25 @@ import {
   normalizeTodoPriority,
   TODO_SELECT_GOAL_EVENT,
   consumePendingTodoGoalId,
-  TODO_IMPORT_EVENT,
-  TODO_NEW_EVENT,
 } from "./todo-shared"
-
-const EVENT_PAGE_SIZE = 50
 
 type View = "triage" | "all" | "active" | "focus" | "pinned" | number
 
 export function TodoPage() {
   const t = useTranslations("Todo")
+  const backend = getActiveTransportGeneration()
   const unsaved = useTranslations("AcpAgentSettings.multiAgent")
   const folders = useAppWorkspaceStore((s) => s.allFolders)
   const [goals, setGoals] = useState<TodoGoalDetailModel[]>([])
-  const [events, setEvents] = useState<TodoConversationTurnEventItem[]>([])
-  const [eventsVersion, setEventsVersion] = useState(0)
+  const {
+    events,
+    eventsVersion,
+    hasMoreEvents,
+    loadingEvents,
+    refreshEvents,
+    loadMoreEvents,
+    resetEvents,
+  } = useTodoTriageEvents()
   const [reviewed, setReviewed] = useState(loadReviewedTurnEvents)
   const [focusIds, setFocusIds] = useState(loadTodoFocusIds)
   const [view, setView] = useState<View>("all")
@@ -93,10 +101,6 @@ export function TodoPage() {
   const input = useRef<HTMLInputElement>(null)
   const dirtyGoal = useRef<string | null>(null)
   const deferredRefresh = useRef(false)
-  const eventGeneration = useRef(0)
-  const loadedEventCount = useRef(EVENT_PAGE_SIZE)
-  const [hasMoreEvents, setHasMoreEvents] = useState(false)
-  const [loadingEvents, setLoadingEvents] = useState(false)
   const initial = useRef(true)
   const pendingId = useRef<string | null>(null)
   const select = (id: string | null) => {
@@ -115,22 +119,38 @@ export function TodoPage() {
     setView(next)
     setFocusedId(null)
   }
-  const onList = useCallback((list: TodoGoalDetailModel[]) => {
-    if (dirtyGoal.current && !list.some((g) => g.id === dirtyGoal.current)) {
-      deferredRefresh.current = true
-      return
-    }
-    setGoals(list)
-    const preferred = pendingId.current
-    const autoOpen = initial.current
-    initial.current = false
-    pendingId.current = null
-    setSelectedId((current) => {
-      if (preferred && list.some((g) => g.id === preferred)) return preferred
-      if (current && list.some((g) => g.id === current)) return current
-      return autoOpen || current ? (list[0]?.id ?? null) : null
-    })
-  }, [])
+  const onList = useCallback(
+    (list: TodoGoalDetailModel[], backendChanged?: boolean) => {
+      if (backendChanged) {
+        dirtyGoal.current = null
+        deferredRefresh.current = false
+        pendingId.current = null
+        initial.current = true
+        resetEvents()
+        setSelectedId(null)
+        setFocusedId(null)
+        setNewOpen(false)
+        setNewDefaults(null)
+        setGoals([])
+        return
+      }
+      if (dirtyGoal.current && !list.some((g) => g.id === dirtyGoal.current)) {
+        deferredRefresh.current = true
+        return
+      }
+      setGoals(list)
+      const preferred = pendingId.current
+      const autoOpen = initial.current
+      initial.current = false
+      pendingId.current = null
+      setSelectedId((current) => {
+        if (preferred && list.some((g) => g.id === preferred)) return preferred
+        if (current && list.some((g) => g.id === current)) return current
+        return autoOpen || current ? (list[0]?.id ?? null) : null
+      })
+    },
+    [resetEvents]
+  )
   const onGoal = useCallback((goal: TodoGoalDetailModel) => {
     setGoals((list) =>
       list.some((g) => g.id === goal.id)
@@ -138,44 +158,11 @@ export function TodoPage() {
         : [...list, goal]
     )
   }, [])
-  const loadEvents = useCallback(
-    async (cursor?: TodoConversationTurnEventItem) => {
-      const gen = ++eventGeneration.current
-      const limit = cursor
-        ? EVENT_PAGE_SIZE
-        : Math.min(200, Math.max(EVENT_PAGE_SIZE, loadedEventCount.current))
-      setLoadingEvents(true)
-      try {
-        const items = await todoListTurnEvents({
-          limit,
-          ...(cursor && {
-            beforeCreatedAt: cursor.createdAt,
-            beforeId: cursor.id,
-          }),
-        })
-        if (gen !== eventGeneration.current) return
-        if (cursor) {
-          loadedEventCount.current += items.length
-          setEvents((current) => [...current, ...items])
-        } else {
-          loadedEventCount.current = Math.max(EVENT_PAGE_SIZE, items.length)
-          setEvents(items)
-          setEventsVersion((v) => v + 1)
-        }
-        setHasMoreEvents(items.length === limit)
-      } catch (error) {
-        if (gen === eventGeneration.current) toast.error(String(error))
-      } finally {
-        if (gen === eventGeneration.current) setLoadingEvents(false)
-      }
-    },
-    []
-  )
-  const { refresh, changed } = useTodoGoalSync(
+  const { refresh, changed, removed } = useTodoGoalSync(
     "todo-page",
     onList,
     onGoal,
-    loadEvents
+    refreshEvents
   )
   const onDirtyChange = useCallback(
     (dirty: boolean) => {
@@ -203,15 +190,12 @@ export function TodoPage() {
       ...defaults,
     })
   }
-  const newFromChrome = useEffectEvent(() => openNew())
   useEffect(() => {
     pendingId.current = consumePendingTodoGoalId() ?? pendingId.current
     const selectGoal = (e: Event) => {
       consumePendingTodoGoalId()
       openExternal((e as CustomEvent<string>).detail)
     }
-    const newGoal = () => newFromChrome()
-    const importGoal = () => input.current?.click()
     const storage = (e: StorageEvent) => {
       if (!e.key || e.key === "codeg:todo:focus-ids")
         setFocusIds(loadTodoFocusIds())
@@ -220,14 +204,9 @@ export function TodoPage() {
     }
     window.addEventListener("storage", storage)
     window.addEventListener(TODO_SELECT_GOAL_EVENT, selectGoal)
-    window.addEventListener(TODO_NEW_EVENT, newGoal)
-    window.addEventListener(TODO_IMPORT_EVENT, importGoal)
     return () => {
-      ++eventGeneration.current
       window.removeEventListener("storage", storage)
       window.removeEventListener(TODO_SELECT_GOAL_EVENT, selectGoal)
-      window.removeEventListener(TODO_NEW_EVENT, newGoal)
-      window.removeEventListener(TODO_IMPORT_EVENT, importGoal)
     }
   }, [])
 
@@ -235,12 +214,23 @@ export function TodoPage() {
     goal: TodoGoalDetailModel,
     patch: UpdateTodoGoalRequest
   ) => {
+    if (backend !== getActiveTransportGeneration()) return
     try {
-      const updated = await todoUpdateGoal(goal.id, patch)
+      const updated = await todoUpdateGoal(goal.id, {
+        ...patch,
+        ...(goal.writeVersion !== undefined && {
+          expectedVersion: goal.writeVersion,
+        }),
+      })
+      if (backend !== getActiveTransportGeneration()) return
       changed(updated)
       announceTodoChanged({ source: "todo-page", goal: updated })
     } catch (error) {
-      toast.error(String(error))
+      if (backend !== getActiveTransportGeneration()) return
+      if (isTodoVersionConflict(error)) {
+        toast.error(t("goalWriteConflict"))
+        void refresh()
+      } else toast.error(toErrorMessage(error))
     }
   }
   const toggleFocus = (id: string) => {
@@ -259,17 +249,29 @@ export function TodoPage() {
   }
   const importFile = async (file: File) => {
     try {
+      const markdown = await file.text()
+      if (backend !== getActiveTransportGeneration()) return
       const goal = await todoImportMarkdown({
-        markdown: await file.text(),
+        markdown,
         folderId: typeof view === "number" ? view : null,
         mdSyncPath: null,
       })
+      if (backend !== getActiveTransportGeneration()) return
       select(goal.id)
       announceTodoChanged()
     } catch (error) {
       toast.error(String(error))
     }
   }
+  const handleChromeAction = useEffectEvent((action: TodoChromeAction) => {
+    if (action.type === "new") openNew()
+    else void importFile(action.file)
+  })
+  useEffect(
+    () => listenForTodoChromeActions((action) => handleChromeAction(action)),
+    []
+  )
+
   const pending = new Map<string, number>()
   let unread = 0
   for (const ev of events) {
@@ -459,7 +461,7 @@ export function TodoPage() {
         ref={input}
         type="file"
         className="hidden"
-        accept=".md,.markdown,text/markdown"
+        accept={TODO_MARKDOWN_ACCEPT}
         onChange={(e) => {
           const file = e.target.files?.[0]
           if (file) void importFile(file)
@@ -536,7 +538,7 @@ export function TodoPage() {
               events={events}
               loadingEvents={loadingEvents}
               hasMoreEvents={hasMoreEvents}
-              onLoadMore={() => void loadEvents(events[events.length - 1])}
+              onLoadMore={() => void loadMoreEvents()}
               reviewed={reviewed}
               goals={goals}
               onReview={approve}
@@ -577,7 +579,7 @@ export function TodoPage() {
                 onDeleted={(id) => {
                   dirtyGoal.current = null
                   setSelectedId(null)
-                  setGoals((list) => list.filter((g) => g.id !== id))
+                  removed(id)
                 }}
               />
             </div>
@@ -592,6 +594,7 @@ export function TodoPage() {
           onOpenChange={setNewOpen}
           folders={folders}
           onCreated={(goal) => {
+            if (backend !== getActiveTransportGeneration()) return
             if (view === "focus") toggleFocus(goal.id)
             select(goal.id)
             announceTodoChanged()

@@ -264,10 +264,13 @@ impl fmt::Display for AgentType {
             // Prefer the registered display name; fall back to the raw id when
             // the registry has not been hydrated (or the agent was deleted
             // while conversations still reference it).
-            AgentType::Custom(id) => match crate::acp::custom_registry::display_name(id) {
-                Some(name) => write!(f, "{name}"),
-                None => write!(f, "{id}"),
-            },
+            AgentType::Custom(id) => {
+                #[cfg(feature = "runtime-core")]
+                if let Some(name) = crate::acp::custom_registry::display_name(id) {
+                    return f.write_str(name);
+                }
+                f.write_str(id)
+            }
         }
     }
 }

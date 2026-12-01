@@ -19,11 +19,14 @@ const mock = vi.hoisted(() => ({
   desktop: false,
   remote: null as string | null,
   agentTypes: [] as AgentType[],
+  agentMode: [] as AgentType[],
+  delegation: vi.fn(),
 }))
 
 vi.mock("@/lib/api", () => ({
   groupChatCreateRoom: mock.create,
   groupChatListWorkbuddyTeams: mock.teams,
+  getDelegationSettings: mock.delegation,
 }))
 vi.mock("@/stores/app-workspace-store", () => ({
   useAppWorkspaceStore: () => [
@@ -41,6 +44,7 @@ vi.mock("@/hooks/use-acp-agents", () => ({
       agent_type,
       enabled: true,
       available: true,
+      host_tools_agent_mode: mock.agentMode.includes(agent_type),
     })),
   }),
 }))
@@ -126,12 +130,32 @@ beforeEach(() => {
   mock.desktop = false
   mock.remote = null
   mock.agentTypes = []
+  mock.agentMode = []
+  mock.delegation.mockResolvedValue({ enabled: true })
   mock.teams.mockResolvedValue([template])
   mock.create.mockResolvedValue({ id: "new" })
   mock.browseNative.mockResolvedValue(String.raw`C:\my-wikis`)
 })
 
 describe("group chat creation", () => {
+  it("reports host tool mode only for the selected lead and explains alternatives", () => {
+    mock.agentTypes = ["codex", "claude_code"]
+    mock.agentMode = ["codex"]
+    mount()
+    expect(screen.getByText(/自行处理文件和命令/)).toHaveTextContent(
+      "可让主理人在同一会话内组织专家分工"
+    )
+    change("主理人", "claude_code")
+    expect(screen.queryByText(/自行处理文件和命令/)).not.toBeInTheDocument()
+  })
+
+  it("explains the alternative when agent delegation is turned off", async () => {
+    mock.delegation.mockResolvedValue({ enabled: false })
+    mount()
+    expect(await screen.findByText(/委派开关已关闭/)).toHaveTextContent(
+      "将子任务分到其他会话协作"
+    )
+  })
   it.each(["pi", "cline", "open_claw"] as const)(
     "disables subprocess delegation for a single %s and saves in-session settings",
     async (agentType) => {

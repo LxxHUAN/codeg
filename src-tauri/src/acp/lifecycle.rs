@@ -423,7 +423,7 @@ pub(crate) async fn handle_event(
             else {
                 return Ok(());
             };
-            let (conversation_id, last_text, claimed, completed_todo) = {
+            let (conversation_id, last_text, claimed) = {
                 let mut snap = state_arc.write().await;
                 // Re-entrant for this worker: a retry of this same envelope
                 // claims again and goes on. Only a CLI run's fallback that
@@ -433,15 +433,12 @@ pub(crate) async fn handle_event(
                     snap.conversation_id,
                     snap.last_assistant_text.clone(),
                     claimed,
-                    snap.take_completed_todo_turn(envelope.seq),
                 )
             };
             // No conversation row bound (defensive — should never happen in
             // practice since `send_prompt_linked` runs before TurnComplete can
             // fire). Nothing to update.
-            let Some(cid) = conversation_id.or_else(|| {
-                completed_todo.as_ref().map(|turn| turn.conversation_id)
-            }) else {
+            let Some(cid) = conversation_id else {
                 return Ok(());
             };
             let status_result = if !live {
@@ -456,29 +453,6 @@ pub(crate) async fn handle_event(
             } else {
                 Ok(())
             };
-            if let Some(turn) = completed_todo {
-                let conversation_id = turn.conversation_id;
-                if let Some(meta) = turn.meta {
-                    if let Err(error) = crate::db::service::todo_service::apply_conversation_turn_todo_sync(
-                        db_conn,
-                        meta,
-                        turn.assistant_text.as_deref(),
-                        &emitter,
-                    )
-                    .await
-                    {
-                        tracing::warn!(conversation_id, error = %error, "TODO turn sync failed");
-                    }
-                } else {
-                    let turn_key = format!("{}-{}", envelope.connection_id, envelope.seq);
-                    let _ = crate::db::service::todo_service::mark_conversation_turn_skipped(
-                        db_conn,
-                        conversation_id,
-                        &turn_key,
-                    )
-                    .await;
-                }
-            }
             status_result?;
             if !live {
                 return Ok(());

@@ -18,11 +18,15 @@
 //!   abort, writing it to the file sink synchronously so it survives the death
 //!   of the process.
 
+#[cfg(feature = "runtime-core")]
 pub mod budget;
+#[cfg(feature = "runtime-core")]
 pub mod hub;
 pub mod init;
+#[cfg(feature = "runtime-core")]
 pub mod layer;
 pub mod panic_hook;
+#[cfg(feature = "runtime-core")]
 pub mod throttle;
 
 use serde::{Deserialize, Serialize};

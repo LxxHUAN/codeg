@@ -29,6 +29,7 @@
 //! then: the cache is shared with any other codeg on the machine, which may
 //! still run it.
 
+#[cfg(feature = "runtime-core")]
 use crate::acp::error::AcpError;
 
 /// The pinned release.
@@ -41,6 +42,7 @@ pub const DRIVER_COMMAND: &str = "cua-driver";
 /// agents' own directories, under a name no agent id can take (agent ids are
 /// letters, digits, `-`, `_` and `.`), so clearing the driver's cache can
 /// never clear an agent's.
+#[cfg(feature = "runtime-core")]
 pub const DRIVER_CACHE_ID: &str = "@cua-driver";
 
 /// One platform's download, and the digests it must match.
@@ -142,7 +144,7 @@ pub const DENIED_ENTITLEMENTS: &[&str] = &[
 
 /// This platform's pinned download, or `None` where cua-driver ships none.
 pub fn artifact_for_current_platform() -> Option<&'static DriverArtifact> {
-    let platform = crate::acp::registry::current_platform();
+    let platform = crate::platform::current_platform();
     DRIVER_ARTIFACTS.iter().find(|a| a.platform == platform)
 }
 
@@ -168,6 +170,7 @@ pub fn driver_entitlements_ok<S: AsRef<str>>(entitlements: &[S]) -> Result<(), S
 /// Held across every change to the cached driver files — a download for a
 /// helper that is starting, one a person asked for from Settings, a removal —
 /// so that none of them finds the files half made by another.
+#[cfg(feature = "runtime-core")]
 static FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Download (or find in the cache) the pinned driver for this platform, and
@@ -177,11 +180,12 @@ static FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// digest is the helper's to check, before every launch — this function runs
 /// in codeg, and a check made here would be a check of a file an agent can
 /// replace a moment later.
+#[cfg(feature = "runtime-core")]
 pub async fn ensure_driver(on_progress: impl Fn(&str)) -> Result<std::path::PathBuf, AcpError> {
     let artifact = artifact_for_current_platform().ok_or_else(|| {
         AcpError::DownloadFailed(format!(
             "cua-driver has no release for {}",
-            crate::acp::registry::current_platform()
+            crate::platform::current_platform()
         ))
     })?;
     let _files = FILES.lock().await;
@@ -199,17 +203,20 @@ pub async fn ensure_driver(on_progress: impl Fn(&str)) -> Result<std::path::Path
 /// Throw every cached driver away, so the next [`ensure_driver`] downloads
 /// the pinned one again: for a cached file the helper refused (a corrupted
 /// download, or one someone replaced), and for a person removing the driver.
+#[cfg(feature = "runtime-core")]
 pub async fn forget_cached_driver() -> Result<(), AcpError> {
     let _files = FILES.lock().await;
     crate::acp::binary_cache::clear_tool_cache(DRIVER_CACHE_ID)
 }
 
 /// The driver releases in the cache, newest first.
+#[cfg(feature = "runtime-core")]
 pub fn installed_driver_versions() -> Result<Vec<String>, AcpError> {
     crate::acp::binary_cache::tool_installed_versions(DRIVER_CACHE_ID, DRIVER_COMMAND)
 }
 
 /// Where the pinned release's executable is, when it is in the cache.
+#[cfg(feature = "runtime-core")]
 pub fn cached_driver_path() -> Option<std::path::PathBuf> {
     crate::acp::binary_cache::tool_binary_path(DRIVER_CACHE_ID, DRIVER_VERSION, DRIVER_COMMAND)
 }
@@ -257,6 +264,7 @@ mod tests {
         assert!(DRIVER_DESIGNATED_REQUIREMENT
             .starts_with(&format!("identifier \"{DRIVER_SIGNING_ID}\" and ")));
         assert!(DRIVER_DESIGNATED_REQUIREMENT.ends_with(&format!("= {DRIVER_TEAM_ID}")));
+        #[cfg(feature = "runtime-core")]
         assert!(!crate::models::agent::is_valid_custom_agent_id(DRIVER_CACHE_ID));
     }
 

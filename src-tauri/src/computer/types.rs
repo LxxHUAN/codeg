@@ -11,7 +11,41 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::browser::agent::GrantLevel;
+pub use crate::browser::grant::GrantLevel;
+
+/// What `computer_clipboard_read` / `computer_clipboard_write` ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ClipboardOp {
+    Read,
+    Write { text: String },
+}
+
+/// What a `computer_snapshot` asks for when the caller names no cap — the
+/// same default as `browser_snapshot`, for the same reason: the caller who
+/// names nothing is a model with a context window.
+pub const DEFAULT_SNAPSHOT_MAX_CHARS: usize = 40_000;
+
+/// What `computer_snapshot` asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotRequest {
+    /// Cap on the returned tree in characters. `None` →
+    /// [`DEFAULT_SNAPSHOT_MAX_CHARS`]; `Some(0)` → no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_elements: Option<u32>,
+    /// Keep only the lines mentioning this (and their ancestors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+/// The id the entire screen goes by among targets: what an agent reads and
+/// points at while the person shares the screen as a whole.
+pub const SCREEN_TARGET_ID: &str = "d1";
 
 fn not_shared(level: &GrantLevel) -> bool {
     *level == GrantLevel::None

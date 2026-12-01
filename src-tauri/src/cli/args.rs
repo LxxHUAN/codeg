@@ -601,7 +601,7 @@ fn parse_worktree_name(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Ok(String::new());
     }
-    crate::cli_run::worktree::check_name(raw).map(|()| raw.to_string())
+    crate::cli_run::wire::check_worktree_name(raw).map(|()| raw.to_string())
 }
 
 fn parse_config(raw: &str) -> Result<(String, String), String> {

@@ -13,81 +13,148 @@
 // allow there as an unused attribute (an error under clippy's -D warnings).
 #![cfg_attr(all(test, debug_assertions), allow(linker_messages))]
 
+#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
 pub mod acp;
+#[cfg(feature = "runtime-core")]
 pub mod acp_transcript;
+#[cfg(feature = "runtime-core")]
 pub mod agent_turn_files;
+#[cfg(feature = "runtime-core")]
+pub use acp::scratch_dir::scratch_sweep_task;
+#[cfg(feature = "runtime-core")]
 pub use acp::{
     idle_sweep_task, idle_timeout_from_env, lifecycle_subscriber_task, SWEEP_INTERVAL_SECS,
 };
-pub use acp::scratch_dir::scratch_sweep_task;
+#[cfg(feature = "runtime-core")]
 pub use network::proxy::init_proxy_from_db;
+#[cfg(feature = "runtime-core")]
 mod app_error;
 #[cfg(all(feature = "tauri-runtime", target_os = "macos"))]
 mod app_menu;
+#[cfg(feature = "runtime-core")]
 pub mod app_state;
+#[cfg(feature = "runtime-core")]
 pub mod appimage_env;
+#[cfg(feature = "runtime-core")]
 pub mod automation;
+#[cfg(feature = "runtime-core")]
 pub mod backgrounds;
-/// Built-in browser. Only its wire types and its grant rules compile in server
-/// mode — see `browser/mod.rs` for why those two, and only those two.
+/// Built-in browser and the protocol types shared with the sidecars.
+#[cfg(any(
+    feature = "runtime-core",
+    feature = "mcp-bin",
+    feature = "computer-helper"
+))]
 pub mod browser;
+#[cfg(feature = "runtime-core")]
 pub mod chat_channel;
 /// The `codeg-cli` binary's client side (feature `cli-bin`).
 #[cfg(feature = "cli-bin")]
 pub mod cli;
+#[cfg(any(feature = "runtime-core", feature = "cli-bin"))]
 pub mod cli_run;
+#[cfg(feature = "runtime-core")]
 pub mod commands;
+#[cfg(feature = "runtime-core")]
 pub mod commit_message;
+#[cfg(any(
+    feature = "runtime-core",
+    feature = "mcp-bin",
+    feature = "computer-helper"
+))]
 pub mod computer;
+#[cfg(feature = "runtime-core")]
 pub mod db;
+#[cfg(feature = "runtime-core")]
 pub mod deep_link;
+#[cfg(feature = "runtime-core")]
 pub mod folder_links;
+#[cfg(feature = "runtime-core")]
 pub mod forge;
+#[cfg(feature = "runtime-core")]
 pub mod git_credential;
+#[cfg(feature = "runtime-core")]
 pub mod git_repo;
+#[cfg(feature = "runtime-core")]
 pub mod group_chat;
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
 /// every request to it goes through (both runtimes).
+#[cfg(feature = "runtime-core")]
 pub mod harness;
+#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
 pub mod intern;
+#[cfg(any(
+    feature = "runtime-core",
+    feature = "mcp-bin",
+    feature = "computer-helper"
+))]
+mod ipc_frame;
+#[cfg(feature = "runtime-core")]
 pub mod keyring_store;
+#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
 pub mod logging;
+#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
 pub mod models;
+#[cfg(feature = "runtime-core")]
 pub mod todo_fs;
+#[cfg(feature = "runtime-core")]
 pub mod todo_sync;
+#[cfg(feature = "runtime-core")]
 mod network;
+#[cfg(feature = "runtime-core")]
 pub mod office_watch;
+#[cfg(feature = "runtime-core")]
 pub mod parsers;
+#[cfg(feature = "runtime-core")]
 pub mod paths;
+#[cfg(feature = "runtime-core")]
 pub mod personal_agent;
+#[cfg(feature = "runtime-core")]
 pub mod pet_sessions;
+#[cfg(feature = "runtime-core")]
 pub mod pet_state_mapper;
+#[cfg(feature = "runtime-core")]
 pub mod pets;
+#[cfg(any(feature = "runtime-core", feature = "computer-helper"))]
+mod platform;
 #[cfg(feature = "tauri-runtime")]
 pub mod preferences;
+#[cfg(feature = "runtime-core")]
 pub mod process;
 #[cfg(all(feature = "tauri-runtime", target_os = "macos"))]
 mod relaunch;
+#[cfg(feature = "runtime-core")]
 pub mod runtime_lock;
 /// The skills engine: every skill link, copy, status and store write
 /// (both runtimes).
+#[cfg(feature = "runtime-core")]
 pub mod skills;
 /// Signing in to SpaceRing (SRN): the account API client (both runtimes)
 /// and the desktop's account (desktop only).
+#[cfg(feature = "runtime-core")]
 pub mod srn;
+#[cfg(feature = "runtime-core")]
 pub mod supervise;
+#[cfg(feature = "runtime-core")]
 mod terminal;
+#[cfg(feature = "runtime-core")]
 pub mod turn_timings;
+#[cfg(feature = "runtime-core")]
 pub mod update;
+#[cfg(feature = "runtime-core")]
 pub mod web;
+#[cfg(feature = "runtime-core")]
 pub mod work_task;
+#[cfg(feature = "runtime-core")]
 pub mod workspace_state;
+#[cfg(feature = "runtime-core")]
 pub mod workspace_transfer;
 
 /// Sweep stale ACP binary cache trash created by the rename-aside fallback in
 /// `acp::binary_cache::clear_agent_cache`. Safe to call any time; intended to
 /// be invoked once at startup from a detached OS thread. Does not block, does
 /// not panic, errors are silently dropped.
+#[cfg(feature = "runtime-core")]
 pub fn sweep_acp_binary_trash() {
     crate::acp::binary_cache::sweep_trash();
 }
@@ -101,6 +168,7 @@ pub fn sweep_acp_binary_trash() {
 /// (or is this process and not live — see `acp::scratch_dir`), and never leaves
 /// codeg's own `codeg-acp/` subtree, so a peer codeg instance's work and any
 /// other application's temp files are both out of reach by construction.
+#[cfg(feature = "runtime-core")]
 pub fn sweep_acp_scratch_dirs() {
     crate::acp::scratch_dir::sweep_foreign_orphans();
     crate::acp::scratch_dir::sweep_own_orphans();
@@ -565,7 +633,7 @@ mod tauri_app {
         unsafe { std::env::remove_var(RENDERING_OVERRIDE_OWNED_ENV) };
     }
 
-    pub fn run() {
+    pub fn run(context: tauri::Context<tauri::Wry>) {
         // Ahead of the logging init, which is otherwise the first statement
         // here: `init_desktop` builds a `tracing_appender::non_blocking` file
         // writer, and that spawns a worker thread. `set_var` is UB once any
@@ -591,7 +659,6 @@ mod tauri_app {
         // would re-resolve against their own working directory) and every
         // reader of the variable sees the value the in-process resolver
         // returns.
-        let context = tauri::generate_context!();
         let desktop_data_dir = paths::desktop_data_dir(
             std::env::var_os("CODEG_DATA_DIR").as_deref(),
             dirs::data_dir().as_deref(),
@@ -2446,6 +2513,8 @@ mod tauri_app {
                 group_chat_commands::group_chat_list_rooms,
                 group_chat_commands::group_chat_create_room,
                 group_chat_commands::group_chat_update_room,
+                group_chat_commands::ensure_group_chat_binding,
+                group_chat_commands::group_chat_send_receipt,
                 group_chat_commands::group_chat_delete_room,
                 group_chat_commands::group_chat_list_workbuddy_teams,
                 group_chat_commands::group_chat_sync_task,

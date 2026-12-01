@@ -67,6 +67,8 @@ mod m20261128_000001_personal_agent_watch_error_kind;
 mod m20261128_000001_todo_panel;
 mod m20261128_000002_todo_conversation_sync;
 mod m20261128_000003_todo_last_synced_turn;
+mod m20261130_000001_todo_write_version;
+mod m20261130_000002_todo_turn_receipts;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -140,12 +142,15 @@ impl MigratorTrait for Migrator {
             Box::new(m20261128_000001_todo_panel::Migration),
             Box::new(m20261128_000002_todo_conversation_sync::Migration),
             Box::new(m20261128_000003_todo_last_synced_turn::Migration),
+            Box::new(m20261130_000001_todo_write_version::Migration),
+            Box::new(m20261130_000002_todo_turn_receipts::Migration),
         ]
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database};
     use sea_orm_migration::MigratorTrait;
 
     use crate::db::migration::Migrator;
@@ -167,5 +172,65 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
+    }
+
+    #[tokio::test]
+    async fn todo_write_version_upgrades_000003_data_and_recovers_after_interrupted_ddl() {
+        use crate::db::entities::{todo_attachment, todo_conversation_state, todo_conversation_turn_event, todo_goal};
+        use crate::db::test_helpers::{seed_conversation, seed_folder};
+        use crate::models::agent::AgentType;
+        use sea_orm::EntityTrait;
+
+        for interrupted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let url = format!("sqlite:{}?mode=rwc", dir.path().join("upgrade.db").display());
+            let mut options = ConnectOptions::new(url.clone());
+            options.max_connections(1);
+            let db = Database::connect(options).await.unwrap();
+            let before = Migrator::migrations().iter().position(|m| {
+                m.name() == "m20261128_000003_todo_last_synced_turn"
+            }).unwrap() + 1;
+            Migrator::up(&db, Some(before as u32)).await.unwrap();
+            db.execute_unprepared(
+                "INSERT INTO todo_goal (id, title, rev, subgoals_md, created_at, updated_at)
+                 VALUES ('old', 'Existing', 7, '- [x] keep', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+            ).await.unwrap();
+            let app = crate::db::AppDatabase { conn: db.clone() };
+            let folder = seed_folder(&app, "/tmp/todo-migration").await;
+            let cid = seed_conversation(&app, folder, AgentType::Codex).await;
+            let legacy_snapshot = r#"{"created_links":[["old",1]],"touched_goals":[],"created_goals":[]}"#;
+            db.execute_unprepared(&format!(
+                "INSERT INTO todo_conversation_state (conversation_id, active_goal_id, last_synced_turn_key, updated_at)
+                    VALUES ({cid}, 'old', 'legacy-turn', CURRENT_TIMESTAMP);
+                 INSERT INTO todo_conversation_turn_event (id, conversation_id, turn_key, goal_id, relation, source, before_snapshot_json, created_at)
+                    VALUES ('event', {cid}, 'legacy-turn', 'old', 'continue', 'agent', '{legacy_snapshot}', CURRENT_TIMESTAMP);
+                 INSERT INTO todo_attachment (id, goal_id, kind, storage_mode, display_name, original_path, created_at, updated_at)
+                    VALUES ('attachment', 'old', 'file', 'ref', 'Reference', 'ref.txt', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);",
+            )).await.unwrap();
+            if interrupted {
+                // Reproduce a process exit after DDL commit, before the migration ledger write.
+                db.execute_unprepared(
+                    "ALTER TABLE todo_goal ADD COLUMN write_version INTEGER NOT NULL DEFAULT 0",
+                ).await.unwrap();
+                db.execute_unprepared("UPDATE todo_goal SET write_version=3 WHERE id='old'")
+                    .await.unwrap();
+            }
+            db.close().await.unwrap();
+            let db = Database::connect(url).await.unwrap();
+            Migrator::up(&db, None).await.unwrap();
+            Migrator::up(&db, None).await.unwrap();
+            assert!(Migrator::get_pending_migrations(&db).await.unwrap().is_empty());
+            let row = todo_goal::Entity::find_by_id("old").one(&db).await.unwrap().unwrap();
+            assert_eq!(row.title, "Existing");
+            assert_eq!(row.subgoals_md, "- [x] keep");
+            assert_eq!(row.rev, 7);
+            assert_eq!(row.write_version, if interrupted { 3 } else { 0 });
+            let state = todo_conversation_state::Entity::find_by_id(cid).one(&db).await.unwrap().unwrap();
+            assert_eq!(state.last_synced_turn_key.as_deref(), Some("legacy-turn"));
+            let event = todo_conversation_turn_event::Entity::find_by_id("event").one(&db).await.unwrap().unwrap();
+            assert_eq!(event.before_snapshot_json, legacy_snapshot);
+            let attachment = todo_attachment::Entity::find_by_id("attachment").one(&db).await.unwrap().unwrap();
+            assert_eq!(attachment.original_path, "ref.txt");
+        }
     }
 }

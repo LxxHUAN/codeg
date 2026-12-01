@@ -5,6 +5,7 @@ import { Kanban, List, Settings2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useTasksView } from "@/contexts/tasks-view-context"
 import type { WorkbenchChromeActionsProps } from "@/components/workbench/workbench-content"
+import { useWorkbenchChromeActionReady } from "@/components/workbench/workbench-chrome-action"
 
 /** Fired by the chrome cluster's settings button; TasksPage owns the dialog
  *  (and the folder filter that scopes it), so the button just asks it to open.
@@ -28,6 +29,7 @@ export function TasksChromeActions({
 }: WorkbenchChromeActionsProps) {
   const t = useTranslations("Tasks")
   const { tasks, viewMode, setViewMode } = useTasksView()
+  const settingsReady = useWorkbenchChromeActionReady(OPEN_TASK_SETTINGS_EVENT)
   // A single toggle rather than a segmented pair, and it shows the mode it
   // would switch TO: on one button "what happens if I press this" is the only
   // reading that doesn't need a legend.
@@ -58,6 +60,7 @@ export function TasksChromeActions({
         variant="ghost"
         size="icon"
         className={buttonClassName}
+        disabled={!settingsReady}
         onClick={() =>
           window.dispatchEvent(new Event(OPEN_TASK_SETTINGS_EVENT))
         }

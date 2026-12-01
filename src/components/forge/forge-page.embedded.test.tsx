@@ -76,7 +76,7 @@ import {
   forgeSettingsGet,
   forgeTabCount,
 } from "@/lib/api"
-import { OPEN_FORGE_SETTINGS_EVENT } from "./forge-chrome-actions"
+import { ForgeChromeActions } from "./forge-chrome-actions"
 import { ForgePage, type ForgePageEmbed } from "./forge-page"
 
 function issue(number: number, title: string, isPr = false): ForgeIssueRow {
@@ -122,9 +122,20 @@ function embedOf(overrides: Partial<ForgePageEmbed> = {}): ForgePageEmbed {
   }
 }
 
-function Host({ embed, page }: { embed?: ForgePageEmbed; page?: boolean }) {
+function Host({
+  embed,
+  page,
+  chrome,
+}: {
+  embed?: ForgePageEmbed
+  page?: boolean
+  chrome?: boolean
+}) {
   return (
     <NextIntlClientProvider locale="en" messages={enMessages}>
+      {chrome ? (
+        <ForgeChromeActions buttonClassName="" iconClassName="" />
+      ) : null}
       {page ? <ForgePage /> : null}
       {embed ? <ForgePage embed={embed} /> : null}
     </NextIntlClientProvider>
@@ -191,32 +202,38 @@ describe("ForgePage embedded in the aux panel", () => {
   })
 
   it("leaves the window chrome's reload and settings to the route's page", async () => {
-    const { rerender } = render(<Host page embed={embedOf()} />)
+    const { rerender } = render(<Host chrome embed={embedOf()} />)
+    const settings = screen.getByRole("button", {
+      name: enMessages.Forge.settingsTitle,
+    })
+    expect(settings).toBeDisabled()
+    rerender(<Host chrome page embed={embedOf()} />)
     await screen.findAllByText("Login times out")
     await waitFor(() =>
       expect(useForgeRefreshStore.getState().refresh).not.toBeNull()
     )
 
     // Unmounting the panel's copy must not take the route's button with it.
-    rerender(<Host page />)
+    rerender(<Host chrome page />)
     expect(useForgeRefreshStore.getState().refresh).not.toBeNull()
 
     // And the gear opens ONE settings dialog — the route page's.
-    rerender(<Host page embed={embedOf()} />)
+    rerender(<Host chrome page embed={embedOf()} />)
     await screen.findAllByText("Login times out")
+    expect(settings).toBeEnabled()
     act(() => {
-      window.dispatchEvent(new Event(OPEN_FORGE_SETTINGS_EVENT))
+      settings.click()
     })
     expect(await screen.findAllByRole("dialog")).toHaveLength(1)
   })
 
   it("publishes nothing to the chrome when it is the only copy", async () => {
-    render(<Host embed={embedOf()} />)
+    render(<Host chrome embed={embedOf()} />)
     await screen.findByText("Login times out")
     expect(useForgeRefreshStore.getState().refresh).toBeNull()
-    act(() => {
-      window.dispatchEvent(new Event(OPEN_FORGE_SETTINGS_EVENT))
-    })
+    expect(
+      screen.getByRole("button", { name: enMessages.Forge.settingsTitle })
+    ).toBeDisabled()
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
   })
 

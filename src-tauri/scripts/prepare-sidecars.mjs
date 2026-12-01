@@ -29,6 +29,8 @@
 //     the matrix triple rather than rebuilding for the host.
 //   - Local `pnpm tauri dev` / `pnpm tauri build` invoke it without args and
 //     get a host-triple build, so the externalBin lookup still finds a file.
+//   - `--stage-dir <path>` builds from the lockfile and stages loose binaries
+//     for local validation. It does not publish binaries or wrap/sign an app.
 //   - Skippable: set `CODEG_SKIP_SIDECAR=1` when iterating on the frontend
 //     and you don't care about delegation or computer use: a development
 //     codeg refuses a computer helper built from other sources than its own,
@@ -45,6 +47,7 @@ import {
   mkdirSync,
   chmodSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -75,13 +78,17 @@ function die(msg) {
 }
 
 function parseArgs(argv) {
-  const args = { target: null }
+  const args = { target: null, stageDir: null }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === "--target" && argv[i + 1]) {
       args.target = argv[++i]
     } else if (a.startsWith("--target=")) {
       args.target = a.slice("--target=".length)
+    } else if (a === "--stage-dir") {
+      const dir = argv[++i]
+      if (!dir || dir.startsWith("--")) die("--stage-dir requires a directory")
+      args.stageDir = resolve(dir)
     }
   }
   return args
@@ -98,12 +105,18 @@ function resolveHostTriple() {
   }
 }
 
-function resolveCargoTargetDirectory() {
+function readCargoMetadata(locked) {
   try {
     const metadata = JSON.parse(
       execFileSync(
         "cargo",
-        ["metadata", "--no-deps", "--format-version", "1"],
+        [
+          "metadata",
+          "--no-deps",
+          "--format-version",
+          "1",
+          ...(locked ? ["--locked"] : []),
+        ],
         {
           cwd: SRC_TAURI,
           encoding: "utf8",
@@ -118,10 +131,46 @@ function resolveCargoTargetDirectory() {
         "cargo metadata did not return an absolute target_directory"
       )
     }
-    return metadata.target_directory
+    return metadata
   } catch (e) {
     die(`cannot determine Cargo output directory: ${e.message}`)
   }
+}
+
+function buildForLocalStage(cargoArgs) {
+  const metadata = readCargoMetadata(true)
+  const manifestPath = realpathSync(join(SRC_TAURI, "Cargo.toml"))
+  const codeg = metadata.packages.find(
+    (pkg) => realpathSync(pkg.manifest_path) === manifestPath
+  )
+  if (!codeg) die("cargo metadata did not include the Codeg package")
+  const output = execFileSync(
+    "cargo",
+    [...cargoArgs, "--message-format=json-render-diagnostics"],
+    {
+      cwd: SRC_TAURI,
+      encoding: "utf8",
+      stdio: ["inherit", "pipe", "inherit"],
+      maxBuffer: 32 * 1024 * 1024,
+    }
+  )
+  const built = new Map()
+  for (const line of output.split(/\r?\n/).filter(Boolean)) {
+    const message = JSON.parse(line)
+    if (
+      message.reason === "compiler-artifact" &&
+      message.package_id === codeg.id &&
+      message.target.kind.includes("bin") &&
+      BIN_NAMES.includes(message.target.name) &&
+      message.executable
+    ) {
+      built.set(message.target.name, message.executable)
+    }
+  }
+  if (built.size !== BIN_NAMES.length) {
+    die(`cargo did not report all sidecar executables for codeg ${codeg.version}`)
+  }
+  return { built, packageVersion: codeg.version }
 }
 
 // The helper as an app: its Info.plist (identifier `app.codeg.computer-helper`,
@@ -159,7 +208,8 @@ function stageHelperApp(built) {
 }
 
 function main() {
-  if (process.env.CODEG_SKIP_SIDECAR === "1") {
+  const { target: cliTarget, stageDir } = parseArgs(process.argv.slice(2))
+  if (!stageDir && process.env.CODEG_SKIP_SIDECAR === "1") {
     log("CODEG_SKIP_SIDECAR=1 — skipping sidecar preparation")
     log(
       "computer use refuses a helper older than src-tauri/src/computer/; " +
@@ -168,11 +218,20 @@ function main() {
     return
   }
 
-  const { target: cliTarget } = parseArgs(process.argv.slice(2))
   const target =
     cliTarget || process.env.TAURI_TARGET_TRIPLE || resolveHostTriple()
   const isWindows = target.includes("windows")
   const ext = isWindows ? ".exe" : ""
+  if (stageDir) {
+    mkdirSync(stageDir, { recursive: true })
+    if (
+      existsSync(BINARIES_DIR) &&
+      realpathSync(stageDir).toLowerCase() ===
+        realpathSync(BINARIES_DIR).toLowerCase()
+    ) {
+      die("--stage-dir must be separate from the Tauri binaries directory")
+    }
+  }
 
   log(`target triple: ${target}`)
   log(
@@ -183,27 +242,41 @@ function main() {
   // and shares the swatinem/rust-cache key with other cargo invocations.
   // `--no-default-features` keeps the sidecars free of the Tauri runtime deps
   // — so they cross-compile without dragging in macOS-private-api / Linux
-  // WebKit / Windows WebView2. One cargo invocation for both, so they share
+  // WebKit / Windows WebView2. One cargo invocation for all, so they share
   // one dependency build. Each binary target needs its own feature (see
   // Cargo.toml): off by default, so `tauri build` leaves them alone.
-  execFileSync(
-    "cargo",
-    [
-      "build",
-      "--release",
-      ...BIN_NAMES.flatMap((name) => ["--bin", name]),
-      "--no-default-features",
-      "--features",
-      FEATURES,
-      "--target",
-      target,
-    ],
-    { stdio: "inherit", cwd: SRC_TAURI }
-  )
+  const cargoArgs = [
+    "build",
+    "--release",
+    ...(stageDir ? ["--locked"] : []),
+    ...BIN_NAMES.flatMap((name) => ["--bin", name]),
+    "--no-default-features",
+    "--features",
+    FEATURES,
+    "--target",
+    target,
+  ]
+
+  if (stageDir) {
+    const { built, packageVersion } = buildForLocalStage(cargoArgs)
+    for (const name of BIN_NAMES) {
+      const dest = join(stageDir, `${name}-${target}${ext}`)
+      copyFileSync(built.get(name), dest)
+      if (!isWindows) chmodSync(dest, 0o755)
+      log(`sidecar staged at ${dest}`)
+    }
+    writeFileSync(
+      join(stageDir, ".codeg-sidecar-build.json"),
+      JSON.stringify({ packageVersion, target, features: FEATURES })
+    )
+    return
+  }
+
+  execFileSync("cargo", cargoArgs, { stdio: "inherit", cwd: SRC_TAURI })
 
   // Cargo resolves CARGO_TARGET_DIR and build.target-dir (including relative
   // configuration paths). The binaries need not live under src-tauri/target.
-  const targetDirectory = resolveCargoTargetDirectory()
+  const targetDirectory = readCargoMetadata(false).target_directory
   mkdirSync(BINARIES_DIR, { recursive: true })
   for (const name of BIN_NAMES) {
     const built = join(targetDirectory, target, "release", `${name}${ext}`)

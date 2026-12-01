@@ -1,48 +1,30 @@
 "use client"
 
 import type { ComponentType } from "react"
-import dynamic from "next/dynamic"
 import {
   useWorkbenchRoute,
   type WorkbenchRouteId,
 } from "@/contexts/workbench-route-context"
+import { AutomationsPageTitle } from "@/components/automations/automations-chrome"
+import { CanvasPageTitle } from "@/components/canvas/canvas-page-title"
 import {
-  AutomationsPage,
-  AutomationsPageTitle,
-} from "@/components/automations/automations-page"
-import { CanvasPage, CanvasPageTitle } from "@/components/canvas/canvas-page"
-import { ForgeChromeActions } from "@/components/forge/forge-chrome-actions"
-import { ForgePage, ForgePageTitle } from "@/components/forge/forge-page"
-import {
-  GroupChatChromeActions,
-  GroupChatPage,
-  GroupChatPageTitle,
-} from "@/components/group-chat/group-chat-page"
+  ForgeChromeActions,
+  ForgePageTitle,
+} from "@/components/forge/forge-chrome-actions"
+import { GroupChatPageTitle } from "@/components/group-chat/group-chat-page-title"
 import {
   PersonalAgentChromeActions,
   PersonalAgentPage,
   PersonalAgentPageTitle,
 } from "@/components/personal-agent/personal-agent-page"
 import { HarnessChromeActions } from "@/components/harness/harness-chrome-actions"
-import {
-  HarnessPage,
-  HarnessPageTitle,
-} from "@/components/harness/harness-page"
+import { HarnessPageTitle } from "@/components/harness/harness-section-nav"
 import { TasksChromeActions } from "@/components/tasks/tasks-chrome-actions"
-import { TasksPage, TasksPageTitle } from "@/components/tasks/tasks-page"
-import {
-  TodoPageTitle,
-  TodoChromeActions,
-} from "@/components/todo/todo-chrome"
-import {
-  TokenUsagePage,
-  TokenUsagePageTitle,
-} from "@/components/token-usage/token-usage-page"
-
-const TodoPage = dynamic(
-  () => import("@/components/todo/todo-page").then((mod) => mod.TodoPage),
-  { ssr: false }
-)
+import { TasksPageTitle } from "@/components/tasks/tasks-page-title"
+import { TodoPageTitle, TodoChromeActions } from "@/components/todo/todo-chrome"
+import { TokenUsagePageTitle } from "@/components/token-usage/token-usage-page-title"
+import { lazyWorkbenchPages } from "./workbench-route-pages"
+import { WorkbenchRouteErrorBoundary } from "./workbench-route-error-boundary"
 
 /**
  * Registry of full-page routes that take over the main content region. The
@@ -52,15 +34,8 @@ const TodoPage = dynamic(
  * that calls `setRoute("<id>")`.
  */
 const WORKBENCH_ROUTES: Partial<Record<WorkbenchRouteId, ComponentType>> = {
+  ...lazyWorkbenchPages,
   personalAgent: PersonalAgentPage,
-  automations: AutomationsPage,
-  tasks: TasksPage,
-  todo: TodoPage,
-  groupChat: GroupChatPage,
-  forge: ForgePage,
-  tokenUsage: TokenUsagePage,
-  canvas: CanvasPage,
-  harness: HarnessPage,
 }
 
 /** Optional per-route content for the window-chrome strip above the page
@@ -97,7 +72,6 @@ const WORKBENCH_ROUTE_CHROME_ACTIONS: Partial<
   forge: ForgeChromeActions,
   tasks: TasksChromeActions,
   todo: TodoChromeActions,
-  groupChat: GroupChatChromeActions,
   harness: HarnessChromeActions,
 }
 
@@ -109,7 +83,13 @@ const WORKBENCH_ROUTE_CHROME_ACTIONS: Partial<
 export function WorkbenchRoutePage() {
   const { routeId } = useWorkbenchRoute()
   const Page = WORKBENCH_ROUTES[routeId]
-  return Page ? <Page /> : null
+  if (!Page) return null
+  if (routeId === "personalAgent") return <Page />
+  return (
+    <WorkbenchRouteErrorBoundary key={routeId}>
+      <Page />
+    </WorkbenchRouteErrorBoundary>
+  )
 }
 
 /** The active route's strip content (page title), or nothing. */

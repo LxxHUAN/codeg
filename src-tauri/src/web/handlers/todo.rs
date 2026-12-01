@@ -39,6 +39,17 @@ pub(super) async fn ensure_web_path_allowed(
     Err(DbError::Validation("Path is outside Codeg data and registered workspaces".into()))
 }
 
+async fn markdown_path_validator(state: &AppState) -> Result<impl Fn(&Path) -> Result<(), DbError>, DbError> {
+    let mut roots = vec![state.data_dir.clone()];
+    let folders = folder::Entity::find().filter(folder::Column::DeletedAt.is_null()).all(&state.db.conn).await?;
+    roots.extend(folders.into_iter().map(|folder| PathBuf::from(folder.path)));
+    Ok(move |path: &Path| {
+        let target = resolved_web_path(path)?;
+        if roots.iter().any(|root| resolved_web_path(root).is_ok_and(|root| target.starts_with(root))) { return Ok(()); }
+        Err(DbError::Validation("Path is outside Codeg data and registered workspaces".into()))
+    })
+}
+
 async fn ensure_attachment_allowed(
     state: &AppState,
     attachment_id: &str,
@@ -68,6 +79,7 @@ async fn ensure_attachment_allowed(
 #[serde(rename_all = "camelCase")]
 pub struct IdParams {
     pub id: String,
+    pub expected_version: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -229,29 +241,17 @@ pub async fn todo_update_goal(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<UpdateGoalParams>,
 ) -> Result<Json<TodoGoalDetail>, AppCommandError> {
-    if let Some(Some(path)) = params.request.md_sync_path.as_ref() {
-        todo_fs::validate_markdown_sync_path(Path::new(path))?;
-        ensure_web_path_allowed(&state, Path::new(path)).await?;
-    } else if params.request.md_sync_enabled != Some(false) {
-        let goal = service::get_goal(&state.db, &params.id).await?;
-        if (goal.md_sync_enabled || params.request.md_sync_enabled == Some(true)) && params.request.md_sync_path != Some(None) {
-          if let Some(path) = goal.md_sync_path.as_deref() {
-            todo_fs::validate_markdown_sync_path(Path::new(path))?;
-            ensure_web_path_allowed(&state, Path::new(path)).await?;
-          }
-        }
-    }
-    let result = service::update_goal(&state.db, &state.data_dir, &params.id, params.request).await?;
-    service::emit_goal_changed_sync(&state.db, Some(&state.emitter), &params.id, "manual_goal_change").await;
-    Ok(Json(result))
+    let validate = markdown_path_validator(&state).await?;
+    Ok(Json(crate::commands::todo::update_goal_core(
+        &state.db, &params.id, params.request, &state.emitter, Some(&validate),
+    ).await?))
 }
 
 pub async fn todo_delete_goal(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<IdParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    let linked = service::linked_goal_conversation_ids(&state.db, &params.id).await?;
-    service::delete_goal(&state.db, &state.data_dir, &params.id).await?;
+    let linked = service::delete_goal(&state.db, &state.data_dir, &params.id, params.expected_version).await?;
     service::emit_goal_changed_sync_for_conversations(Some(&state.emitter), &params.id, "manual_goal_delete", &linked);
     Ok(Json(()))
 }
@@ -308,8 +308,7 @@ pub async fn todo_delete_attachment(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<IdParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    let goal_id = service::get_attachment_goal_id(&state.db, &params.id).await?;
-    service::delete_attachment(&state.db, &state.data_dir, &params.id).await?;
+    let goal_id = service::delete_attachment(&state.db, &state.data_dir, &params.id, params.expected_version).await?;
     service::emit_goal_changed_sync(&state.db, Some(&state.emitter), &goal_id, "manual_attachment_change").await;
     Ok(Json(()))
 }
@@ -354,15 +353,46 @@ pub async fn todo_sync_markdown_now(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<SyncMarkdownParams>,
 ) -> Result<Json<TodoGoalDetail>, AppCommandError> {
-    let path = if let Some(path) = params.request.md_sync_path.as_deref() {
-        path.to_owned()
-    } else {
-        service::get_goal(&state.db, &params.id).await?.md_sync_path
-            .ok_or_else(|| DbError::Validation("mdSyncPath is required".into()))?
-    };
-    todo_fs::validate_markdown_sync_path(Path::new(&path))?;
-    ensure_web_path_allowed(&state, Path::new(&path)).await?;
-    Ok(Json(
-        service::sync_markdown_now(&state.db, &state.data_dir, &params.id, params.request).await?,
-    ))
+    let validate = markdown_path_validator(&state).await?;
+    let result = service::sync_markdown_now(&state.db, &params.id, params.request, Some(&validate)).await?;
+    service::emit_goal_changed_sync(&state.db, Some(&state.emitter), &params.id, "manual_goal_change").await;
+    Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
+    use crate::web::event_bridge::EventEmitter;
+
+    #[tokio::test]
+    async fn todo_update_conflict_is_the_same_ipc_payload_and_http_409() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new_for_test(db, dir.path().to_path_buf()));
+        let goal = todo_create_goal(Extension(state.clone()), Json(serde_json::from_value(serde_json::json!({
+            "request": { "title": "Before" }
+        })).unwrap())).await.unwrap().0;
+        let body = serde_json::json!({
+            "id": goal.id, "request": {"title": "Winner", "expectedVersion": goal.write_version}
+        });
+        let updated = todo_update_goal(Extension(state.clone()), Json(serde_json::from_value(body.clone()).unwrap())).await.unwrap().0;
+        assert_eq!(serde_json::to_value(&updated).unwrap()["writeVersion"], goal.write_version + 1);
+
+        let params: UpdateGoalParams = serde_json::from_value(body.clone()).unwrap();
+        let ipc = crate::commands::todo::update_goal_core(&state.db, &params.id, params.request, &EventEmitter::Noop, None)
+            .await.unwrap_err();
+        let response = todo_update_goal(Extension(state.clone()), Json(serde_json::from_value(body).unwrap()))
+            .await.unwrap_err().into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response, serde_json::to_value(ipc).unwrap());
+        assert_eq!(response["code"], "todo_version_conflict");
+        let legacy = todo_update_goal(Extension(state), Json(serde_json::from_value(serde_json::json!({
+            "id": goal.id, "request": {"title": "Legacy client"}
+        })).unwrap())).await.unwrap().0;
+        assert_eq!(legacy.write_version, updated.write_version + 1);
+        assert_eq!(legacy.title, "Legacy client");
+    }
 }

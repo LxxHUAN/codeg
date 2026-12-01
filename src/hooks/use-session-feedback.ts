@@ -65,6 +65,8 @@ export interface UseSessionFeedbackArgs {
   connStatus: ConnectionStatus | null
   /** Whether the live-feedback feature is enabled (global setting). */
   enabled: boolean
+  /** Recheck native steering when another client submits turn feedback. */
+  watchCapabilityChanges?: boolean
   /**
    * Note ids the live transcript adopted as mid-turn user turns
    * (`ConnectionState.steeredMessageIds`). Their strips are dropped: the note
@@ -138,6 +140,7 @@ export function useSessionFeedback({
   connectionId,
   connStatus,
   enabled,
+  watchCapabilityChanges = false,
   steeredMessageIds,
   onResendAsPrompt,
 }: UseSessionFeedbackArgs): UseSessionFeedback {
@@ -150,6 +153,9 @@ export function useSessionFeedback({
   // retrofit the tool onto an already-running agent. Starts false until the
   // snapshot confirms.
   const [toolAvailable, setToolAvailable] = useState(false)
+  const [capabilityConnectionId, setCapabilityConnectionId] = useState<
+    string | null
+  >(null)
   // Whether notes ride the native `_session/steering` push channel for THIS
   // session (backend-synthesized from advertisement + registry policy +
   // runtime version proof — never re-derived from agent type here). Same
@@ -213,6 +219,7 @@ export function useSessionFeedback({
     setNotes([])
     setToolAvailable(false)
     setNativeSteering(false)
+    setCapabilityConnectionId(connectionId)
     /* eslint-enable react-hooks/set-state-in-effect */
     steeringDowngradedRef.current = false
     consumedRef.current = new Map()
@@ -283,12 +290,28 @@ export function useSessionFeedback({
   }, [enabled, connectionId, connStatus, toolAvailable, nativeSteering])
 
   // Build the note list from the live event stream, scoped to this connection.
+  const verifyNativeSteering = useCallback(() => {
+    if (!nativeSteering || !connectionId) return
+    void acpGetSessionSnapshot(connectionId)
+      .then((snap) => {
+        if (
+          connectionIdRef.current === connectionId &&
+          snap?.native_steering_available === false
+        ) {
+          steeringDowngradedRef.current = true
+          setNativeSteering(false)
+        }
+      })
+      .catch(() => {})
+  }, [connectionId, nativeSteering])
+
   useAcpEvent(
     useCallback(
       (envelope) => {
         if (envelope.connection_id !== connectionId) return
         switch (envelope.type) {
           case "feedback_submitted": {
+            if (watchCapabilityChanges) verifyNativeSteering()
             // A broadcast that lands after the user retired the row (dismissed
             // or resent) must not re-add it.
             if (dismissedRef.current.has(envelope.item.id)) break
@@ -304,6 +327,7 @@ export function useSessionFeedback({
             break
           }
           case "feedback_consumed": {
+            if (watchCapabilityChanges) verifyNativeSteering()
             const ids = new Set(envelope.ids)
             const at = envelope.delivered_at
             for (const id of envelope.ids) consumedRef.current.set(id, at)
@@ -330,7 +354,7 @@ export function useSessionFeedback({
           }
         }
       },
-      [connectionId]
+      [connectionId, verifyNativeSteering, watchCapabilityChanges]
     )
   )
 
@@ -367,24 +391,9 @@ export function useSessionFeedback({
         toast.info(t("channelDowngraded"))
         return
       }
-      const cid = connectionId
-      if (!cid) return
-      void acpGetSessionSnapshot(cid)
-        .then((snap) => {
-          // Explicit `false` only — an older server omits the field entirely
-          // (undefined), which must not read as a downgrade.
-          if (
-            connectionIdRef.current === cid &&
-            snap &&
-            snap.native_steering_available === false
-          ) {
-            steeringDowngradedRef.current = true
-            setNativeSteering(false)
-          }
-        })
-        .catch(() => {})
+      verifyNativeSteering()
     },
-    [nativeSteering, connectionId, t]
+    [nativeSteering, connectionId, t, verifyNativeSteering]
   )
 
   const submit = useCallback(
@@ -505,7 +514,9 @@ export function useSessionFeedback({
   // channel to offer — the composer would surface a mid-turn send whose only
   // possible outcome is `steer`'s "nothing to steer" rejection.
   const steerAvailable =
-    Boolean(connectionId) && (toolAvailable || nativeSteering)
+    Boolean(connectionId) &&
+    capabilityConnectionId === connectionId &&
+    (toolAvailable || nativeSteering)
   const canSubmit = enabled && steerAvailable && isPrompting
   const channel: "native" | "pull" = nativeSteering ? "native" : "pull"
   // Drop the notes the transcript is already rendering as user turns. Kept as

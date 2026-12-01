@@ -54,6 +54,7 @@ use super::wire::{
     PermissionVerdict, PromptBlock, QuestionVerdict, ReserveResponse, RunEvent, RunResult,
     RunState, RuntimeKind, StartRequest, StartResponse, Subtype,
 };
+pub use super::wire::{MAX_PROMPT_BYTES, MIN_RUN_PREFIX};
 use super::worktree::RunWorktree;
 
 /// Owner label of every CLI connection: not a window, so closing one never
@@ -74,9 +75,6 @@ const MAX_EVENTS_PER_RUN: usize = 10_000;
 
 /// Longest a poll waits for something new.
 const MAX_POLL_WAIT: Duration = Duration::from_secs(25);
-
-/// Prompt text (prompt + stdin) a run accepts.
-pub const MAX_PROMPT_BYTES: usize = 10 * 1024 * 1024;
 
 /// How long the launch waits for the agent's initial selectors before it
 /// checks explicit selections against them.
@@ -105,9 +103,6 @@ const LOST_TURN_SEQ: u64 = 0;
 /// run from inside that one would be 2.
 const MAX_DEPTH: u8 = 1;
 
-/// The fewest characters of a run id `cli_run_find` takes, and the most runs
-/// it answers with.
-pub const MIN_RUN_PREFIX: usize = 8;
 const MAX_FOUND_RUNS: usize = 20;
 
 /// How the desktop runtime brings a conversation to the front (`--open`).

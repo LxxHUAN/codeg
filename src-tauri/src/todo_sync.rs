@@ -409,7 +409,7 @@ mod tests {
     }
 
     fn goal(id: &str, title: &str) -> TodoGoalSummary {
-        TodoGoalSummary { id: id.into(), title: title.into(), description_md: String::new(), subgoals_md: String::new(), status: "active".into(), folder_id: None, origin: "user".into(), locked_fields: vec![], rev: 1, linked_conversation_ids: vec![] }
+        TodoGoalSummary { id: id.into(), title: title.into(), description_md: String::new(), subgoals_md: String::new(), status: "active".into(), folder_id: None, origin: "user".into(), locked_fields: vec![], rev: 1, write_version: 1, linked_conversation_ids: vec![] }
     }
 
     #[test]

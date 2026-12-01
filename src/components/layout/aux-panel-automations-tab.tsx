@@ -13,7 +13,7 @@ import {
 import {
   AutomationDetail,
   AutomationListItem,
-} from "@/components/automations/automations-page"
+} from "@/components/automations/automation-list-detail"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
