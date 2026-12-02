@@ -70,6 +70,7 @@ mod m20261128_000003_todo_last_synced_turn;
 mod m20261130_000001_model_provider_protocols;
 mod m20261130_000001_todo_write_version;
 mod m20261130_000002_todo_turn_receipts;
+mod m20261202_000001_group_chat_conversation_owner;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -146,6 +147,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261130_000001_model_provider_protocols::Migration),
             Box::new(m20261130_000001_todo_write_version::Migration),
             Box::new(m20261130_000002_todo_turn_receipts::Migration),
+            Box::new(m20261202_000001_group_chat_conversation_owner::Migration),
         ]
     }
 }
@@ -178,10 +180,12 @@ mod tests {
 
     #[tokio::test]
     async fn todo_write_version_upgrades_000003_data_and_recovers_after_interrupted_ddl() {
-        use crate::db::entities::{todo_attachment, todo_conversation_state, todo_conversation_turn_event, todo_goal};
-        use crate::db::test_helpers::{seed_conversation, seed_folder};
-        use crate::models::agent::AgentType;
+        use crate::db::entities::{
+            todo_attachment, todo_conversation_state, todo_conversation_turn_event, todo_goal,
+        };
+        use crate::db::test_helpers::seed_folder;
         use sea_orm::EntityTrait;
+        use sea_orm::{DbBackend, Statement};
 
         for interrupted in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -199,8 +203,16 @@ mod tests {
             ).await.unwrap();
             let app = crate::db::AppDatabase { conn: db.clone() };
             let folder = seed_folder(&app, "/tmp/todo-migration").await;
-            let cid = seed_conversation(&app, folder, AgentType::Codex).await;
-            let legacy_snapshot = r#"{"created_links":[["old",1]],"touched_goals":[],"created_goals":[]}"#;
+            // Seed using the historical schema, before group_room_id exists.
+            let inserted = db.execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO conversation (folder_id, agent_type, status, kind, message_count, created_at, updated_at)
+                 VALUES (?, 'codex', 'in_progress', 'regular', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                [folder.into()],
+            )).await.unwrap();
+            let cid = i32::try_from(inserted.last_insert_id()).unwrap();
+            let legacy_snapshot =
+                r#"{"created_links":[["old",1]],"touched_goals":[],"created_goals":[]}"#;
             db.execute_unprepared(&format!(
                 "INSERT INTO todo_conversation_state (conversation_id, active_goal_id, last_synced_turn_key, updated_at)
                     VALUES ({cid}, 'old', 'legacy-turn', CURRENT_TIMESTAMP);

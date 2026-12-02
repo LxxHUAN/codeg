@@ -67,12 +67,15 @@ export type AppErrorCode =
   | "window_operation_failed"
   | "task_execution_failed"
   | "todo_version_conflict"
+  | "room_deleting"
+  | "room_lock_timeout"
   | (string & {})
 
 export interface AppCommandError {
   code: AppErrorCode
   message: string
   detail?: string | null
+  retryable?: boolean | null
   /** Optional dotted i18n key used to render a localized message. */
   i18n_key?: string | null
   /** Optional named parameters substituted into the localized template. */
@@ -9508,6 +9511,7 @@ export interface GroupChatRoom {
   singleExecPolicy: SingleExecPolicy
   workbuddyTeamId?: string | null
   conversationId?: number | null
+  deleting?: boolean
   createdAt: string
   updatedAt: string
 }
@@ -9557,7 +9561,6 @@ export interface UpdateGroupChatRoomRequest {
   title?: string
   maxRounds?: number
   singleExecPolicy?: SingleExecPolicy
-  conversationId?: number
   lead?: GroupMemberSpec
   members?: GroupMemberSpec[]
   /** Omit or pass null to keep the current rules. An empty string restores defaults. */

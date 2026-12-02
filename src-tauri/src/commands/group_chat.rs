@@ -44,7 +44,7 @@ pub async fn group_chat_update_room(
     request: UpdateGroupChatRoomRequest,
 ) -> Result<GroupChatRoom, AppCommandError> {
     let dir = data_dir(&app)?;
-    run_blocking(move || group_chat::update_room(&dir, &id, request)).await
+    group_chat::update_room(&dir, &id, request).await
 }
 
 #[tauri::command]
@@ -52,15 +52,17 @@ pub async fn ensure_group_chat_binding(
     app: AppHandle,
     db: tauri::State<'_, crate::db::AppDatabase>,
     room_id: String,
-) -> Result<GroupChatBinding, AppCommandError> {
+    existing_only: Option<bool>,
+) -> Result<Option<GroupChatBinding>, AppCommandError> {
     let dir = data_dir(&app)?;
-    group_chat::ensure_group_chat_binding(
-        db.conn.clone(),
-        crate::web::event_bridge::EventEmitter::from_app(&app),
-        dir,
-        room_id,
-    )
-    .await
+    let emitter = crate::web::event_bridge::EventEmitter::from_app(&app);
+    if existing_only == Some(true) {
+        group_chat::get_group_chat_binding(db.conn.clone(), emitter, dir, room_id).await
+    } else {
+        group_chat::ensure_group_chat_binding(db.conn.clone(), emitter, dir, room_id)
+            .await
+            .map(Some)
+    }
 }
 
 #[tauri::command]
@@ -73,9 +75,21 @@ pub async fn group_chat_send_receipt(
 }
 
 #[tauri::command]
-pub async fn group_chat_delete_room(app: AppHandle, id: String) -> Result<(), AppCommandError> {
+pub async fn group_chat_delete_room(
+    app: AppHandle,
+    id: String,
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
+) -> Result<(), AppCommandError> {
     let dir = data_dir(&app)?;
-    run_blocking(move || group_chat::delete_room(&dir, &id)).await
+    group_chat::delete_room_with_cleanup(
+        db.conn.clone(),
+        crate::web::event_bridge::EventEmitter::from_app(&app),
+        manager.clone_ref(),
+        dir,
+        id,
+    )
+    .await
 }
 
 #[tauri::command]

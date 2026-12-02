@@ -193,7 +193,7 @@ pub struct TabInvalidation {
 
 /// The server-side tab mutations that run under [`mutate_tabs_and_bump`].
 enum TabMutation<'a> {
-    DeleteConversation(i32),
+    DeleteConversation(i32, Option<&'a str>),
     DeleteFolder(i32),
     RetargetConversations(&'a [i32]),
 }
@@ -209,12 +209,22 @@ async fn mutate_tabs_and_bump(
     let _guard = version_lock().lock().await;
     let txn = conn.begin().await?;
     let changed = match mutation {
-        TabMutation::DeleteConversation(conversation_id) => {
-            opened_tab::Entity::delete_many()
-                .filter(opened_tab::Column::ConversationId.eq(conversation_id))
-                .exec(&txn)
-                .await?
-                .rows_affected
+        TabMutation::DeleteConversation(conversation_id, room_id) => {
+            let mut delete = opened_tab::Entity::delete_many()
+                .filter(opened_tab::Column::ConversationId.eq(conversation_id));
+            if let Some(room_id) = room_id {
+                use crate::db::entities::conversation;
+                use sea_orm::sea_query::{Expr, Query};
+                let owned = Query::select()
+                    .expr(Expr::val(1))
+                    .from(conversation::Entity)
+                    .and_where(conversation::Column::Id.eq(conversation_id))
+                    .and_where(conversation::Column::DeletedAt.is_not_null())
+                    .and_where(conversation::Column::GroupRoomId.eq(room_id))
+                    .to_owned();
+                delete = delete.filter(Expr::exists(owned));
+            }
+            delete.exec(&txn).await?.rows_affected
         }
         TabMutation::DeleteFolder(folder_id) => {
             opened_tab::Entity::delete_many()
@@ -309,8 +319,13 @@ async fn retarget_rows<C: ConnectionTrait>(
 pub async fn delete_conversation_tabs_and_bump(
     conn: &DatabaseConnection,
     conversation_id: i32,
+    room_id: Option<&str>,
 ) -> Result<TabInvalidation, DbError> {
-    mutate_tabs_and_bump(conn, TabMutation::DeleteConversation(conversation_id)).await
+    mutate_tabs_and_bump(
+        conn,
+        TabMutation::DeleteConversation(conversation_id, room_id),
+    )
+    .await
 }
 
 /// Atomically invalidate every tab belonging to a folder (folder removed from

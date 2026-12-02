@@ -11,6 +11,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react"
+import { flushSync } from "react-dom"
 import { useTranslations } from "next-intl"
 import { BookOpen, Plus, Trash2 } from "lucide-react"
 import {
@@ -57,6 +58,7 @@ import {
   groupChatDeleteRoom,
   groupChatUpdateRoom,
   ensureGroupChatBinding,
+  getExistingGroupChatBinding,
   getGroupChatSendReceipt,
   getFolder,
   getFolderConversation,
@@ -79,7 +81,11 @@ import {
 } from "@/lib/session-failures"
 import { turnsTotalOf } from "@/lib/turn-window"
 import { randomUUID } from "@/lib/utils"
-import type { GroupChatRoom, UpdateGroupChatRoomRequest } from "@/lib/types"
+import type {
+  GroupChatBinding,
+  GroupChatRoom,
+  UpdateGroupChatRoomRequest,
+} from "@/lib/types"
 import { MemberBar } from "./member-bar"
 import { RoundChainStrip } from "./round-chain-strip"
 import { CollabWikiPanel } from "./collab-wiki-panel"
@@ -98,6 +104,7 @@ function roomKey(roomId: string) {
 
 export function GroupChatPage() {
   const t = useTranslations()
+  const actions = useAcpActions()
   const store = useConnectionStore()
   const { roomSessions, pendingTurns } = getGroupChatState(store)
   const [rooms, setRooms] = useState<GroupChatRoom[]>([])
@@ -110,6 +117,11 @@ export function GroupChatPage() {
   const [attempt, setAttempt] = useState(0)
   const [roomViews, setRoomViews] = useState<Record<string, RoomView>>({})
   const savingRooms = useRef(new Set<string>())
+  const deletingRooms = useRef(new Set<string>())
+  const isDeleting = useCallback(
+    (id: string) => deletingRooms.current.has(id),
+    []
+  )
   const updateRoomView = useCallback((roomId: string, patch: RoomView) => {
     setRoomViews((current) => ({
       ...current,
@@ -130,7 +142,7 @@ export function GroupChatPage() {
   }, [attempt])
   const room = rooms.find((r) => r.id === selected) ?? rooms[0]
   async function saveRoom(id: string, request: UpdateGroupChatRoomRequest) {
-    if (savingRooms.current.has(id)) return false
+    if (savingRooms.current.has(id) || isDeleting(id)) return false
     savingRooms.current.add(id)
     updateRoomView(id, { saving: true })
     try {
@@ -152,18 +164,45 @@ export function GroupChatPage() {
     }
   }
   async function remove(id: string) {
-    if (savingRooms.current.has(id)) return
+    if (savingRooms.current.has(id) || isDeleting(id)) return
+    deletingRooms.current.add(id)
+    updateRoomView(id, { deleting: true })
     setLocked(true)
     try {
       await groupChatDeleteRoom(id)
+      const session = roomSessions.get(id)
+      const bindingId =
+        session?.binding?.id ??
+        pendingTurns.get(id)?.conversationId ??
+        rooms.find((r) => r.id === id)?.conversationId
+      if (session) {
+        session.generation += 1
+        session.invalidatePreparation?.(false)
+      }
+      await actions.disconnect(roomKey(id)).catch(() => false)
+      pendingTurns.delete(id)
+      if (bindingId)
+        useConversationRuntimeStore
+          .getState()
+          .actions.removeConversation(bindingId)
       roomSessions.delete(id)
       clearMessageInputDraft(roomKey(id))
       setDeleting(null)
       setRooms((list) => list.filter((r) => r.id !== id))
     } catch (e) {
       setDeleting(null)
-      setError(String(e))
+      setError(toErrorMessage(e))
+      const deleting =
+        extractAppCommandError(e)?.code === "room_deleting" ||
+        (await groupChatListRooms().catch(() => [])).find((r) => r.id === id)
+          ?.deleting
+      if (deleting)
+        setRooms((list) =>
+          list.map((r) => (r.id === id ? { ...r, deleting } : r))
+        )
     } finally {
+      deletingRooms.current.delete(id)
+      updateRoomView(id, { deleting: false })
       setLocked(false)
     }
   }
@@ -204,7 +243,11 @@ export function GroupChatPage() {
             <button
               disabled={locked}
               aria-pressed={room?.id === r.id}
-              onClick={() => setSelected(r.id)}
+              onClick={() => {
+                if (room && room.id !== r.id)
+                  roomSessions.get(room.id)?.invalidatePreparation?.(true)
+                setSelected(r.id)
+              }}
               className="w-full space-y-2 p-2 text-left"
             >
               <strong className="block truncate pr-6 text-sm">{r.title}</strong>
@@ -230,9 +273,7 @@ export function GroupChatPage() {
               </span>
             </button>
             <button
-              disabled={
-                locked || pendingTurns.has(r.id) || roomViews[r.id]?.saving
-              }
+              disabled={locked || roomViews[r.id]?.saving}
               aria-label={t("Folder.common.delete") + " " + r.title}
               onClick={() => setDeleting(r)}
               className="absolute right-2 top-2 text-muted-foreground hover:text-destructive"
@@ -256,7 +297,7 @@ export function GroupChatPage() {
               roomSessions={roomSessions}
               pendingTurns={pendingTurns}
               updateRoomView={updateRoomView}
-              onLock={setLocked}
+              isDeleting={isDeleting}
               onBound={(updated) =>
                 setRooms((list) =>
                   list.map((r) =>
@@ -285,6 +326,7 @@ export function GroupChatPage() {
                 {t("Folder.common.delete")} · {deleting.title}
               </DialogTitle>
               <DialogDescription className="break-all">
+                {t("GroupChat.deleteConversationHistory")}{" "}
                 {t(
                   deleting.workspacePath ||
                     deleting.wikiLocation === "project_team_wiki" ||
@@ -305,11 +347,7 @@ export function GroupChatPage() {
               </Button>
               <Button
                 variant="destructive"
-                disabled={
-                  locked ||
-                  roomViews[deleting.id]?.pending ||
-                  roomViews[deleting.id]?.saving
-                }
+                disabled={locked || roomViews[deleting.id]?.saving}
                 onClick={() => void remove(deleting.id)}
               >
                 {t("Folder.common.delete")}
@@ -352,6 +390,9 @@ interface RoomError {
 }
 
 interface RoomSession {
+  generation: number
+  draftVersion: number
+  invalidatePreparation?: (restore: boolean) => void
   binding?: Binding
   lastAttempt?: RoomDraft
   refreshBinding?: boolean
@@ -369,9 +410,11 @@ interface RoomView {
   pending?: boolean
   saving?: boolean
   receiptUncertain?: boolean
+  deleting?: boolean
 }
 
 interface PendingTurn extends RoomDraft {
+  draftVersion: number
   roomId: string
   conversationId: number
   connectionId: string
@@ -397,9 +440,18 @@ interface ConnectionWatch {
 
 interface SendAttempt {
   controller: AbortController
-  draft: RoomDraft
+  preparation: LocalPendingTurn
   turn?: PendingTurn
   release: () => void
+}
+
+interface LocalPendingTurn {
+  clientMessageId: string
+  roomId: string
+  generation: number
+  draftVersion: number
+  text: string
+  phase: "binding" | "connecting"
 }
 
 // The connection provider outlives this route. Keep each provider's room
@@ -427,7 +479,7 @@ function getRoomSession(
 ) {
   let session = roomSessions.get(roomId)
   if (!session) {
-    session = {}
+    session = { generation: 0, draftVersion: 0 }
     roomSessions.set(roomId, session)
   }
   return session
@@ -462,12 +514,43 @@ function hasOptimisticTurn(turn: PendingTurn) {
   )
 }
 
+function wasPromptAccepted(turn: PendingTurn) {
+  const session = getRuntimeSession(turn.conversationId)
+  return (
+    turn.acknowledged ||
+    session?.detail?.turns.some(({ id }) => id === turn.token) ||
+    session?.localTurns.some(({ id }) => id === turn.token)
+  )
+}
+
+function fromRoomBinding(saved: GroupChatBinding): Binding {
+  return {
+    id: saved.conversationId,
+    folderId: saved.folderId,
+    cwd: saved.workingDir,
+    sessionId: saved.sessionId ?? undefined,
+    first: saved.firstTurn,
+    historyTurnCount: 0,
+  }
+}
+
 async function loadBinding(
   id: number,
   room: GroupChatRoom,
   signal?: AbortSignal
-): Promise<Binding> {
-  const history = await getFolderConversation(id, { tailTurns: 1 })
+): Promise<Binding | null> {
+  let history
+  try {
+    history = await getFolderConversation(id, { tailTurns: 1 })
+  } catch (cause) {
+    signal?.throwIfAborted()
+    // The server distinguishes a gone conversation from an actual DB error.
+    const saved = await getExistingGroupChatBinding(room.id)
+    signal?.throwIfAborted()
+    if (!saved) return null
+    if (saved.conversationId === id) throw cause
+    return fromRoomBinding(saved)
+  }
   signal?.throwIfAborted()
   const folderId = history.summary.folder_id
   return {
@@ -491,7 +574,7 @@ function RoomWorkspace({
   updateRoomView,
   onBound,
   onSaveRoom,
-  onLock,
+  isDeleting,
 }: {
   room: GroupChatRoom
   active: boolean
@@ -501,7 +584,7 @@ function RoomWorkspace({
   updateRoomView: (roomId: string, patch: RoomView) => void
   onBound: (r: GroupChatRoom) => void
   onSaveRoom: (request: UpdateGroupChatRoomRequest) => Promise<boolean>
-  onLock: (v: boolean) => void
+  isDeleting: (roomId: string) => boolean
 }) {
   const t = useTranslations()
   const actions = useAcpActions()
@@ -551,11 +634,14 @@ function RoomWorkspace({
   const [revision, setRevision] = useState(0)
   const [historyRetry, setHistoryRetry] = useState(0)
   const error = view?.error
+  const deleting = room.deleting || view?.deleting
   const input = useRef<HTMLTextAreaElement>(null)
-  const [busy, setBusy] = useState(false)
+  const [localPendingTurn, setLocalPendingTurn] =
+    useState<LocalPendingTurn | null>(null)
   const sending = useRef<SendAttempt | null>(null)
   const initialId = useRef(id)
   const [connecting, setConnecting] = useState(Boolean(id))
+  const [blockingReconnect, setBlockingReconnect] = useState(false)
   const reconnecting = useRef<AbortController | null>(null)
   const stalledConnect = useRef(false)
   const [feedback, setFeedback] = useState("")
@@ -581,7 +667,7 @@ function RoomWorkspace({
       cause == null
         ? undefined
         : {
-            message: cause instanceof Error ? cause.message : String(cause),
+            message: toErrorMessage(cause),
             connection,
           }
     updateRoomView(room.id, { error: next })
@@ -596,8 +682,25 @@ function RoomWorkspace({
     saveMessageInputDraft(key, text)
   }
 
-  function restoreDraft(draft: RoomDraft) {
-    if (!draftText() && !loadMessageInputDraft(key)) writeDraft(draft.rawQuery)
+  function restoreDraft(text: string, version: number) {
+    const session = roomSessions.get(room.id)
+    if (session?.draftVersion !== version) return
+    if (!draftText() && !loadMessageInputDraft(key)) writeDraft(text)
+  }
+
+  function recordDraft(text: string) {
+    getRoomSession(roomSessions, room.id).draftVersion += 1
+    saveMessageInputDraft(key, text)
+  }
+
+  function invalidatePreparation(restore: boolean) {
+    const attempt = sending.current
+    if (!attempt || attempt.turn) return
+    getRoomSession(roomSessions, room.id).generation += 1
+    attempt.controller.abort()
+    if (restore)
+      restoreDraft(attempt.preparation.text, attempt.preparation.draftVersion)
+    attempt.release()
   }
 
   function connect(saved: Binding, force = false) {
@@ -672,7 +775,14 @@ function RoomWorkspace({
   }
 
   async function recoverConnection(reload = false, force = true) {
-    if (!id || sending.current || reconnecting.current) return
+    if (
+      !id ||
+      deleting ||
+      isDeleting(room.id) ||
+      sending.current ||
+      reconnecting.current
+    )
+      return
     const controller = new AbortController()
     const { signal } = controller
     reconnecting.current = controller
@@ -683,16 +793,35 @@ function RoomWorkspace({
       controller.abort(new Error(timeoutMessage))
     }, GROUP_CHAT_CONNECTION_TIMEOUT_MS)
     setConnecting(true)
+    setBlockingReconnect(force)
     reportError()
     try {
       const session = getRoomSession(roomSessions, room.id)
       const refreshBinding = session.refreshBinding === true
+      if (session.binding && !refreshBinding && !pendingTurns.has(room.id)) {
+        const existing = await raceWithAbort(
+          getExistingGroupChatBinding(room.id),
+          signal
+        )
+        signal.throwIfAborted()
+        if (existing?.conversationId !== session.binding.id) {
+          session.binding = existing ? fromRoomBinding(existing) : undefined
+          onBound({ ...room, conversationId: session.binding?.id ?? null })
+          if (!existing) return
+        }
+      }
       if (refreshBinding || !session.binding) {
         const binding = await raceWithAbort(
           loadBinding(id, room, signal),
           signal
         )
         signal.throwIfAborted()
+        if (!binding) {
+          session.binding = undefined
+          onBound({ ...room, conversationId: null })
+          return
+        }
+        if (binding.id !== id) onBound({ ...room, conversationId: binding.id })
         if (refreshBinding) session.binding = binding
         else session.binding ??= binding
       }
@@ -728,24 +857,27 @@ function RoomWorkspace({
       if (reconnecting.current === controller) {
         reconnecting.current = null
         setConnecting(false)
+        setBlockingReconnect(false)
       }
     }
   }
 
   const resume = useEffectEvent(() => recoverConnection(false, false))
+  const invalidateCurrentPreparation = useEffectEvent(invalidatePreparation)
   useEffect(() => {
+    const session = getRoomSession(roomSessions, room.id)
+    const invalidate = (restore: boolean) =>
+      invalidateCurrentPreparation(restore)
+    session.invalidatePreparation = invalidate
     if (initialId.current) void resume()
     return () => {
       reconnecting.current?.abort()
       reconnecting.current = null
-      const attempt = sending.current
-      if (attempt) {
-        attempt.controller.abort()
-        if (!attempt.turn && !loadMessageInputDraft(key))
-          saveMessageInputDraft(key, attempt.draft.rawQuery)
-      }
+      invalidate(true)
+      if (session.invalidatePreparation === invalidate)
+        delete session.invalidatePreparation
     }
-  }, [key])
+  }, [key, room.id, roomSessions])
 
   const loadHistory = useEffectEvent((conversationId: number) => {
     void reloadHistory(conversationId)
@@ -886,7 +1018,7 @@ function RoomWorkspace({
       if (binding?.id === turn.conversationId) {
         binding.first = turn.first
       }
-      restoreDraft(turn)
+      restoreDraft(turn.rawQuery, turn.draftVersion)
     }
     reportTurnEnd(stopReason)
     updateRoomView(turn.roomId, {
@@ -1032,7 +1164,7 @@ function RoomWorkspace({
     if (active) void runtime.loadOlderTurnsThrough(conversationId, 0)
   }
 
-  function reconcileRuntime(conversationId: number) {
+  async function reconcileRuntime(conversationId: number, signal: AbortSignal) {
     const session = getRuntimeSession(conversationId)
     if (!session || !hasUnsettledTurn(session)) return
     // The runtime is shared with conversation tabs. Roll back only optimistic
@@ -1048,12 +1180,31 @@ function RoomWorkspace({
       return
     }
     const last = session.optimisticTurns[session.optimisticTurns.length - 1]
+    if (last) {
+      const receipt = await getGroupChatSendReceipt(room.id, last.id).catch(
+        () => null
+      )
+      if (
+        signal.aborted ||
+        pendingTurns.has(room.id) ||
+        !getRuntimeSession(conversationId)?.optimisticTurns.some(
+          ({ id }) => id === last.id
+        )
+      )
+        return
+      const status =
+        receipt?.conversationId === conversationId ? receipt.status : null
+      if (status !== "not_sent" && status !== "rejected") {
+        completeTurn(conversationId, undefined, "unseen")
+        if (status !== "received")
+          reportError(t("GroupChat.sendDeliveryUnknown"))
+        return
+      }
+    }
     for (const turn of session.optimisticTurns)
       runtime.removeOptimisticTurn(conversationId, turn.id)
     runtime.setLiveMessage(conversationId, null)
     runtime.setSyncState(conversationId, "idle")
-    const original = last?.blocks.find((block) => block.type === "text")?.text
-    if (original) restoreDraft({ rawQuery: original, mentions: [] })
   }
 
   function inspectConnection(watch: ConnectionWatch, initial = false) {
@@ -1078,7 +1229,7 @@ function RoomWorkspace({
     promptingConnectionId.current = prompting
     if (!turn) {
       if (initial && id && (!prompting || connectionFailure(current))) {
-        reconcileRuntime(id)
+        void reconcileRuntime(id, watch.signal)
       }
       return
     }
@@ -1251,64 +1402,113 @@ function RoomWorkspace({
     const current = store.getConnection(key)
     if (
       !query ||
+      deleting ||
+      isDeleting(room.id) ||
       sending.current ||
       pendingTurns.has(room.id) ||
-      reconnecting.current ||
+      blockingReconnect ||
       current?.loadError ||
       (current?.status === "prompting" && !connectionFailure(current))
     )
       return
+    reconnecting.current?.abort()
+    reconnecting.current = null
+    setConnecting(false)
+    const session = getRoomSession(roomSessions, room.id)
     const controller = new AbortController()
     const { signal } = controller
-    const attempt: SendAttempt = { controller, draft, release: releaseSend }
+    const preparation: LocalPendingTurn = {
+      clientMessageId: GROUP_CHAT_TURN_PREFIX + randomUUID(),
+      roomId: room.id,
+      generation: ++session.generation,
+      draftVersion: session.draftVersion,
+      text: draft.rawQuery,
+      phase: "binding",
+    }
+    const attempt: SendAttempt = {
+      controller,
+      preparation,
+      release: releaseSend,
+    }
     function releaseSend() {
       if (sending.current !== attempt) return
       sending.current = null
-      if (signal.aborted) return
-      setBusy(false)
-      onLock(false)
+      setLocalPendingTurn(null)
+    }
+    function confirmPreparation() {
+      signal.throwIfAborted()
+      if (
+        roomSessions.get(preparation.roomId) !== session ||
+        session.generation !== preparation.generation ||
+        sending.current !== attempt ||
+        isDeleting(preparation.roomId)
+      )
+        throw new Error(t("LiveFeedback.submitFailed"))
     }
     sending.current = attempt
-    setBusy(true)
-    onLock(true)
+    setLocalPendingTurn(preparation)
     reportError()
-    const session = getRoomSession(roomSessions, room.id)
     session.lastAttempt = draft
     if (draftText() === draft.rawQuery) writeDraft("")
+    const bindingTimer = setTimeout(() => {
+      controller.abort(
+        new Error(t("Folder.workspaceContext.reloadRequestTimedOut"))
+      )
+    }, GROUP_CHAT_CONNECTION_TIMEOUT_MS)
     let connectingForSend = false
     try {
       const refreshBinding = session.refreshBinding === true
       let b = refreshBinding ? undefined : session.binding
       let promptRoom = room
-      if (!b) {
-        if (id) {
-          b = await loadBinding(id, room)
-        } else {
-          const result = await ensureGroupChatBinding(room.id)
-          b = {
-            id: result.conversationId,
-            folderId: result.folderId,
-            cwd: result.workingDir,
-            sessionId: result.sessionId ?? undefined,
-            first: result.firstTurn,
-            historyTurnCount: 0,
-          }
-          signal.throwIfAborted()
-          promptRoom = result.room
-          onBound(result.room)
+      let bindingChanged = false
+      if (id && b && current) {
+        const existing = await raceWithAbort(
+          getExistingGroupChatBinding(room.id),
+          signal
+        )
+        confirmPreparation()
+        if (existing?.conversationId !== b.id) {
+          bindingChanged = true
+          await raceWithAbort(actions.disconnect(key), signal)
+          confirmPreparation()
+          b = existing ? fromRoomBinding(existing) : undefined
+          if (existing) promptRoom = existing.room
+          onBound({ ...room, conversationId: b?.id ?? null })
         }
-        session.binding = b
+      }
+      // A disconnected room can have lost its conversation in another tab.
+      // Reading the bound row again lets the same submit rebuild it.
+      if (id && !bindingChanged && (!b || !current || b.id !== id)) {
+        b =
+          (await raceWithAbort(loadBinding(id, room, signal), signal)) ??
+          undefined
+        confirmPreparation()
+        if (b && b.id !== id) onBound({ ...room, conversationId: b.id })
+      }
+      if (!b) {
+        const result = await raceWithAbort(
+          ensureGroupChatBinding(room.id),
+          signal
+        )
+        confirmPreparation()
+        b = fromRoomBinding(result)
+        promptRoom = result.room
+        onBound(result.room)
       }
       const saved = b
-      signal.throwIfAborted()
+      if (saved.id <= 0) throw new Error(t("LiveFeedback.submitFailed"))
+      session.binding = saved
+      confirmPreparation()
+      clearTimeout(bindingTimer)
       connectingForSend = true
+      setLocalPendingTurn({ ...preparation, phase: "connecting" })
       const ready = await waitForConnection(
         saved,
         signal,
-        refreshBinding,
+        refreshBinding || stalledConnect.current,
         connectionTimeout
       )
-      signal.throwIfAborted()
+      confirmPreparation()
       const latest = store.getConnection(key)
       if (
         latest?.connectionId !== ready.connectionId ||
@@ -1321,11 +1521,12 @@ function RoomWorkspace({
         isFirstTurn: saved.first,
         mentionMemberIds: draft.mentions,
       })
-      const token = GROUP_CHAT_TURN_PREFIX + randomUUID()
+      const token = preparation.clientMessageId
       const blocks = [{ type: "text" as const, text: query }]
       const history = getRuntimeSession(saved.id)?.detail ?? null
       const turn: PendingTurn = {
         ...draft,
+        draftVersion: preparation.draftVersion,
         roomId: room.id,
         conversationId: saved.id,
         connectionId: latest.connectionId,
@@ -1346,17 +1547,23 @@ function RoomWorkspace({
       saved.first = false
       saved.sessionId = latest.sessionId ?? saved.sessionId
       resetTurnFeedback()
-      runtime.appendOptimisticTurn(
-        saved.id,
-        {
-          id: token,
-          role: "user",
-          timestamp: new Date().toISOString(),
-          blocks,
-        },
-        token,
-        turn.historyTurnCount
-      )
+      // The runtime store notifies useSyncExternalStore synchronously. Flush the
+      // local removal and that store update as one render before dispatching.
+      flushSync(() => {
+        setMember(null)
+        setLocalPendingTurn(null)
+        runtime.appendOptimisticTurn(
+          saved.id,
+          {
+            id: token,
+            role: "user",
+            timestamp: new Date().toISOString(),
+            blocks,
+          },
+          token,
+          turn.historyTurnCount
+        )
+      })
       const admitted = await actions.sendPrompt(key, blocks, {
         folderId: saved.folderId,
         conversationId: saved.id,
@@ -1366,7 +1573,7 @@ function RoomWorkspace({
         groupChatContext: { roomId: room.id, taskContent: query },
         trackTodoGoal: false,
       })
-      if (admitted) {
+      if (admitted || wasPromptAccepted(turn)) {
         void checkSendReceipt(turn)
       } else {
         const settle = session.settlePendingTurn ?? settleTurn
@@ -1379,8 +1586,11 @@ function RoomWorkspace({
       if (turn) {
         const code = extractAppCommandError(cause)?.code
         if (
-          code === "group_chat_not_sent" ||
-          code === "group_chat_session_changed"
+          (code === "group_chat_not_sent" ||
+            code === "group_chat_session_changed" ||
+            code === "room_deleting" ||
+            code === "room_lock_timeout") &&
+          !wasPromptAccepted(turn)
         ) {
           if (code === "group_chat_session_changed")
             session.refreshBinding = true
@@ -1395,11 +1605,14 @@ function RoomWorkspace({
           connection: connectingForSend,
         }
         void checkSendReceipt(turn)
-      } else if (!signal.aborted) {
+      } else if (sending.current === attempt) {
+        if (connectingForSend && toErrorMessage(cause) === connectionTimeout)
+          stalledConnect.current = true
         reportError(cause, connectingForSend)
-        restoreDraft(draft)
+        invalidatePreparation(true)
       }
     } finally {
+      clearTimeout(bindingTimer)
       releaseSend()
     }
   }
@@ -1537,6 +1750,33 @@ function RoomWorkspace({
             )}
           </div>
         )}
+        {localPendingTurn && (
+          <div className="space-y-1 px-4 pb-3">
+            <div className="ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-4 py-2 text-sm break-words whitespace-pre-wrap">
+              {localPendingTurn.text.trim()}
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <span role="status" className="text-xs text-muted-foreground">
+                {t(
+                  `GroupChat.${localPendingTurn.phase === "binding" ? "preparingMessage" : "connectingMessage"}`
+                )}
+              </span>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => invalidatePreparation(true)}
+              >
+                {t("LiveFeedback.cancel")}
+              </Button>
+            </div>
+          </div>
+        )}
+        {deleting && (
+          <p role="status" className="px-4 text-xs text-muted-foreground">
+            {t("GroupChat.deletingRoom")}
+          </p>
+        )}
         {loadError && (
           <div className="px-3 py-2">
             <ComposerLoadErrorBanner
@@ -1577,13 +1817,16 @@ function RoomWorkspace({
           ref={input}
           draftKey={key}
           disabled={
-            busy ||
-            connecting ||
+            Boolean(deleting) ||
+            Boolean(localPendingTurn) ||
+            blockingReconnect ||
             Boolean(view?.pending) ||
             pendingTurns.has(room.id) ||
             running ||
             Boolean(loadError)
           }
+          preparing={!!localPendingTurn && !deleting}
+          onDraftChange={recordDraft}
           send={send}
           connectionStatus={
             <ComposerConnectionStatus
@@ -1632,6 +1875,8 @@ function Composer({
   ref,
   draftKey,
   disabled,
+  preparing,
+  onDraftChange,
   send,
   connectionStatus,
 }: {
@@ -1639,6 +1884,8 @@ function Composer({
   ref: RefObject<HTMLTextAreaElement | null>
   draftKey: string
   disabled: boolean
+  preparing: boolean
+  onDraftChange: (text: string) => void
   send: (draft: RoomDraft) => Promise<void>
   connectionStatus: ReactNode
 }) {
@@ -1695,7 +1942,7 @@ function Composer({
                   input.selectionEnd,
                   "end"
                 )
-                saveMessageInputDraft(draftKey, input.value)
+                onDraftChange(input.value)
                 input.focus()
               }
             }}
@@ -1708,13 +1955,11 @@ function Composer({
         <textarea
           ref={ref}
           rows={2}
-          disabled={disabled}
+          disabled={disabled && !preparing}
           aria-label={t("GroupChat.title")}
           aria-describedby={responseHintId}
           className="min-w-0 flex-1 resize-none rounded-lg border bg-background p-2 text-sm"
-          onChange={(e) =>
-            saveMessageInputDraft(draftKey, e.currentTarget.value)
-          }
+          onChange={(e) => onDraftChange(e.currentTarget.value)}
           onCompositionStart={ime.props.onCompositionStart}
           onCompositionEnd={ime.props.onCompositionEnd}
           onKeyDown={(e) => {

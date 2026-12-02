@@ -45,9 +45,11 @@ const mock = vi.hoisted(() => ({
   deleteRoom: vi.fn(),
   sync: vi.fn(),
   bind: vi.fn(),
+  existingBinding: vi.fn(),
   getFolder: vi.fn(),
   receipt: vi.fn(),
   receiptStatus: "received" as GroupChatSendReceipt["status"],
+  renderOptimistic: false,
   snapshot: vi.fn(),
   delegation: vi.fn(),
   update: vi.fn(),
@@ -59,6 +61,7 @@ const mock = vi.hoisted(() => ({
   actions: {
     connect: vi.fn<AcpActionsValue["connect"]>(),
     sendPrompt: vi.fn<AcpActionsValue["sendPrompt"]>(),
+    disconnect: vi.fn<AcpActionsValue["disconnect"]>(),
     cancel: vi.fn(),
     registerLiveSurfaceKeys: vi.fn(),
     registerLiveMessageSink:
@@ -87,6 +90,7 @@ vi.mock("@/lib/api", () => ({
   groupChatSyncTask: mock.sync,
   groupChatUpdateRoom: mock.update,
   ensureGroupChatBinding: mock.bind,
+  getExistingGroupChatBinding: mock.existingBinding,
   getFolder: mock.getFolder,
   getGroupChatSendReceipt: mock.receipt,
   acpGetSessionSnapshot: mock.snapshot,
@@ -118,9 +122,24 @@ vi.mock("@/components/message/live-transcript-view", () => ({
     ),
 }))
 vi.mock("@/components/message/message-list-view", () => ({
-  MessageListView: ({ conversationId }: { conversationId: number }) => (
-    <div>Transcript {conversationId}</div>
-  ),
+  MessageListView: ({ conversationId }: { conversationId: number }) => {
+    const optimistic = useConversationRuntimeStore(
+      (state) => state.byConversationId.get(conversationId)?.optimisticTurns
+    )
+    return (
+      <div>
+        Transcript {conversationId}
+        {mock.renderOptimistic &&
+          optimistic?.map((turn) => (
+            <p key={turn.id}>
+              {turn.blocks.flatMap((block) =>
+                block.type === "text" ? [block.text] : []
+              )}
+            </p>
+          ))}
+      </div>
+    )
+  },
 }))
 vi.mock("@/components/chat/connection-blocking-prompts", () => ({
   ConnectionBlockingPrompts: () => null,
@@ -400,13 +419,16 @@ beforeEach(() => {
   })
   mock.actions.registerSessionFailureActions.mockReturnValue(() => {})
   mock.actions.sendPrompt.mockResolvedValue(true)
+  mock.actions.disconnect.mockResolvedValue(true)
   mock.settings.mockResolvedValue(undefined)
   mock.sync.mockResolvedValue(undefined)
   mock.bind.mockResolvedValue(binding())
+  mock.existingBinding.mockResolvedValue(binding())
   mock.getFolder.mockImplementation(async (id: number) => ({
     path: id === room.folderId ? "D:/project" : "D:/scratch",
   }))
   mock.receiptStatus = "received"
+  mock.renderOptimistic = false
   mock.receipt.mockImplementation(async (_: string, token: string) => {
     const options = mock.actions.sendPrompt.mock.calls.find(
       ([, , options]) => options?.clientMessageId === token
@@ -483,14 +505,51 @@ describe("group chat workbench", () => {
     )
     const dialog = within(screen.getByRole("dialog"))
     expect(
-      dialog.getByText(/删除群聊记录和应用数据目录内的 Wiki 文件/)
+      dialog.getByText(/删除群聊将同步移除该群聊关联的聊天记录/)
     ).toBeVisible()
+    expect(dialog.getByText(/同时删除应用数据目录内的 Wiki 文件/)).toBeVisible()
     expect(mock.deleteRoom).not.toHaveBeenCalled()
     fireEvent.click(dialog.getByRole("button", { name: "删除" }))
     expect(
       await screen.findByRole("heading", { name: "Design" })
     ).toBeInTheDocument()
     expect(mock.deleteRoom).toHaveBeenCalledWith(room.id)
+  })
+
+  it("keeps a deleting room blocked until the receipt, then disconnects and clears its runtime", async () => {
+    let finishDelete!: () => void
+    mock.deleteRoom.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishDelete = resolve
+        })
+    )
+    mock.list.mockResolvedValue([
+      room,
+      { ...room, id: "other", title: "Design" },
+    ])
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("A queued turn")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
+    )
+    fireEvent.click(screen.getByRole("button", { name: "删除 Engineering" }))
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "删除" })
+    )
+    expect(input).toBeInTheDocument()
+    expect(input).toBeDisabled()
+    expect(mock.actions.disconnect).not.toHaveBeenCalled()
+    expect(runtimeSession()?.optimisticTurns).toHaveLength(1)
+    mock.actions.disconnect.mockImplementationOnce(async () => {
+      expect(runtimeSession()?.optimisticTurns).toHaveLength(1)
+      return true
+    })
+    await act(async () => finishDelete())
+    expect(screen.getByRole("heading", { name: "Design" })).toBeInTheDocument()
+    expect(mock.actions.disconnect).toHaveBeenCalledWith(roomKey)
+    expect(runtimeSession()).toBeUndefined()
   })
 
   it.each([
@@ -506,9 +565,9 @@ describe("group chat workbench", () => {
         await screen.findByRole("button", { name: "删除 Engineering" })
       )
       const dialog = within(screen.getByRole("dialog"))
-      expect(
-        dialog.getByText(/仅删除群聊记录，保留磁盘上的协作 Wiki 文件/)
-      ).toHaveTextContent(collabDir)
+      expect(dialog.getByText(/保留磁盘上的协作 Wiki 文件/)).toHaveTextContent(
+        collabDir
+      )
       expect(mock.deleteRoom).not.toHaveBeenCalled()
     }
   )
@@ -1285,6 +1344,8 @@ describe("group chat workbench", () => {
     mount()
     await screen.findByRole("textbox")
     submit("slow connection")
+    expect(screen.getByText("slow connection")).toBeVisible()
+    expect(runtimeSession(0)).toBeUndefined()
     await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(1))
     expect(mock.sync).not.toHaveBeenCalled()
     expectSettled()
@@ -1295,10 +1356,154 @@ describe("group chat workbench", () => {
     await waitFor(() =>
       expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(1)
     )
+    expect(screen.queryByText("slow connection")).toBeNull()
+    expect(runtimeSession()?.optimisticTurns[0]?.id).toBe(
+      mock.actions.sendPrompt.mock.lastCall?.[2]?.clientMessageId
+    )
     expect(mock.sync).not.toHaveBeenCalled()
     expect(runtimeSession()?.syncState).toBe("awaiting_persist")
     await endTurn()
     expectSettled()
+  })
+
+  it("shows the local bubble when submitting during a bound room's cold handshake", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
+    mock.actions.connect.mockImplementationOnce(async () => {
+      setConnection({ status: "connecting", selectorsReady: false })
+    })
+    mount()
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledOnce())
+    submit("During resume")
+    expect(screen.getByText("During resume")).toBeVisible()
+    expect(mock.bind).not.toHaveBeenCalled()
+    expectSettled()
+    act(() => setConnection({ status: "connected", selectorsReady: true }))
+    await waitFor(() => expect(mock.actions.sendPrompt).toHaveBeenCalledOnce())
+    expect(screen.queryByText("During resume")).not.toBeInTheDocument()
+    expect(runtimeSession()?.optimisticTurns[0]?.id).toBe(
+      mock.actions.sendPrompt.mock.lastCall?.[2]?.clientMessageId
+    )
+    await endTurn()
+  })
+
+  it("renders one bubble at dispatch and never restores an acknowledged draft", async () => {
+    mock.renderOptimistic = true
+    let rejectSend!: (cause: unknown) => void
+    let bubbleCountAtDispatch = 0
+    mock.actions.sendPrompt.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          bubbleCountAtDispatch = screen.getAllByText("one bubble").length
+          rejectSend = reject
+        })
+    )
+    mount()
+    await screen.findByRole("textbox")
+    const input = submit("one bubble")
+    expect(screen.getAllByText("one bubble")).toHaveLength(1)
+    await waitFor(() => expect(mock.actions.sendPrompt).toHaveBeenCalledOnce())
+    expect(bubbleCountAtDispatch).toBe(1)
+    const token = mock.actions.sendPrompt.mock.lastCall![2]!.clientMessageId!
+    await act(async () => {
+      emit({
+        type: "user_message",
+        seq: 12,
+        connection_id: mock.connections.get(roomKey)!.connectionId,
+        message_id: token,
+        blocks: [{ type: "text", text: "one bubble" }],
+      })
+      rejectSend({ code: "group_chat_not_sent", message: "late error" })
+    })
+    await waitFor(() =>
+      expect(mock.receipt).toHaveBeenCalledWith(room.id, token)
+    )
+    expect(input).toHaveValue("")
+    await endTurn()
+  })
+
+  it("shows the dispatched bubble in the lead timeline when sending from a member view", async () => {
+    mock.renderOptimistic = true
+    let bubblesAtDispatch = 0
+    mock.actions.sendPrompt.mockImplementationOnce(async () => {
+      bubblesAtDispatch = screen.queryAllByText(
+        "Review from the member view"
+      ).length
+      expect.soft(screen.queryAllByRole("status")).toHaveLength(0)
+      expect.soft(screen.queryByText("Transcript 17")).toBeVisible()
+      return true
+    })
+    mount()
+    const reviewer = await screen.findByRole("button", {
+      name: /Reviewer/,
+      pressed: false,
+    })
+    fireEvent.click(reviewer)
+    expect(reviewer).toHaveAttribute("aria-pressed", "true")
+
+    submit("Review from the member view")
+    expect(screen.getByText("Review from the member view")).toBeVisible()
+    await waitFor(() => expect(mock.actions.sendPrompt).toHaveBeenCalledOnce())
+    expect(bubblesAtDispatch).toBe(1)
+    expect(reviewer).toHaveAttribute("aria-pressed", "false")
+    expect(screen.getByText("Transcript 17")).toBeVisible()
+    await endTurn()
+  })
+
+  it.each(["cancel", "switch"] as const)(
+    "invalidates a late binding on %s and keeps a newer draft version",
+    async (stop) => {
+      let finish!: (saved: ReturnType<typeof binding>) => void
+      mock.bind.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          })
+      )
+      mock.list.mockResolvedValue([
+        room,
+        { ...room, id: "other", title: "Design" },
+      ])
+      mount()
+      await screen.findByRole("textbox")
+      const input = submit("Original draft")
+      expect(screen.getByText("Original draft")).toBeVisible()
+      // An edit that returns to empty still belongs to a new draft version.
+      fireEvent.change(input, { target: { value: "New draft" } })
+      fireEvent.change(input, { target: { value: "" } })
+      if (stop === "cancel") {
+        fireEvent.click(
+          within(screen.getByRole("main")).getByRole("button", { name: "取消" })
+        )
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+        fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
+      }
+      await act(async () => finish(binding()))
+      expect(screen.queryByText("Original draft")).not.toBeInTheDocument()
+      expect(getInput()).toHaveValue("")
+      expect(mock.actions.connect).not.toHaveBeenCalled()
+      expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    }
+  )
+
+  it("heals a missing conversation when opening a room and binds lazily on submit", async () => {
+    mock.list.mockResolvedValue([{ ...room, conversationId: 42 }])
+    mock.history.mockImplementation(async (id: number) => {
+      if (id === 42) throw Error("Conversation not found")
+      return history(id)
+    })
+    mock.existingBinding.mockResolvedValueOnce(null)
+    mount()
+    await waitFor(() =>
+      expect(mock.existingBinding).toHaveBeenCalledWith(room.id)
+    )
+    await waitFor(() => expect(screen.queryByText("Transcript 42")).toBeNull())
+    expect(mock.bind).not.toHaveBeenCalled()
+    submit("Rebuild the binding")
+    await waitFor(() => expect(mock.actions.sendPrompt).toHaveBeenCalledOnce())
+    expect(mock.bind).toHaveBeenCalledWith(room.id)
+    expect(mock.actions.sendPrompt.mock.lastCall?.[2]?.conversationId).toBe(17)
+    await endTurn()
   })
 
   it("also waits for a handshake that resolves after publishing a ready connection", async () => {

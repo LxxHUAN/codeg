@@ -12503,7 +12503,17 @@ pub(crate) async fn spawn_with_conversation_selection(
     conversation_id: Option<i32>,
     client_mode_id: Option<String>,
     client_config_values: BTreeMap<String, String>,
+    data_dir: &std::path::Path,
 ) -> Result<String, AcpError> {
+    let group_chat = crate::group_chat::acp_connect_target(
+        db,
+        data_dir,
+        conversation_id,
+        agent_type,
+        session_id.as_deref(),
+        working_dir.as_deref(),
+    )
+    .await?;
     let spawned = spawn_and_bind_conversation_selection(
         manager,
         db,
@@ -12516,6 +12526,7 @@ pub(crate) async fn spawn_with_conversation_selection(
         conversation_id,
         client_mode_id,
         client_config_values,
+        group_chat,
     )
     .await?;
     spawned.bound?;
@@ -12551,7 +12562,10 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
     conversation_id: Option<i32>,
     client_mode_id: Option<String>,
     client_config_values: BTreeMap<String, String>,
+    group_chat: Option<crate::group_chat::RoomAcpTarget>,
 ) -> Result<SpawnedConversationConnection, AcpError> {
+    let group_conversation_id = group_chat.as_ref().map(|room| room.conversation_id);
+    let conversation_id = group_conversation_id.or(conversation_id);
     let selection = resolve_connect_selection(
         db,
         manager,
@@ -12563,7 +12577,7 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
     )
     .await;
     let connection_id = manager
-        .spawn_agent(
+        .spawn_agent_seeded(
             agent_type,
             working_dir,
             session_id,
@@ -12572,10 +12586,15 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
             emitter,
             selection.mode_id.clone(),
             selection.config_values.clone(),
+            crate::acp::connection::SpawnSeed {
+                group_chat,
+                ..Default::default()
+            },
         )
-        .await?;
+        .await?
+        .connection_id;
     // Before returning, so a setter right after connect finds the binding.
-    let bound = match selection.row_id {
+    let bound = match group_conversation_id.or(selection.row_id) {
         Some(row_id) => {
             manager
                 .bind_selection_conversation(&connection_id, row_id, selection.composer_mode_id)
@@ -12748,6 +12767,15 @@ pub async fn acp_connect(
         .app_data_dir()
         .map(|p| crate::paths::resolve_effective_data_dir(&p))
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let group_chat = crate::group_chat::acp_connect_target(
+        &db.conn,
+        &app_data_dir,
+        conversation_id,
+        agent_type,
+        session_id.as_deref(),
+        working_dir.as_deref(),
+    )
+    .await?;
     let runtime_env =
         build_session_runtime_env(&db, agent_type, session_id.as_deref(), &app_data_dir).await?;
 
@@ -12769,6 +12797,7 @@ pub async fn acp_connect(
         conversation_id,
         preferred_mode_id,
         preferred_config_values.unwrap_or_default(),
+        group_chat,
     )
     .await?;
     if let Err(e) = spawned.bound {
@@ -12817,15 +12846,12 @@ pub async fn acp_prompt(
     db: State<'_, crate::db::AppDatabase>,
     manager: State<'_, ConnectionManager>,
 ) -> Result<(), AcpError> {
-    let group_chat = match group_chat_context {
-        Some(context) => Some(crate::group_chat::GroupChatPromptSource {
-            data_dir: super::group_chat::data_dir(&app)
-                .map_err(|error| AcpError::GroupChatNotSent(error.message))?,
-            context,
-            web: false,
-        }),
-        None => None,
-    };
+    let data_dir = super::group_chat::data_dir(&app)?;
+    let group_chat = group_chat_context.map(|context| crate::group_chat::GroupChatPromptSource {
+        data_dir: data_dir.clone(),
+        context,
+        web: false,
+    });
     manager
         .send_user_prompt(
             &db,
@@ -12838,6 +12864,7 @@ pub async fn acp_prompt(
             track_todo_goal,
             internal_context,
             group_chat,
+            &data_dir,
         )
         .await?;
     // A person typed this in a codeg window: a dispatch they write in is

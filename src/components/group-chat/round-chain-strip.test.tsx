@@ -33,7 +33,7 @@ it("counts historical rounds independently of the task limit and resolves host, 
     roleId,
     source: "in_session",
     agentType: "codex",
-    status: "completed",
+    status: "ok",
     taskId: null,
     task: null,
     resultText: null,
@@ -62,8 +62,8 @@ it("counts historical rounds independently of the task limit and resolves host, 
   )
   fireEvent.click(screen.getByText(/Historical rounds 2/))
   expect(screen.getByText(/Soft limit per task 1/)).toBeVisible()
-  expect(screen.getByText(/Coordinator · completed/)).toBeVisible()
-  expect(screen.getByText(/Reviewer · completed/)).toBeVisible()
+  expect(screen.getByText(/Coordinator · ok/)).toBeVisible()
+  expect(screen.getByText(/Reviewer · ok/)).toBeVisible()
   expect(screen.getByText(/Former member \(removed\)/)).toBeVisible()
   fireEvent.click(screen.getByRole("button", { name: "outputs/findings.md" }))
   expect(selectFile).toHaveBeenCalledWith("outputs/findings.md")

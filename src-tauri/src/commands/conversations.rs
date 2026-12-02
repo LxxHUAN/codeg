@@ -2464,17 +2464,14 @@ pub(crate) async fn cleanup_tabs_for_deleted_conversation(
     emitter: &EventEmitter,
     conn: &sea_orm::DatabaseConnection,
     conversation_id: i32,
-) {
-    match tab_service::delete_conversation_tabs_and_bump(conn, conversation_id).await {
-        Ok(inv) => {
-            if let Some(tabs) = inv.emit {
-                emit_tabs_changed(emitter, inv.version, tabs, "server".to_string());
-            }
-        }
-        Err(e) => tracing::error!(
-            "[conversations] tab cleanup failed (delete tabs for conversation {conversation_id}): {e}"
-        ),
+    room_id: Option<&str>,
+) -> Result<(), crate::db::error::DbError> {
+    let inv =
+        tab_service::delete_conversation_tabs_and_bump(conn, conversation_id, room_id).await?;
+    if let Some(tabs) = inv.emit {
+        emit_tabs_changed(emitter, inv.version, tabs, "server".to_string());
     }
+    Ok(())
 }
 
 /// Core logic for creating a conversation with git branch detection.
@@ -2904,9 +2901,20 @@ pub async fn create_chat_conversation_core(
     title: Option<String>,
     existing_dir: Option<&str>,
 ) -> Result<CreateChatConversationResult, AppCommandError> {
-    create_chat_conversation_inner(conn, data_dir, agent_type, title, existing_dir, None).await
+    create_chat_conversation_inner(conn, data_dir, agent_type, title, existing_dir, None, None)
+        .await
 }
 
+pub(crate) async fn create_group_chat_conversation_core(
+    conn: &sea_orm::DatabaseConnection,
+    data_dir: &std::path::Path,
+    agent_type: AgentType,
+    title: Option<String>,
+    room_id: &str,
+) -> Result<CreateChatConversationResult, AppCommandError> {
+    create_chat_conversation_inner(conn, data_dir, agent_type, title, None, None, Some(room_id))
+        .await
+}
 /// [`create_chat_conversation_core`] for the conversation a check of a
 /// message ("is this right?") of a chat runs in: its own hidden chat folder,
 /// the row nested under `checked_conversation_id` (see
@@ -2925,6 +2933,7 @@ pub async fn create_chat_check_conversation_core(
         title,
         None,
         Some(checked_conversation_id),
+        None,
     )
     .await
 }
@@ -2936,6 +2945,7 @@ async fn create_chat_conversation_inner(
     title: Option<String>,
     existing_dir: Option<&str>,
     check_of: Option<i32>,
+    group_room_id: Option<&str>,
 ) -> Result<CreateChatConversationResult, AppCommandError> {
     let path = match existing_dir {
         Some(dir) => {
@@ -2956,12 +2966,26 @@ async fn create_chat_conversation_inner(
     // soft-deleting the just-created hidden folder — otherwise it would linger as
     // an orphan (active, conversation-less, never reached by the delete path) and
     // pollute the active-folder scope.
-    let created = match check_of {
-        Some(checked) => {
+    let created = match (check_of, group_room_id) {
+        (Some(checked), _) => {
             conversation_service::create_check(conn, checked, folder.id, agent_type, title, None)
                 .await
         }
-        None => conversation_service::create_chat(conn, folder.id, agent_type, title, None).await,
+        (None, Some(room_id)) => {
+            conversation_service::create_group_owned(
+                conn,
+                folder.id,
+                agent_type,
+                title,
+                None,
+                conversation::ConversationKind::Chat,
+                room_id,
+            )
+            .await
+        }
+        (None, None) => {
+            conversation_service::create_chat(conn, folder.id, agent_type, title, None).await
+        }
     };
     let model =
         match created {
@@ -3028,7 +3052,7 @@ pub async fn create_chat_dir(app: tauri::AppHandle) -> Result<CreateChatDirResul
     Ok(CreateChatDirResult { path })
 }
 
-async fn detect_git_branch(path: &str) -> Option<String> {
+pub(crate) async fn detect_git_branch(path: &str) -> Option<String> {
     let output = crate::process::tokio_command("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(path)
@@ -3191,6 +3215,7 @@ pub async fn delete_conversation_with_cleanup_core(
     emitter: &EventEmitter,
     conn: &sea_orm::DatabaseConnection,
     manager: &crate::acp::manager::ConnectionManager,
+    data_dir: &std::path::Path,
     conversation_id: i32,
 ) -> Result<(), AppCommandError> {
     // Capture the backing folder AND parent before the soft-delete: a hidden
@@ -3215,20 +3240,28 @@ pub async fn delete_conversation_with_cleanup_core(
     if let Some(parent_id) = parent_id {
         emit_conversation_upsert(emitter, conn, parent_id).await;
     }
-    cleanup_tabs_for_deleted_conversation(emitter, conn, conversation_id).await;
+    if let Err(error) =
+        cleanup_tabs_for_deleted_conversation(emitter, conn, conversation_id, None).await
+    {
+        tracing::error!(conversation_id, %error, "Conversation tab cleanup failed");
+    }
     // Canvas references (pinned cards, custom-region memberships) survive the
     // soft delete for the same reason tabs do — no FK cascade ever fires — so
     // they get the same explicit scrub, at the same funnel.
-    crate::commands::canvas::cleanup_canvas_for_deleted_conversation(
+    if let Err(error) = crate::commands::canvas::cleanup_canvas_for_deleted_conversation(
         emitter,
         conn,
         conversation_id,
+        None,
     )
-    .await;
+    .await
+    {
+        tracing::error!(conversation_id, %error, "Conversation Canvas cleanup failed");
+    }
     if let Some(folder_id) = folder_id {
         retire_chat_folder_if_unused(conn, folder_id).await;
     }
-    Ok(())
+    crate::group_chat::heal_deleted_conversation(data_dir, conversation_id).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -3240,7 +3273,9 @@ pub async fn delete_conversation(
     conversation_id: i32,
 ) -> Result<(), AppCommandError> {
     let emitter = EventEmitter::from_app(&app);
-    delete_conversation_with_cleanup_core(&emitter, &db.conn, &manager, conversation_id).await
+    let data_dir = super::group_chat::data_dir(&app)?;
+    delete_conversation_with_cleanup_core(&emitter, &db.conn, &manager, &data_dir, conversation_id)
+        .await
 }
 
 /// Why [`move_conversations_core`] left a conversation where it was.
@@ -3359,6 +3394,13 @@ pub async fn move_conversations_core(
             });
             continue;
         };
+        if root.group_room_id.is_some() {
+            result.skipped.push(MoveConversationSkip {
+                conversation_id: id,
+                reason: MoveSkipReason::NotMovable,
+            });
+            continue;
+        }
         let tree = conversation_tree_keys(conn, &root).await;
         let lock = manager.lock_conversation_connections(&tree).await;
         if manager.busy_reason(&lock).await.is_some() {
@@ -4813,6 +4855,7 @@ mod tests {
             &EventEmitter::Noop,
             &db.conn,
             &manager,
+            data_dir.path(),
             res.conversation_id,
         )
         .await
@@ -5991,8 +6034,12 @@ mod tests {
 
         let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
-        delete_conversation_core(&db.conn, c1).await.expect("delete");
-        cleanup_tabs_for_deleted_conversation(&emitter, &db.conn, c1).await;
+        delete_conversation_core(&db.conn, c1)
+            .await
+            .expect("delete");
+        cleanup_tabs_for_deleted_conversation(&emitter, &db.conn, c1, None)
+            .await
+            .unwrap();
 
         let snap = list_opened_tabs_core(&db.conn).await.expect("list");
         assert!(
@@ -6015,7 +6062,9 @@ mod tests {
         let before = list_opened_tabs_core(&db.conn).await.expect("list").version;
         let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
-        cleanup_tabs_for_deleted_conversation(&emitter, &db.conn, c1).await;
+        cleanup_tabs_for_deleted_conversation(&emitter, &db.conn, c1, None)
+            .await
+            .unwrap();
         assert!(
             rx.try_recv().is_err(),
             "no persisted tab → no broadcast (in-flight savers reconcile via rejected CAS)"
@@ -6087,8 +6136,12 @@ mod tests {
         assert_eq!(saved.version, 1);
 
         // Server deletes c1 and atomically cleans its tab → v2 (only c2 remains).
-        delete_conversation_core(&db.conn, c1).await.expect("delete c1");
-        cleanup_tabs_for_deleted_conversation(&EventEmitter::Noop, &db.conn, c1).await;
+        delete_conversation_core(&db.conn, c1)
+            .await
+            .expect("delete c1");
+        cleanup_tabs_for_deleted_conversation(&EventEmitter::Noop, &db.conn, c1, None)
+            .await
+            .unwrap();
 
         // A client still on the pre-cleanup version re-saves the OLD set (with c1
         // present). The version bump must reject it — and c1 must NOT resurrect.
@@ -6195,8 +6248,13 @@ mod tests {
         delete_conversation_core(&db.conn, c1).await.expect("delete c1");
         let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
-        cleanup_tabs_for_deleted_conversation(&emitter, &db.conn, c1).await;
-        assert!(rx.try_recv().is_err(), "zero-row cleanup must not broadcast");
+        cleanup_tabs_for_deleted_conversation(&emitter, &db.conn, c1, None)
+            .await
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "zero-row cleanup must not broadcast"
+        );
 
         // A's debounced save (built on v1, still including the now-deleted c1) is
         // rejected by the barrier — c1 must not be persisted as a ghost.
@@ -6757,9 +6815,15 @@ mod tests {
         let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
         let manager = crate::acp::manager::ConnectionManager::new();
-        delete_conversation_with_cleanup_core(&emitter, &db.conn, &manager, child.id)
-            .await
-            .expect("delete child");
+        delete_conversation_with_cleanup_core(
+            &emitter,
+            &db.conn,
+            &manager,
+            std::path::Path::new("."),
+            child.id,
+        )
+        .await
+        .expect("delete child");
         let mut saw_deleted = false;
         let mut saw_parent_upsert = false;
         while let Ok(evt) = rx.try_recv() {
@@ -6883,9 +6947,15 @@ mod tests {
         .conversation_id;
         let mut rx = broadcaster.subscribe();
         let manager = crate::acp::manager::ConnectionManager::new();
-        delete_conversation_with_cleanup_core(&emitter, &db.conn, &manager, main)
-            .await
-            .expect("delete main");
+        delete_conversation_with_cleanup_core(
+            &emitter,
+            &db.conn,
+            &manager,
+            std::path::Path::new("."),
+            main,
+        )
+        .await
+        .expect("delete main");
         let changes = drain_conversation_changes(&mut rx);
         assert!(
             changes

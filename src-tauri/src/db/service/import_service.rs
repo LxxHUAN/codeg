@@ -578,12 +578,13 @@ async fn import_one(
             // model, not the DB) see a live row and let the title/activity
             // refresh through. `deleted_at` clears either way: losing the race
             // means somebody else un-deleted the row, so it is live regardless
-            // — only the two columns THIS call would have written are
+            // — the other columns this call would have written are
             // conditional on having won.
             existing.deleted_at = None;
             if won_restore {
                 existing.folder_id = folder_id;
                 existing.status = conversation::ConversationStatus::PendingReview;
+                existing.group_room_id = None;
             }
         }
         // The user just pointed at this session's file on disk, which is the
@@ -625,6 +626,7 @@ async fn import_one(
     let conv = conversation::ActiveModel {
         id: NotSet,
         folder_id: Set(folder_id),
+        group_room_id: Set(None),
         title: Set(summary.title.clone()),
         title_locked: Set(false),
         agent_type: Set(at_str),
@@ -1065,6 +1067,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_chat_import_restore_releases_ownership_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_in_memory_db().await;
+        let room = crate::group_chat::test_prompt_room(dir.path(), None, None);
+        let binding = crate::group_chat::ensure_group_chat_binding(
+            db.conn.clone(),
+            crate::web::event_bridge::EventEmitter::Noop,
+            dir.path().to_owned(),
+            room.id.clone(),
+        )
+        .await
+        .unwrap();
+        let cid = binding.conversation_id;
+        conversation_service::bind_external_id(&db.conn, cid, "group-transcript", &[])
+            .await
+            .unwrap();
+        crate::group_chat::delete_room_with_cleanup(
+            db.conn.clone(),
+            crate::web::event_bridge::EventEmitter::Noop,
+            crate::acp::manager::ConnectionManager::new(),
+            dir.path().to_owned(),
+            room.id,
+        )
+        .await
+        .unwrap();
+        let new_folder = seed_folder(&db, "/tmp/group-restore").await;
+        let at = AgentType::Codex;
+        let summary = summary("group-transcript", Some("Restored"));
+        assert_eq!(
+            import_one_skip(&db.conn, new_folder, &at, &summary)
+                .await
+                .unwrap(),
+            ImportOutcome::Skipped
+        );
+        assert_eq!(
+            import_one(
+                &db.conn,
+                new_folder,
+                &at,
+                &summary,
+                DeletedPolicy::Restore,
+                &HashSet::new()
+            )
+            .await
+            .unwrap(),
+            ImportOutcome::Restored,
+        );
+        let row = find_row(&db.conn, "group-transcript").await;
+        assert_eq!(row.id, cid);
+        assert_eq!(row.folder_id, new_folder);
+        assert!(row.group_room_id.is_none());
+        assert!(row.deleted_at.is_none());
+        assert!(crate::group_chat::list_rooms(dir.path())
+            .unwrap()
+            .is_empty());
+        assert!(
+            conversation_service::list_all(&db.conn, None, None, None, None, None, false)
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.id == cid)
+        );
+    }
+
+    #[tokio::test]
     async fn restore_lands_the_conversation_in_the_import_target_folder() {
         let db = fresh_in_memory_db().await;
         let old_folder = seed_folder(&db, "/tmp/codeg-restore-old").await;
@@ -1112,6 +1179,7 @@ mod tests {
         conversation::ActiveModel {
             id: NotSet,
             folder_id: Set(folder),
+            group_room_id: Set(None),
             title: Set(Some("child".to_string())),
             title_locked: Set(false),
             agent_type: Set(agent_type_db_str(&at)),
@@ -1411,6 +1479,7 @@ mod tests {
         conversation::ActiveModel {
             id: NotSet,
             folder_id: Set(folder),
+            group_room_id: Set(None),
             title: Set(Some("child original".to_string())),
             title_locked: Set(false),
             agent_type: Set(at_str),

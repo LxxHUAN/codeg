@@ -19,6 +19,12 @@ pub enum DbError {
     Conflict(String),
     #[error("TODO goal {0} was changed by another writer")]
     TodoVersionConflict(String),
+    #[error("This group chat is being deleted")]
+    RoomDeleting,
+    #[error("Timed out waiting for the group chat room lock")]
+    RoomLockTimeout,
+    #[error("The group chat conversation binding changed. Reopen the room and retry.")]
+    GroupChatSessionChanged,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

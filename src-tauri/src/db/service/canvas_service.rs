@@ -1021,6 +1021,7 @@ pub struct PruneOutcome {
 pub async fn prune_for_conversations(
     conn: &DatabaseConnection,
     conversation_ids: &[i32],
+    room_id: Option<&str>,
 ) -> Result<Option<PruneOutcome>, DbError> {
     if conversation_ids.is_empty() {
         return Ok(None);
@@ -1028,6 +1029,28 @@ pub async fn prune_for_conversations(
     let _guard = revision_lock().lock().await;
     let txn = conn.begin().await?;
     claim_writer(&txn).await?;
+
+    // Imports can restore a conversation while a room's persisted cleanup is
+    // retried. Check ownership under this cleanup's SQLite writer lock.
+    let still_owned;
+    let conversation_ids: &[i32] = if let Some(room_id) = room_id {
+        still_owned = conversation::Entity::find()
+            .select_only()
+            .column(conversation::Column::Id)
+            .filter(conversation::Column::Id.is_in(conversation_ids.iter().copied()))
+            .filter(conversation::Column::DeletedAt.is_not_null())
+            .filter(conversation::Column::GroupRoomId.eq(room_id))
+            .into_tuple::<i32>()
+            .all(&txn)
+            .await?;
+        if still_owned.is_empty() {
+            txn.commit().await?;
+            return Ok(None);
+        }
+        &still_owned
+    } else {
+        conversation_ids
+    };
 
     let doomed = canvas_node::Entity::find()
         .filter(canvas_node::Column::ConversationId.is_in(conversation_ids.iter().copied()))

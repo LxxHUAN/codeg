@@ -14,7 +14,9 @@ fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
         | AppErrorCode::TurnInProgress
         | AppErrorCode::GroupChatNotSent
         | AppErrorCode::TodoVersionConflict
-        | AppErrorCode::GroupChatSessionChanged => StatusCode::CONFLICT,
+        | AppErrorCode::GroupChatSessionChanged
+        | AppErrorCode::RoomDeleting => StatusCode::CONFLICT,
+        AppErrorCode::RoomLockTimeout => StatusCode::SERVICE_UNAVAILABLE,
         AppErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
         AppErrorCode::ConfigurationMissing
         | AppErrorCode::ConfigurationInvalid

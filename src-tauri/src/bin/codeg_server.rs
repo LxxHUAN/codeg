@@ -583,6 +583,7 @@ async fn async_main(
     // app of the same user. Runs in the background; failures are logged but
     // non-fatal.
     tokio::spawn(codeg_lib::skills::startup::run(state.emitter.clone()));
+    tokio::spawn(codeg_lib::resume_pending_group_chat_deletions(state.clone()));
 
     // Start chat channel background tasks (event subscriber, command dispatcher, scheduler, auto-connect)
     state

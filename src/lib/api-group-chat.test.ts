@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest"
 import {
   acpPrompt,
   ensureGroupChatBinding,
+  getExistingGroupChatBinding,
   getGroupChatSendReceipt,
   groupChatCreateRoom,
   groupChatDeleteRoom,
@@ -59,7 +60,6 @@ it("passes the frozen group chat RPC names and camelCase payloads to transport",
     workbuddyTeamId: "workbuddy-team",
   }
   const update: UpdateGroupChatRoomRequest = {
-    conversationId: 231,
     collabRules: "",
   }
   const sync: SyncGroupTaskRequest = { roomId: id, userQuery: "Review" }
@@ -159,6 +159,10 @@ it.each(["desktop", "web"] as const)(
       transport.mockReturnValueOnce(target)
       await ensureGroupChatBinding(roomId)
       inspect("ensure_group_chat_binding", { roomId })
+
+      transport.mockReturnValueOnce(target)
+      await expect(getExistingGroupChatBinding(roomId)).resolves.toBeNull()
+      inspect("ensure_group_chat_binding", { roomId, existingOnly: true })
 
       transport.mockReturnValueOnce(target)
       const blocks = [{ type: "text" as const, text: "Review" }]

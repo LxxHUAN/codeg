@@ -110,6 +110,8 @@ pub enum AcpError {
     GroupChatNotSent(String),
     #[error("The room is attached to another agent session. Reopen the bound session and retry.")]
     GroupChatSessionChanged,
+    #[error(transparent)]
+    GroupChatCommand(#[from] crate::app_error::AppCommandError),
 }
 
 impl AcpError {
@@ -169,11 +171,19 @@ impl AcpError {
             Self::RewindRefused(_) => Some("rewind_refused"),
             Self::GroupChatNotSent(_) => Some("group_chat_not_sent"),
             Self::GroupChatSessionChanged => Some("group_chat_session_changed"),
+            Self::GroupChatCommand(error) => match error.code {
+                crate::app_error::AppErrorCode::RoomDeleting => Some("room_deleting"),
+                crate::app_error::AppErrorCode::RoomLockTimeout => Some("room_lock_timeout"),
+                crate::app_error::AppErrorCode::GroupChatSessionChanged => {
+                    Some("group_chat_session_changed")
+                }
+                _ => None,
+            },
             Self::Protocol(_) => None,
         }
     }
 
-    pub(crate) fn group_chat_not_sent_error(&self) -> Option<crate::app_error::AppCommandError> {
+    pub(crate) fn group_chat_command_error(&self) -> Option<crate::app_error::AppCommandError> {
         match self {
             Self::GroupChatNotSent(message) => Some(crate::app_error::AppCommandError::new(
                 crate::app_error::AppErrorCode::GroupChatNotSent,
@@ -183,6 +193,7 @@ impl AcpError {
                 crate::app_error::AppErrorCode::GroupChatSessionChanged,
                 self.to_string(),
             )),
+            Self::GroupChatCommand(error) => Some(error.clone()),
             _ => None,
         }
     }
@@ -193,7 +204,7 @@ impl Serialize for AcpError {
     where
         S: serde::Serializer,
     {
-        if let Some(error) = self.group_chat_not_sent_error() {
+        if let Some(error) = self.group_chat_command_error() {
             return error.serialize(serializer);
         }
         serializer.serialize_str(&self.to_string())

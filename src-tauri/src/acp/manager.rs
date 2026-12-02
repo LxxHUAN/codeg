@@ -37,7 +37,7 @@ use crate::acp::types::{
 use crate::db::entities::conversation::{self, ConversationKind, ConversationStatus};
 use crate::db::service::conversation_service;
 use crate::db::AppDatabase;
-use crate::group_chat::{GroupChatPrompt, GroupChatPromptSource};
+use crate::group_chat::{owned_acp_target, GroupChatPrompt, GroupChatPromptSource};
 use crate::models::agent::AgentType;
 use super::todo_turn_queue::{PendingTodoCompletion, PreviousTurn, TodoTurnQueue, CONTEXT_WAIT};
 use crate::db::service::todo_service;
@@ -1094,7 +1094,7 @@ impl ConnectionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn spawn_agent_seeded(
+    pub(crate) async fn spawn_agent_seeded(
         &self,
         agent_type: AgentType,
         working_dir: Option<String>,
@@ -1152,6 +1152,22 @@ impl ConnectionManager {
             .find_connection_for_reuse(agent_type, working_dir_path.as_ref(), session_id.as_deref())
             .await
         {
+            if let Some(target) = &seed.group_chat {
+                let _room = target.lock().await?;
+                let state = self
+                    .get_state(&existing)
+                    .await
+                    .ok_or_else(|| AcpError::ConnectionNotFound(existing.clone()))?;
+                let mut state = state.write().await;
+                if state
+                    .conversation_id
+                    .or(state.selection_conversation_id)
+                    .is_some_and(|id| id != target.conversation_id)
+                {
+                    return Err(AcpError::GroupChatSessionChanged);
+                }
+                state.selection_conversation_id = Some(target.conversation_id);
+            }
             tracing::info!(
                 "[ACP] reusing connection id={} for session_id={}",
                 existing,
@@ -1668,7 +1684,55 @@ impl ConnectionManager {
         track_todo_goal: Option<bool>,
         internal_context: Option<String>,
         group_chat: Option<GroupChatPromptSource>,
+        data_dir: &std::path::Path,
     ) -> Result<Option<i32>, AcpError> {
+        let (connected_id, connected_dir, connected_agent, connected_session_id) =
+            match self.get_state(conn_id).await {
+                Some(state) => {
+                    let state = state.read().await;
+                    (
+                        state.conversation_id.or(state.selection_conversation_id),
+                        Some(state.working_dir.clone()),
+                        Some(state.agent_type),
+                        state.external_id.clone(),
+                    )
+                }
+                None => (None, None, None, None),
+            };
+        let mut room_target = None;
+        for cid in connected_id
+            .into_iter()
+            .chain(conversation_id.filter(|id| Some(*id) != connected_id))
+        {
+            if let Some(target) = owned_acp_target(&db.conn, data_dir, cid).await? {
+                let _room = match &connected_dir {
+                    Some(working_dir) => {
+                        target.lock_for_working_dir(working_dir.as_deref()).await?
+                    }
+                    // Keep the room error and receipt path for a connection that already ended.
+                    None => target.lock().await?,
+                };
+                if connected_id.is_some_and(|id| id != cid)
+                    || conversation_id.is_some_and(|id| id != cid)
+                    || group_chat
+                        .as_ref()
+                        .is_some_and(|source| source.context.room_id != target.room_id)
+                    || rewind.is_some()
+                    || (connected_dir.is_some()
+                        && (connected_agent
+                            .is_some_and(|agent| agent.as_wire() != target.agent_type)
+                            || target.external_id.as_deref().is_some_and(|saved| {
+                                connected_session_id.as_deref() != Some(saved)
+                            })))
+                {
+                    return Err(AcpError::GroupChatSessionChanged);
+                }
+                room_target = Some(target);
+            }
+        }
+        let conversation_id =
+            conversation_id.or(room_target.as_ref().map(|target| target.conversation_id));
+        let folder_id = folder_id.or(room_target.as_ref().map(|target| target.folder_id));
         let mut suffix = Vec::new();
         if let Some(context) = internal_context.filter(|text| !text.trim().is_empty()) {
             append_group_chat_context(&mut suffix, &context);
@@ -1677,16 +1741,24 @@ impl ConnectionManager {
             let token = client_message_id
                 .as_ref()
                 .filter(|token| !is_reserved_turn_id(token))
-                .ok_or_else(|| AcpError::GroupChatNotSent("Group chat requires a client message token".into()))?;
-            let cid = conversation_id
-                .ok_or_else(|| AcpError::GroupChatNotSent("Group chat requires its bound conversation".into()))?;
-            let frame = render_operation_frame(token)
-                .ok_or_else(|| AcpError::GroupChatNotSent("Invalid group chat message token".into()))?;
-            let registered = GroupChatPrompt::register(
-                &db.conn, source, token.clone(), cid, conn_id.to_owned(),
-            )
-            .await
-            .map_err(|error| AcpError::GroupChatNotSent(error.message))?;
+                .ok_or_else(|| {
+                    AcpError::GroupChatNotSent("Group chat requires a client message token".into())
+                })?;
+            let cid = conversation_id.ok_or_else(|| {
+                AcpError::GroupChatNotSent("Group chat requires its bound conversation".into())
+            })?;
+            let frame = render_operation_frame(token).ok_or_else(|| {
+                AcpError::GroupChatNotSent("Invalid group chat message token".into())
+            })?;
+            let registered =
+                GroupChatPrompt::register(&db.conn, source, token.clone(), cid, conn_id.to_owned())
+                    .await
+                    .map_err(|error| match error.code {
+                        crate::app_error::AppErrorCode::RoomDeleting
+                        | crate::app_error::AppErrorCode::RoomLockTimeout
+                        | crate::app_error::AppErrorCode::GroupChatSessionChanged => error.into(),
+                        _ => AcpError::GroupChatNotSent(error.message),
+                    })?;
             let Some(prompt) = registered else {
                 return Ok(Some(cid));
             };
@@ -1695,29 +1767,36 @@ impl ConnectionManager {
         } else {
             None
         };
-        let result = self.send_prompt_linked_full(
-            db,
-            conn_id,
-            blocks,
-            folder_id,
-            conversation_id,
-            None,
-            client_message_id,
-            suffix,
-            None,
-            group_prompt.as_ref().map(GroupChatPrompt::receipt),
-            rewind,
-            track_todo_goal,
-            group_prompt.is_some(),
-        )
-        .await;
+        let receipt = group_prompt
+            .as_ref()
+            .map(GroupChatPrompt::receipt)
+            .or_else(|| room_target.map(|target| target.into_prompt_receipt()));
+        let result = self
+            .send_prompt_linked_full(
+                db,
+                conn_id,
+                blocks,
+                folder_id,
+                conversation_id,
+                None,
+                client_message_id,
+                suffix,
+                None,
+                receipt,
+                rewind,
+                track_todo_goal,
+                group_prompt.is_some(),
+            )
+            .await;
         if let (Some(prompt), Err(error)) = (group_prompt, &result) {
             let message = error.to_string();
             prompt.not_sent(message.clone()).await;
-            if matches!(error, AcpError::GroupChatSessionChanged) {
-                return Err(AcpError::GroupChatSessionChanged);
+            if !matches!(
+                error.code(),
+                Some("room_deleting" | "group_chat_session_changed" | "room_lock_timeout")
+            ) {
+                return Err(AcpError::GroupChatNotSent(message));
             }
-            return Err(AcpError::GroupChatNotSent(message));
         }
         result
     }
@@ -3074,6 +3153,23 @@ impl ConnectionManager {
         let prompt_lock = self.clone_prompt_lock(conn_id).await?;
         let prompt_guard = prompt_lock.lock_owned().await;
 
+        let bound = {
+            let state = state_arc.read().await;
+            state.conversation_id.or(state.selection_conversation_id)
+        };
+        for cid in bound
+            .into_iter()
+            .chain(link_conversation_id.filter(|id| Some(*id) != bound))
+        {
+            let row = conversation::Entity::find_by_id(cid)
+                .one(&db.conn)
+                .await
+                .map_err(|error| crate::app_error::AppCommandError::db(error.into()))?;
+            if row.is_some_and(|row| row.group_room_id.is_some()) {
+                return Err(AcpError::GroupChatSessionChanged);
+            }
+        }
+
         // Link the conversation row on demand, under the prompt lock so it
         // can't race a concurrent first prompt. A conversation opened from
         // history resumes via `session_id`, but its row is bound to the
@@ -3518,6 +3614,7 @@ impl ConnectionManager {
                     let sibling = conversation::ActiveModel {
                         id: NotSet,
                         folder_id: Set(folder_id),
+                        group_room_id: Set(None),
                         title: Set(clean_title),
                         title_locked: Set(title_locked),
                         agent_type: Set(agent_type_str),
@@ -3928,10 +4025,18 @@ impl ConnectionManager {
         };
         let mut disconnected = 0;
         for (id, state) in all {
-            if state.read().await.conversation_id != Some(conversation_id) {
+            let matches = {
+                let state = state.read().await;
+                state.conversation_id == Some(conversation_id)
+                    || state.selection_conversation_id == Some(conversation_id)
+            };
+            if !matches {
                 continue;
             }
             if self.disconnect(&id).await.is_ok() {
+                if let Some(injection) = self.delegation_injection.get() {
+                    injection.broker.cancel_by_parent(&id).await;
+                }
                 disconnected += 1;
             }
         }
@@ -8093,6 +8198,7 @@ mod tests {
                     Some(track_todo),
                     Some(internal.into()),
                     None,
+                    std::path::Path::new("."),
                 )
                 .await
                 .unwrap()
@@ -8181,10 +8287,21 @@ mod tests {
         };
 
         // A connection for the wrong conversation cannot publish the task.
-        let wrong = mgr.send_user_prompt(
-            &db, conn_id, blocks.clone(), Some(folder_id), Some(cid), Some("wrong-target".into()),
-            None, Some(true), None, Some(source()),
-        ).await;
+        let wrong = mgr
+            .send_user_prompt(
+                &db,
+                conn_id,
+                blocks.clone(),
+                Some(folder_id),
+                Some(cid),
+                Some("wrong-target".into()),
+                None,
+                Some(true),
+                None,
+                Some(source()),
+                &path,
+            )
+            .await;
         assert!(wrong.is_err());
         assert!(commands.try_recv().is_err());
         let mismatch = group_chat_send_receipt(path.clone(), room.id.clone(), "wrong-target".into())
@@ -8199,10 +8316,21 @@ mod tests {
             state.selectors_ready = true;
             state.external_id = Some("group-agent-session".into());
         }
-        let send = || mgr.send_user_prompt(
-            &db, conn_id, blocks.clone(), Some(folder_id), Some(cid), Some(token.into()),
-            None, Some(true), Some("Private roster".into()), Some(source()),
-        );
+        let send = || {
+            mgr.send_user_prompt(
+                &db,
+                conn_id,
+                blocks.clone(),
+                Some(folder_id),
+                Some(cid),
+                Some(token.into()),
+                None,
+                Some(true),
+                Some("Private roster".into()),
+                Some(source()),
+                &path,
+            )
+        };
         assert_eq!(send().await.unwrap(), Some(cid));
         let ConnectionCommand::Prompt { receipt: Some(receipt), group_prompt, internal_suffix, user_message, .. } =
             commands.try_recv().unwrap() else { panic!("group prompt with receipt expected") };
@@ -8230,10 +8358,22 @@ mod tests {
             s.selection_conversation_id = Some(cid);
             s.selectors_ready = true;
         }
-        let stale = mgr.send_user_prompt(
-            &db, other, blocks.clone(), Some(folder_id), Some(cid), Some("other-window".into()),
-            None, Some(false), None, Some(source()),
-        ).await.unwrap_err();
+        let stale = mgr
+            .send_user_prompt(
+                &db,
+                other,
+                blocks.clone(),
+                Some(folder_id),
+                Some(cid),
+                Some("other-window".into()),
+                None,
+                Some(false),
+                None,
+                Some(source()),
+                &path,
+            )
+            .await
+            .unwrap_err();
         assert!(matches!(stale, AcpError::GroupChatSessionChanged));
         assert_eq!(serde_json::to_value(&stale).unwrap()["code"], "group_chat_session_changed");
         assert!(other_commands.try_recv().is_err());
@@ -8272,10 +8412,27 @@ mod tests {
         // A normal Turn 1 toggle still runs preparation, and a successful
         // untracked regular turn still takes the ordinary skipped branch.
         mgr.send_user_prompt(
-            &db, conn_id, blocks, Some(folder_id), Some(cid), Some("ordinary-turn-1".into()),
-            None, Some(false), None, None,
-        ).await.unwrap();
-        assert!(matches!(commands.try_recv().unwrap(), ConnectionCommand::Prompt { group_prompt: false, .. }));
+            &db,
+            conn_id,
+            blocks,
+            Some(folder_id),
+            Some(cid),
+            Some("ordinary-turn-1".into()),
+            None,
+            Some(false),
+            None,
+            None,
+            &path,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            ConnectionCommand::Prompt {
+                group_prompt: false,
+                ..
+            }
+        ));
         let event = {
             let mut s = state.write().await;
             s.apply_event(&AcpEvent::StatusChanged { status: ConnectionStatus::Prompting });
@@ -8328,6 +8485,7 @@ mod tests {
                 Some(false),
                 None,
                 None,
+                std::path::Path::new("."),
             )
             .await
             .unwrap()
@@ -8379,10 +8537,21 @@ mod tests {
         let conn_id = "todo-timeout";
         let mut commands = insert_live_connection(&mgr, conn_id, AgentType::ClaudeCode, Some(PathBuf::from(path))).await;
         let state = mgr.get_state(conn_id).await.unwrap();
-        let send = |cid, key: &'static str| mgr.send_user_prompt(
-            &db, conn_id, vec![PromptInputBlock::Text { text: key.into() }], Some(folder), cid,
-            Some(key.into()), None, Some(true), None, None,
-        );
+        let send = |cid, key: &'static str| {
+            mgr.send_user_prompt(
+                &db,
+                conn_id,
+                vec![PromptInputBlock::Text { text: key.into() }],
+                Some(folder),
+                cid,
+                Some(key.into()),
+                None,
+                Some(true),
+                None,
+                None,
+                std::path::Path::new(path),
+            )
+        };
         let complete = |text: &'static str, stop_reason: &'static str| {
             let state = &state;
             async move {
@@ -8473,6 +8642,7 @@ mod tests {
                     Some(true),
                     None,
                     None,
+                    std::path::Path::new("."),
                 )
                 .await
                 .unwrap();
@@ -8536,6 +8706,7 @@ mod tests {
                 Some(true),
                 None,
                 None,
+                std::path::Path::new("."),
             )
             .await;
         assert!(matches!(send, Err(AcpError::ProcessExited)));
@@ -9389,6 +9560,7 @@ mod tests {
                 None,
                 None,
                 None,
+                std::path::Path::new("."),
             )
             .await
             .expect_err("no rewind, no send");

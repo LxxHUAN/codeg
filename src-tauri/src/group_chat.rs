@@ -5,20 +5,25 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    Statement, TransactionTrait,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    app_error::AppCommandError,
+    app_error::{AppCommandError, AppErrorCode},
     commands::conversations::{
-        create_chat_conversation_core, create_conversation_core, emit_conversation_upsert,
+        create_group_chat_conversation_core, detect_git_branch, emit_conversation_upsert,
     },
     db::{
+        entities::conversation::{self, ConversationKind},
         error::DbError,
         service::{conversation_service, folder_service},
     },
@@ -33,7 +38,11 @@ use crate::{
     web::event_bridge::EventEmitter,
 };
 
+mod admission;
+mod deletion;
 mod send;
+pub(crate) use admission::{acp_connect_target, owned_acp_target, RoomAcpTarget};
+pub(crate) use deletion::{delete_room_with_cleanup, resume_pending_deletions};
 pub(crate) use send::{group_chat_send_receipt, GroupChatPrompt, GroupChatPromptSource};
 
 const PREVIEW_LIMIT: u64 = 256 * 1024;
@@ -265,6 +274,8 @@ pub(crate) fn create_room_with_roots(
         single_exec_policy: request.single_exec_policy.unwrap_or_default(),
         workbuddy_team_id: request.workbuddy_team_id,
         conversation_id: None,
+        deleting: false,
+        delete_cleanup: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,
     };
@@ -289,18 +300,36 @@ pub(crate) fn create_room_with_roots(
     Ok(room)
 }
 
-pub fn update_room(
+pub async fn update_room(
     data_dir: &Path,
     id: &str,
     request: UpdateGroupChatRoomRequest,
+) -> Result<GroupChatRoom, AppCommandError> {
+    if request.conversation_id.is_some() {
+        return Err(AppCommandError::invalid_input(
+            "Group chat conversationId is assigned by the server",
+        ));
+    }
+    let (dir, room_lock) = lock_registered_room(data_dir, id).await?;
+    let id = id.to_owned();
+    with_registry(&dir, move |dir| {
+        let _room_lock = room_lock;
+        update_room_locked(dir, &id, request)
+    })
+    .await
+}
+
+fn update_room_locked(
+    dir: &Path,
+    id: &str,
+    request: UpdateGroupChatRoomRequest,
 ) -> Result<GroupChatRoom, DbError> {
-    let dir = existing_rooms_dir(data_dir, id)?;
-    let _lock = lock_rooms(&dir)?;
-    let mut rooms = load_rooms(&dir)?;
+    let mut rooms = load_rooms(dir)?;
     let room = rooms
         .iter_mut()
         .find(|room| room.id == id)
         .ok_or_else(|| room_not_found(id))?;
+    require_active(room)?;
     if let Some(title) = request.title {
         room.title = title;
     }
@@ -309,9 +338,6 @@ pub fn update_room(
     }
     if let Some(policy) = request.single_exec_policy {
         room.single_exec_policy = policy;
-    }
-    if let Some(conversation_id) = request.conversation_id {
-        room.conversation_id.get_or_insert(conversation_id);
     }
     if let Some(lead) = request.lead {
         room.lead = lead;
@@ -324,7 +350,7 @@ pub fn update_room(
     }
     room.updated_at = timestamp(Utc::now());
     let updated = room.clone();
-    save_rooms(&dir, &rooms)?;
+    save_rooms(dir, &rooms)?;
     Ok(updated)
 }
 
@@ -336,7 +362,21 @@ pub(crate) async fn ensure_group_chat_binding(
     room_id: String,
 ) -> Result<GroupChatBinding, AppCommandError> {
     tokio::spawn(ensure_group_chat_binding_inner(
-        conn, emitter, data_dir, room_id, save_rooms,
+        conn, emitter, data_dir, room_id, false, save_rooms,
+    ))
+    .await
+    .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))??
+    .ok_or_else(|| AppCommandError::not_found("Group chat binding is missing"))
+}
+
+pub(crate) async fn get_group_chat_binding(
+    conn: DatabaseConnection,
+    emitter: EventEmitter,
+    data_dir: PathBuf,
+    room_id: String,
+) -> Result<Option<GroupChatBinding>, AppCommandError> {
+    tokio::spawn(ensure_group_chat_binding_inner(
+        conn, emitter, data_dir, room_id, true, save_rooms,
     ))
     .await
     .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
@@ -347,40 +387,43 @@ async fn ensure_group_chat_binding_inner(
     emitter: EventEmitter,
     data_dir: PathBuf,
     room_id: String,
+    existing_only: bool,
     save: fn(&Path, &[GroupChatRoom]) -> Result<(), DbError>,
-) -> Result<GroupChatBinding, AppCommandError> {
-    let (dir, binding_lock) = run_blocking({
-        let data_dir = data_dir.clone();
-        let id = room_id.clone();
-        move || {
-            let dir = existing_rooms_dir(&data_dir, &id)?;
-            let binding_lock = open_lock_file(&dir.join(format!(".bind-{}.lock", room_key(&id))))?;
-            Ok((dir, binding_lock))
-        }
-    })
-    .await?;
-    // Wait outside the blocking pool so bind waiters cannot starve the
-    // registry write that releases the current room's lock.
-    loop {
-        match binding_lock.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(AppCommandError::io(error)),
-        }
-    }
-    let room = run_blocking({
-        let dir = dir.clone();
-        let id = room_id.clone();
-        move || find_room(&dir, &id)
-    })
-    .await?;
+) -> Result<Option<GroupChatBinding>, AppCommandError> {
+    let (dir, _room_lock) = lock_registered_room(&data_dir, &room_id).await?;
+    let mut room = read_room(&dir, &room_id).await?;
+    require_active(&room).map_err(command_error)?;
 
     if let Some(conversation_id) = room.conversation_id {
-        return existing_binding(&conn, room, conversation_id).await;
+        if let Some(binding) = existing_binding(&conn, &room, conversation_id).await? {
+            return Ok(Some(binding));
+        }
+        reset_room_binding(&dir, &room.id, conversation_id).await?;
+        room.conversation_id = None;
+    }
+    if existing_only {
+        return Ok(None);
     }
 
+    // A process can exit between the owned insert and the registry write.
+    // Reuse that exact ownership evidence before creating another conversation.
+    let mut unpublished = conversation::Entity::find()
+        .filter(conversation::Column::GroupRoomId.eq(&room.id))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .all(&conn)
+        .await
+        .map_err(DbError::from)?;
+    if let Some(row) = unpublished.pop() {
+        if !unpublished.is_empty() {
+            return Err(command_error(DbError::GroupChatSessionChanged));
+        }
+        let binding = existing_binding(&conn, &room, row.id)
+            .await?
+            .ok_or_else(|| command_error(DbError::GroupChatSessionChanged))?;
+        let room = persist_binding(dir, room_id, row.id, save).await?;
+        emit_conversation_upsert(&emitter, &conn, row.id).await;
+        return Ok(Some(GroupChatBinding { room, ..binding }));
+    }
     let agent = AgentType::from_wire(&room.lead.agent_type)
         .ok_or_else(|| AppCommandError::invalid_input("Unknown group chat lead agent"))?;
     let title = Some(room.title);
@@ -391,15 +434,26 @@ async fn ensure_group_chat_binding_inner(
             .await
             .map_err(command_error)?
             .ok_or_else(|| AppCommandError::not_found("Group chat project folder is missing"))?;
-        let id = create_conversation_core(&conn, folder_id, agent, title).await?;
+        let branch = detect_git_branch(&folder.path).await;
+        let row = conversation_service::create_group_owned(
+            &conn,
+            folder_id,
+            agent,
+            title,
+            branch,
+            ConversationKind::Regular,
+            &room.id,
+        )
+        .await?;
         (
-            id,
+            row.id,
             folder_id,
             room.workspace_path.unwrap_or(folder.path),
             None,
         )
     } else {
-        let created = create_chat_conversation_core(&conn, &data_dir, agent, title, None).await?;
+        let created =
+            create_group_chat_conversation_core(&conn, &data_dir, agent, title, &room.id).await?;
         let path = created.folder.path;
         (
             created.conversation_id,
@@ -409,80 +463,108 @@ async fn ensure_group_chat_binding_inner(
         )
     };
 
-    // Other rooms can change during the DB work. Merge with the current
-    // registry, including a binding supplied by a legacy update_room caller.
-    let persisted = run_blocking(move || {
-        let _lock = lock_rooms(&dir)?;
-        let mut rooms = load_rooms(&dir)?;
-        let room = rooms
-            .iter_mut()
-            .find(|room| room.id == room_id)
-            .ok_or_else(|| room_not_found(&room_id))?;
-        let changed = room.conversation_id.is_none();
-        if changed {
-            room.conversation_id = Some(conversation_id);
-            room.updated_at = timestamp(Utc::now());
-        }
-        let room = room.clone();
-        if changed {
-            save(&dir, &rooms)?;
-        }
-        Ok(room)
-    })
-    .await;
-
-    match persisted {
-        Ok(room) if room.conversation_id == Some(conversation_id) => {
+    match persist_binding(dir, room_id.clone(), conversation_id, save).await {
+        Ok(room) => {
             emit_conversation_upsert(&emitter, &conn, conversation_id).await;
-            Ok(GroupChatBinding {
+            Ok(Some(GroupChatBinding {
                 room,
                 conversation_id,
                 folder_id,
                 working_dir,
                 session_id: None,
                 first_turn: true,
-            })
+            }))
         }
-        outcome => {
-            if let Err(error) =
-                discard_unpublished_binding(&conn, conversation_id, folder_id, scratch_dir).await
+        Err(error) => {
+            if let Err(cleanup) =
+                discard_unpublished_binding(&conn, &room_id, conversation_id, folder_id, scratch_dir).await
             {
-                tracing::warn!(conversation_id, %error, "Group chat binding compensation failed");
+                tracing::warn!(conversation_id, %cleanup, "Group chat binding compensation failed");
             }
-            let room = outcome?;
-            let existing = room.conversation_id.ok_or_else(|| {
-                AppCommandError::not_found("The room's conversation binding disappeared")
-            })?;
-            existing_binding(&conn, room, existing).await
+            Err(error)
         }
     }
 }
 
+async fn persist_binding(
+    dir: PathBuf,
+    room_id: String,
+    conversation_id: i32,
+    save: fn(&Path, &[GroupChatRoom]) -> Result<(), DbError>,
+) -> Result<GroupChatRoom, AppCommandError> {
+    // The caller holds .room. Other rooms can still change during DB work.
+    with_registry(&dir, move |dir| {
+        let mut rooms = load_rooms(dir)?;
+        let room = rooms
+            .iter_mut()
+            .find(|room| room.id == room_id)
+            .ok_or_else(|| room_not_found(&room_id))?;
+        require_active(room)?;
+        if room.conversation_id.is_some() {
+            return Err(DbError::GroupChatSessionChanged);
+        }
+        room.conversation_id = Some(conversation_id);
+        room.updated_at = timestamp(Utc::now());
+        let room = room.clone();
+        save(dir, &rooms)?;
+        Ok(room)
+    })
+    .await
+}
+
 async fn existing_binding(
     conn: &DatabaseConnection,
-    room: GroupChatRoom,
+    room: &GroupChatRoom,
     conversation_id: i32,
-) -> Result<GroupChatBinding, AppCommandError> {
-    let conversation = conversation_service::get_by_id(conn, conversation_id)
+) -> Result<Option<GroupChatBinding>, AppCommandError> {
+    let Some(conversation) = conversation::Entity::find_by_id(conversation_id)
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(conn)
         .await
-        .map_err(command_error)?;
+        .map_err(DbError::from)?
+    else {
+        return Ok(None);
+    };
+    if conversation
+        .group_room_id
+        .as_deref()
+        .is_some_and(|owner| owner != room.id)
+    {
+        return Err(command_error(DbError::GroupChatSessionChanged));
+    }
     let folder_id = conversation.folder_id;
     let folder = folder_service::get_folder_by_id(conn, folder_id)
         .await
         .map_err(command_error)?
         .ok_or_else(|| AppCommandError::not_found("Group chat working directory is missing"))?;
-    Ok(GroupChatBinding {
+    Ok(Some(GroupChatBinding {
         working_dir: if room.folder_id == Some(folder_id) {
             room.workspace_path.clone().unwrap_or(folder.path)
         } else {
             folder.path
         },
-        room,
+        room: room.clone(),
         conversation_id,
         folder_id,
         session_id: conversation.external_id,
         first_turn: conversation.message_count == 0,
+    }))
+}
+
+async fn reset_room_binding(dir: &Path, id: &str, deleted_id: i32) -> Result<(), AppCommandError> {
+    let id = id.to_owned();
+    with_registry(dir, move |dir| {
+        let mut rooms = load_rooms(dir)?;
+        if let Some(room) = rooms.iter_mut().find(|room| {
+            room.id == id && !room.deleting && room.conversation_id == Some(deleted_id)
+        }) {
+            room.conversation_id = None;
+            room.updated_at = timestamp(Utc::now());
+            save_rooms(dir, &rooms)?;
+        }
+        Ok(())
     })
+    .await
 }
 
 /// Two fresh windows can open separate agent sessions before either sends.
@@ -521,6 +603,7 @@ pub(crate) async fn claim_agent_session(
 
 async fn discard_unpublished_binding(
     conn: &DatabaseConnection,
+    room_id: &str,
     conversation_id: i32,
     folder_id: i32,
     scratch_dir: Option<String>,
@@ -533,7 +616,7 @@ async fn discard_unpublished_binding(
     let deleted = tx
         .execute(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "DELETE FROM conversation WHERE id = ? AND folder_id = ?
+            "DELETE FROM conversation WHERE id = ? AND folder_id = ? AND group_room_id = ?
              AND message_count = 0 AND external_id IS NULL AND deleted_at IS NULL
              AND updated_at = created_at AND pinned_at IS NULL
              AND NOT EXISTS (SELECT 1 FROM conversation WHERE parent_id = ?)
@@ -541,6 +624,7 @@ async fn discard_unpublished_binding(
             [
                 conversation_id.into(),
                 folder_id.into(),
+                room_id.into(),
                 conversation_id.into(),
                 conversation_id.into(),
             ],
@@ -595,27 +679,6 @@ async fn discard_unpublished_binding(
     Ok(())
 }
 
-pub fn delete_room(data_dir: &Path, id: &str) -> Result<(), DbError> {
-    let dir = existing_rooms_dir(data_dir, id)?;
-    let room_lock = open_registered_room_lock(&dir, id)?;
-    room_lock.lock()?;
-    let room = {
-        let _lock = lock_rooms(&dir)?;
-        let mut rooms = load_rooms(&dir)?;
-        let index = rooms
-            .iter()
-            .position(|room| room.id == id)
-            .ok_or_else(|| room_not_found(id))?;
-        let room = rooms.remove(index);
-        save_rooms(&dir, &rooms)?;
-        room
-    };
-    if let Some(id) = internal_legacy_room_dir(&dir, &room) {
-        cleanup_owned_dir(&dir, &id, &room.id);
-    }
-    Ok(())
-}
-
 pub fn sync_task(
     data_dir: &Path,
     request: SyncGroupTaskRequest,
@@ -630,8 +693,9 @@ pub(crate) fn sync_task_with_roots(
 ) -> Result<SyncGroupTaskResponse, DbError> {
     let dir = existing_rooms_dir(data_dir, &request.room_id)?;
     let room_lock = open_registered_room_lock(&dir, &request.room_id)?;
-    room_lock.lock()?;
+    try_lock_bounded(&room_lock)?;
     let room = find_room(&dir, &request.room_id)?;
+    require_active(&room)?;
     let wiki = initialize_wiki(&dir, &room, registered_roots)?;
     let index = ensure_wiki_file(&wiki, INDEX_FILE, INITIAL_INDEX)?;
     let task = wiki.join(TASK_FILE);
@@ -665,8 +729,9 @@ fn list_wiki_entries_using(
 ) -> Result<Vec<CollabWikiEntry>, DbError> {
     let dir = existing_rooms_dir(data_dir, room_id)?;
     let room_lock = open_registered_room_lock(&dir, room_id)?;
-    room_lock.lock_shared()?;
+    try_lock_shared_bounded(&room_lock)?;
     let room = find_room(&dir, room_id)?;
+    require_active(&room)?;
     let root = room_wiki_dir(&dir, &room, false, registered_roots)?;
     scan(root)
 }
@@ -743,8 +808,9 @@ pub(crate) fn read_wiki_file_with_roots(
     let relative = safe_relative(relative_path)?;
     let dir = existing_rooms_dir(data_dir, room_id)?;
     let room_lock = open_registered_room_lock(&dir, room_id)?;
-    room_lock.lock_shared()?;
+    try_lock_shared_bounded(&room_lock)?;
     let room = find_room(&dir, room_id)?;
+    require_active(&room)?;
     let root = room_wiki_dir(&dir, &room, false, registered_roots)?;
     let (path, file) = open_checked_file(&root, &relative)?;
     let mut bytes = Vec::new();
@@ -802,7 +868,7 @@ fn task_markdown(query: &str) -> String {
 
 fn lock_rooms(dir: &Path) -> Result<File, DbError> {
     let file = open_lock_file(&dir.join(".rooms.lock"))?;
-    file.lock()?;
+    try_lock_bounded(&file)?;
     Ok(file)
 }
 
@@ -811,6 +877,152 @@ fn lock_rooms(dir: &Path) -> Result<File, DbError> {
 // .rooms.lock only to read or replace the room registry.
 fn room_lock_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!(".room-{}.lock", room_key(id)))
+}
+
+const ROOM_LOCK_WAIT: Duration = Duration::from_secs(5);
+const ROOM_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn try_lock_bounded(file: &File) -> Result<(), DbError> {
+    wait_for_lock_sync(|| file.try_lock())
+}
+
+fn try_lock_shared_bounded(file: &File) -> Result<(), DbError> {
+    wait_for_lock_sync(|| file.try_lock_shared())
+}
+
+fn wait_for_lock_sync(
+    try_lock: impl Fn() -> Result<(), std::fs::TryLockError>,
+) -> Result<(), DbError> {
+    let deadline = std::time::Instant::now() + ROOM_LOCK_WAIT;
+    loop {
+        match try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(DbError::RoomLockTimeout);
+                }
+                std::thread::sleep(remaining.min(ROOM_LOCK_POLL_INTERVAL));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+async fn wait_for_lock(file: File, timeout: Duration) -> Result<File, DbError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(DbError::RoomLockTimeout);
+                }
+                tokio::time::sleep(ROOM_LOCK_POLL_INTERVAL).await;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+async fn lock_registered_room(
+    data_dir: &Path,
+    id: &str,
+) -> Result<(PathBuf, File), AppCommandError> {
+    let data_dir = data_dir.to_owned();
+    let room_id = id.to_owned();
+    let dir = run_blocking(move || existing_rooms_dir(&data_dir, &room_id)).await?;
+    let file = open_room_for_mutation(&dir, id).await?;
+    let file = wait_for_lock(file, ROOM_LOCK_WAIT)
+        .await
+        .map_err(command_error)?;
+    Ok((dir, file))
+}
+
+async fn with_registry<T: Send + 'static>(
+    dir: &Path,
+    operation: impl FnOnce(&Path) -> Result<T, DbError> + Send + 'static,
+) -> Result<T, AppCommandError> {
+    let path = dir.join(".rooms.lock");
+    let file = run_blocking(move || open_lock_file(&path)).await?;
+    let lock = wait_for_lock(file, ROOM_LOCK_WAIT)
+        .await
+        .map_err(command_error)?;
+    let dir = dir.to_owned();
+    run_blocking(move || {
+        let _lock = lock;
+        operation(&dir)
+    })
+    .await
+}
+
+async fn open_room_for_mutation(dir: &Path, id: &str) -> Result<File, AppCommandError> {
+    let path = room_lock_path(dir, id);
+    let check = path.clone();
+    let exists = run_blocking(move || Ok(missing(fs::symlink_metadata(check))?.is_some())).await?;
+    // A legacy room may predate this lock file. Unknown IDs never allocate it.
+    if !exists {
+        read_room(dir, id).await?;
+    }
+    run_blocking(move || open_lock_file(&path)).await
+}
+
+async fn read_room(dir: &Path, id: &str) -> Result<GroupChatRoom, AppCommandError> {
+    let id = id.to_owned();
+    with_registry(dir, move |dir| {
+        load_rooms(dir)?
+            .into_iter()
+            .find(|room| room.id == id)
+            .ok_or_else(|| room_not_found(&id))
+    })
+    .await
+}
+
+fn require_active(room: &GroupChatRoom) -> Result<(), DbError> {
+    if room.deleting {
+        return Err(DbError::RoomDeleting);
+    }
+    Ok(())
+}
+
+async fn verify_live_binding(
+    conn: &DatabaseConnection,
+    room_id: &str,
+    id: i32,
+    require_ownership: bool,
+) -> Result<conversation::Model, AppCommandError> {
+    let row = conversation::Entity::find_by_id(id)
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(conn)
+        .await
+        .map_err(DbError::from)?;
+    row.filter(|row| match row.group_room_id.as_deref() {
+        Some(owner) => owner == room_id,
+        None => !require_ownership,
+    })
+    .ok_or_else(|| command_error(DbError::GroupChatSessionChanged))
+}
+
+pub(crate) async fn heal_deleted_conversation(
+    data_dir: &Path,
+    deleted_id: i32,
+) -> Result<(), AppCommandError> {
+    let path = data_dir.to_owned();
+    for room in run_blocking(move || list_rooms(&path)).await? {
+        if room.deleting || room.conversation_id != Some(deleted_id) {
+            continue;
+        }
+        match lock_registered_room(data_dir, &room.id).await {
+            Ok((dir, _lock)) => {
+                // Sidebar deletion already succeeded. Any intervening import
+                // restored a normal conversation and must not keep this binding.
+                reset_room_binding(&dir, &room.id, deleted_id).await?;
+            }
+            Err(error) if matches!(error.code, AppErrorCode::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn open_registered_room_lock(dir: &Path, id: &str) -> Result<File, DbError> {
@@ -825,7 +1037,7 @@ fn open_registered_room_lock(dir: &Path, id: &str) -> Result<File, DbError> {
 
 fn lock_room(dir: &Path, id: &str) -> Result<File, DbError> {
     let file = open_lock_file(&room_lock_path(dir, id))?;
-    file.lock()?;
+    try_lock_bounded(&file)?;
     Ok(file)
 }
 
@@ -1687,32 +1899,55 @@ mod tests {
         super::create_room(data_dir, request, paths)
     }
 
+    fn run_room_operation<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn update_room(
+        data: &Path,
+        id: &str,
+        request: UpdateGroupChatRoomRequest,
+    ) -> Result<GroupChatRoom, AppCommandError> {
+        run_room_operation(super::update_room(data, id, request))
+    }
+
+    fn delete_room(data: &Path, id: &str) -> Result<(), AppCommandError> {
+        run_room_operation(async {
+            let db = crate::db::test_helpers::fresh_in_memory_db().await;
+            delete_room_with_cleanup(
+                db.conn,
+                EventEmitter::Noop,
+                crate::acp::manager::ConnectionManager::new(),
+                data.to_owned(),
+                id.to_owned(),
+            )
+            .await
+        })
+    }
+
     #[test]
-    fn group_chat_update_keeps_first_binding_and_accepts_other_edits() {
+    fn group_chat_update_rejects_non_null_binding_and_accepts_other_edits() {
         let temp = tempdir().unwrap();
         let room = create_room(temp.path(), room_request("Room", None)).unwrap();
-        let first = update_room(
-            temp.path(),
-            &room.id,
-            UpdateGroupChatRoomRequest {
-                conversation_id: Some(10),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        for non_null in [json!(10), json!("old")] {
+            let request = serde_json::from_value(json!({"conversationId": non_null})).unwrap();
+            let error = update_room(temp.path(), &room.id, request).unwrap_err();
+            assert!(matches!(error.code, AppErrorCode::InvalidInput));
+        }
         let updated = update_room(
             temp.path(),
             &room.id,
-            UpdateGroupChatRoomRequest {
-                title: Some("Renamed".into()),
-                members: Some(Vec::new()),
-                conversation_id: Some(20),
-                ..Default::default()
-            },
+            serde_json::from_value(json!({
+                "title": "Renamed", "members": [], "conversationId": null
+            }))
+            .unwrap(),
         )
         .unwrap();
-        assert_eq!(first.conversation_id, Some(10));
-        assert_eq!(updated.conversation_id, Some(10));
+        assert_eq!(updated.conversation_id, None);
         assert_eq!(updated.title, "Renamed");
         assert!(updated.members.is_empty());
     }
@@ -1758,7 +1993,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let data = temp.path().to_owned();
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
-        let existing = create_chat_conversation_core(
+        let existing = crate::commands::conversations::create_chat_conversation_core(
             &db.conn,
             &data,
             AgentType::Codex,
@@ -1778,6 +2013,7 @@ mod tests {
             EventEmitter::Noop,
             data.clone(),
             room.id.clone(),
+            false,
             fail_save,
         )
         .await
@@ -1871,14 +2107,14 @@ mod tests {
         }
 
         let patch = serde_json::from_value(json!({
-            "title": "Renamed", "conversationId": 23, "maxRounds": 255,
+            "title": "Renamed", "maxRounds": 255,
             "singleExecPolicy": "sub_acp", "members": []
         }))
         .unwrap();
         let updated = update_room(&dir, &room.id, patch).unwrap();
         assert_eq!(updated.title, "Renamed");
         assert_eq!(updated.max_rounds, 8);
-        assert_eq!(updated.conversation_id, Some(23));
+        assert_eq!(updated.conversation_id, None);
         assert_eq!(updated.lead, room.lead);
         assert!(updated.members.is_empty());
         assert_eq!(updated.created_at, room.created_at);
@@ -1913,10 +2149,7 @@ mod tests {
         delete_room(&dir, &room.id).unwrap();
         assert_eq!(list_rooms(&dir).unwrap(), vec![unbound]);
         assert!(!internal.exists());
-        assert!(matches!(
-            delete_room(&dir, &room.id),
-            Err(DbError::NotFound(_))
-        ));
+        delete_room(&dir, &room.id).unwrap();
     }
 
     #[test]
@@ -1934,7 +2167,7 @@ mod tests {
                         path,
                         &room.id,
                         UpdateGroupChatRoomRequest {
-                            conversation_id: Some(index),
+                            title: Some(format!("updated-{index}")),
                             ..Default::default()
                         },
                     )
@@ -1949,15 +2182,14 @@ mod tests {
         assert_eq!(rooms.len(), 8);
         let ids: HashSet<_> = rooms.iter().map(|room| room.id.as_str()).collect();
         assert_eq!(ids.len(), 8);
-        let conversations: HashSet<_> = rooms
-            .iter()
-            .map(|room| {
-                let id = room.conversation_id.unwrap();
-                assert_eq!(room.title, id.to_string());
-                id
-            })
-            .collect();
-        assert_eq!(conversations, (0..12).filter(|id| id % 3 != 0).collect());
+        let titles: HashSet<_> = rooms.iter().map(|room| room.title.clone()).collect();
+        assert_eq!(
+            titles,
+            (0..12)
+                .filter(|id| id % 3 != 0)
+                .map(|id| format!("updated-{id}"))
+                .collect()
+        );
         assert!(fs::read_dir(dir.path().join("group-chats"))
             .unwrap()
             .all(|entry| {
@@ -2036,7 +2268,16 @@ mod tests {
             read_wiki_file(data, id, TASK_FILE),
             Err(DbError::NotFound(_))
         ));
-        assert!(matches!(delete_room(data, id), Err(DbError::NotFound(_))));
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        delete_room_with_cleanup(
+            db.conn,
+            EventEmitter::Noop,
+            crate::acp::manager::ConnectionManager::new(),
+            data.to_owned(),
+            id.into(),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             sync_task(
                 data,
@@ -2054,6 +2295,30 @@ mod tests {
                 .is_none()
         );
         assert!(!room_lock_path(&dir, id).exists());
+    }
+
+    #[tokio::test]
+    async fn group_chat_room_lock_has_a_retryable_deadline() {
+        let temp = tempdir().unwrap();
+        let room = create_room(temp.path(), room_request("Locked", None)).unwrap();
+        let dir = rooms_dir(temp.path(), false).unwrap();
+        let path = room_lock_path(&dir, &room.id);
+        let held = lock_room(&dir, &room.id).unwrap();
+        let error = wait_for_lock(open_lock_file(&path).unwrap(), Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        let error = command_error(error);
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["code"],
+            "room_lock_timeout"
+        );
+        assert_eq!(error.retryable, Some(true));
+        drop(held);
+        assert!(
+            wait_for_lock(open_lock_file(&path).unwrap(), Duration::ZERO)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

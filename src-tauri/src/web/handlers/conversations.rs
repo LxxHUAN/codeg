@@ -497,6 +497,7 @@ pub async fn delete_conversation(
         &state.emitter,
         &state.db.conn,
         &state.connection_manager,
+        &state.data_dir,
         params.conversation_id,
     )
     .await?;

@@ -106,6 +106,16 @@ pub async fn acp_connect(
 ) -> Result<Json<String>, AppCommandError> {
     let db = &state.db;
     let manager = &state.connection_manager;
+    let group_chat = crate::group_chat::acp_connect_target(
+        &db.conn,
+        &state.data_dir,
+        params.conversation_id,
+        params.agent_type,
+        params.session_id.as_deref(),
+        params.working_dir.as_deref(),
+    )
+    .await
+    .map_err(acp_command_error)?;
 
     let runtime_env = acp_commands::build_session_runtime_env(
         db,
@@ -124,7 +134,7 @@ pub async fn acp_connect(
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
 
     let emitter = state.emitter.clone();
-    let connection_id = acp_commands::spawn_with_conversation_selection(
+    let spawned = acp_commands::spawn_and_bind_conversation_selection(
         manager,
         &db.conn,
         params.agent_type,
@@ -136,11 +146,19 @@ pub async fn acp_connect(
         params.conversation_id,
         params.preferred_mode_id,
         params.preferred_config_values.unwrap_or_default(),
+        group_chat,
     )
     .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    .map_err(acp_command_error)?;
+    spawned.bound.map_err(acp_command_error)?;
 
-    Ok(Json(connection_id))
+    Ok(Json(spawned.connection_id))
+}
+
+fn acp_command_error(error: AcpError) -> AppCommandError {
+    error
+        .group_chat_command_error()
+        .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -248,15 +266,18 @@ pub async fn acp_prompt(
             params.rewind,
             params.track_todo_goal,
             params.internal_context,
-            params.group_chat_context.map(|context| crate::group_chat::GroupChatPromptSource {
-                data_dir: state.data_dir.clone(),
-                context,
-                web: true,
-            }),
+            params
+                .group_chat_context
+                .map(|context| crate::group_chat::GroupChatPromptSource {
+                    data_dir: state.data_dir.clone(),
+                    context,
+                    web: true,
+                }),
+            &state.data_dir,
         )
         .await;
     sent.map_err(|e| {
-        if let Some(error) = e.group_chat_not_sent_error() {
+        if let Some(error) = e.group_chat_command_error() {
             return error;
         }
         let message = e.to_string();
@@ -589,6 +610,9 @@ pub async fn acp_fork(
         )
         .await
         .map_err(|e| {
+            if let Some(error) = e.group_chat_command_error() {
+                return error;
+            }
             let message = e.to_string();
             // A fork requested while a turn is in flight is an expected,
             // recoverable condition (409) — the frontend re-queues — not a
@@ -1735,6 +1759,81 @@ mod tests {
     use super::*;
 
     use crate::acp::agent_mentions::append_agent_routes;
+
+    #[tokio::test]
+    async fn group_chat_acp_rejects_an_old_working_directory_without_context() {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, data.to_owned()));
+        let room = crate::group_chat::test_prompt_room(data, None, None);
+        let binding = crate::group_chat::ensure_group_chat_binding(
+            state.db.conn.clone(),
+            state.emitter.clone(),
+            data.to_owned(),
+            room.id,
+        )
+        .await
+        .unwrap();
+        let old_dir = data.join("old-workspace");
+        std::fs::create_dir(&old_dir).unwrap();
+        let mut commands = state
+            .connection_manager
+            .insert_test_connection_live(
+                "old-window",
+                AgentType::Codex,
+                Some(old_dir.clone()),
+                state.emitter.clone(),
+            )
+            .await;
+        state
+            .connection_manager
+            .get_state("old-window")
+            .await
+            .unwrap()
+            .write()
+            .await
+            .selection_conversation_id = Some(binding.conversation_id);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        let token = "group-chat-cwd-test";
+        let shutdown = state.web_server_state.shutdown_signal();
+        let router =
+            crate::web::router::build_router(state, token.into(), data.to_owned(), shutdown);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let prompt = json!({
+            "connectionId": "old-window",
+            "blocks": [{"type": "text", "text": "Continue"}]
+        });
+        let connect = json!({
+            "agentType": "codex", "conversationId": binding.conversation_id, "workingDir": old_dir
+        });
+        for (route, body) in [
+            ("acp_prompt", &prompt),
+            ("acp/prompt", &prompt),
+            ("acp_connect", &connect),
+        ] {
+            let response = client
+                .post(format!("{base}/{route}"))
+                .bearer_auth(token)
+                .json(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT, "{route}");
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["code"],
+                "group_chat_session_changed",
+                "{route}"
+            );
+        }
+        assert!(commands.try_recv().is_err());
+        server.abort();
+    }
 
     /// The editor reopens what it just saved from this response, so the web
     /// endpoint must return the saved item as the desktop command does.

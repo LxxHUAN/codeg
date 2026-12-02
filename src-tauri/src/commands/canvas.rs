@@ -648,34 +648,29 @@ pub async fn canvas_delete_nodes_core(
 
 /// Deletion-funnel hook, called from `delete_conversation_with_cleanup_core`
 /// right next to the tab cleanup (same reasoning: conversation deletion is
-/// soft, so no FK cascade will ever scrub the references). Best-effort at this
-/// layer — the prune itself is transactional, and if it fails the references
-/// stay behind as visible "unresolved" cards the user can remove by hand; the
-/// liveness write-barrier guarantees no NEW reference to the dead conversation
-/// can ever be minted, so the damage cannot grow.
+/// soft, so no FK cascade ever scrubs the references). Room cleanup propagates
+/// errors so the persisted deletion can retry the prune.
 pub(crate) async fn cleanup_canvas_for_deleted_conversation(
     emitter: &EventEmitter,
     conn: &sea_orm::DatabaseConnection,
     conversation_id: i32,
-) {
+    room_id: Option<&str>,
+) -> Result<(), DbError> {
     let _order = event_order_lock().lock().await;
-    match canvas_service::prune_for_conversations(conn, &[conversation_id]).await {
-        Ok(Some(outcome)) => {
-            emit_event(
-                emitter,
-                CANVAS_CHANGED_EVENT,
-                CanvasChange::Pruned {
-                    deleted_ids: outcome.deleted_ids,
-                    updated: outcome.updated.into_iter().map(CanvasNode::from).collect(),
-                    revision: outcome.revision,
-                },
-            );
-        }
-        Ok(None) => {}
-        Err(e) => tracing::error!(
-            "[canvas] prune failed after deleting conversation {conversation_id}: {e}"
-        ),
+    if let Some(outcome) =
+        canvas_service::prune_for_conversations(conn, &[conversation_id], room_id).await?
+    {
+        emit_event(
+            emitter,
+            CANVAS_CHANGED_EVENT,
+            CanvasChange::Pruned {
+                deleted_ids: outcome.deleted_ids,
+                updated: outcome.updated.into_iter().map(CanvasNode::from).collect(),
+                revision: outcome.revision,
+            },
+        );
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,7 +1206,7 @@ mod tests {
         crate::db::service::conversation_service::soft_delete(&db.conn, conv)
             .await
             .expect("soft delete");
-        let outcome = canvas_service::prune_for_conversations(&db.conn, &[conv])
+        let outcome = canvas_service::prune_for_conversations(&db.conn, &[conv], None)
             .await
             .expect("prune")
             .expect("something referenced the conversation");
@@ -1955,7 +1950,9 @@ mod broadcast_tests {
         let broadcaster = Arc::new(WebEventBroadcaster::new());
         let mut rx = broadcaster.subscribe();
         let emitter = EventEmitter::test_web_only(broadcaster.clone());
-        cleanup_canvas_for_deleted_conversation(&emitter, &db.conn, conv).await;
+        cleanup_canvas_for_deleted_conversation(&emitter, &db.conn, conv, None)
+            .await
+            .unwrap();
 
         let event = rx.try_recv().expect("one canvas event");
         assert_eq!(event.channel, CANVAS_CHANGED_EVENT);

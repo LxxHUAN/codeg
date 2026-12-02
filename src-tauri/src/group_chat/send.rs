@@ -66,7 +66,8 @@ struct Operation {
 pub(crate) struct GroupChatPrompt {
     operation: Operation,
     conversation_id: i32,
-    web_db: Option<DatabaseConnection>,
+    db: DatabaseConnection,
+    web: bool,
     task_content: String,
     lease: Option<File>,
 }
@@ -84,18 +85,24 @@ impl Operation {
         ))
     }
 
-    fn lock(&self) -> Result<File, DbError> {
-        let lock = match open_registered_room_lock(&self.dir, &self.room_id) {
-            Err(DbError::NotFound(_))
-                if missing(checked_child_entry(&self.dir.join(self.receipt_file())))?.is_some() =>
-            {
-                // A deleted room can still have receipts from before room locks.
-                return lock_room(&self.dir, &self.room_id);
+    async fn lock(&self) -> Result<File, AppCommandError> {
+        let file = match open_room_for_mutation(&self.dir, &self.room_id).await {
+            Err(error) if matches!(error.code, AppErrorCode::NotFound) => {
+                let op = self.clone();
+                // Older receipts may outlive their room and predate room locks.
+                run_blocking(move || {
+                    if missing(checked_child_entry(&op.dir.join(op.receipt_file())))?.is_none() {
+                        return Err(room_not_found(&op.room_id));
+                    }
+                    open_lock_file(&room_lock_path(&op.dir, &op.room_id))
+                })
+                .await?
             }
             result => result?,
         };
-        lock.lock()?;
-        Ok(lock)
+        wait_for_lock(file, ROOM_LOCK_WAIT)
+            .await
+            .map_err(command_error)
     }
 
     fn has_live_sender(&self) -> Result<bool, DbError> {
@@ -123,13 +130,12 @@ impl Operation {
         atomic_write(&self.dir.join(self.receipt_file()), &bytes)
     }
 
-    fn resolve(
+    fn resolve_locked(
         &self,
         status: GroupChatSendStatus,
         message: Option<String>,
         roots: Option<&[PathBuf]>,
     ) -> Result<(), DbError> {
-        let _lock = lock_room(&self.dir, &self.room_id)?;
         let mut receipts = self.read()?;
         let Some(receipt) = receipts.sends.get_mut(&self.token) else {
             return Ok(());
@@ -199,6 +205,9 @@ impl Operation {
         roots: Option<&[PathBuf]>,
     ) -> Result<bool, DbError> {
         let room = find_room(&self.dir, &self.room_id)?;
+        if room.deleting {
+            return Ok(false);
+        }
         let wiki = room_wiki_dir(&self.dir, &room, false, roots)?;
         let task = wiki.join(TASK_FILE);
         let _guard = guard_parent(&task)?;
@@ -237,15 +246,23 @@ impl GroupChatPrompt {
             context,
             web,
         } = source;
-        let web_db = web.then(|| conn.clone());
+        let path = data_dir.clone();
+        let id = context.room_id.clone();
+        let dir = run_blocking(move || existing_rooms_dir(&path, &id)).await?;
+        let op = Operation {
+            dir,
+            room_id: context.room_id,
+            token,
+        };
+        let lock = op.lock().await?;
+        let room = read_room(&op.dir, &op.room_id).await?;
+        require_active(&room).map_err(command_error)?;
+        if room.conversation_id == Some(conversation_id) {
+            verify_live_binding(conn, &room.id, conversation_id, false).await?;
+        }
+        let db = conn.clone();
         run_blocking(move || {
-            let dir = existing_rooms_dir(&data_dir, &context.room_id)?;
-            let op = Operation {
-                dir,
-                room_id: context.room_id,
-                token,
-            };
-            let _lock = op.lock()?;
+            let _lock = lock;
             let mut receipts = op.read()?;
             if let Some(existing) = receipts.sends.get(&op.token) {
                 if existing.conversation_id != conversation_id {
@@ -255,7 +272,6 @@ impl GroupChatPrompt {
                 }
                 return Ok(None);
             }
-            let room = find_room(&op.dir, &op.room_id)?;
             let rejection = if room.conversation_id != Some(conversation_id) {
                 Some("Group chat prompt does not match the room's bound conversation")
             } else if context.task_content.trim().is_empty() {
@@ -299,7 +315,8 @@ impl GroupChatPrompt {
             Ok(Some(Arc::new(Self {
                 operation: op,
                 conversation_id,
-                web_db,
+                db,
+                web,
                 task_content: context.task_content,
                 lease,
             })))
@@ -334,16 +351,23 @@ impl GroupChatPrompt {
         } else {
             None
         };
-        if let Err(error) =
-            run_blocking(move || op.resolve(status, message, roots.as_deref())).await
-        {
+        let result = async {
+            let lock = op.lock().await?;
+            run_blocking(move || {
+                let _lock = lock;
+                op.resolve_locked(status, message, roots.as_deref())
+            })
+            .await
+        }
+        .await;
+        if let Err(error) = result {
             tracing::warn!(room_id = %self.operation.room_id, %error, "Could not record group chat receipt");
         }
     }
 
     async fn workspace_roots(&self) -> Result<Option<Vec<PathBuf>>, AppCommandError> {
-        if let Some(conn) = &self.web_db {
-            Ok(Some(registered_workspace_paths(conn).await?))
+        if self.web {
+            Ok(Some(registered_workspace_paths(&self.db).await?))
         } else {
             Ok(None)
         }
@@ -365,75 +389,79 @@ impl PromptReceiptSink for GroupChatPrompt {
             }
         };
         let content = task_markdown(&self.task_content);
-        let result = run_blocking(move || {
-            let _lock = lock_room(&op.dir, &op.room_id)?;
-            let room = find_room(&op.dir, &op.room_id)?;
+        let result = async {
+            let lock = op.lock().await?;
+            let room = read_room(&op.dir, &op.room_id).await?;
+            require_active(&room).map_err(command_error)?;
             if room.conversation_id != Some(conversation_id) {
-                return Err(DbError::Validation(
-                    "Group chat binding changed before send".into(),
-                ));
+                return Err(command_error(DbError::GroupChatSessionChanged));
             }
-            let mut receipts = op.read()?;
-            let receipt = receipts.sends.get_mut(&op.token).ok_or_else(|| {
-                DbError::Validation("Group chat prompt has no admission receipt".into())
-            })?;
-            if receipt.status != Queued {
-                return Err(DbError::Validation(
-                    "Group chat prompt was already handled".into(),
-                ));
-            }
-            let wiki = initialize_wiki(&op.dir, &room, roots.as_deref())?;
-            ensure_wiki_file(&wiki, INDEX_FILE, INITIAL_INDEX)?;
-            let task = wiki.join(TASK_FILE);
-            let _guard = guard_parent(&task)?;
-            let previous = read_task(&wiki)?;
-            let previous_digest = previous
-                .as_ref()
-                .map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)));
-            // Stage the entire replacement first. If we lose the runtime after
-            // recording the attempt, the same token still cannot dispatch again.
-            let staged = staged_file(&task, content.as_bytes())?;
-            ensure_regular_file_or_missing(&task)?;
-            receipt.status = Attempted;
-            let mut previous_publication = receipts.publication.replace(Publication {
-                token: op.token.clone(),
-                digest: Sha256::digest(content.as_bytes()).into(),
-                previous,
-            });
-            // Continue the chain only when the snapshot actually belongs to
-            // that publication. A manual edit starts a new baseline.
-            let detached = if previous_publication
-                .as_ref()
-                .is_some_and(|write| Some(write.digest) == previous_digest)
-            {
-                receipts
-                    .superseded_publications
-                    .push(previous_publication.take().expect("matching publication"));
-                None
-            } else {
-                Some(std::mem::take(&mut receipts.superseded_publications))
-            };
-            op.save(&receipts)?;
-            if let Err(error) = publish_staged_file(staged, &task) {
-                // The original task file is still in place. Restore the prior
-                // token's ownership so its late rejection can still reconcile.
-                let message = format!("Could not publish task.md: {error}");
-                receipts.publication = match detached {
-                    Some(chain) => {
-                        receipts.superseded_publications = chain;
-                        previous_publication
-                    }
-                    None => receipts.superseded_publications.pop(),
-                };
-                if let Some(receipt) = receipts.sends.get_mut(&op.token) {
-                    receipt.status = NotSent;
-                    receipt.message = Some(message);
+            verify_live_binding(&self.db, &room.id, conversation_id, false).await?;
+            run_blocking(move || {
+                let _lock = lock;
+                let mut receipts = op.read()?;
+                let receipt = receipts.sends.get_mut(&op.token).ok_or_else(|| {
+                    DbError::Validation("Group chat prompt has no admission receipt".into())
+                })?;
+                if receipt.status != Queued {
+                    return Err(DbError::Validation(
+                        "Group chat prompt was already handled".into(),
+                    ));
                 }
+                let wiki = initialize_wiki(&op.dir, &room, roots.as_deref())?;
+                ensure_wiki_file(&wiki, INDEX_FILE, INITIAL_INDEX)?;
+                let task = wiki.join(TASK_FILE);
+                let _guard = guard_parent(&task)?;
+                let previous = read_task(&wiki)?;
+                let previous_digest = previous
+                    .as_ref()
+                    .map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)));
+                // Stage the entire replacement first. If we lose the runtime after
+                // recording the attempt, the same token still cannot dispatch again.
+                let staged = staged_file(&task, content.as_bytes())?;
+                ensure_regular_file_or_missing(&task)?;
+                receipt.status = Attempted;
+                let mut previous_publication = receipts.publication.replace(Publication {
+                    token: op.token.clone(),
+                    digest: Sha256::digest(content.as_bytes()).into(),
+                    previous,
+                });
+                // Continue the chain only when the snapshot actually belongs to
+                // that publication. A manual edit starts a new baseline.
+                let detached = if previous_publication
+                    .as_ref()
+                    .is_some_and(|write| Some(write.digest) == previous_digest)
+                {
+                    receipts
+                        .superseded_publications
+                        .push(previous_publication.take().expect("matching publication"));
+                    None
+                } else {
+                    Some(std::mem::take(&mut receipts.superseded_publications))
+                };
                 op.save(&receipts)?;
-                return Err(error);
-            }
-            Ok(())
-        })
+                if let Err(error) = publish_staged_file(staged, &task) {
+                    // The original task file is still in place. Restore the prior
+                    // token's ownership so its late rejection can still reconcile.
+                    let message = format!("Could not publish task.md: {error}");
+                    receipts.publication = match detached {
+                        Some(chain) => {
+                            receipts.superseded_publications = chain;
+                            previous_publication
+                        }
+                        None => receipts.superseded_publications.pop(),
+                    };
+                    if let Some(receipt) = receipts.sends.get_mut(&op.token) {
+                        receipt.status = NotSent;
+                        receipt.message = Some(message);
+                    }
+                    op.save(&receipts)?;
+                    return Err(error);
+                }
+                Ok(())
+            })
+            .await
+        }
         .await;
         if let Err(error) = result {
             let message = error.detail.unwrap_or(error.message);
@@ -468,12 +496,23 @@ impl Drop for GroupChatPrompt {
         };
         let op = self.operation.clone();
         let lease = self.lease.take();
-        runtime.spawn_blocking(move || {
-            if let Err(error) = op.resolve(DeliveryUnknown, None, None) {
-                tracing::warn!(room_id = %op.room_id, %error, "Could not close group chat receipt");
+        runtime.spawn(async move {
+            let room_id = op.room_id.clone();
+            let result = async {
+                let lock = op.lock().await?;
+                run_blocking(move || {
+                    let _lock = lock;
+                    let result = op.resolve_locked(DeliveryUnknown, None, None);
+                    drop(lease);
+                    let _ = fs::remove_file(op.lease_file());
+                    result
+                })
+                .await
             }
-            drop(lease);
-            let _ = fs::remove_file(op.lease_file());
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%room_id, %error, "Could not close group chat receipt");
+            }
         });
     }
 }
@@ -493,19 +532,20 @@ pub(crate) async fn group_chat_send_receipt(
     room_id: String,
     client_message_id: String,
 ) -> Result<Option<GroupChatSendReceipt>, AppCommandError> {
+    let Some(dir) = run_blocking(move || missing(rooms_dir(&data_dir, false))).await? else {
+        return Ok(None);
+    };
+    let op = Operation {
+        dir,
+        room_id,
+        token: client_message_id,
+    };
+    let lock = match op.lock().await {
+        Err(error) if matches!(error.code, AppErrorCode::NotFound) => return Ok(None),
+        result => result?,
+    };
     run_blocking(move || {
-        let Some(dir) = missing(rooms_dir(&data_dir, false))? else {
-            return Ok(None);
-        };
-        let op = Operation {
-            dir,
-            room_id,
-            token: client_message_id,
-        };
-        let _lock = match op.lock() {
-            Err(DbError::NotFound(_)) => return Ok(None),
-            result => result?,
-        };
+        let _lock = lock;
         let mut receipts = op.read()?;
         let Some(receipt) = receipts.sends.get_mut(&op.token) else {
             return Ok(None);

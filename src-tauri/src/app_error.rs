@@ -141,6 +141,8 @@ pub enum AppErrorCode {
     GroupChatNotSent,
     /// The room's conversation is already using a different ACP session.
     GroupChatSessionChanged,
+    RoomDeleting,
+    RoomLockTimeout,
     TodoVersionConflict,
 }
 
@@ -151,6 +153,8 @@ pub struct AppCommandError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
     /// Optional dotted i18n key (e.g. `"mcp.errors.unsupportedType"`) the
     /// frontend can use to render a localized message. When absent, the
     /// frontend falls back to `message` (English).
@@ -168,6 +172,7 @@ impl AppCommandError {
             code,
             message: message.into(),
             detail: None,
+            retryable: None,
             i18n_key: None,
             i18n_params: None,
         }
@@ -189,11 +194,21 @@ impl AppCommandError {
     }
 
     pub fn db(err: DbError) -> Self {
-        if matches!(err, DbError::TodoVersionConflict(_)) {
-            return Self::new(AppErrorCode::TodoVersionConflict, err.to_string());
+        let code = match err {
+            DbError::TodoVersionConflict(_) => AppErrorCode::TodoVersionConflict,
+            DbError::GroupChatSessionChanged => AppErrorCode::GroupChatSessionChanged,
+            DbError::RoomDeleting => AppErrorCode::RoomDeleting,
+            DbError::RoomLockTimeout => AppErrorCode::RoomLockTimeout,
+            _ => {
+                return Self::new(AppErrorCode::DatabaseError, "Database operation failed")
+                    .with_detail(err.to_string())
+            }
+        };
+        let mut error = Self::new(code, err.to_string());
+        if matches!(code, AppErrorCode::RoomLockTimeout) {
+            error.retryable = Some(true);
         }
-        Self::new(AppErrorCode::DatabaseError, "Database operation failed")
-            .with_detail(err.to_string())
+        error
     }
 
     pub fn invalid_input(message: impl Into<String>) -> Self {

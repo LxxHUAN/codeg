@@ -41,6 +41,14 @@ pub struct RoomParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BindingParams {
+    room_id: String,
+    #[serde(default)]
+    existing_only: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadWikiFileParams {
     room_id: String,
     relative_path: String,
@@ -82,24 +90,36 @@ pub async fn group_chat_update_room(
     Json(UpdateRoomParams { id, request }): Json<UpdateRoomParams>,
 ) -> Result<Json<GroupChatRoom>, AppCommandError> {
     let dir = state.data_dir.clone();
-    Ok(Json(
-        run_blocking(move || group_chat::update_room(&dir, &id, request)).await?,
-    ))
+    Ok(Json(group_chat::update_room(&dir, &id, request).await?))
 }
 
 pub async fn ensure_group_chat_binding(
     Extension(state): Extension<Arc<AppState>>,
-    Json(RoomParams { room_id }): Json<RoomParams>,
-) -> Result<Json<GroupChatBinding>, AppCommandError> {
-    Ok(Json(
-        group_chat::ensure_group_chat_binding(
+    Json(BindingParams {
+        room_id,
+        existing_only,
+    }): Json<BindingParams>,
+) -> Result<Json<Option<GroupChatBinding>>, AppCommandError> {
+    let binding = if existing_only {
+        group_chat::get_group_chat_binding(
             state.db.conn.clone(),
             state.emitter.clone(),
             state.data_dir.clone(),
             room_id,
         )
-        .await?,
-    ))
+        .await?
+    } else {
+        Some(
+            group_chat::ensure_group_chat_binding(
+                state.db.conn.clone(),
+                state.emitter.clone(),
+                state.data_dir.clone(),
+                room_id,
+            )
+            .await?,
+        )
+    };
+    Ok(Json(binding))
 }
 
 pub async fn group_chat_send_receipt(
@@ -119,8 +139,14 @@ pub async fn group_chat_delete_room(
     Extension(state): Extension<Arc<AppState>>,
     Json(IdParams { id }): Json<IdParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    let dir = state.data_dir.clone();
-    run_blocking(move || group_chat::delete_room(&dir, &id)).await?;
+    group_chat::delete_room_with_cleanup(
+        state.db.conn.clone(),
+        state.emitter.clone(),
+        state.connection_manager.clone_ref(),
+        state.data_dir.clone(),
+        id,
+    )
+    .await?;
     Ok(Json(()))
 }
 
@@ -217,7 +243,9 @@ mod tests {
             )
         };
         let (left, right) = tokio::join!(bind(), bind());
-        let (Json(left), Json(right)) = (left.unwrap(), right.unwrap());
+        let (Json(Some(left)), Json(Some(right))) = (left.unwrap(), right.unwrap()) else {
+            panic!("both requests should return a binding");
+        };
         assert_eq!(left.conversation_id, right.conversation_id);
         assert_eq!(left.folder_id, right.folder_id);
         assert_eq!(left.working_dir, right.working_dir);
@@ -253,14 +281,17 @@ mod tests {
             group_chat_create_room(Extension(state.clone()), Json(room_params(json!({}))))
                 .await
                 .unwrap();
-        let Json(binding) = ensure_group_chat_binding(
+        let Json(Some(binding)) = ensure_group_chat_binding(
             Extension(state.clone()),
-            Json(RoomParams {
+            Json(BindingParams {
                 room_id: room.id.clone(),
+                existing_only: false,
             }),
         )
         .await
-        .unwrap();
+        .unwrap() else {
+            panic!("expected a binding")
+        };
         let body = json!({
             "connectionId": "stale-connection",
             "conversationId": binding.conversation_id,
@@ -295,6 +326,88 @@ mod tests {
         );
         let task = Path::new(&room.collab_dir).join("task.md");
         assert_eq!(fs::read_to_string(task).unwrap(), "# 任务\n");
+    }
+
+    #[tokio::test]
+    async fn group_chat_http_rejects_a_legacy_binding_edit_and_stale_acp_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, temp.path().to_path_buf()));
+        let Json(room) =
+            group_chat_create_room(Extension(state.clone()), Json(room_params(json!({}))))
+                .await
+                .unwrap();
+        let binding = group_chat::ensure_group_chat_binding(
+            state.db.conn.clone(),
+            state.emitter.clone(),
+            state.data_dir.clone(),
+            room.id.clone(),
+        )
+        .await
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        let token = "group-chat-stage-one-test";
+        let shutdown = state.web_server_state.shutdown_signal();
+        let router =
+            crate::web::router::build_router(state, token.into(), temp.path().to_owned(), shutdown);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |path: &str, body: serde_json::Value| {
+            client
+                .post(format!("{base}/{path}"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+        };
+        let update = post(
+            "group_chat_update_room",
+            json!({
+                "id": room.id, "request": { "conversationId": 123 }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(update.status().as_u16(), 400);
+        assert_eq!(
+            update.json::<serde_json::Value>().await.unwrap()["code"],
+            "invalid_input"
+        );
+        for _ in 0..2 {
+            let deleted = post("group_chat_delete_room", json!({"id": room.id}))
+                .await
+                .unwrap();
+            assert!(deleted.status().is_success());
+            assert_eq!(
+                deleted.json::<serde_json::Value>().await.unwrap(),
+                serde_json::Value::Null
+            );
+        }
+        for (path, body) in [
+            (
+                "acp/prompt",
+                json!({
+                    "connectionId": "old-window", "conversationId": binding.conversation_id,
+                    "folderId": binding.folder_id, "blocks": [{"type": "text", "text": "Continue"}]
+                }),
+            ),
+            (
+                "acp_connect",
+                json!({
+                    "agentType": "codex", "conversationId": binding.conversation_id,
+                    "workingDir": binding.working_dir
+                }),
+            ),
+        ] {
+            let result = post(path, body).await.unwrap();
+            assert_eq!(result.status().as_u16(), 409);
+            assert_eq!(
+                result.json::<serde_json::Value>().await.unwrap()["code"],
+                "room_deleting"
+            );
+        }
+        server.abort();
     }
 
     #[tokio::test]

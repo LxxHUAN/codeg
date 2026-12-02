@@ -64,6 +64,7 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     pub folder_id: i32,
+    pub group_room_id: Option<String>,
     pub title: Option<String>,
     /// True once a deliberate user action fixed this conversation's name:
     /// a manual rename, or the `[Fork] ` prefix a fork stamps on the row it

@@ -59,8 +59,28 @@ pub struct GroupChatRoom {
     pub single_exec_policy: SingleExecPolicy,
     pub workbuddy_team_id: Option<String>,
     pub conversation_id: Option<i32>,
+    #[serde(default)]
+    pub deleting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delete_cleanup: Option<GroupChatDeleteCleanup>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GroupChatDeleteCleanup {
+    pub operation_id: String,
+    pub conversation_id: Option<i32>,
+    pub scratch: Option<GroupChatScratchCleanup>,
+    pub legacy_collab: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GroupChatScratchCleanup {
+    pub folder_id: i32,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,7 +146,9 @@ pub struct UpdateGroupChatRoomRequest {
     pub title: Option<String>,
     pub max_rounds: Option<u8>,
     pub single_exec_policy: Option<SingleExecPolicy>,
-    pub conversation_id: Option<i32>,
+    /// Deserialize old requests so both transports can reject any non-null value.
+    #[serde(skip_serializing)]
+    pub conversation_id: Option<serde_json::Value>,
     pub lead: Option<GroupMemberSpec>,
     pub members: Option<Vec<GroupMemberSpec>>,
     /// Missing/null leaves the rules unchanged. A blank string restores defaults.

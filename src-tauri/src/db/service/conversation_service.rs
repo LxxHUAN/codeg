@@ -28,6 +28,7 @@ pub async fn create(
         None,
         ConversationKind::Regular,
         None,
+        None,
     )
     .await
 }
@@ -52,6 +53,30 @@ pub async fn create_chat(
         None,
         ConversationKind::Chat,
         None,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn create_group_owned(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+    agent_type: AgentType,
+    title: Option<String>,
+    git_branch: Option<String>,
+    kind: ConversationKind,
+    room_id: &str,
+) -> Result<conversation::Model, DbError> {
+    create_inner(
+        conn,
+        folder_id,
+        agent_type,
+        title,
+        git_branch,
+        None,
+        kind,
+        None,
+        Some(room_id),
     )
     .await
 }
@@ -80,6 +105,7 @@ pub async fn create_check(
         None,
         ConversationKind::Check,
         Some(checked_conversation_id),
+        None,
     )
     .await
 }
@@ -101,6 +127,7 @@ pub async fn create_personal(
         None,
         None,
         ConversationKind::Personal,
+        None,
         None,
     )
     .await
@@ -152,7 +179,7 @@ pub async fn create_with_delegation(
         ConversationKind::Regular
     };
     create_inner(
-        conn, folder_id, agent_type, title, git_branch, delegation, kind, None,
+        conn, folder_id, agent_type, title, git_branch, delegation, kind, None, None,
     )
     .await
 }
@@ -227,6 +254,7 @@ pub async fn create_ask(
         None,
         ConversationKind::Ask,
         Some(root_id),
+        None,
     )
     .await?;
     // The same race against the chat folder's retirement: a retirement that
@@ -252,6 +280,7 @@ async fn create_inner(
     // The row an ask (or check) conversation hangs off; ignored when
     // `delegation` is set (a delegation child's parent comes from its link).
     ask_parent_id: Option<i32>,
+    group_room_id: Option<&str>,
 ) -> Result<conversation::Model, DbError> {
     let at_str = serde_json::to_value(agent_type)
         .ok()
@@ -281,6 +310,7 @@ async fn create_inner(
     let model = conversation::ActiveModel {
         id: NotSet,
         folder_id: Set(folder_id),
+        group_room_id: Set(group_room_id.map(str::to_owned)),
         title: Set(title),
         title_locked: Set(false),
         agent_type: Set(at_str),
@@ -1169,6 +1199,7 @@ impl CarriedOverRow {
         conversation::ActiveModel {
             id: NotSet,
             folder_id: Set(self.folder_id),
+            group_room_id: Set(None),
             title: Set(self.title),
             title_locked: Set(self.title_locked),
             agent_type: Set(self.agent_type),
@@ -1568,7 +1599,7 @@ pub async fn soft_delete(conn: &DatabaseConnection, conversation_id: i32) -> Res
 /// its id, so bound tabs, token-usage rows and delegation children all still
 /// point at it.
 ///
-/// Three columns move, and only these:
+/// The restore also releases group-chat ownership in the same UPDATE.
 /// * `deleted_at → NULL` — the restore itself.
 /// * `folder_id → folder_id` — the folder the import is landing this session's
 ///   group in, which `add_folder` has just made live AND open. The row's own
@@ -1602,6 +1633,10 @@ pub async fn restore_soft_deleted(
         )
         .col_expr(conversation::Column::FolderId, Expr::value(folder_id))
         .col_expr(
+            conversation::Column::GroupRoomId,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
             conversation::Column::Status,
             Expr::value(conversation::ConversationStatus::PendingReview),
         )
@@ -1611,6 +1646,33 @@ pub async fn restore_soft_deleted(
         .exec(conn)
         .await?;
     Ok(res.rows_affected > 0)
+}
+
+/// Write first to let SQLite serialize ownership and deletion with imports.
+/// The returned ownership also covers a retry of an already soft-deleted row.
+pub(crate) async fn soft_delete_group_owned(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+    room_id: &str,
+) -> Result<bool, DbError> {
+    use sea_orm::{sea_query::Expr, TransactionTrait};
+
+    let tx = conn.begin().await?;
+    let owned = conversation::Column::GroupRoomId.eq(room_id);
+    conversation::Entity::update_many()
+        .col_expr(conversation::Column::DeletedAt, Expr::value(Utc::now()))
+        .filter(conversation::Column::Id.eq(conversation_id))
+        .filter(owned.clone())
+        .filter(conversation::Column::DeletedAt.is_null())
+        .exec(&tx)
+        .await?;
+    let still_owned = conversation::Entity::find_by_id(conversation_id)
+        .filter(owned)
+        .one(&tx)
+        .await?
+        .is_some();
+    tx.commit().await?;
+    Ok(still_owned)
 }
 
 pub(crate) fn parse_agent_type(s: &str) -> AgentType {

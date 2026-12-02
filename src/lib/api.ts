@@ -8015,6 +8015,14 @@ export const ensureGroupChatBinding = (
 ): Promise<GroupChatBinding> =>
   getTransport().call("ensure_group_chat_binding", { roomId })
 
+export const getExistingGroupChatBinding = (
+  roomId: string
+): Promise<GroupChatBinding | null> =>
+  getTransport().call("ensure_group_chat_binding", {
+    roomId,
+    existingOnly: true,
+  })
+
 export const getGroupChatSendReceipt = (
   roomId: string,
   clientMessageId: string

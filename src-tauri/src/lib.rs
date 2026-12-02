@@ -77,6 +77,18 @@ pub mod git_credential;
 pub mod git_repo;
 #[cfg(feature = "runtime-core")]
 pub mod group_chat;
+#[cfg(feature = "server-bin")]
+#[doc(hidden)]
+pub async fn resume_pending_group_chat_deletions(state: std::sync::Arc<app_state::AppState>) {
+    group_chat::resume_pending_deletions(
+        state.db.conn.clone(),
+        state.emitter.clone(),
+        state.connection_manager.clone_ref(),
+        state.data_dir.clone(),
+    )
+    .await;
+}
+
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
 /// every request to it goes through (both runtimes).
 #[cfg(feature = "runtime-core")]
@@ -1059,6 +1071,13 @@ mod tauri_app {
                         crate::web::event_bridge::EventEmitter::from_app(app.handle());
                     tauri::async_runtime::spawn(crate::skills::startup::run(emitter));
                 }
+
+                tauri::async_runtime::spawn(crate::group_chat::resume_pending_deletions(
+                    db.conn.clone(),
+                    web::event_bridge::EventEmitter::from_app(app.handle()),
+                    app.state::<ConnectionManager>().clone_ref(),
+                    effective_data_dir.clone(),
+                ));
 
                 // Reclaim orphaned chat scratch dirs (pre-send drafts that never
                 // bound to a conversation, plus dirs left behind by deleted chat

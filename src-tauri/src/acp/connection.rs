@@ -2738,6 +2738,9 @@ pub struct SpawnSeed {
     pub cli_root: Option<crate::cli_run::RootSeed>,
     /// The personal agent's own connection.
     pub personal_agent: bool,
+    /// Admission is checked at registration, where room deletion can see
+    /// and cancel the connection before its handshake finishes.
+    pub(crate) group_chat: Option<crate::group_chat::RoomAcpTarget>,
 }
 
 /// Spawn an ACP agent process and run the connection loop in a background task.
@@ -2776,6 +2779,10 @@ pub async fn spawn_agent_connection(
         owner_window_label.clone(),
         None, // folder_id 由后续 prompt handler 在首次 send 时绑定 (Phase 2)
     );
+    initial_state.selection_conversation_id = seed
+        .group_chat
+        .as_ref()
+        .map(|target| target.conversation_id);
 
     // Install the SessionStarted dedup signal BEFORE wrapping into Arc so the
     // first event (StatusChanged{Connecting} below) doesn't race with the
@@ -3013,6 +3020,10 @@ pub async fn spawn_agent_connection(
     // Insert the entry BEFORE spawning the background task so that a
     // fast-failing `run_connection` can never remove it before it was
     // inserted (would otherwise leak the entry).
+    let room_lock = match &seed.group_chat {
+        Some(target) => Some(target.lock().await?),
+        None => None,
+    };
     connections.lock().await.insert(
         connection_id.clone(),
         AgentConnection {
@@ -3029,6 +3040,7 @@ pub async fn spawn_agent_connection(
             child_pid,
         },
     );
+    drop(room_lock);
 
     // Drive `run_connection` on a dedicated, large-stack thread (see
     // ACP_CONNECTION_STACK_SIZE) rather than a Tokio worker task: its debug
