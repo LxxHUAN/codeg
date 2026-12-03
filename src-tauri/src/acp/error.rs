@@ -177,6 +177,9 @@ impl AcpError {
                 crate::app_error::AppErrorCode::GroupChatSessionChanged => {
                     Some("group_chat_session_changed")
                 }
+                crate::app_error::AppErrorCode::BindingRevConflict => Some("binding_rev_conflict"),
+                crate::app_error::AppErrorCode::RoomRebinding => Some("room_rebinding"),
+                crate::app_error::AppErrorCode::SessionBusy => Some("session_busy"),
                 _ => None,
             },
             Self::Protocol(_) => None,

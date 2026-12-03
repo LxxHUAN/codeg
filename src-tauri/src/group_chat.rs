@@ -39,9 +39,12 @@ use crate::{
 };
 
 mod admission;
+mod binding;
 mod deletion;
+mod project;
 mod send;
 pub(crate) use admission::{acp_connect_target, owned_acp_target, RoomAcpTarget};
+pub(crate) use binding::{rebind_folder, resume_pending_rebindings};
 pub(crate) use deletion::{delete_room_with_cleanup, resume_pending_deletions};
 pub(crate) use send::{group_chat_send_receipt, GroupChatPrompt, GroupChatPromptSource};
 
@@ -81,36 +84,64 @@ pub fn list_rooms(data_dir: &Path) -> Result<Vec<GroupChatRoom>, DbError> {
     }
 }
 
-pub(crate) struct RoomPaths {
-    pub(crate) workspace: Option<PathBuf>,
-    pub(crate) custom_wiki_base: Option<PathBuf>,
+struct RoomPaths {
+    workspace: Option<PathBuf>,
+    custom_wiki_base: Option<PathBuf>,
 }
 
-pub(crate) async fn resolve_room_paths(
+pub(crate) async fn create_group_chat_room(
     conn: &DatabaseConnection,
-    request: &CreateGroupChatRoomRequest,
-) -> Result<RoomPaths, AppCommandError> {
-    let folder_path = if let Some(id) = request.folder_id {
-        let folder = folder_service::get_folder_by_id(conn, id)
-            .await
-            .map_err(command_error)?
-            .ok_or_else(|| {
-                AppCommandError::not_found(format!("Project folder {id} does not exist"))
-            })?;
-        Some(folder.path)
+    data_dir: PathBuf,
+    mut request: CreateGroupChatRoomRequest,
+    web: bool,
+) -> Result<GroupChatRoom, AppCommandError> {
+    let target = project::ProjectTarget::resolve(
+        conn,
+        &data_dir,
+        request.folder_id,
+        request.workspace_path.as_deref(),
+    )
+    .await?;
+    let roots = if web {
+        Some(if target.is_some() {
+            project::registered_project_roots(conn).await?
+        } else {
+            registered_workspace_paths(conn).await?
+        })
     } else {
         None
     };
-    let workspace = request.workspace_path.clone();
-    let custom = request.custom_wiki_dir.clone();
-    run_blocking(move || {
-        RoomPaths::resolve(
-            folder_path.as_deref(),
-            workspace.as_deref(),
-            custom.as_deref(),
-        )
-    })
-    .await
+    let paths = if let Some(target) = target {
+        if let Some(roots) = &roots {
+            project::authorize_web_projects(roots, vec![target.path.clone()], None).await?;
+        }
+        let txn = conn.begin().await.map_err(DbError::from)?;
+        // Take the writer lock before rechecking the folder or registering it.
+        txn.execute_unprepared("UPDATE folder SET id = id WHERE 0")
+            .await
+            .map_err(DbError::from)?;
+        request.folder_id = Some(target.register(&txn, web).await?);
+        txn.commit().await.map_err(DbError::from)?;
+        RoomPaths {
+            workspace: Some(target.path),
+            custom_wiki_base: None,
+        }
+    } else {
+        let custom = request.custom_wiki_dir.clone();
+        run_blocking(move || {
+            let custom_wiki_base = custom
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+                .map(|path| checked_custom_wiki_base(Path::new(path), false))
+                .transpose()?;
+            Ok(RoomPaths {
+                workspace: None,
+                custom_wiki_base,
+            })
+        })
+        .await?
+    };
+    run_blocking(move || create_room_with_roots(&data_dir, request, paths, roots.as_deref())).await
 }
 
 pub(crate) async fn registered_workspace_paths(
@@ -124,6 +155,7 @@ pub(crate) async fn registered_workspace_paths(
         .collect())
 }
 
+#[cfg(test)]
 impl RoomPaths {
     fn resolve(
         folder: Option<&str>,
@@ -160,8 +192,8 @@ impl RoomPaths {
     }
 }
 
-#[cfg(any(test, feature = "tauri-runtime"))]
-pub(crate) fn create_room(
+#[cfg(test)]
+fn create_room(
     data_dir: &Path,
     request: CreateGroupChatRoomRequest,
     paths: RoomPaths,
@@ -182,7 +214,7 @@ pub(crate) fn test_prompt_room(
     create_room(data_dir, request, paths).unwrap()
 }
 
-pub(crate) fn create_room_with_roots(
+fn create_room_with_roots(
     data_dir: &Path,
     request: CreateGroupChatRoomRequest,
     paths: RoomPaths,
@@ -265,6 +297,8 @@ pub(crate) fn create_room_with_roots(
         members: request.members,
         folder_id: request.folder_id,
         workspace_path: paths.workspace.as_deref().map(wire_path).transpose()?,
+        binding_rev: 0,
+        wiki_workspace_path: None,
         collab_dir: wire_path(&wiki)?,
         wiki_location,
         collab_rules: request
@@ -391,7 +425,8 @@ async fn ensure_group_chat_binding_inner(
     save: fn(&Path, &[GroupChatRoom]) -> Result<(), DbError>,
 ) -> Result<Option<GroupChatBinding>, AppCommandError> {
     let (dir, _room_lock) = lock_registered_room(&data_dir, &room_id).await?;
-    let mut room = read_room(&dir, &room_id).await?;
+    let mut room =
+        binding::recover_under_lock(&conn, &dir, read_room(&dir, &room_id).await?).await?;
     require_active(&room).map_err(command_error)?;
 
     if let Some(conversation_id) = room.conversation_id {
@@ -426,7 +461,7 @@ async fn ensure_group_chat_binding_inner(
     }
     let agent = AgentType::from_wire(&room.lead.agent_type)
         .ok_or_else(|| AppCommandError::invalid_input("Unknown group chat lead agent"))?;
-    let title = Some(room.title);
+    let title = Some(room.title.clone());
     let (conversation_id, folder_id, working_dir, scratch_dir) = if let Some(folder_id) =
         room.folder_id
     {
@@ -434,6 +469,13 @@ async fn ensure_group_chat_binding_inner(
             .await
             .map_err(command_error)?
             .ok_or_else(|| AppCommandError::not_found("Group chat project folder is missing"))?;
+        if folder.kind != crate::db::entities::folder::FolderKind::Regular {
+            return Err(AppCommandError::invalid_input(
+                "Group chat project folder is not regular",
+            ));
+        }
+        let cwd = room.workspace_path.as_deref().unwrap_or(&folder.path);
+        admission::check_working_dir(&conn, &room, folder_id, Path::new(cwd)).await?;
         let branch = detect_git_branch(&folder.path).await;
         let row = conversation_service::create_group_owned(
             &conn,
@@ -1043,10 +1085,18 @@ fn lock_room(dir: &Path, id: &str) -> Result<File, DbError> {
 
 // Desktop and a separately launched server can share the same data directory.
 fn open_lock_file(path: &Path) -> Result<File, DbError> {
+    open_fs_lock(path, true)
+}
+
+fn open_fs_lock(path: &Path, create: bool) -> Result<File, DbError> {
     let _parent = guard_parent(path)?;
     ensure_regular_file_or_missing(path)?;
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1301,8 +1351,9 @@ fn room_wiki_dir(
     let recorded = Path::new(&room.collab_dir);
     let internal = id.join("collab");
     let workspace = || {
-        room.workspace_path
+        room.wiki_workspace_path
             .as_deref()
+            .or(room.workspace_path.as_deref())
             .ok_or_else(|| DbError::Validation("Project Wiki is missing its workspace".into()))
             .and_then(|path| canonical_workspace(Path::new(path)))
     };

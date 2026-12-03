@@ -12,6 +12,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { DirectoryPathInput } from "@/components/shared/directory-path-input"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
+import { toErrorMessage } from "@/lib/app-error"
 import { getAgentLabel } from "@/lib/custom-agents"
 import {
   getDelegationSettings,
@@ -28,6 +29,7 @@ import {
 import { joinFsPath } from "@/lib/path-utils"
 import type {
   AgentType,
+  GroupChatFolderTarget,
   GroupChatRoom,
   GroupMemberSpec,
   SingleExecPolicy,
@@ -38,6 +40,7 @@ import {
   GroupMemberProfileEditor,
   type MemberProfileDraft,
 } from "./group-member-profile-editor"
+import { ProjectFolderSelector } from "./project-folder-selector"
 
 const defaults: AgentType[] = ["codex", "claude_code", "gemini"]
 const field = "block w-full rounded-md border bg-background p-2 text-sm"
@@ -55,16 +58,14 @@ export function CreateGroupDialog({
   onCreated: (room: GroupChatRoom) => void
 }) {
   const t = useTranslations()
-  const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   const { agents } = useAcpAgents()
   const wikiPathId = useId()
   const [title, setTitle] = useState("")
-  const [folderId, setFolderId] = useState("")
+  const [project, setProject] = useState<GroupChatFolderTarget>({})
   const [customWikiDir, setCustomWikiDir] = useState("")
-  const folders = allFolders.filter((f) => f.kind !== "chat")
-  const folder = folders.find((f) => String(f.id) === folderId)
-  const wikiBase = folder
-    ? joinFsPath(folder.path, "Team_wiki")
+  const workspacePath = project.path?.trim() || null
+  const wikiBase = workspacePath
+    ? joinFsPath(workspacePath, "Team_wiki")
     : customWikiDir.trim()
   const [rounds, setRounds] = useState("4")
   const [rulesDraft, setRulesDraft] = useState<string | null>(null)
@@ -169,9 +170,10 @@ export function CreateGroupDialog({
       const room = await groupChatCreateRoom({
         title: roomTitle,
         mode,
-        folderId: folder?.id ?? null,
-        workspacePath: folder?.path ?? null,
-        customWikiDir: folder ? null : customWikiDir.trim() || null,
+        ...(project.folderId !== undefined && { folderId: project.folderId }),
+        ...(!workspacePath && { folderId: null }),
+        workspacePath,
+        customWikiDir: workspacePath ? null : customWikiDir.trim() || null,
         collabRules:
           collabRules && collabRules !== defaultRules ? collabRules : null,
         maxRounds,
@@ -180,9 +182,11 @@ export function CreateGroupDialog({
         lead: leadSpec,
         members,
       })
+      if (workspacePath && project.folderId == null && room.folderId != null)
+        void useAppWorkspaceStore.getState().fetchFolders()
       onCreated(room)
     } catch (e) {
-      setError(String(e))
+      setError(toErrorMessage(e))
       setBusy(false)
     }
   }
@@ -206,38 +210,14 @@ export function CreateGroupDialog({
               onChange={(e) => setTitle(e.target.value)}
             />
           </label>
-          <div className="grid grid-cols-2 gap-3">
-            <label>
-              {t("GroupChat.workspace")}
-              <select
-                className={field}
-                name="folder"
-                value={folderId}
-                onChange={(e) => setFolderId(e.target.value)}
-              >
-                <option value="">{t("SystemSettings.none")}</option>
-                {folders.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              {t("GroupChat.maxRounds")}
-              <Input
-                name="rounds"
-                type="number"
-                min={1}
-                max={8}
-                required
-                value={rounds}
-                onChange={(e) => setRounds(e.target.value)}
-              />
-            </label>
-          </div>
+          <ProjectFolderSelector
+            value={project}
+            onChange={setProject}
+            disabled={busy}
+            allowNoProject
+          />
           <div className="space-y-1">
-            {folder ? (
+            {workspacePath ? (
               <p className="text-xs text-muted-foreground">
                 {t("GroupChat.wikiProjectHint")}
               </p>
@@ -270,6 +250,18 @@ export function CreateGroupDialog({
               </p>
             )}
           </div>
+          <label className="block w-32">
+            {t("GroupChat.maxRounds")}
+            <Input
+              name="rounds"
+              type="number"
+              min={1}
+              max={8}
+              required
+              value={rounds}
+              onChange={(e) => setRounds(e.target.value)}
+            />
+          </label>
           <fieldset>
             <legend>{t("GroupChat.members")}</legend>
             <div className="flex flex-wrap gap-2">

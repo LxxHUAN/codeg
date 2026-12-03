@@ -3338,25 +3338,26 @@ pub async fn move_conversations_core(
     conversation_ids: Vec<i32>,
     target_folder_id: i32,
 ) -> Result<MoveConversationsResult, AppCommandError> {
-    use conversation_service::{RelocateOptions, RelocateOutcome, RelocateSelection, RelocateSkip};
+    use conversation_service::{
+        RelocateOptions, RelocateOutcome, RelocateSelection, RelocateSkip, RelocateTargetPolicy,
+    };
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
     // Only an OPEN project is a destination (the picker offers no other); a
     // stale client naming a closed one is refused, not obeyed. Re-checked per
     // root inside the relocation transaction.
-    let target = crate::db::entities::folder::Entity::find_by_id(target_folder_id)
-        .filter(crate::db::entities::folder::Column::DeletedAt.is_null())
-        .one(conn)
-        .await
-        .map_err(|e| AppCommandError::from(crate::db::error::DbError::from(e)))?
-        .ok_or_else(|| {
-            AppCommandError::invalid_input(format!("folder {target_folder_id} not found"))
-        })?;
-    if target.kind != FolderKind::Regular || !target.is_open {
-        return Err(AppCommandError::invalid_input(format!(
+    let target = conversation_service::relocation_target(
+        conn,
+        target_folder_id,
+        RelocateTargetPolicy::OpenRegular,
+    )
+    .await
+    .map_err(AppCommandError::from)?
+    .ok_or_else(|| {
+        AppCommandError::invalid_input(format!(
             "folder {target_folder_id} is not an open project folder"
-        )));
-    }
+        ))
+    })?;
 
     let mut ids = Vec::with_capacity(conversation_ids.len());
     for id in conversation_ids {

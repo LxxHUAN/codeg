@@ -71,6 +71,7 @@ pub async fn init_database(
     // change in order, so the schema it compiles against is always current.
     let mut migrate_opts = ConnectOptions::new(db_url.clone());
     migrate_opts
+        .map_sqlx_sqlite_opts(|sqlite| sqlite.foreign_keys(true))
         .max_connections(1)
         .min_connections(1)
         .connect_timeout(Duration::from_secs(10))
@@ -86,7 +87,8 @@ pub async fn init_database(
     // Runtime connection pool. Migrations are already applied above, so the
     // schema is stable and spreading queries across pooled connections is safe.
     let mut opts = ConnectOptions::new(db_url);
-    opts.max_connections(5)
+    opts.map_sqlx_sqlite_opts(|sqlite| sqlite.foreign_keys(true))
+        .max_connections(5)
         .min_connections(1)
         .connect_timeout(Duration::from_secs(10))
         .idle_timeout(Duration::from_secs(300))

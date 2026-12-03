@@ -35,6 +35,7 @@ function parseErrorObject(value: unknown): AppCommandError | null {
   const message = normalizeString(obj.message)
   const detailRaw = normalizeString(obj.detail)
   const detail = detailRaw ?? null
+  const data = asObject(obj.data)
   const i18nKey = normalizeString(obj.i18n_key)
   const i18nParams = parseI18nParams(obj.i18n_params)
 
@@ -44,6 +45,7 @@ function parseErrorObject(value: unknown): AppCommandError | null {
     code,
     message,
     detail,
+    ...(data ? { data } : {}),
     i18n_key: i18nKey,
     i18n_params: i18nParams,
   }

@@ -79,14 +79,25 @@ pub mod git_repo;
 pub mod group_chat;
 #[cfg(feature = "server-bin")]
 #[doc(hidden)]
-pub async fn resume_pending_group_chat_deletions(state: std::sync::Arc<app_state::AppState>) {
-    group_chat::resume_pending_deletions(
+pub async fn resume_pending_group_chat_changes(state: std::sync::Arc<app_state::AppState>) {
+    resume_group_chat_changes(
         state.db.conn.clone(),
         state.emitter.clone(),
         state.connection_manager.clone_ref(),
         state.data_dir.clone(),
     )
     .await;
+}
+
+#[cfg(any(feature = "server-bin", feature = "tauri-runtime"))]
+async fn resume_group_chat_changes(
+    conn: sea_orm::DatabaseConnection,
+    emitter: web::event_bridge::EventEmitter,
+    manager: acp::manager::ConnectionManager,
+    data_dir: std::path::PathBuf,
+) {
+    group_chat::resume_pending_rebindings(&conn, &data_dir).await;
+    group_chat::resume_pending_deletions(conn, emitter, manager, data_dir).await;
 }
 
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
@@ -1072,7 +1083,7 @@ mod tauri_app {
                     tauri::async_runtime::spawn(crate::skills::startup::run(emitter));
                 }
 
-                tauri::async_runtime::spawn(crate::group_chat::resume_pending_deletions(
+                tauri::async_runtime::spawn(crate::resume_group_chat_changes(
                     db.conn.clone(),
                     web::event_bridge::EventEmitter::from_app(app.handle()),
                     app.state::<ConnectionManager>().clone_ref(),
@@ -2533,6 +2544,7 @@ mod tauri_app {
                 group_chat_commands::group_chat_list_rooms,
                 group_chat_commands::group_chat_create_room,
                 group_chat_commands::group_chat_update_room,
+                group_chat_commands::group_chat_rebind_folder,
                 group_chat_commands::ensure_group_chat_binding,
                 group_chat_commands::group_chat_send_receipt,
                 group_chat_commands::group_chat_delete_room,

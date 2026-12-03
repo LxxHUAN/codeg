@@ -641,13 +641,14 @@ async fn run_watch(
     loop {
         wait_for_poll(ws.poll_delay(), &wire_title_wake).await;
 
-        let (session_id, session_changed_at, is_prompting, turn_ended_abnormally) = {
+        let (session_id, session_changed_at, is_prompting, turn_ended_abnormally, room_turn) = {
             let s = state.read().await;
             (
                 s.external_id.clone(),
                 s.external_id_changed_at,
                 s.status == ConnectionStatus::Prompting,
                 s.last_turn_ended_abnormally,
+                s.group_chat_pending_scan(),
             )
         };
         let Some(session_id) = session_id else {
@@ -756,6 +757,12 @@ async fn run_watch(
                 );
             }
             emit_with_state(&state, &emitter, event).await;
+        }
+        if let Some(completed_turn) = room_turn {
+            let mut s = state.write().await;
+            if s.external_id.as_deref() == Some(session_id.as_str()) {
+                s.finish_group_chat_scan(completed_turn);
+            }
         }
     }
 }

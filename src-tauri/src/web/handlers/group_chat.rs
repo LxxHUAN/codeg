@@ -9,7 +9,8 @@ use crate::{
     group_chat::{self, registered_workspace_paths, run_blocking},
     models::group_chat::{
         CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatBinding,
-        GroupChatRoom, GroupChatSendReceipt, SyncGroupTaskRequest, SyncGroupTaskResponse,
+        GroupChatRoom, GroupChatSendReceipt, RebindGroupChatFolderRequest,
+        RebindGroupChatFolderResponse, SyncGroupTaskRequest, SyncGroupTaskResponse,
         UpdateGroupChatRoomRequest, WorkBuddyExpertTeamTemplate,
     },
 };
@@ -74,14 +75,9 @@ pub async fn group_chat_create_room(
     Extension(state): Extension<Arc<AppState>>,
     Json(RequestParams { request }): Json<RequestParams<CreateGroupChatRoomRequest>>,
 ) -> Result<Json<GroupChatRoom>, AppCommandError> {
-    let paths = group_chat::resolve_room_paths(&state.db.conn, &request).await?;
-    let roots = registered_workspace_paths(&state.db.conn).await?;
-    let dir = state.data_dir.clone();
     Ok(Json(
-        run_blocking(move || {
-            group_chat::create_room_with_roots(&dir, request, paths, Some(&roots))
-        })
-        .await?,
+        group_chat::create_group_chat_room(&state.db.conn, state.data_dir.clone(), request, true)
+            .await?,
     ))
 }
 
@@ -91,6 +87,23 @@ pub async fn group_chat_update_room(
 ) -> Result<Json<GroupChatRoom>, AppCommandError> {
     let dir = state.data_dir.clone();
     Ok(Json(group_chat::update_room(&dir, &id, request).await?))
+}
+
+pub async fn group_chat_rebind_folder(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(RequestParams { request }): Json<RequestParams<RebindGroupChatFolderRequest>>,
+) -> Result<Json<RebindGroupChatFolderResponse>, AppCommandError> {
+    Ok(Json(
+        group_chat::rebind_folder(
+            state.db.conn.clone(),
+            state.emitter.clone(),
+            state.connection_manager.clone_ref(),
+            state.data_dir.clone(),
+            request,
+            true,
+        )
+        .await?,
+    ))
 }
 
 pub async fn ensure_group_chat_binding(
@@ -411,7 +424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_chat_create_room_accepts_only_data_or_registered_workspace_paths() {
+    async fn group_chat_create_room_accepts_only_registered_project_roots() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         let registered = temp.path().join("registered");
@@ -430,14 +443,23 @@ mod tests {
             group_chat_create_room(Extension(state.clone()), Json(params))
         };
 
-        let error = create(&unregistered).await.unwrap_err();
-        assert!(matches!(error.code, AppErrorCode::InvalidInput));
-        assert!(!unregistered.join("Team_wiki").exists());
-        for path in [&data, &nested] {
-            let Json(room) = create(path).await.unwrap();
-            assert!(Path::new(&room.collab_dir).starts_with(path.join("Team_wiki")));
-            assert_eq!(room.wiki_location, GroupChatWikiLocation::ProjectTeamWiki);
+        for path in [&data, &unregistered] {
+            let error = create(path).await.unwrap_err();
+            assert!(matches!(error.code, AppErrorCode::PermissionDenied));
+            assert!(!path.join("Team_wiki").exists());
         }
+        assert_eq!(
+            folder_service::list_all_folder_details(&state.db.conn)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let Json(room) = create(&nested).await.unwrap();
+        assert!(Path::new(&room.collab_dir).starts_with(nested.join("Team_wiki")));
+        assert_eq!(room.wiki_location, GroupChatWikiLocation::ProjectTeamWiki);
+        let id = room.folder_id.expect("path-only rooms get a folder");
+        assert!(!folder_service::is_open(&state.db.conn, id).await.unwrap());
     }
 
     #[tokio::test]
@@ -488,6 +510,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_chat_http_rebind_authorizes_both_real_paths_before_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let outside = temp.path().join("outside");
+        let root = temp.path().join("registered");
+        let target = root.join("project");
+        let internal_target = data.join("project");
+        for path in [&outside, &target, &internal_target] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let db = db::test_helpers::fresh_in_memory_db().await;
+        folder_service::add_folder(&db.conn, root.to_str().unwrap())
+            .await
+            .unwrap();
+        let state = Arc::new(AppState::new_for_test(db, data.clone()));
+        let Json(room) =
+            group_chat_create_room(Extension(state.clone()), Json(room_params(json!({}))))
+                .await
+                .unwrap();
+        let legacy = group_chat::create_group_chat_room(
+            &state.db.conn,
+            data.clone(),
+            room_params(json!({ "workspacePath": &outside })).request,
+            false,
+        )
+        .await
+        .unwrap();
+        folder_service::remove_folder(&state.db.conn, outside.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/group_chat_rebind_folder",
+            listener.local_addr().unwrap()
+        );
+        let token = "group-chat-binding-test";
+        let shutdown = state.web_server_state.shutdown_signal();
+        let router = crate::web::router::build_router(state.clone(), token.into(), data, shutdown);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |room_id: &str, path: &Path| {
+            client
+                .post(&url)
+                .bearer_auth(token)
+                .json(&json!({
+                    "request": {
+                        "roomId": room_id, "requestId": "test", "expectedBindingRev": "0",
+                        "target": { "path": path }
+                    }
+                }))
+                .send()
+        };
+        let forbidden = temp.path().join("never-registered");
+        fs::create_dir(&forbidden).unwrap();
+        #[cfg(any(unix, windows))]
+        {
+            let alias = target.join("alias");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&forbidden, &alias).unwrap();
+            #[cfg(windows)]
+            junction::create(&forbidden, &alias).unwrap();
+            let result = post(&room.id, &alias).await.unwrap();
+            assert_eq!(result.status(), axum::http::StatusCode::FORBIDDEN);
+        }
+        for result in [
+            post(&room.id, &internal_target).await.unwrap(),
+            post(&room.id, &forbidden).await.unwrap(),
+            post(&legacy.id, &target).await.unwrap(),
+        ] {
+            assert_eq!(result.status(), axum::http::StatusCode::FORBIDDEN);
+            assert_eq!(
+                result.json::<Value>().await.unwrap()["code"],
+                "permission_denied"
+            );
+        }
+        assert!(folder_service::list_all_folder_details(&state.db.conn)
+            .await
+            .unwrap()
+            .iter()
+            .all(|folder| Path::new(&folder.path) == root));
+        let authorized = post(&room.id, &target).await.unwrap();
+        assert_eq!(authorized.status(), axum::http::StatusCode::OK);
+        let applied = authorized.json::<Value>().await.unwrap();
+        assert_eq!(applied["status"], "projected");
+        assert_eq!(applied["bindingRev"], "1");
+        assert_eq!(applied["stateRev"], "1");
+        let id = applied["room"]["folderId"].as_i64().unwrap() as i32;
+        assert!(!folder_service::is_open(&state.db.conn, id).await.unwrap());
+        let collision = post(&room.id, &forbidden).await.unwrap();
+        assert_eq!(collision.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            collision.json::<Value>().await.unwrap()["code"],
+            "idempotency_conflict"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn group_chat_web_checks_allowed_roots_again_before_accessing_a_saved_wiki() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
@@ -495,10 +616,9 @@ mod tests {
         let db = db::test_helpers::fresh_in_memory_db().await;
         let state = Arc::new(AppState::new_for_test(db, data.clone()));
         let request = room_params(json!({"customWikiDir": &outside})).request;
-        let paths = group_chat::resolve_room_paths(&state.db.conn, &request)
+        let room = group_chat::create_group_chat_room(&state.db.conn, data.clone(), request, false)
             .await
             .unwrap();
-        let room = group_chat::create_room(&data, request, paths).unwrap();
         let room_id = room.id.clone();
         folder_service::add_folder(&state.db.conn, outside.to_str().unwrap())
             .await

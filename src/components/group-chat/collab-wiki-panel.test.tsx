@@ -55,6 +55,7 @@ const room: GroupChatRoom = {
   title: "复核",
   mode: "team",
   conversationId: 17,
+  bindingRev: "0",
   lead,
   members: [expert],
   collabDir: "/project/Team_wiki/qa",

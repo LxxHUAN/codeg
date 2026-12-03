@@ -56,6 +56,7 @@ const room: GroupChatRoom = {
   id: "release",
   title: "Release review",
   mode: "group",
+  bindingRev: "0",
   lead,
   members: [author, reviewer],
   collabDir: String.raw`D:\Team Workspace\.codeg\collab\release`,

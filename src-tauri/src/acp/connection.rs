@@ -2783,6 +2783,10 @@ pub async fn spawn_agent_connection(
         .group_chat
         .as_ref()
         .map(|target| target.conversation_id);
+    initial_state.group_chat_binding_rev = seed
+        .group_chat
+        .as_ref()
+        .and_then(|target| target.binding_rev);
 
     // Install the SessionStarted dedup signal BEFORE wrapping into Arc so the
     // first event (StatusChanged{Connecting} below) doesn't race with the
@@ -3021,7 +3025,7 @@ pub async fn spawn_agent_connection(
     // fast-failing `run_connection` can never remove it before it was
     // inserted (would otherwise leak the entry).
     let room_lock = match &seed.group_chat {
-        Some(target) => Some(target.lock().await?),
+        Some(target) => Some(target.lock_for_working_dir(Some(&launch_cwd)).await?),
         None => None,
     };
     connections.lock().await.insert(
@@ -9038,6 +9042,11 @@ async fn run_connection(
         Arc::clone(&prompt_ledger),
         claude_projects_dir,
     );
+    if _bg_watch.is_some() {
+        // A turn can finish before the watcher sees the background child it
+        // launched. Keep the room lease until its next reconciliation pass.
+        state.write().await.group_chat_background_scan = Some(0);
+    }
 
     // For after the connection ends; the closure below takes the originals.
     let terminals = Arc::clone(&terminal_runtime);

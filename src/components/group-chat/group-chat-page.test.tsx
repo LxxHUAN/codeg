@@ -53,6 +53,8 @@ const mock = vi.hoisted(() => ({
   snapshot: vi.fn(),
   delegation: vi.fn(),
   update: vi.fn(),
+  rebind: vi.fn(),
+  fetchFolders: vi.fn(),
   create: vi.fn(),
   chat: vi.fn(),
   history: vi.fn(),
@@ -89,6 +91,7 @@ vi.mock("@/lib/api", () => ({
   groupChatDeleteRoom: mock.deleteRoom,
   groupChatSyncTask: mock.sync,
   groupChatUpdateRoom: mock.update,
+  groupChatRebindFolder: mock.rebind,
   ensureGroupChatBinding: mock.bind,
   getExistingGroupChatBinding: mock.existingBinding,
   getFolder: mock.getFolder,
@@ -151,7 +154,9 @@ vi.mock("@/hooks/use-acp-agents", () => ({
   useAcpAgents: () => ({ agents: [] }),
 }))
 vi.mock("@/stores/app-workspace-store", () => ({
-  useAppWorkspaceStore: () => [],
+  useAppWorkspaceStore: Object.assign(() => [], {
+    getState: () => ({ fetchFolders: mock.fetchFolders }),
+  }),
 }))
 vi.mock("@/lib/browser/use-page-handoff-name", () => ({
   usePageHandoffName: () => () => "",
@@ -193,6 +198,7 @@ const room: GroupChatRoom = {
     },
   ],
   folderId: 2,
+  bindingRev: "0",
   workspacePath: "D:/project",
   mode: "group",
   maxRounds: 4,
@@ -454,6 +460,7 @@ beforeEach(() => {
     folder: { path: "D:/scratch" },
   })
   mock.update.mockResolvedValue({ ...room, conversationId: 17 })
+  mock.rebind.mockReset()
   mock.history.mockImplementation(async (id: number) => history(id))
 })
 
@@ -467,6 +474,271 @@ afterEach(() => {
   mock.eventHandlers.clear()
 })
 describe("group chat workbench", () => {
+  it.each(["stale", "projected"])("syncs room binding (%s)", async (state) => {
+    const bound = {
+      ...room,
+      conversationId: 17,
+      bindingRev: "9007199254740993",
+    }
+    const rebound = {
+      ...bound,
+      folderId: 27,
+      workspacePath: "D:/new-project",
+      bindingRev: "9007199254740994",
+      wikiWorkspacePath: bound.workspacePath,
+    }
+    const previousTurns = [
+      parsedText("old-user", "user", "Previous request"),
+      parsedText("old-reply", "assistant", "Previous reply"),
+    ]
+    let resolveRoomList!: (rooms: GroupChatRoom[]) => void
+    const roomListRefresh = new Promise<GroupChatRoom[]>((resolve) => {
+      resolveRoomList = resolve
+    })
+    mock.list
+      .mockResolvedValueOnce([bound])
+      .mockReturnValueOnce(roomListRefresh)
+    mock.existingBinding.mockResolvedValue(binding(bound))
+    mock.history.mockResolvedValue(history(17, previousTurns))
+    mock.rebind.mockImplementationOnce(async () => {
+      const detail = history(17, previousTurns)
+      detail.summary.folder_id = 27
+      mock.history.mockResolvedValue(detail)
+      mock.existingBinding.mockResolvedValue({
+        ...binding(rebound),
+        firstTurn: false,
+        sessionId: "existing",
+      })
+      return {
+        operationId: "op-1",
+        bindingRev: "9007199254740994",
+        stateRev: "1",
+        status: "committed",
+        room: rebound,
+      }
+    })
+    mock.actions.disconnect.mockImplementationOnce(async (key) => {
+      setConnection(null, key)
+      return true
+    })
+    mount()
+    await waitFor(() => expect(getTimelineTurns(17)).toHaveLength(2))
+    await userEvent.click(await screen.findByRole("tab", { name: "协作规范" }))
+    fireEvent.click(
+      within(screen.getByRole("tabpanel")).getByRole("button", {
+        name: "项目文件夹",
+      })
+    )
+    const dialog = within(screen.getByRole("dialog", { name: "项目文件夹" }))
+    expect(
+      dialog.getByRole("button", { name: "保存项目文件夹" })
+    ).toBeDisabled()
+    fireEvent.change(dialog.getByLabelText("项目文件夹路径"), {
+      target: { value: "  D:/new-project  " },
+    })
+    fireEvent.click(dialog.getByRole("button", { name: "保存项目文件夹" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(
+      screen.getByText("项目切换已提交，正在完成状态同步，请稍后刷新或重试")
+    ).toHaveAttribute("role", "status")
+    await waitFor(() => expect(mock.list).toHaveBeenCalledTimes(2))
+    await act(async () => {
+      resolveRoomList([state === "projected" ? rebound : bound])
+    })
+    if (state === "projected") {
+      expect(screen.queryByText(/正在完成状态同步/)).not.toBeInTheDocument()
+    } else {
+      expect(screen.getByText(/正在完成状态同步/)).toBeVisible()
+    }
+    expect(mock.rebind).toHaveBeenCalledWith({
+      roomId: room.id,
+      requestId: expect.any(String),
+      expectedBindingRev: "9007199254740993",
+      target: { path: "D:/new-project" },
+    })
+    expect(mock.actions.disconnect).toHaveBeenCalledWith(roomKey)
+    expect(screen.getByTitle("D:/new-project")).toBeVisible()
+    expect(getTimelineTurns(17).map(({ turn }) => turn.id)).toEqual([
+      "old-user",
+      "old-reply",
+    ])
+    submit("Next request")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledWith(
+        roomKey,
+        [{ type: "text", text: "Next request" }],
+        expect.objectContaining({
+          folderId: 27,
+          conversationId: 17,
+          groupChatContext: {
+            roomId: room.id,
+            taskContent: "Next request",
+            expectedBindingRev: "9007199254740994",
+          },
+        })
+      )
+    )
+    expect(mock.actions.connect).toHaveBeenLastCalledWith(
+      roomKey,
+      "codex",
+      "D:/new-project",
+      "existing",
+      17
+    )
+  })
+
+  it.each([
+    [
+      "room_task_owned",
+      { taskIds: ["task-15"] },
+      /归属任务管理，暂不支持切换项目文件夹.*task-15/,
+    ],
+    ["session_busy", { blockingConversationIds: [17] }, /会话.*运行.*17/],
+    ["room_rebinding", {}, /正在切换项目文件夹/],
+    ["idempotency_conflict", {}, /本次请求编号已用于其他操作/],
+  ])("localizes a blocked project switch (%s)", async (code, data, message) => {
+    mock.rebind.mockRejectedValueOnce({ code, message: "Backend error", data })
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "项目文件夹" }))
+    const dialog = within(screen.getByRole("dialog", { name: "项目文件夹" }))
+    fireEvent.change(dialog.getByLabelText("项目文件夹路径"), {
+      target: { value: "D:/new-project" },
+    })
+    fireEvent.click(dialog.getByRole("button", { name: "保存项目文件夹" }))
+    expect(await dialog.findByRole("alert")).toHaveTextContent(message)
+    expect(mock.actions.disconnect).not.toHaveBeenCalled()
+  })
+
+  it("reuses the same project switch request when the previous response was lost", async () => {
+    mock.rebind.mockRejectedValueOnce(new Error("Response lost"))
+    mock.rebind.mockResolvedValueOnce({
+      operationId: "op-1",
+      bindingRev: "1",
+      stateRev: "1",
+      status: "projected",
+      room: {
+        ...room,
+        folderId: 27,
+        workspacePath: "D:/new-project",
+        bindingRev: "1",
+      },
+    })
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "项目文件夹" }))
+    const dialog = within(screen.getByRole("dialog", { name: "项目文件夹" }))
+    fireEvent.change(dialog.getByLabelText("项目文件夹路径"), {
+      target: { value: "D:/new-project" },
+    })
+    const save = dialog.getByRole("button", { name: "保存项目文件夹" })
+    fireEvent.click(save)
+    expect(await dialog.findByRole("alert")).toHaveTextContent("Response lost")
+    fireEvent.click(save)
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(screen.queryByText(/项目切换已提交/)).toBeNull()
+    expect(mock.rebind).toHaveBeenCalledTimes(2)
+    expect(mock.rebind.mock.calls[1]).toEqual(mock.rebind.mock.calls[0])
+  })
+
+  it("revalidates the same conversation ID after another window changes its project", async () => {
+    const bound = { ...room, conversationId: 17, bindingRev: "2" }
+    const rebound = {
+      ...bound,
+      folderId: 31,
+      workspacePath: "D:/outside",
+      bindingRev: "3",
+    }
+    mock.list.mockResolvedValue([bound])
+    mock.existingBinding.mockResolvedValue(binding(bound))
+    mock.actions.disconnect.mockImplementationOnce(async (key) => {
+      setConnection(null, key)
+      return true
+    })
+    mount()
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(1))
+    mock.existingBinding.mockResolvedValue({
+      ...binding(rebound),
+      sessionId: "existing",
+      firstTurn: false,
+    })
+    submit("Continue in the correct project")
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledWith(
+        roomKey,
+        [{ type: "text", text: "Continue in the correct project" }],
+        expect.objectContaining({
+          folderId: 31,
+          groupChatContext: {
+            roomId: room.id,
+            taskContent: "Continue in the correct project",
+            expectedBindingRev: "3",
+          },
+        })
+      )
+    )
+    expect(mock.actions.disconnect).toHaveBeenCalledWith(roomKey)
+    expect(mock.actions.connect).toHaveBeenLastCalledWith(
+      roomKey,
+      "codex",
+      "D:/outside",
+      "existing",
+      17
+    )
+  })
+
+  it("waits for the new project connection when an abandoned handshake is settling", async () => {
+    const bound = { ...room, conversationId: 17, bindingRev: "2" }
+    const rebound = {
+      ...bound,
+      folderId: 31,
+      workspacePath: "D:/outside",
+      bindingRev: "3",
+    }
+    let releaseOldHandshake!: () => void
+    let openQueuedConnection: (() => void) | undefined
+    mock.list.mockResolvedValue([bound])
+    mock.existingBinding.mockResolvedValue(binding(bound))
+    mock.actions.connect
+      .mockImplementationOnce(async () => {
+        setConnectPending(true)
+        await new Promise<void>((resolve) => {
+          releaseOldHandshake = resolve
+        })
+        // The provider clears its old pending marker before yielding to the
+        // queued connect. No connection exists at that intermediate point.
+        setConnectPending(false)
+        queueMicrotask(() => openQueuedConnection?.())
+      })
+      .mockImplementationOnce(async (_key, agentType, workingDir) => {
+        mock.connectPending.set(roomKey, {
+          agentType,
+          workingDir: workingDir ?? null,
+        })
+        for (const notify of mock.listeners.get(roomKey) ?? []) notify()
+        openQueuedConnection = () => {
+          setConnection({ workingDir })
+          setConnectPending(false)
+        }
+      })
+    mount()
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(1))
+    mock.existingBinding.mockResolvedValue({
+      ...binding(rebound),
+      sessionId: "existing",
+      firstTurn: false,
+    })
+    submit("Continue while replacing the connection")
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledTimes(2))
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    await act(async () => releaseOldHandshake())
+    await waitFor(() =>
+      expect(mock.actions.sendPrompt).toHaveBeenCalledWith(
+        roomKey,
+        [{ type: "text", text: "Continue while replacing the connection" }],
+        expect.objectContaining({ folderId: 31 })
+      )
+    )
+  })
+
   it("switches rooms and reads HTML from the selected Wiki with an empty sandbox", async () => {
     const other = { ...room, id: "other", title: "Design" }
     mock.list.mockResolvedValue([room, other])
@@ -569,6 +841,30 @@ describe("group chat workbench", () => {
         collabDir
       )
       expect(mock.deleteRoom).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([undefined, "D:/data/group-chats/engineering"])(
+    "warns that deleting a rebound room also removes its internal Wiki (%s)",
+    async (wikiWorkspacePath) => {
+      mock.list.mockResolvedValue([
+        {
+          ...room,
+          bindingRev: "1",
+          wikiWorkspacePath,
+          wikiLocation: "legacy",
+          collabDir: "D:\\data\\group-chats\\engineering\\collab",
+        },
+      ])
+      mount()
+      fireEvent.click(
+        await screen.findByRole("button", { name: "删除 Engineering" })
+      )
+      const dialog = within(screen.getByRole("dialog"))
+      expect(
+        dialog.getByText(/同时删除应用数据目录内的 Wiki 文件/)
+      ).toBeVisible()
+      expect(dialog.queryByText(/保留磁盘上的协作 Wiki 文件/)).toBeNull()
     }
   )
 
@@ -708,6 +1004,7 @@ describe("group chat workbench", () => {
         : { ...room, folderId: null, workspacePath: null }
       mock.list.mockResolvedValue([current])
       mock.bind.mockResolvedValue(binding(current))
+      mock.existingBinding.mockResolvedValue(binding(current))
       mount()
       fireEvent.click(await screen.findByRole("button", { name: "@Reviewer" }))
       const input = screen.getByRole("textbox")
@@ -742,7 +1039,11 @@ describe("group chat workbench", () => {
         expectedConnectionId: "acp-7",
         clientMessageId: runtimeSession()?.optimisticTurns[0].id,
         internalContext: expect.stringContaining("## 协作规则"),
-        groupChatContext: { roomId: room.id, taskContent: "@Reviewer check" },
+        groupChatContext: {
+          roomId: room.id,
+          taskContent: "@Reviewer check",
+          expectedBindingRev: "0",
+        },
         trackTodoGoal: false,
       })
       expect(options?.internalContext).not.toContain("@Reviewer check")
@@ -1283,6 +1584,7 @@ describe("group chat workbench", () => {
     ).toEqual({
       roomId: room.id,
       taskContent: "@Reviewer\ncheck this",
+      expectedBindingRev: "0",
     })
     expect(buildGroupChatInternalContext).toHaveBeenCalledWith(binding().room, {
       isFirstTurn: true,
@@ -2674,6 +2976,7 @@ describe("group chat workbench", () => {
     ).toEqual({
       roomId: room.id,
       taskContent: "@Reviewer\ncheck access",
+      expectedBindingRev: "0",
     })
     expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
       expect.anything(),

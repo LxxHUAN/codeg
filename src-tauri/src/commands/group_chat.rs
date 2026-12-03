@@ -7,7 +7,8 @@ use crate::{
     group_chat::{self, run_blocking},
     models::group_chat::{
         CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatBinding,
-        GroupChatRoom, GroupChatSendReceipt, SyncGroupTaskRequest, SyncGroupTaskResponse,
+        GroupChatRoom, GroupChatSendReceipt, RebindGroupChatFolderRequest,
+        RebindGroupChatFolderResponse, SyncGroupTaskRequest, SyncGroupTaskResponse,
         UpdateGroupChatRoomRequest, WorkBuddyExpertTeamTemplate,
     },
 };
@@ -32,9 +33,7 @@ pub async fn group_chat_create_room(
     request: CreateGroupChatRoomRequest,
     db: tauri::State<'_, crate::db::AppDatabase>,
 ) -> Result<GroupChatRoom, AppCommandError> {
-    let dir = data_dir(&app)?;
-    let paths = group_chat::resolve_room_paths(&db.conn, &request).await?;
-    run_blocking(move || group_chat::create_room(&dir, request, paths)).await
+    group_chat::create_group_chat_room(&db.conn, data_dir(&app)?, request, false).await
 }
 
 #[tauri::command]
@@ -45,6 +44,24 @@ pub async fn group_chat_update_room(
 ) -> Result<GroupChatRoom, AppCommandError> {
     let dir = data_dir(&app)?;
     group_chat::update_room(&dir, &id, request).await
+}
+
+#[tauri::command]
+pub async fn group_chat_rebind_folder(
+    app: AppHandle,
+    request: RebindGroupChatFolderRequest,
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
+) -> Result<RebindGroupChatFolderResponse, AppCommandError> {
+    group_chat::rebind_folder(
+        db.conn.clone(),
+        crate::web::event_bridge::EventEmitter::from_app(&app),
+        manager.clone_ref(),
+        data_dir(&app)?,
+        request,
+        false,
+    )
+    .await
 }
 
 #[tauri::command]

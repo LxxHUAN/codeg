@@ -2203,6 +2203,10 @@ pub fn build_router_with_srn(
             post(handlers::group_chat::group_chat_update_room),
         )
         .route(
+            "/group_chat_rebind_folder",
+            post(handlers::group_chat::group_chat_rebind_folder),
+        )
+        .route(
             "/ensure_group_chat_binding",
             post(handlers::group_chat::ensure_group_chat_binding),
         )

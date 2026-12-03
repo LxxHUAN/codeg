@@ -50,6 +50,10 @@ pub struct GroupChatRoom {
     pub members: Vec<GroupMemberSpec>,
     pub folder_id: Option<i32>,
     pub workspace_path: Option<String>,
+    #[serde(default, with = "decimal_revision")]
+    pub binding_rev: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_workspace_path: Option<String>,
     pub collab_dir: String,
     #[serde(default)]
     pub wiki_location: GroupChatWikiLocation,
@@ -99,6 +103,66 @@ pub struct GroupChatBinding {
 pub struct GroupChatPromptContext {
     pub room_id: String,
     pub task_content: String,
+    #[serde(default, with = "decimal_revision")]
+    pub expected_binding_rev: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebindGroupChatFolderRequest {
+    pub room_id: String,
+    pub request_id: String,
+    #[serde(with = "decimal_revision")]
+    pub expected_binding_rev: i64,
+    pub target: GroupChatFolderTarget,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatFolderTarget {
+    pub folder_id: Option<i32>,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupChatRebindStatus {
+    Committed,
+    Projected,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebindGroupChatFolderResponse {
+    pub operation_id: String,
+    #[serde(with = "decimal_revision")]
+    pub binding_rev: i64,
+    #[serde(with = "decimal_revision")]
+    pub state_rev: i64,
+    pub status: GroupChatRebindStatus,
+    pub room: GroupChatRoom,
+}
+
+mod decimal_revision {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Revision {
+        Decimal(String),
+        Integer(i64),
+    }
+
+    pub fn serialize<S: Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        match Revision::deserialize(deserializer)? {
+            Revision::Decimal(text) => text.parse().map_err(D::Error::custom),
+            Revision::Integer(value) => Ok(value),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

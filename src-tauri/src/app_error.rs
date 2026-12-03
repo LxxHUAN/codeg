@@ -141,6 +141,11 @@ pub enum AppErrorCode {
     GroupChatNotSent,
     /// The room's conversation is already using a different ACP session.
     GroupChatSessionChanged,
+    BindingRevConflict,
+    IdempotencyConflict,
+    RoomRebinding,
+    RoomTaskOwned,
+    SessionBusy,
     RoomDeleting,
     RoomLockTimeout,
     TodoVersionConflict,
@@ -153,6 +158,8 @@ pub struct AppCommandError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Box<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
     /// Optional dotted i18n key (e.g. `"mcp.errors.unsupportedType"`) the
@@ -172,6 +179,7 @@ impl AppCommandError {
             code,
             message: message.into(),
             detail: None,
+            data: None,
             retryable: None,
             i18n_key: None,
             i18n_params: None,
@@ -180,6 +188,11 @@ impl AppCommandError {
 
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_data(mut self, data: serde_json::Value) -> Self {
+        self.data = Some(Box::new(data));
         self
     }
 

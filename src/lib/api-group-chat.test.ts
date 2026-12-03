@@ -10,6 +10,7 @@ import {
   groupChatListWiki,
   groupChatListWorkbuddyTeams,
   groupChatReadWikiFile,
+  groupChatRebindFolder,
   groupChatSyncTask,
   groupChatUpdateRoom,
 } from "./api"
@@ -165,8 +166,22 @@ it.each(["desktop", "web"] as const)(
       inspect("ensure_group_chat_binding", { roomId, existingOnly: true })
 
       transport.mockReturnValueOnce(target)
+      const rebind = {
+        roomId,
+        requestId: "rebind-7",
+        expectedBindingRev: "9007199254740993",
+        target: { folderId: 27, path: "/working/new-project" },
+      }
+      await groupChatRebindFolder(rebind)
+      inspect("group_chat_rebind_folder", { request: rebind })
+
+      transport.mockReturnValueOnce(target)
       const blocks = [{ type: "text" as const, text: "Review" }]
-      const groupChatContext = { roomId, taskContent: "Review" }
+      const groupChatContext = {
+        roomId,
+        taskContent: "Review",
+        expectedBindingRev: "9007199254740994",
+      }
       await acpPrompt("acp-group", blocks, 2, 3, clientMessageId, null, false, {
         groupChatContext,
       })

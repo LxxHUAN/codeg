@@ -69,12 +69,18 @@ export type AppErrorCode =
   | "todo_version_conflict"
   | "room_deleting"
   | "room_lock_timeout"
+  | "binding_rev_conflict"
+  | "idempotency_conflict"
+  | "room_rebinding"
+  | "room_task_owned"
+  | "session_busy"
   | (string & {})
 
 export interface AppCommandError {
   code: AppErrorCode
   message: string
   detail?: string | null
+  data?: Record<string, unknown>
   retryable?: boolean | null
   /** Optional dotted i18n key used to render a localized message. */
   i18n_key?: string | null
@@ -9504,8 +9510,10 @@ export interface GroupChatRoom {
   members: GroupMemberSpec[]
   folderId?: number | null
   workspacePath?: string | null
+  bindingRev: string
   collabDir: string
   wikiLocation?: GroupChatWikiLocation
+  wikiWorkspacePath?: string | null
   collabRules?: string | null
   maxRounds: number
   singleExecPolicy: SingleExecPolicy
@@ -9528,6 +9536,27 @@ export interface GroupChatBinding {
 export interface GroupChatPromptContext {
   roomId: string
   taskContent: string
+  expectedBindingRev?: string
+}
+
+export interface GroupChatFolderTarget {
+  folderId?: number
+  path?: string
+}
+
+export interface GroupChatRebindFolderRequest {
+  roomId: string
+  requestId: string
+  expectedBindingRev: string
+  target: GroupChatFolderTarget
+}
+
+export interface GroupChatRebindFolderResponse {
+  operationId: string
+  bindingRev: string
+  stateRev: string
+  status: "committed" | "projected"
+  room: GroupChatRoom
 }
 
 export interface GroupChatSendReceipt {

@@ -51,6 +51,7 @@ export function CollabWikiPanel({
   onTab,
   savingRoom,
   onSaveRoom,
+  onOpenProjectFolder,
 }: {
   onClose: () => void
   room: GroupChatRoom
@@ -61,6 +62,7 @@ export function CollabWikiPanel({
   onTab: (tab: string) => void
   savingRoom: boolean
   onSaveRoom: (request: UpdateGroupChatRoomRequest) => Promise<boolean>
+  onOpenProjectFolder?: () => void
 }) {
   const t = useTranslations()
   const [refresh, setRefresh] = useState(0)
@@ -359,6 +361,18 @@ export function CollabWikiPanel({
           </form>
         </TabsContent>
         <TabsContent value="rules">
+          {onOpenProjectFolder && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mb-2"
+              disabled={saving}
+              onClick={onOpenProjectFolder}
+            >
+              {t("GroupChat.workspace")}
+            </Button>
+          )}
           <form
             className="space-y-2"
             onSubmit={(event) => {

@@ -144,6 +144,8 @@ import type {
   CreateGroupChatRoomRequest,
   GroupChatBinding,
   GroupChatPromptContext,
+  GroupChatRebindFolderRequest,
+  GroupChatRebindFolderResponse,
   GroupChatRoom,
   GroupChatSendReceipt,
   SyncGroupTaskRequest,
@@ -8009,6 +8011,11 @@ export const groupChatUpdateRoom = (
   request: UpdateGroupChatRoomRequest
 ): Promise<GroupChatRoom> =>
   getTransport().call("group_chat_update_room", { id, request })
+
+export const groupChatRebindFolder = (
+  request: GroupChatRebindFolderRequest
+): Promise<GroupChatRebindFolderResponse> =>
+  getTransport().call("group_chat_rebind_folder", { request })
 
 export const ensureGroupChatBinding = (
   roomId: string

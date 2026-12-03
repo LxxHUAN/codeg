@@ -13,7 +13,7 @@ import {
 } from "react"
 import { flushSync } from "react-dom"
 import { useTranslations } from "next-intl"
-import { BookOpen, Plus, Trash2 } from "lucide-react"
+import { BookOpen, FolderOpen, Plus, Trash2 } from "lucide-react"
 import {
   Dialog,
   DialogContent,
@@ -51,11 +51,14 @@ import {
   GROUP_CHAT_TURN_PREFIX,
 } from "@/stores/conversation-runtime-store"
 import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
 import { blockingPrompts } from "@/lib/blocking-prompts"
+import { normalizeSlashPath } from "@/lib/file-path-display"
 import {
   groupChatListRooms,
   groupChatDeleteRoom,
+  groupChatRebindFolder,
   groupChatUpdateRoom,
   ensureGroupChatBinding,
   getExistingGroupChatBinding,
@@ -83,6 +86,8 @@ import { turnsTotalOf } from "@/lib/turn-window"
 import { randomUUID } from "@/lib/utils"
 import type {
   GroupChatBinding,
+  GroupChatFolderTarget,
+  GroupChatRebindFolderRequest,
   GroupChatRoom,
   UpdateGroupChatRoomRequest,
 } from "@/lib/types"
@@ -91,6 +96,8 @@ import { RoundChainStrip } from "./round-chain-strip"
 import { CollabWikiPanel } from "./collab-wiki-panel"
 import { createGroupChatRoundCache } from "./group-chat-round-cache"
 import { CreateGroupDialog } from "./create-group-dialog"
+import { localizeGroupChatBindingError } from "./group-chat-binding-errors"
+import { RebindFolderDialog } from "./rebind-folder-dialog"
 import {
   GROUP_CHAT_CONNECTION_TIMEOUT_MS,
   isGroupChatConnectionReady,
@@ -100,6 +107,18 @@ import {
 
 function roomKey(roomId: string) {
   return "group-chat:" + roomId
+}
+
+function retainsWikiOnDelete(room: GroupChatRoom) {
+  if (
+    room.wikiLocation === "project_team_wiki" ||
+    room.wikiLocation === "custom_dir"
+  )
+    return true
+  const internal = normalizeSlashPath(room.collabDir).endsWith(
+    `/group-chats/${room.id}/collab`
+  )
+  return !internal && Boolean(room.wikiWorkspacePath || room.workspacePath)
 }
 
 export function GroupChatPage() {
@@ -128,11 +147,31 @@ export function GroupChatPage() {
       [roomId]: { ...current[roomId], ...patch },
     }))
   }, [])
+  const finishProjectedRebind = useEffectEvent((room: GroupChatRoom) => {
+    const local = rooms.find((item) => item.id === room.id)
+    if (!local || !roomViews[room.id]?.rebindCommitted) return
+    if (BigInt(room.bindingRev ?? "0") >= BigInt(local.bindingRev ?? "0")) {
+      const session = roomSessions.get(room.id)
+      if (session && !session.rebinding) session.rebindRequest = undefined
+      updateRoomView(room.id, { rebindCommitted: false })
+    }
+  })
   useEffect(() => {
     let current = true
     groupChatListRooms()
       .then((list) => {
-        if (current) setRooms(list)
+        if (!current) return
+        for (const room of list) finishProjectedRebind(room)
+        setRooms((previous) =>
+          list.map((room) => {
+            const local = previous.find((item) => item.id === room.id)
+            // A committed binding may be newer than the room registry.
+            return local &&
+              BigInt(local.bindingRev ?? "0") > BigInt(room.bindingRev ?? "0")
+              ? local
+              : room
+          })
+        )
       })
       .catch((e) => current && setError(String(e)))
       .finally(() => current && setLoading(false))
@@ -161,6 +200,68 @@ export function GroupChatPage() {
     } finally {
       savingRooms.current.delete(id)
       updateRoomView(id, { saving: false })
+    }
+  }
+  async function rebindRoom(
+    current: GroupChatRoom,
+    target: GroupChatFolderTarget
+  ) {
+    const { id } = current
+    const session = getRoomSession(roomSessions, id)
+    if (savingRooms.current.has(id) || isDeleting(id) || session.rebinding)
+      return false
+
+    const expectedBindingRev = current.bindingRev ?? "0"
+    const previous = session.rebindRequest
+    const request =
+      previous &&
+      (previous.expectedBindingRev === expectedBindingRev ||
+        roomViews[id]?.rebindCommitted) &&
+      previous.target.folderId === target.folderId &&
+      previous.target.path === target.path
+        ? previous
+        : { roomId: id, requestId: randomUUID(), expectedBindingRev, target }
+    session.rebindRequest = request
+    session.rebinding = true
+    savingRooms.current.add(id)
+    updateRoomView(id, { saving: true, rebinding: true })
+    session.invalidatePreparation?.(true)
+
+    async function applyBinding(updated: GroupChatRoom) {
+      if ((updated.bindingRev ?? "0") !== expectedBindingRev) {
+        session.generation += 1
+        session.binding = undefined
+        session.stopReconnecting?.()
+        await actions.disconnect(roomKey(id)).catch(() => false)
+        updateRoomView(id, { error: undefined })
+      }
+      setRooms((list) => list.map((room) => (room.id === id ? updated : room)))
+    }
+
+    try {
+      const result = await groupChatRebindFolder(request)
+      const committed = result.status === "committed"
+      session.rebindRequest = committed ? request : undefined
+      await applyBinding(result.room)
+      updateRoomView(id, { rebindCommitted: committed })
+      if (committed) setAttempt((value) => value + 1)
+      if (target.folderId == null && result.room.folderId != null)
+        void useAppWorkspaceStore.getState().fetchFolders()
+      return true
+    } catch (cause) {
+      const code = extractAppCommandError(cause)?.code
+      if (code === "idempotency_conflict") session.rebindRequest = undefined
+      if (code === "binding_rev_conflict") {
+        const latest = (await groupChatListRooms().catch(() => [])).find(
+          (room) => room.id === id
+        )
+        if (latest) await applyBinding(latest)
+      }
+      throw cause
+    } finally {
+      session.rebinding = false
+      savingRooms.current.delete(id)
+      updateRoomView(id, { saving: false, rebinding: false })
     }
   }
   async function remove(id: string) {
@@ -301,13 +402,23 @@ export function GroupChatPage() {
               onBound={(updated) =>
                 setRooms((list) =>
                   list.map((r) =>
-                    r.id === updated.id
-                      ? { ...r, conversationId: updated.conversationId }
+                    r.id === updated.id &&
+                    BigInt(updated.bindingRev ?? "0") >=
+                      BigInt(r.bindingRev ?? "0")
+                      ? {
+                          ...r,
+                          conversationId: updated.conversationId,
+                          folderId: updated.folderId,
+                          workspacePath: updated.workspacePath,
+                          bindingRev: updated.bindingRev,
+                          wikiWorkspacePath: updated.wikiWorkspacePath,
+                        }
                       : r
                   )
                 )
               }
               onSaveRoom={(request) => saveRoom(r.id, request)}
+              onRebindRoom={(target) => rebindRoom(r, target)}
             />
           ))
       ) : (
@@ -328,9 +439,7 @@ export function GroupChatPage() {
               <DialogDescription className="break-all">
                 {t("GroupChat.deleteConversationHistory")}{" "}
                 {t(
-                  deleting.workspacePath ||
-                    deleting.wikiLocation === "project_team_wiki" ||
-                    deleting.wikiLocation === "custom_dir"
+                  retainsWikiOnDelete(deleting)
                     ? "GroupChat.deleteExternalWiki"
                     : "GroupChat.deleteLegacyWiki",
                   { path: deleting.collabDir }
@@ -374,6 +483,7 @@ interface Binding {
   id: number
   folderId: number
   cwd: string
+  bindingRev: string
   sessionId?: string
   first: boolean
   historyTurnCount: number
@@ -393,7 +503,10 @@ interface RoomSession {
   generation: number
   draftVersion: number
   invalidatePreparation?: (restore: boolean) => void
+  stopReconnecting?: () => void
   binding?: Binding
+  rebinding?: boolean
+  rebindRequest?: GroupChatRebindFolderRequest
   lastAttempt?: RoomDraft
   refreshBinding?: boolean
   settledLiveMessageId?: string
@@ -409,6 +522,8 @@ interface RoomView {
   error?: RoomError
   pending?: boolean
   saving?: boolean
+  rebinding?: boolean
+  rebindCommitted?: boolean
   receiptUncertain?: boolean
   deleting?: boolean
 }
@@ -528,10 +643,20 @@ function fromRoomBinding(saved: GroupChatBinding): Binding {
     id: saved.conversationId,
     folderId: saved.folderId,
     cwd: saved.workingDir,
+    bindingRev: saved.room.bindingRev ?? "0",
     sessionId: saved.sessionId ?? undefined,
     first: saved.firstTurn,
     historyTurnCount: 0,
   }
+}
+
+function isSameBinding(current: Binding, saved: GroupChatBinding) {
+  return (
+    current.id === saved.conversationId &&
+    current.folderId === saved.folderId &&
+    current.cwd === saved.workingDir &&
+    current.bindingRev === (saved.room.bindingRev ?? "0")
+  )
 }
 
 async function loadBinding(
@@ -559,6 +684,7 @@ async function loadBinding(
     cwd:
       (room.folderId === folderId ? room.workspacePath : null) ??
       (await getFolder(folderId)).path,
+    bindingRev: room.bindingRev ?? "0",
     sessionId: history.summary.external_id ?? undefined,
     first: !history.turns.length && !history.summary.message_count,
     historyTurnCount: turnsTotalOf(history),
@@ -574,6 +700,7 @@ function RoomWorkspace({
   updateRoomView,
   onBound,
   onSaveRoom,
+  onRebindRoom,
   isDeleting,
 }: {
   room: GroupChatRoom
@@ -584,6 +711,7 @@ function RoomWorkspace({
   updateRoomView: (roomId: string, patch: RoomView) => void
   onBound: (r: GroupChatRoom) => void
   onSaveRoom: (request: UpdateGroupChatRoomRequest) => Promise<boolean>
+  onRebindRoom: (target: GroupChatFolderTarget) => Promise<boolean>
   isDeleting: (roomId: string) => boolean
 }) {
   const t = useTranslations()
@@ -633,8 +761,10 @@ function RoomWorkspace({
   const [file, setFile] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)
   const [historyRetry, setHistoryRetry] = useState(0)
+  const [projectFolderOpen, setProjectFolderOpen] = useState(false)
   const error = view?.error
   const deleting = room.deleting || view?.deleting
+  const rebinding = view?.rebinding === true
   const input = useRef<HTMLTextAreaElement>(null)
   const [localPendingTurn, setLocalPendingTurn] =
     useState<LocalPendingTurn | null>(null)
@@ -667,7 +797,9 @@ function RoomWorkspace({
       cause == null
         ? undefined
         : {
-            message: toErrorMessage(cause),
+            message:
+              localizeGroupChatBindingError(extractAppCommandError(cause), t) ??
+              toErrorMessage(cause),
             connection,
           }
     updateRoomView(room.id, { error: next })
@@ -709,10 +841,11 @@ function RoomWorkspace({
       current?.agentType === agentType &&
       current.workingDir === saved.cwd &&
       (!saved.sessionId || current.sessionId === saved.sessionId)
+    const reconnectInfo = force ? actions.getReconnectInfo(key) : null
     if (
-      force &&
       (sameTarget || (!current && store.getConnectPending(key))) &&
-      actions.getReconnectInfo(key)
+      reconnectInfo?.workingDir === saved.cwd &&
+      reconnectInfo.agentType === agentType
     ) {
       return actions.reconnect(key).then((reconnected) => {
         if (!reconnected) throw new Error(connectionError)
@@ -744,7 +877,7 @@ function RoomWorkspace({
     const bypassStalledPending = force && stalledConnect.current
     const join =
       !bypassStalledPending &&
-      (pending ||
+      ((pending?.workingDir === saved.cwd && pending.agentType === agentType) ||
         (!force &&
           !connectionFailure(current) &&
           current?.agentType === agentType &&
@@ -779,6 +912,7 @@ function RoomWorkspace({
       !id ||
       deleting ||
       isDeleting(room.id) ||
+      roomSessions.get(room.id)?.rebinding ||
       sending.current ||
       reconnecting.current
     )
@@ -804,9 +938,11 @@ function RoomWorkspace({
           signal
         )
         signal.throwIfAborted()
-        if (existing?.conversationId !== session.binding.id) {
+        if (!existing || !isSameBinding(session.binding, existing)) {
+          await raceWithAbort(actions.disconnect(key), signal)
+          signal.throwIfAborted()
           session.binding = existing ? fromRoomBinding(existing) : undefined
-          onBound({ ...room, conversationId: session.binding?.id ?? null })
+          onBound(existing?.room ?? { ...room, conversationId: null })
           if (!existing) return
         }
       }
@@ -864,11 +1000,20 @@ function RoomWorkspace({
 
   const resume = useEffectEvent(() => recoverConnection(false, false))
   const invalidateCurrentPreparation = useEffectEvent(invalidatePreparation)
+  const stopBindingReconnect = useEffectEvent(() => {
+    reconnecting.current?.abort()
+    reconnecting.current = null
+    stalledConnect.current = false
+    setConnecting(false)
+    setBlockingReconnect(false)
+  })
   useEffect(() => {
     const session = getRoomSession(roomSessions, room.id)
     const invalidate = (restore: boolean) =>
       invalidateCurrentPreparation(restore)
+    const stop = () => stopBindingReconnect()
     session.invalidatePreparation = invalidate
+    session.stopReconnecting = stop
     if (initialId.current) void resume()
     return () => {
       reconnecting.current?.abort()
@@ -876,6 +1021,7 @@ function RoomWorkspace({
       invalidate(true)
       if (session.invalidatePreparation === invalidate)
         delete session.invalidatePreparation
+      if (session.stopReconnecting === stop) delete session.stopReconnecting
     }
   }, [key, room.id, roomSessions])
 
@@ -1404,6 +1550,7 @@ function RoomWorkspace({
       !query ||
       deleting ||
       isDeleting(room.id) ||
+      roomSessions.get(room.id)?.rebinding ||
       sending.current ||
       pendingTurns.has(room.id) ||
       blockingReconnect ||
@@ -1441,7 +1588,8 @@ function RoomWorkspace({
         roomSessions.get(preparation.roomId) !== session ||
         session.generation !== preparation.generation ||
         sending.current !== attempt ||
-        isDeleting(preparation.roomId)
+        isDeleting(preparation.roomId) ||
+        session.rebinding
       )
         throw new Error(t("LiveFeedback.submitFailed"))
     }
@@ -1460,30 +1608,39 @@ function RoomWorkspace({
       const refreshBinding = session.refreshBinding === true
       let b = refreshBinding ? undefined : session.binding
       let promptRoom = room
-      let bindingChanged = false
-      if (id && b && current) {
+      if (id) {
+        // Relocating a project keeps the conversation ID. Check its current
+        // binding even if this window has no connection on that conversation.
         const existing = await raceWithAbort(
           getExistingGroupChatBinding(room.id),
           signal
         )
         confirmPreparation()
-        if (existing?.conversationId !== b.id) {
-          bindingChanged = true
-          await raceWithAbort(actions.disconnect(key), signal)
-          confirmPreparation()
+        const changed = existing
+          ? b
+            ? !isSameBinding(b, existing)
+            : existing.conversationId !== id ||
+              (existing.room.bindingRev ?? "0") !== (room.bindingRev ?? "0")
+          : true
+        if (changed) {
+          if (store.getConnection(key) || store.getConnectPending(key)) {
+            await raceWithAbort(actions.disconnect(key), signal)
+            confirmPreparation()
+          }
           b = existing ? fromRoomBinding(existing) : undefined
-          if (existing) promptRoom = existing.room
-          onBound({ ...room, conversationId: b?.id ?? null })
+          promptRoom = existing?.room ?? room
+          onBound({ ...promptRoom, conversationId: b?.id ?? null })
+        } else if (existing && (!b || !current)) {
+          const loaded = await raceWithAbort(
+            loadBinding(id, room, signal),
+            signal
+          )
+          confirmPreparation()
+          b =
+            loaded && isSameBinding(loaded, existing)
+              ? loaded
+              : fromRoomBinding(existing)
         }
-      }
-      // A disconnected room can have lost its conversation in another tab.
-      // Reading the bound row again lets the same submit rebuild it.
-      if (id && !bindingChanged && (!b || !current || b.id !== id)) {
-        b =
-          (await raceWithAbort(loadBinding(id, room, signal), signal)) ??
-          undefined
-        confirmPreparation()
-        if (b && b.id !== id) onBound({ ...room, conversationId: b.id })
       }
       if (!b) {
         const result = await raceWithAbort(
@@ -1570,7 +1727,11 @@ function RoomWorkspace({
         clientMessageId: token,
         expectedConnectionId: latest.connectionId,
         internalContext,
-        groupChatContext: { roomId: room.id, taskContent: query },
+        groupChatContext: {
+          roomId: room.id,
+          taskContent: query,
+          expectedBindingRev: saved.bindingRev,
+        },
         trackTodoGoal: false,
       })
       if (admitted || wasPromptAccepted(turn)) {
@@ -1584,19 +1745,25 @@ function RoomWorkspace({
     } catch (cause) {
       const turn = attempt.turn
       if (turn) {
-        const code = extractAppCommandError(cause)?.code
+        const commandError = extractAppCommandError(cause)
+        const code = commandError?.code
+        const bindingError = localizeGroupChatBindingError(commandError, t)
         if (
-          (code === "group_chat_not_sent" ||
+          (bindingError ||
+            code === "group_chat_not_sent" ||
             code === "group_chat_session_changed" ||
             code === "room_deleting" ||
             code === "room_lock_timeout") &&
           !wasPromptAccepted(turn)
         ) {
-          if (code === "group_chat_session_changed")
+          if (
+            code === "group_chat_session_changed" ||
+            code === "binding_rev_conflict"
+          )
             session.refreshBinding = true
           const settle = session.settlePendingTurn ?? settleTurn
           settle(turn, "rejected", "rollback", {
-            message: toErrorMessage(cause),
+            message: bindingError ?? toErrorMessage(cause),
           })
           return
         }
@@ -1657,18 +1824,25 @@ function RoomWorkspace({
             <h2 className="truncate text-lg font-semibold">{room.title}</h2>
             <p
               className="truncate text-xs text-muted-foreground"
-              title={room.workspacePath ?? room.collabDir}
+              title={room.workspacePath ?? undefined}
             >
               {room.mode === "group"
                 ? "DelegationBroker"
                 : resolveEffectiveSinglePolicy(room)}{" "}
-              ·{" "}
-              {room.workspacePath ??
-                conn?.workingDir ??
-                t("SystemSettings.none")}
+              · {room.workspacePath ?? t("SystemSettings.none")}
             </p>
           </div>
           <div className="flex flex-wrap gap-1">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={Boolean(deleting || view?.saving)}
+              onClick={() => setProjectFolderOpen(true)}
+            >
+              <FolderOpen />
+              {t("GroupChat.workspace")}
+            </Button>
             {running && sessionFeedback.canSubmit && (
               <Button
                 variant="secondary"
@@ -1699,6 +1873,11 @@ function RoomWorkspace({
             </Button>
           </div>
         </header>
+        {view?.rebindCommitted && (
+          <p role="status" className="px-4 py-1 text-xs text-muted-foreground">
+            {t("GroupChat.rebindCommitted")}
+          </p>
+        )}
         {feedback && (
           <p role="status" className="px-4 py-1 text-xs">
             {feedback}
@@ -1818,6 +1997,7 @@ function RoomWorkspace({
           draftKey={key}
           disabled={
             Boolean(deleting) ||
+            rebinding ||
             Boolean(localPendingTurn) ||
             blockingReconnect ||
             Boolean(view?.pending) ||
@@ -1864,6 +2044,17 @@ function RoomWorkspace({
           onTab={setTab}
           savingRoom={view?.saving === true}
           onSaveRoom={onSaveRoom}
+          onOpenProjectFolder={
+            deleting ? undefined : () => setProjectFolderOpen(true)
+          }
+        />
+      )}
+      {projectFolderOpen && (
+        <RebindFolderDialog
+          currentPath={room.workspacePath}
+          busy={rebinding}
+          onClose={() => setProjectFolderOpen(false)}
+          onRebind={onRebindRoom}
         />
       )}
     </div>

@@ -42,6 +42,12 @@ impl ReceiptVia {
 /// Where a connection reports on a prompt carrying a receipt.
 #[async_trait::async_trait]
 pub trait PromptReceiptSink: Send + Sync {
+    /// A room receipt also keeps the on-disk send lease alive for reported
+    /// background work that outlasts its prompt.
+    fn holds_room_send_lease(&self) -> bool {
+        false
+    }
+
     /// The request is about to be written to the agent. Persist that before
     /// answering: an `Err` keeps the request from being written, and the
     /// connection ends the turn instead.
@@ -59,6 +65,15 @@ pub struct PromptReceipt {
     /// carries (`agent_mentions::render_operation_frame`).
     pub op_id: String,
     pub sink: Arc<dyn PromptReceiptSink>,
+}
+
+impl std::fmt::Debug for PromptReceipt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PromptReceipt")
+            .field("op_id", &self.op_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PromptReceipt {

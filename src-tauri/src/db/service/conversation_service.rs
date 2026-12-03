@@ -1264,7 +1264,7 @@ pub async fn renormalize_external_id_alias(
     Ok(())
 }
 
-/// Re-parent every live conversation of `from_folder_id` (a task worktree
+/// Re-parent live non-room conversations of `from_folder_id` (a task worktree
 /// folder about to be removed) onto the project folder, remembering where each
 /// one ran. History loading is external_id-driven and unaffected; the
 /// Gemini/Cline/OpenClaw stale-id fallback matches on `origin_cwd ?? folder.path`,
@@ -1329,7 +1329,7 @@ pub fn effective_origin_after_move(
 /// Which rows [`relocate_conversations`] moves.
 #[derive(Debug, Clone)]
 pub enum RelocateSelection {
-    /// Every live row in a folder, children included (a removed worktree).
+    /// Live rows in a removed worktree, with group rooms keeping their own bindings.
     /// `from_path` is the folder's own registered path.
     Folder {
         from_folder_id: i32,
@@ -1339,6 +1339,36 @@ pub enum RelocateSelection {
     /// root's folder (a user's "move to project"). A child that was delegated
     /// into a different folder stays where it is.
     Tree { root_id: i32 },
+    /// The live rows whose ownership was recorded by the group chat registry.
+    GroupRoom { room_id: String },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RelocateTargetPolicy {
+    OpenRegular,
+    AnyRegular,
+}
+
+impl RelocateTargetPolicy {
+    pub(crate) fn allows(self, row: &folder::Model) -> bool {
+        use crate::db::entities::folder::FolderKind;
+
+        row.deleted_at.is_none()
+            && row.kind == FolderKind::Regular
+            && (row.is_open || matches!(self, Self::AnyRegular))
+    }
+}
+
+pub(crate) async fn relocation_target<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    id: i32,
+    policy: RelocateTargetPolicy,
+) -> Result<Option<folder::Model>, DbError> {
+    let row = folder::Entity::find_by_id(id)
+        .filter(folder::Column::DeletedAt.is_null())
+        .one(conn)
+        .await?;
+    Ok(row.filter(|row| policy.allows(row)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1369,9 +1399,7 @@ pub enum RelocateSkip {
     /// A row changed folder (or was deleted) between the read and the write;
     /// nothing was moved.
     Conflict,
-    /// The target is no longer an open project folder (closed, removed, or not
-    /// a regular folder) — checked inside the transaction, so a folder removed
-    /// after the caller's own check never receives the rows.
+    /// The target no longer meets the operation's project-folder policy.
     TargetUnavailable,
 }
 
@@ -1422,11 +1450,43 @@ pub async fn relocate_conversations(
             claim.filter(conversation::Column::FolderId.eq(*from_folder_id))
         }
         RelocateSelection::Tree { root_id } => claim.filter(conversation::Column::Id.eq(*root_id)),
+        RelocateSelection::GroupRoom { room_id } => {
+            claim.filter(conversation::Column::GroupRoomId.eq(room_id))
+        }
     };
     claim
         .filter(conversation::Column::DeletedAt.is_null())
         .exec(&txn)
         .await?;
+
+    let outcome = relocate_conversations_in_txn(
+        &txn,
+        selection,
+        target_folder_id,
+        target_path,
+        RelocateTargetPolicy::OpenRegular,
+        opts,
+    )
+    .await?;
+    match outcome {
+        RelocateOutcome::Moved(_) => txn.commit().await?,
+        RelocateOutcome::Skipped(_) => txn.rollback().await?,
+    }
+    Ok(outcome)
+}
+
+/// The caller holds SQLite's writer lock and rolls back on any skipped strict
+/// move. Keeping this in the same transaction as a room's recovery journal
+/// prevents a room from publishing a binding that only moved some of its rows.
+pub(crate) async fn relocate_conversations_in_txn(
+    txn: &sea_orm::DatabaseTransaction,
+    selection: RelocateSelection,
+    target_folder_id: i32,
+    target_path: &str,
+    policy: RelocateTargetPolicy,
+    opts: RelocateOptions,
+) -> Result<RelocateOutcome, DbError> {
+    use sea_orm::sea_query::Expr;
 
     let (rows, from_path, strict) = match &selection {
         RelocateSelection::Folder {
@@ -1436,14 +1496,15 @@ pub async fn relocate_conversations(
             let rows = conversation::Entity::find()
                 .filter(conversation::Column::FolderId.eq(*from_folder_id))
                 .filter(conversation::Column::DeletedAt.is_null())
-                .all(&txn)
+                .filter(conversation::Column::GroupRoomId.is_null())
+                .all(txn)
                 .await?;
-            (rows, from_path.clone(), false)
+            (rows, Some(from_path.clone()), false)
         }
         RelocateSelection::Tree { root_id } => {
             let Some(root) = conversation::Entity::find_by_id(*root_id)
                 .filter(conversation::Column::DeletedAt.is_null())
-                .one(&txn)
+                .one(txn)
                 .await?
             else {
                 return Ok(RelocateOutcome::Skipped(RelocateSkip::NotFound));
@@ -1461,32 +1522,49 @@ pub async fn relocate_conversations(
             }
             // Re-validated under the writer lock: a target closed or removed
             // since the caller looked must not end up holding the rows.
-            let target_open = folder::Entity::find_by_id(target_folder_id)
-                .one(&txn)
+            if relocation_target(txn, target_folder_id, policy)
                 .await?
-                .is_some_and(|f| {
-                    f.deleted_at.is_none()
-                        && f.is_open
-                        && f.kind == crate::db::entities::folder::FolderKind::Regular
-                });
-            if !target_open {
+                .is_none()
+            {
                 return Ok(RelocateOutcome::Skipped(RelocateSkip::TargetUnavailable));
             }
             let from_path = folder::Entity::find_by_id(root.folder_id)
-                .one(&txn)
+                .one(txn)
                 .await?
                 .map(|f| f.path)
                 .unwrap_or_default();
-            let rows = collect_same_folder_subtree(&txn, root).await?;
-            (rows, from_path, true)
+            let rows = collect_same_folder_subtree(txn, root).await?;
+            (rows, Some(from_path), true)
+        }
+        RelocateSelection::GroupRoom { room_id } => {
+            if relocation_target(txn, target_folder_id, policy)
+                .await?
+                .is_none()
+            {
+                return Ok(RelocateOutcome::Skipped(RelocateSkip::TargetUnavailable));
+            }
+            let rows = owned_group_conversations(txn, room_id).await?;
+            (rows, None, true)
         }
     };
 
     let now = Utc::now();
     let mut moved = Vec::with_capacity(rows.len());
     for row in rows {
-        let origin =
-            effective_origin_after_move(row.origin_cwd.as_deref(), &from_path, target_path);
+        let own_path;
+        let from_path = if let Some(path) = &from_path {
+            path
+        } else if row.folder_id == target_folder_id {
+            continue;
+        } else {
+            own_path = folder::Entity::find_by_id(row.folder_id)
+                .one(txn)
+                .await?
+                .map(|folder| folder.path)
+                .unwrap_or_default();
+            &own_path
+        };
+        let origin = effective_origin_after_move(row.origin_cwd.as_deref(), from_path, target_path);
         let was_chat = row.kind == ConversationKind::Chat;
         let mut update = conversation::Entity::update_many()
             .col_expr(
@@ -1507,11 +1585,10 @@ pub async fn relocate_conversations(
             .filter(conversation::Column::Id.eq(row.id))
             .filter(conversation::Column::FolderId.eq(row.folder_id))
             .filter(conversation::Column::DeletedAt.is_null())
-            .exec(&txn)
+            .exec(txn)
             .await?;
         if res.rows_affected == 0 {
             if strict {
-                txn.rollback().await?;
                 return Ok(RelocateOutcome::Skipped(RelocateSkip::Conflict));
             }
             continue;
@@ -1522,8 +1599,19 @@ pub async fn relocate_conversations(
             was_chat,
         });
     }
-    txn.commit().await?;
     Ok(RelocateOutcome::Moved(moved))
+}
+
+pub(crate) async fn owned_group_conversations<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    room_id: &str,
+) -> Result<Vec<conversation::Model>, DbError> {
+    Ok(conversation::Entity::find()
+        .filter(conversation::Column::GroupRoomId.eq(room_id))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .order_by_asc(conversation::Column::Id)
+        .all(conn)
+        .await?)
 }
 
 /// `root` plus every live descendant (by `parent_id`) that sits in the root's

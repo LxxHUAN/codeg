@@ -138,7 +138,7 @@ async fn begin_delete(
         Err(error) if matches!(error.code, AppErrorCode::NotFound) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let room = match read_room(&dir, id).await {
+    let mut room = match read_room(&dir, id).await {
         Ok(room) => room,
         Err(error) if matches!(error.code, AppErrorCode::NotFound) => return Ok(None),
         Err(error) => return Err(error),
@@ -154,6 +154,8 @@ async fn begin_delete(
         if let Some(cleanup) = room.delete_cleanup {
             return Ok(Some((dir, cleanup, lease)));
         }
+    } else {
+        room = binding::recover_under_lock(conn, &dir, room).await?;
     }
 
     let mut owned = conversation::Entity::find().filter(conversation::Column::GroupRoomId.eq(id));
@@ -578,12 +580,15 @@ mod tests {
                 context: GroupChatPromptContext {
                     room_id: room.id.clone(),
                     task_content: "A queued task".into(),
+                    expected_binding_rev: 0,
                 },
                 web: false,
             },
             token.into(),
             bound.conversation_id,
             "connection".into(),
+            None,
+            None,
         )
         .await
         .unwrap()

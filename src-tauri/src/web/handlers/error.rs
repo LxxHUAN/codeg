@@ -15,6 +15,11 @@ fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
         | AppErrorCode::GroupChatNotSent
         | AppErrorCode::TodoVersionConflict
         | AppErrorCode::GroupChatSessionChanged
+        | AppErrorCode::BindingRevConflict
+        | AppErrorCode::IdempotencyConflict
+        | AppErrorCode::RoomRebinding
+        | AppErrorCode::RoomTaskOwned
+        | AppErrorCode::SessionBusy
         | AppErrorCode::RoomDeleting => StatusCode::CONFLICT,
         AppErrorCode::RoomLockTimeout => StatusCode::SERVICE_UNAVAILABLE,
         AppErrorCode::PermissionDenied => StatusCode::FORBIDDEN,

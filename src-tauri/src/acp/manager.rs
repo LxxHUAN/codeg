@@ -486,6 +486,8 @@ pub struct ConnectionManager {
     /// can sync Telegram topic names without threading the manager through
     /// every `send_prompt_linked` caller. Optional in tests.
     chat_channel: Arc<std::sync::OnceLock<crate::chat_channel::manager::ChatChannelManager>>,
+    // The process-wide room registry used by prompt callers without a launch context.
+    group_chat_context: Arc<std::sync::OnceLock<(DatabaseConnection, PathBuf)>>,
     /// Per-agent-type serialization for `probe_agent_options`. Without
     /// this, rapid agent-tab clicks in the settings UI would fan out one
     /// real CLI process per click — each one running up to 60s. The
@@ -762,6 +764,7 @@ impl ConnectionManager {
             terminal_shell_config: TerminalShellRuntimeConfig::new(),
             delegation_injection: Arc::new(std::sync::OnceLock::new()),
             chat_channel: Arc::new(std::sync::OnceLock::new()),
+            group_chat_context: Arc::new(std::sync::OnceLock::new()),
             probe_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             question_registration: Arc::new(Mutex::new(())),
@@ -784,6 +787,7 @@ impl ConnectionManager {
             terminal_shell_config: self.terminal_shell_config.clone(),
             delegation_injection: self.delegation_injection.clone(),
             chat_channel: self.chat_channel.clone(),
+            group_chat_context: self.group_chat_context.clone(),
             probe_locks: self.probe_locks.clone(),
             pending_questions: self.pending_questions.clone(),
             question_registration: self.question_registration.clone(),
@@ -800,6 +804,10 @@ impl ConnectionManager {
     /// the unlikely event a second `build_delegation_stack` runs.
     pub fn install_delegation(&self, injection: crate::acp::connection::DelegationInjection) {
         let _ = self.delegation_injection.set(injection);
+    }
+
+    pub(crate) fn install_group_chat_context(&self, db: DatabaseConnection, data_dir: PathBuf) {
+        let _ = self.group_chat_context.set((db, data_dir));
     }
 
     /// Install the chat-channel manager exactly once during bootstrap so
@@ -870,6 +878,7 @@ impl ConnectionManager {
             terminal_shell_config: TerminalShellRuntimeConfig::new(),
             delegation_injection: Arc::new(std::sync::OnceLock::new()),
             chat_channel: Arc::new(std::sync::OnceLock::new()),
+            group_chat_context: Arc::new(std::sync::OnceLock::new()),
             probe_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             question_registration: Arc::new(Mutex::new(())),
@@ -1118,6 +1127,20 @@ impl ConnectionManager {
         // agent_type and is not torn down. If found, reuse it instead of
         // spawning a fresh process — this is what makes a browser refresh
         // mid-turn re-attach to the existing live state rather than orphan it.
+        let working_dir = if let Some(pinned) = seed
+            .group_chat
+            .as_ref()
+            .and_then(|target| target.pinned_working_dir.as_ref())
+        {
+            Some(
+                pinned
+                    .to_str()
+                    .ok_or(AcpError::GroupChatSessionChanged)?
+                    .to_owned(),
+            )
+        } else {
+            working_dir
+        };
         let working_dir_path = working_dir.as_ref().map(PathBuf::from);
 
         // Acquire a per-(agent, working_dir, session_id) async mutex so two
@@ -1152,8 +1175,11 @@ impl ConnectionManager {
             .find_connection_for_reuse(agent_type, working_dir_path.as_ref(), session_id.as_deref())
             .await
         {
+            let mut reuse = true;
             if let Some(target) = &seed.group_chat {
-                let _room = target.lock().await?;
+                let _room = target
+                    .lock_for_working_dir(working_dir_path.as_deref())
+                    .await?;
                 let state = self
                     .get_state(&existing)
                     .await
@@ -1166,17 +1192,27 @@ impl ConnectionManager {
                 {
                     return Err(AcpError::GroupChatSessionChanged);
                 }
-                state.selection_conversation_id = Some(target.conversation_id);
+                if state.group_chat_binding_rev.unwrap_or_default()
+                    != target.binding_rev.unwrap_or_default()
+                {
+                    reuse = false;
+                } else {
+                    state.selection_conversation_id = Some(target.conversation_id);
+                    state.group_chat_binding_rev = target.binding_rev;
+                }
             }
-            tracing::info!(
-                "[ACP] reusing connection id={} for session_id={}",
-                existing,
-                session_id.as_deref().unwrap_or("")
-            );
-            return Ok(SpawnOutcome {
-                connection_id: existing,
-                reused: true,
-            });
+            if reuse {
+                tracing::info!(
+                    "[ACP] reusing connection id={} for session_id={}",
+                    existing,
+                    session_id.as_deref().unwrap_or("")
+                );
+                return Ok(SpawnOutcome {
+                    connection_id: existing,
+                    reused: true,
+                });
+            }
+            let _ = self.disconnect(&existing).await;
         }
 
         let connection_id = uuid::Uuid::new_v4().to_string();
@@ -1521,8 +1557,7 @@ impl ConnectionManager {
         // before the loop can dequeue and clear it on `TurnComplete`. Without
         // the gate the second `Prompt` would queue behind the active turn and be
         // silently dropped by the loop's in-turn handler (`_ => {}`) while the
-        // caller saw success. `send_prompt` callers (e.g. the chat channel)
-        // rely on this gate alone (no `prompt_lock`).
+        // caller saw success.
         let permit = cmd_tx
             .reserve()
             .await
@@ -1554,6 +1589,12 @@ impl ConnectionManager {
             s.rewind_hold = None;
             s.pending_todo_turn = pending_todo_turn;
             s.turn_in_flight = true;
+            if let Some(receipt) = receipt
+                .as_ref()
+                .filter(|receipt| receipt.sink.holds_room_send_lease())
+            {
+                s.group_chat_activity = Some(receipt.clone());
+            }
         }
         permit.send(ConnectionCommand::Prompt {
             blocks,
@@ -1580,6 +1621,42 @@ impl ConnectionManager {
         Ok(conn.prompt_lock.clone())
     }
 
+    async fn admit_bound_room_prompt(
+        &self,
+        state: &tokio::sync::RwLock<super::SessionState>,
+        requested_id: Option<i32>,
+        folder_id: Option<i32>,
+    ) -> Result<Option<crate::acp::prompt_receipt::PromptReceipt>, AcpError> {
+        let Some((db, data_dir)) = self.group_chat_context.get() else {
+            return Ok(None);
+        };
+        let (connected_id, cwd, rev, agent, external_id) = {
+            let state = state.read().await;
+            (
+                state.conversation_id.or(state.selection_conversation_id),
+                state.working_dir.clone(),
+                state.group_chat_binding_rev.unwrap_or_default(),
+                state.agent_type,
+                state.external_id.clone(),
+            )
+        };
+        let Some(id) = connected_id.or(requested_id) else {
+            return Ok(None);
+        };
+        let Some(mut target) = owned_acp_target(db, data_dir, id).await? else {
+            return Ok(None);
+        };
+        if requested_id.is_some_and(|id| id != target.conversation_id)
+            || folder_id.is_some_and(|id| id != target.folder_id)
+            || agent.as_wire() != target.agent_type
+            || target.external_id.is_some() && target.external_id != external_id
+        {
+            return Err(AcpError::GroupChatSessionChanged);
+        }
+        let (_room, receipt) = target.lock_for_prompt(cwd.as_deref(), rev, true).await?;
+        Ok(receipt)
+    }
+
     pub async fn send_prompt(
         &self,
         conn_id: &str,
@@ -1587,7 +1664,12 @@ impl ConnectionManager {
     ) -> Result<(), AcpError> {
         let prompt_lock = self.clone_prompt_lock(conn_id).await?;
         let _guard = prompt_lock.lock_owned().await;
-        self.send_prompt_inner(conn_id, blocks, None, Vec::new(), None, None, None, false, None)
+        let state = self
+            .get_state(conn_id)
+            .await
+            .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
+        let receipt = self.admit_bound_room_prompt(&state, None, None).await?;
+        self.send_prompt_inner(conn_id, blocks, None, Vec::new(), None, receipt, None, false, None)
             .await
     }
 
@@ -1686,7 +1768,7 @@ impl ConnectionManager {
         group_chat: Option<GroupChatPromptSource>,
         data_dir: &std::path::Path,
     ) -> Result<Option<i32>, AcpError> {
-        let (connected_id, connected_dir, connected_agent, connected_session_id) =
+        let (connected_id, connected_dir, connected_agent, connected_session_id, connected_rev) =
             match self.get_state(conn_id).await {
                 Some(state) => {
                     let state = state.read().await;
@@ -1695,25 +1777,46 @@ impl ConnectionManager {
                         Some(state.working_dir.clone()),
                         Some(state.agent_type),
                         state.external_id.clone(),
+                        state.group_chat_binding_rev.unwrap_or_default(),
                     )
                 }
-                None => (None, None, None, None),
+                None => (None, None, None, None, 0),
             };
         let mut room_target = None;
+        let mut ordinary_receipt = None;
         for cid in connected_id
             .into_iter()
             .chain(conversation_id.filter(|id| Some(*id) != connected_id))
         {
-            if let Some(target) = owned_acp_target(&db.conn, data_dir, cid).await? {
-                let _room = match &connected_dir {
+            if let Some(mut target) = owned_acp_target(&db.conn, data_dir, cid).await? {
+                let (_room, receipt) = match &connected_dir {
                     Some(working_dir) => {
-                        target.lock_for_working_dir(working_dir.as_deref()).await?
+                        target
+                            .lock_for_prompt(
+                                working_dir.as_deref(),
+                                connected_rev,
+                                group_chat.is_none(),
+                            )
+                            .await?
                     }
                     // Keep the room error and receipt path for a connection that already ended.
-                    None => target.lock().await?,
+                    None => (target.lock().await?, None),
+                };
+                let connected_session_matches = |saved: &str| {
+                    connected_session_id.as_deref().is_some_and(|live| {
+                        live == saved
+                            || (group_chat.is_some()
+                                && connected_id == Some(cid)
+                                && connected_agent.is_some_and(|agent| {
+                                    crate::acp::continued_session_ids(agent, live)
+                                        .iter()
+                                        .any(|ancestor| ancestor == saved)
+                                }))
+                    })
                 };
                 if connected_id.is_some_and(|id| id != cid)
                     || conversation_id.is_some_and(|id| id != cid)
+                    || folder_id.is_some_and(|id| id != target.folder_id)
                     || group_chat
                         .as_ref()
                         .is_some_and(|source| source.context.room_id != target.room_id)
@@ -1722,17 +1825,22 @@ impl ConnectionManager {
                         && (connected_agent
                             .is_some_and(|agent| agent.as_wire() != target.agent_type)
                             || target.external_id.as_deref().is_some_and(|saved| {
-                                connected_session_id.as_deref() != Some(saved)
+                                !connected_session_matches(saved)
                             })))
                 {
                     return Err(AcpError::GroupChatSessionChanged);
                 }
+                ordinary_receipt = receipt;
                 room_target = Some(target);
             }
         }
         let conversation_id =
             conversation_id.or(room_target.as_ref().map(|target| target.conversation_id));
         let folder_id = folder_id.or(room_target.as_ref().map(|target| target.folder_id));
+        let room_connection_rev = room_target
+            .as_ref()
+            .and(connected_dir.as_ref())
+            .map(|_| connected_rev);
         let mut suffix = Vec::new();
         if let Some(context) = internal_context.filter(|text| !text.trim().is_empty()) {
             append_group_chat_context(&mut suffix, &context);
@@ -1750,15 +1858,24 @@ impl ConnectionManager {
             let frame = render_operation_frame(token).ok_or_else(|| {
                 AcpError::GroupChatNotSent("Invalid group chat message token".into())
             })?;
-            let registered =
-                GroupChatPrompt::register(&db.conn, source, token.clone(), cid, conn_id.to_owned())
-                    .await
-                    .map_err(|error| match error.code {
-                        crate::app_error::AppErrorCode::RoomDeleting
-                        | crate::app_error::AppErrorCode::RoomLockTimeout
-                        | crate::app_error::AppErrorCode::GroupChatSessionChanged => error.into(),
-                        _ => AcpError::GroupChatNotSent(error.message),
-                    })?;
+            let registered = GroupChatPrompt::register(
+                &db.conn,
+                source,
+                token.clone(),
+                cid,
+                conn_id.to_owned(),
+                connected_dir.flatten(),
+                room_connection_rev,
+            )
+            .await
+            .map_err(|error| match error.code {
+                crate::app_error::AppErrorCode::RoomDeleting
+                | crate::app_error::AppErrorCode::RoomLockTimeout
+                | crate::app_error::AppErrorCode::GroupChatSessionChanged
+                | crate::app_error::AppErrorCode::BindingRevConflict
+                | crate::app_error::AppErrorCode::RoomRebinding => error.into(),
+                _ => AcpError::GroupChatNotSent(error.message),
+            })?;
             let Some(prompt) = registered else {
                 return Ok(Some(cid));
             };
@@ -1770,7 +1887,7 @@ impl ConnectionManager {
         let receipt = group_prompt
             .as_ref()
             .map(GroupChatPrompt::receipt)
-            .or_else(|| room_target.map(|target| target.into_prompt_receipt()));
+            .or(ordinary_receipt);
         let result = self
             .send_prompt_linked_full(
                 db,
@@ -1793,7 +1910,13 @@ impl ConnectionManager {
             prompt.not_sent(message.clone()).await;
             if !matches!(
                 error.code(),
-                Some("room_deleting" | "group_chat_session_changed" | "room_lock_timeout")
+                Some(
+                    "room_deleting"
+                        | "group_chat_session_changed"
+                        | "room_lock_timeout"
+                        | "binding_rev_conflict"
+                        | "room_rebinding"
+                )
             ) {
                 return Err(AcpError::GroupChatNotSent(message));
             }
@@ -2035,6 +2158,13 @@ impl ConnectionManager {
             );
             return Err(AcpError::TurnInProgress);
         }
+
+        let receipt = match receipt {
+            Some(receipt) => Some(receipt),
+            None => self
+                .admit_bound_room_prompt(&state_arc, conversation_id, folder_id)
+                .await?,
+        };
 
         // A conversation the user moved to another folder must not run a turn
         // on a connection started in the folder it left — on the already-linked
@@ -5618,6 +5748,45 @@ impl ConnectionManager {
         &self,
         rows: &[RelocatingConversation],
     ) -> ConversationConnectionsLock {
+        let matched = self.matching_conversation_connections(rows).await;
+        let mut guards = Vec::with_capacity(matched.len());
+        let mut connection_ids = Vec::with_capacity(matched.len());
+        for (id, _, lock) in matched {
+            guards.push(lock.lock_owned().await);
+            connection_ids.push(id);
+        }
+        ConversationConnectionsLock {
+            connection_ids,
+            _guards: guards,
+        }
+    }
+
+    /// The room lock is already held. A sender holding a prompt lock can
+    /// need that room lock, so a group move can only try-lock it.
+    pub(crate) async fn try_lock_group_chat_connections(
+        &self,
+        rows: &[RelocatingConversation],
+    ) -> Result<ConversationConnectionsLock, i32> {
+        let matched = self.matching_conversation_connections(rows).await;
+        let mut guards = Vec::with_capacity(matched.len());
+        let mut connection_ids = Vec::with_capacity(matched.len());
+        for (id, cid, lock) in matched {
+            guards.push(lock.try_lock_owned().map_err(|_| cid)?);
+            connection_ids.push(id);
+        }
+        Ok(ConversationConnectionsLock {
+            connection_ids,
+            _guards: guards,
+        })
+    }
+
+    async fn matching_conversation_connections(
+        &self,
+        rows: &[RelocatingConversation],
+    ) -> Vec<(String, i32, Arc<Mutex<()>>)> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
         // Read each state after letting go of the map: never wait on a state
         // lock while holding the map lock.
         let all: Vec<_> = {
@@ -5637,29 +5806,20 @@ impl ConnectionManager {
         let mut matched = Vec::new();
         for (id, agent_type, state, lock) in all {
             let s = state.read().await;
-            let hit = match s.conversation_id {
-                Some(cid) => rows.iter().any(|r| r.id == cid),
-                None => s.external_id.as_deref().is_some_and(|eid| {
-                    rows.iter().any(|r| {
+            let row = match s.conversation_id.or(s.selection_conversation_id) {
+                Some(cid) => rows.iter().find(|r| r.id == cid),
+                None => s.external_id.as_deref().and_then(|eid| {
+                    rows.iter().find(|r| {
                         r.agent_type == agent_type && r.external_id.as_deref() == Some(eid)
                     })
                 }),
             };
-            if hit {
-                matched.push((id, lock));
+            if let Some(row) = row {
+                matched.push((id, row.id, lock));
             }
         }
         matched.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut guards = Vec::with_capacity(matched.len());
-        let mut connection_ids = Vec::with_capacity(matched.len());
-        for (id, lock) in matched {
-            guards.push(lock.lock_owned().await);
-            connection_ids.push(id);
-        }
-        ConversationConnectionsLock {
-            connection_ids,
-            _guards: guards,
-        }
+        matched
     }
 
     /// The first reason any connection under `lock` must not be ended now:
@@ -8283,7 +8443,11 @@ mod tests {
         let source = || GroupChatPromptSource {
             data_dir: path.clone(),
             web: false,
-            context: GroupChatPromptContext { room_id: room.id.clone(), task_content: "Check evidence".into() },
+            context: GroupChatPromptContext {
+                room_id: room.id.clone(),
+                task_content: "Check evidence".into(),
+                expected_binding_rev: 0,
+            },
         };
 
         // A connection for the wrong conversation cannot publish the task.

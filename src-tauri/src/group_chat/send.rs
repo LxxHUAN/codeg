@@ -68,6 +68,8 @@ pub(crate) struct GroupChatPrompt {
     conversation_id: i32,
     db: DatabaseConnection,
     web: bool,
+    binding_rev: i64,
+    working_dir: Option<PathBuf>,
     task_content: String,
     lease: Option<File>,
 }
@@ -79,8 +81,8 @@ impl Operation {
 
     fn lease_file(&self) -> PathBuf {
         self.dir.join(format!(
-            ".sending-{}-{}.lock",
-            room_key(&self.room_id),
+            "{}{}.lock",
+            sender_prefix(&self.room_id),
             room_key(&self.token)
         ))
     }
@@ -106,16 +108,7 @@ impl Operation {
     }
 
     fn has_live_sender(&self) -> Result<bool, DbError> {
-        let path = self.lease_file();
-        if missing(checked_child_entry(&path))?.is_none() {
-            return Ok(false);
-        }
-        let file = open_lock_file(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(false),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-        }
+        live_sender_lease(&self.lease_file())
     }
 
     fn read(&self) -> Result<RoomReceipts, DbError> {
@@ -226,6 +219,71 @@ impl Operation {
     }
 }
 
+fn sender_prefix(room_id: &str) -> String {
+    format!(".sending-{}-", room_key(room_id))
+}
+
+fn live_sender_lease(path: &Path) -> Result<bool, DbError> {
+    let Some(file) = missing(open_fs_lock(path, false))? else {
+        return Ok(false);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// The caller holds .room. Never wait behind a sender that might need it.
+pub(super) fn has_live_sender(dir: &Path, room_id: &str) -> Result<bool, DbError> {
+    let prefix = sender_prefix(room_id);
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".lock"))
+            && live_sender_lease(&entry.path())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An ordinary ACP prompt targeting a room needs the same cross-process
+/// sender fence, even when it has no durable structured group receipt.
+pub(super) struct RoomSendLease {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl RoomSendLease {
+    pub(super) async fn acquire(dir: PathBuf, room_id: String) -> Result<Self, AppCommandError> {
+        run_blocking(move || {
+            let path = dir.join(format!(
+                "{}{}.lock",
+                sender_prefix(&room_id),
+                Uuid::new_v4()
+            ));
+            let file = open_lock_file(&path)?;
+            file.try_lock().map_err(io::Error::from)?;
+            Ok(Self {
+                path,
+                file: Some(file),
+            })
+        })
+        .await
+    }
+}
+
+impl Drop for RoomSendLease {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl GroupChatPrompt {
     /// A repeated send returns the original admission without enqueuing twice,
     /// including after the client reconnects to a different ACP connection.
@@ -235,6 +293,8 @@ impl GroupChatPrompt {
         token: String,
         conversation_id: i32,
         connection_id: String,
+        working_dir: Option<PathBuf>,
+        connection_rev: Option<i64>,
     ) -> Result<Option<Arc<Self>>, AppCommandError> {
         if render_operation_frame(&token).is_none() {
             return Err(AppCommandError::invalid_input(
@@ -255,10 +315,18 @@ impl GroupChatPrompt {
             token,
         };
         let lock = op.lock().await?;
-        let room = read_room(&op.dir, &op.room_id).await?;
-        require_active(&room).map_err(command_error)?;
+        let room =
+            binding::recover_under_lock(conn, &op.dir, read_room(&op.dir, &op.room_id).await?)
+                .await?;
+        binding::check_binding_rev(&room, context.expected_binding_rev)?;
+        if let Some(rev) = connection_rev {
+            binding::check_binding_rev(&room, rev)?;
+        }
         if room.conversation_id == Some(conversation_id) {
-            verify_live_binding(conn, &room.id, conversation_id, false).await?;
+            let row = verify_live_binding(conn, &room.id, conversation_id, false).await?;
+            if let Some(cwd) = &working_dir {
+                admission::check_working_dir(conn, &room, row.folder_id, cwd).await?;
+            }
         }
         let db = conn.clone();
         run_blocking(move || {
@@ -317,6 +385,8 @@ impl GroupChatPrompt {
                 conversation_id,
                 db,
                 web,
+                binding_rev: room.binding_rev,
+                working_dir,
                 task_content: context.task_content,
                 lease,
             })))
@@ -376,6 +446,10 @@ impl GroupChatPrompt {
 
 #[async_trait::async_trait]
 impl PromptReceiptSink for GroupChatPrompt {
+    fn holds_room_send_lease(&self) -> bool {
+        true
+    }
+
     async fn attempted(&self, op_id: &str) -> Result<(), String> {
         debug_assert_eq!(self.operation.token, op_id);
         let op = self.operation.clone();
@@ -391,12 +465,20 @@ impl PromptReceiptSink for GroupChatPrompt {
         let content = task_markdown(&self.task_content);
         let result = async {
             let lock = op.lock().await?;
-            let room = read_room(&op.dir, &op.room_id).await?;
-            require_active(&room).map_err(command_error)?;
+            let room = binding::recover_under_lock(
+                &self.db,
+                &op.dir,
+                read_room(&op.dir, &op.room_id).await?,
+            )
+            .await?;
+            binding::check_binding_rev(&room, self.binding_rev)?;
             if room.conversation_id != Some(conversation_id) {
                 return Err(command_error(DbError::GroupChatSessionChanged));
             }
-            verify_live_binding(&self.db, &room.id, conversation_id, false).await?;
+            let row = verify_live_binding(&self.db, &room.id, conversation_id, false).await?;
+            if let Some(cwd) = &self.working_dir {
+                admission::check_working_dir(&self.db, &room, row.folder_id, cwd).await?;
+            }
             run_blocking(move || {
                 let _lock = lock;
                 let mut receipts = op.read()?;
@@ -621,11 +703,14 @@ mod tests {
                     context: GroupChatPromptContext {
                         room_id: self.room.id.clone(),
                         task_content: task.into(),
+                        expected_binding_rev: 0,
                     },
                 },
                 token.into(),
                 self.cid,
                 conn_id.into(),
+                None,
+                None,
             )
             .await
             .unwrap()

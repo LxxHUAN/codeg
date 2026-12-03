@@ -54,6 +54,8 @@ export function waitForGroupChatConnection(
     let finished = !connect
     let seen = false
     let settled = false
+    let sawTargetPending = false
+    let pendingHandoffTimer: ReturnType<typeof setTimeout> | null = null
     const timeout = messages.timeout
     const timer = timeout
       ? setTimeout(
@@ -66,6 +68,7 @@ export function waitForGroupChatConnection(
     function cleanup() {
       settled = true
       if (timer !== null) clearTimeout(timer)
+      if (pendingHandoffTimer !== null) clearTimeout(pendingHandoffTimer)
       unsubscribe()
       signal?.removeEventListener("abort", abort)
     }
@@ -92,8 +95,14 @@ export function waitForGroupChatConnection(
 
     function inspect() {
       if (settled) return
-      const conn = store.getConnection(key)
+      const current = store.getConnection(key)
+      const conn =
+        current?.workingDir === cwd && current.agentType === agentType
+          ? current
+          : undefined
       const pending = store.getConnectPending(key)
+      if (pending?.workingDir === cwd && pending.agentType === agentType)
+        sawTargetPending = true
       // A reconnect first tears down the old connection. Its stale error
       // and that initial removal belong to the previous attempt.
       const previousConnection = conn?.connectionId === previous?.connectionId
@@ -109,6 +118,18 @@ export function waitForGroupChatConnection(
       )
         return
       if (!conn) {
+        if (!seen && finished && !pending && sawTargetPending) {
+          // The provider can clear the pending marker immediately before it
+          // starts a queued replacement. Wait for that handoff to run.
+          sawTargetPending = false
+          if (pendingHandoffTimer === null)
+            pendingHandoffTimer = setTimeout(() => {
+              pendingHandoffTimer = null
+              inspect()
+            }, 0)
+          return
+        }
+        if (pendingHandoffTimer !== null) return
         if (seen || (finished && !pending)) {
           const failure = store.getConnectError(key)
           rejectWith(

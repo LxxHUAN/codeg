@@ -4114,18 +4114,30 @@ pub async fn conversations_bound_to_tasks(
     conn: &DatabaseConnection,
     conversation_ids: &[i32],
 ) -> Result<std::collections::HashSet<i32>, DbError> {
+    Ok(task_bindings_for_conversations(conn, conversation_ids)
+        .await?
+        .into_iter()
+        .map(|(_, conversation_id)| conversation_id)
+        .collect())
+}
+
+pub(crate) async fn task_bindings_for_conversations<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    conversation_ids: &[i32],
+) -> Result<Vec<(i32, i32)>, DbError> {
     if conversation_ids.is_empty() {
         return Ok(Default::default());
     }
-    let rows: Vec<Option<i32>> = work_task::Entity::find()
+    let rows: Vec<(i32, i32)> = work_task::Entity::find()
         .select_only()
+        .column(work_task::Column::Id)
         .column(work_task::Column::ConversationId)
-        .filter(work_task::Column::ConversationId.is_in(conversation_ids.to_vec()))
+        .filter(work_task::Column::ConversationId.is_in(conversation_ids.iter().copied()))
         .filter(work_task::Column::DeletedAt.is_null())
         .into_tuple()
         .all(conn)
         .await?;
-    Ok(rows.into_iter().flatten().collect())
+    Ok(rows)
 }
 
 /// Tasks in a status that is actively using their worktree — mid-run or

@@ -71,6 +71,7 @@ mod m20261130_000001_model_provider_protocols;
 mod m20261130_000001_todo_write_version;
 mod m20261130_000002_todo_turn_receipts;
 mod m20261202_000001_group_chat_conversation_owner;
+mod m20261202_000004_group_chat_binding_recovery;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -148,6 +149,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261130_000001_todo_write_version::Migration),
             Box::new(m20261130_000002_todo_turn_receipts::Migration),
             Box::new(m20261202_000001_group_chat_conversation_owner::Migration),
+            Box::new(m20261202_000004_group_chat_binding_recovery::Migration),
         ]
     }
 }

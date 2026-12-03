@@ -5,6 +5,7 @@ use crate::acp::{
 };
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(crate) struct RoomAcpTarget {
     conn: DatabaseConnection,
     data_dir: PathBuf,
@@ -13,6 +14,8 @@ pub(crate) struct RoomAcpTarget {
     pub(crate) room_id: String,
     pub(crate) agent_type: String,
     pub(crate) external_id: Option<String>,
+    pub(crate) binding_rev: Option<i64>,
+    pub(crate) pinned_working_dir: Option<PathBuf>,
 }
 
 impl RoomAcpTarget {
@@ -29,10 +32,16 @@ impl RoomAcpTarget {
             room_id: row.group_room_id?,
             agent_type: row.agent_type,
             external_id: row.external_id,
+            binding_rev: None,
+            pinned_working_dir: None,
         })
     }
 
     pub(crate) async fn lock(&self) -> Result<File, AppCommandError> {
+        self.lock_binding().await.map(|(_, lock, _)| lock)
+    }
+
+    async fn lock_binding(&self) -> Result<(PathBuf, File, GroupChatRoom), AppCommandError> {
         let gone = |error: AppCommandError| {
             if matches!(error.code, AppErrorCode::NotFound) {
                 command_error(DbError::RoomDeleting)
@@ -43,8 +52,15 @@ impl RoomAcpTarget {
         let (dir, lock) = lock_registered_room(&self.data_dir, &self.room_id)
             .await
             .map_err(gone)?;
-        let room = read_room(&dir, &self.room_id).await.map_err(gone)?;
-        require_active(&room).map_err(command_error)?;
+        let room = binding::recover_under_lock(
+            &self.conn,
+            &dir,
+            read_room(&dir, &self.room_id).await.map_err(gone)?,
+        )
+        .await?;
+        if let Some(rev) = self.binding_rev {
+            binding::check_binding_rev(&room, rev)?;
+        }
         if room.conversation_id != Some(self.conversation_id) {
             return Err(command_error(DbError::GroupChatSessionChanged));
         }
@@ -53,49 +69,118 @@ impl RoomAcpTarget {
         if binding.folder_id != self.folder_id {
             return Err(command_error(DbError::GroupChatSessionChanged));
         }
-        Ok(lock)
+        Ok((dir, lock, room))
     }
 
     pub(crate) async fn lock_for_working_dir(
         &self,
         working_dir: Option<&Path>,
     ) -> Result<File, AcpError> {
-        let lock = self.lock().await?;
-        let working_dir = working_dir
-            .filter(|path| path.is_absolute())
-            .ok_or(AcpError::GroupChatSessionChanged)?
-            .to_owned();
-        let folder = folder_service::get_folder_by_id(&self.conn, self.folder_id)
-            .await
-            .map_err(command_error)?
-            .ok_or(AcpError::GroupChatSessionChanged)?;
-        let same_dir = run_blocking(move || {
-            let saved = Path::new(&folder.path);
-            Ok(saved.is_absolute()
-                && matches!(
-                    (working_dir.canonicalize(), saved.canonicalize()),
-                    (Ok(requested), Ok(saved)) if requested == saved && saved.is_dir()
-                ))
-        })
-        .await?;
-        if !same_dir {
+        let (_, lock, room) = self.lock_binding().await?;
+        let working_dir = working_dir.ok_or(AcpError::GroupChatSessionChanged)?;
+        let canonical = check_working_dir(&self.conn, &room, self.folder_id, working_dir).await?;
+        if self
+            .pinned_working_dir
+            .as_ref()
+            .is_some_and(|pinned| pinned != &canonical)
+        {
             return Err(AcpError::GroupChatSessionChanged);
         }
         Ok(lock)
     }
 
-    pub(crate) fn into_prompt_receipt(self) -> PromptReceipt {
+    async fn pin_for_connection(&mut self, cwd: Option<&Path>) -> Result<File, AcpError> {
+        let (_, lock, room) = self.lock_binding().await?;
+        let cwd = cwd.ok_or(AcpError::GroupChatSessionChanged)?;
+        let canonical = check_working_dir(&self.conn, &room, self.folder_id, cwd).await?;
+        self.pinned_working_dir = Some(canonical);
+        self.binding_rev = Some(room.binding_rev);
+        Ok(lock)
+    }
+
+    /// Check and reserve with the same .room lock. Without the lease a
+    /// second process could move the room after the final check but before
+    /// an ordinary ACP prompt was sent.
+    pub(crate) async fn lock_for_prompt(
+        &mut self,
+        cwd: Option<&Path>,
+        connection_rev: i64,
+        ordinary: bool,
+    ) -> Result<(File, Option<PromptReceipt>), AcpError> {
+        self.binding_rev = Some(connection_rev);
+        let (dir, lock, room) = self.lock_binding().await?;
+        let cwd = cwd.ok_or(AcpError::GroupChatSessionChanged)?;
+        let canonical = check_working_dir(&self.conn, &room, self.folder_id, cwd).await?;
+        if simplify_verbatim_path(cwd) != canonical {
+            return Err(AcpError::GroupChatSessionChanged);
+        }
+        self.pinned_working_dir = Some(canonical);
+        let receipt = if ordinary {
+            let lease = send::RoomSendLease::acquire(dir, self.room_id.clone()).await?;
+            Some(self.prompt_receipt(cwd.to_owned(), lease))
+        } else {
+            None
+        };
+        Ok((lock, receipt))
+    }
+
+    fn prompt_receipt(&self, cwd: PathBuf, lease: send::RoomSendLease) -> PromptReceipt {
         PromptReceipt {
             op_id: self.conversation_id.to_string(),
-            sink: Arc::new(self),
+            sink: Arc::new(OrdinaryRoomPrompt {
+                target: self.clone(),
+                cwd,
+                _lease: lease,
+            }),
         }
     }
 }
 
+pub(super) async fn check_working_dir(
+    conn: &DatabaseConnection,
+    room: &GroupChatRoom,
+    folder_id: i32,
+    working_dir: &Path,
+) -> Result<PathBuf, AppCommandError> {
+    let changed = || command_error(DbError::GroupChatSessionChanged);
+    if room.folder_id.is_some_and(|id| id != folder_id) {
+        return Err(changed());
+    }
+    let folder = folder_service::get_folder_by_id(conn, folder_id)
+        .await?
+        .ok_or_else(changed)?;
+    if room.folder_id.is_some() && folder.kind != crate::db::entities::folder::FolderKind::Regular {
+        return Err(changed());
+    }
+    let working_dir = working_dir.to_owned();
+    let workspace = room.folder_id.and(room.workspace_path.clone());
+    run_blocking(move || {
+        let canonical = canonical_workspace(&working_dir).ok();
+        let registered = canonical_workspace(Path::new(&folder.path)).ok();
+        Ok(canonical
+            .filter(|cwd| Some(cwd) == registered.as_ref())
+            .map(|cwd| simplify_verbatim_path(&cwd))
+            .filter(|cwd| workspace.is_none_or(|path| cwd == Path::new(&path))))
+    })
+    .await?
+    .ok_or_else(changed)
+}
+
+struct OrdinaryRoomPrompt {
+    target: RoomAcpTarget,
+    cwd: PathBuf,
+    _lease: send::RoomSendLease,
+}
+
 #[async_trait::async_trait]
-impl PromptReceiptSink for RoomAcpTarget {
+impl PromptReceiptSink for OrdinaryRoomPrompt {
+    fn holds_room_send_lease(&self) -> bool {
+        true
+    }
+
     async fn attempted(&self, _op_id: &str) -> Result<(), String> {
-        self.lock()
+        self.target
+            .lock_for_working_dir(Some(&self.cwd))
             .await
             .map(drop)
             .map_err(|error| error.to_string())
@@ -140,8 +225,8 @@ pub(crate) async fn acp_connect_target(
             let saved_session = row.external_id.as_deref();
             let session_matches = saved_session.is_none_or(|saved| session_id == Some(saved));
             let matched_session = saved_session.is_some() && session_matches;
-            if let Some(owned) = RoomAcpTarget::from_row(conn, data_dir, row) {
-                let _lock = owned.lock_for_working_dir(working_dir).await?;
+            if let Some(mut owned) = RoomAcpTarget::from_row(conn, data_dir, row) {
+                let _lock = owned.pin_for_connection(working_dir).await?;
                 if !agent_matches || !session_matches {
                     return Err(AcpError::GroupChatSessionChanged);
                 }
@@ -159,8 +244,8 @@ pub(crate) async fn acp_connect_target(
             .one(conn)
             .await
             .map_err(|error| command_error(error.into()))?;
-        if let Some(owned) = row.and_then(|row| RoomAcpTarget::from_row(conn, data_dir, row)) {
-            let _lock = owned.lock_for_working_dir(working_dir).await?;
+        if let Some(mut owned) = row.and_then(|row| RoomAcpTarget::from_row(conn, data_dir, row)) {
+            let _lock = owned.pin_for_connection(working_dir).await?;
             if id.is_some_and(|id| id > 0 && id != owned.conversation_id) {
                 return Err(AcpError::GroupChatSessionChanged);
             }

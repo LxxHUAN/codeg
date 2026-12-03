@@ -30,7 +30,7 @@ pub const DEFAULT_FOLDER_COLOR: &str = "inherit";
 /// The folder side is deliberately unfiltered — worktree children and hidden
 /// chat folders count too — so the result only ever moves forward. That is the
 /// pre-groups behavior, kept as-is.
-async fn next_sort_order(conn: &DatabaseConnection) -> Result<i32, DbError> {
+async fn next_sort_order<C: ConnectionTrait>(conn: &C) -> Result<i32, DbError> {
     let max_folder = folder::Entity::find()
         .order_by_desc(folder::Column::SortOrder)
         .one(conn)
@@ -211,8 +211,8 @@ async fn add_folder_inner(
 ///   back in their sidebar.
 /// - A new row starts `is_open = false`. It still takes a `sort_order` so that
 ///   opening it later (deliberately, by the user) lands it in a sane position.
-pub async fn ensure_folder_for_path(
-    conn: &DatabaseConnection,
+pub async fn ensure_folder_for_path<C: ConnectionTrait>(
+    conn: &C,
     path: &str,
 ) -> Result<FolderHistoryEntry, DbError> {
     ensure_folder_inner(conn, path, None).await
@@ -239,8 +239,8 @@ pub async fn is_open(conn: &DatabaseConnection, folder_id: i32) -> Result<bool, 
         .is_some_and(|row| row.is_open))
 }
 
-async fn ensure_folder_inner(
-    conn: &DatabaseConnection,
+async fn ensure_folder_inner<C: ConnectionTrait>(
+    conn: &C,
     path: &str,
     parent_on_insert: Option<i32>,
 ) -> Result<FolderHistoryEntry, DbError> {

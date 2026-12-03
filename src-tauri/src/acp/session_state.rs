@@ -305,6 +305,11 @@ pub struct SessionState {
     pub pending_permission: Option<PendingPermissionState>,
     pub(crate) pending_todo_turn: Option<super::todo_turn_queue::PendingTodoCompletion>,
     pub(crate) group_prompt_in_flight: bool,
+    /// Keep the room send lease visible to other processes while a group
+    /// turn's reported child or background work still uses the old cwd.
+    pub(crate) group_chat_activity: Option<crate::acp::prompt_receipt::PromptReceipt>,
+    /// Highest completed turn inspected by the running transcript watcher.
+    pub(crate) group_chat_background_scan: Option<u64>,
 
     /// The agent's in-flight `ask_user_question` (one set of multiple-choice
     /// questions awaiting the user's answer). Set by `QuestionRequest`, cleared
@@ -591,6 +596,8 @@ pub struct SessionState {
     /// conversation (`ConnectionManager::bind_selection_conversation`).
     /// Backend-internal; not serialized.
     pub selection_conversation_id: Option<i32>,
+    /// Room binding captured when this process was launched or attached.
+    pub(crate) group_chat_binding_rev: Option<i64>,
     /// A mode the user picked in a tab's composer that the tab applies at its
     /// next send (legacy-modes picks are deferred to send time), recorded so a
     /// close-and-reopen without sending keeps the pick. Never sent to the
@@ -1066,6 +1073,8 @@ impl SessionState {
             pending_permission: None,
             pending_todo_turn: None,
             group_prompt_in_flight: false,
+            group_chat_activity: None,
+            group_chat_background_scan: None,
             pending_question: None,
             pending_plan_approval: None,
             ask_delegate: None,
@@ -1104,6 +1113,7 @@ impl SessionState {
             selectors_ready: false,
             selectors_settling: true,
             selection_conversation_id: None,
+            group_chat_binding_rev: None,
             composer_mode_id: None,
             composer_mode_touched: false,
             selection_finalized: false,
@@ -1222,7 +1232,43 @@ impl SessionState {
             _ => None,
         };
         self.apply_event_inner(payload);
+        if self.group_chat_activity.is_some() {
+            if matches!(payload, AcpEvent::TurnComplete { .. })
+                && self.group_chat_pending_scan().is_some()
+            {
+                self.wire_title_wake.notify_one();
+            }
+            self.release_group_chat_activity(matches!(payload, AcpEvent::Error { terminal: true, .. }));
+        }
         self.track_turn_files(payload, was_prompting, tool_call_before);
+    }
+
+    pub(crate) fn group_chat_pending_scan(&self) -> Option<u64> {
+        self.group_chat_activity.as_ref()?;
+        (self.group_chat_background_scan? < self.turns_completed).then_some(self.turns_completed)
+    }
+
+    pub(crate) fn finish_group_chat_scan(&mut self, completed_turns: u64) {
+        if let Some(seen) = &mut self.group_chat_background_scan {
+            *seen = (*seen).max(completed_turns);
+        }
+        self.release_group_chat_activity(false);
+    }
+
+    fn release_group_chat_activity(&mut self, terminal: bool) {
+        if terminal
+            || matches!(self.status, ConnectionStatus::Error | ConnectionStatus::Disconnected)
+            || (!self.turn_in_flight
+                && self.status != ConnectionStatus::Prompting
+                && self.group_chat_pending_scan().is_none()
+                && self.delegated_children.is_empty()
+                && self.pending_permission.is_none()
+                && !self.has_active_background_work(Utc::now())
+                && self.remote_control.as_ref().is_none_or(|remote| remote.at_startup)
+                && !self.goal_active)
+        {
+            self.group_chat_activity = None;
+        }
     }
 
     /// Keep `crate::agent_turn_files` in step with this connection: a turn
