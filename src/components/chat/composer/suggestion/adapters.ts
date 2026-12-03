@@ -19,7 +19,7 @@ function joinPath(root: string, relative: string): string {
 
 /** Workspace file → file reference (uri built from the workspace root). */
 export function fileToSuggestion(
-  entry: FlatFileEntry,
+  entry: Pick<FlatFileEntry, "name" | "relativePath" | "kind">,
   workspaceRoot: string
 ): SuggestionItem {
   return {

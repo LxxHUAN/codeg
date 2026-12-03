@@ -22,7 +22,9 @@ import {
 } from "@/lib/delegation-status"
 import { toFolderRelativePath } from "@/lib/file-path-display"
 import { parseLocalFileTarget } from "@/lib/link-classify"
+import { canStartMentionAt } from "@/lib/mention-prefix"
 import { joinFsPath } from "@/lib/path-utils"
+import { tokenizeReferenceLinks } from "@/lib/reference-link"
 import {
   isUnsettledToolCall,
   toolStatusUnsettled,
@@ -176,6 +178,58 @@ function memberPrompt(
   return roleCard ? `${profile}\n  角色卡\n${roleCard}` : profile
 }
 
+const BARE_MENTION_END =
+  /^(?:$|\s|[，。！？、；：）】》」』]|[,.!?;:)\]}](?:\s|$))/u
+
+export function resolveGroupChatMentions(
+  text: string,
+  members: readonly GroupMemberSpec[],
+  selectedMemberIds: string[],
+  leadName?: string
+): { memberIds: string[]; ambiguous: boolean } {
+  // A picked chip already consumed its trigger. Even if its ID has since been
+  // removed, admission is by ID and must never substitute a name from the text.
+  if (selectedMemberIds.length > 0)
+    return { memberIds: selectedMemberIds, ambiguous: false }
+  if (!text.includes("@")) return { memberIds: [], ambiguous: false }
+
+  const membersByName = new Map<string, string[]>()
+  for (const { name, id } of members) {
+    if (!name) continue
+    const ids = membersByName.get(name)
+    if (ids) ids.push(id)
+    else membersByName.set(name, [id])
+  }
+  const names = [...membersByName.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  if (names.length === 0) return { memberIds: [], ambiguous: false }
+
+  const mentions = new RegExp("@(" + names.join("|") + ")", "gu")
+  const memberIds = new Set<string>()
+  let ambiguous = false
+  let offset = 0
+  for (const token of tokenizeReferenceLinks(text)) {
+    if (token.type === "link") {
+      offset += token.raw.length
+      continue
+    }
+    for (const match of token.value.matchAll(mentions)) {
+      const start = offset + match.index
+      if (
+        !canStartMentionAt(text, start) ||
+        !BARE_MENTION_END.test(text.slice(start + match[0].length))
+      )
+        continue
+      const ids = membersByName.get(match[1])
+      if (ids?.length === 1 && match[1] !== leadName) memberIds.add(ids[0])
+      else ambiguous = true
+    }
+    offset += token.value.length
+  }
+  return { memberIds: [...memberIds], ambiguous }
+}
+
 export function buildGroupChatInternalContext(
   room: GroupChatRoom,
   options: { isFirstTurn?: boolean; mentionMemberIds?: readonly string[] } = {}
@@ -219,6 +273,7 @@ export function buildGroupChatInternalContext(
     "",
     "## 响应规则",
     mentionRule,
+    "定向点名以此处列出的成员 ID 为准，正文中的其他 @ 字样按普通文本理解。",
     "",
     "## 协作 Wiki",
     `绝对路径 ${room.collabDir}`,

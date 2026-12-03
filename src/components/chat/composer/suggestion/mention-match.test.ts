@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 
+import { canStartMentionAt as plainMentionPrefix } from "@/lib/mention-prefix"
+
 import { canStartMentionAt } from "./mention-match"
 
 /** `@` appended to `prefix`, asked about at the `@`'s own offset. */
@@ -8,6 +10,19 @@ function afterPrefix(prefix: string): boolean {
 }
 
 describe("canStartMentionAt", () => {
+  it.each([
+    ["请@name and keep this", 1, true],
+    ["previous line\n@name", 14, true],
+    ["reply2@name", 6, false],
+    ["local_@name", 6, false],
+    ["user@name", 4, false],
+  ])(
+    "checks the character just before offset %s %s",
+    (text, offset, allowed) => {
+      expect(plainMentionPrefix(text, offset)).toBe(allowed)
+    }
+  )
+
   it("allows the start of the text node and any whitespace", () => {
     // Index 0 is also where an `@` typed right after a reference badge or a
     // hard break lands: each starts a fresh text node.

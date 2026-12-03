@@ -34,11 +34,13 @@ use crate::acp::types::{
     AcpEvent, AgentOptionsSnapshot, ConfigStaleKind, ConnectionInfo, ConnectionStatus,
     ForkResultInfo, PermissionAnswerOrigin, PromptCapabilitiesInfo, PromptInputBlock,
 };
+use crate::app_error::AppCommandError;
 use crate::db::entities::conversation::{self, ConversationKind, ConversationStatus};
 use crate::db::service::conversation_service;
 use crate::db::AppDatabase;
 use crate::group_chat::{owned_acp_target, GroupChatPrompt, GroupChatPromptSource};
 use crate::models::agent::AgentType;
+use crate::models::group_chat::MENTION_MEMBERS_REMOVED_KEY;
 use super::todo_turn_queue::{PendingTodoCompletion, PreviousTurn, TodoTurnQueue, CONTEXT_WAIT};
 use crate::db::service::todo_service;
 use crate::web::event_bridge::{emit_with_state, emit_with_state_gated, EventEmitter};
@@ -1841,6 +1843,22 @@ impl ConnectionManager {
             .as_ref()
             .and(connected_dir.as_ref())
             .map(|_| connected_rev);
+        let mention_ids = group_chat
+            .as_ref()
+            .and_then(|source| source.context.mention_member_ids.as_deref());
+        // Older room clients can supply internal context without structured IDs.
+        if (group_chat.is_some() || room_target.is_some())
+            && mention_ids.is_none_or(|ids| ids.is_empty())
+            && internal_context.as_deref().is_some_and(|context| {
+                context.contains("【强制点名约束】") || context.contains("（成员不可用）")
+            })
+        {
+            return Err(AppCommandError::invalid_input(
+                "Directed group chat mentions require member IDs",
+            )
+            .with_i18n(MENTION_MEMBERS_REMOVED_KEY, Default::default())
+            .into());
+        }
         let mut suffix = Vec::new();
         if let Some(context) = internal_context.filter(|text| !text.trim().is_empty()) {
             append_group_chat_context(&mut suffix, &context);
@@ -1869,6 +1887,11 @@ impl ConnectionManager {
             )
             .await
             .map_err(|error| match error.code {
+                crate::app_error::AppErrorCode::InvalidInput
+                    if error.i18n_key.as_deref() == Some(MENTION_MEMBERS_REMOVED_KEY) =>
+                {
+                    error.into()
+                }
                 crate::app_error::AppErrorCode::RoomDeleting
                 | crate::app_error::AppErrorCode::RoomLockTimeout
                 | crate::app_error::AppErrorCode::GroupChatSessionChanged
@@ -8447,6 +8470,7 @@ mod tests {
                 room_id: room.id.clone(),
                 task_content: "Check evidence".into(),
                 expected_binding_rev: 0,
+                mention_member_ids: None,
             },
         };
 
@@ -8480,6 +8504,51 @@ mod tests {
             state.selectors_ready = true;
             state.external_id = Some("group-agent-session".into());
         }
+        let mut invalid_source = source();
+        invalid_source.context.mention_member_ids = Some(vec!["missing-member".into()]);
+        let mut empty_ids = source();
+        empty_ids.context.mention_member_ids = Some(vec![]);
+        for (token, context, group_chat) in [
+            ("invalid-group-mention", None, Some(invalid_source)),
+            ("missing-mention-ids", Some("【强制点名约束】"), Some(source())),
+            ("empty-mention-ids", Some("【强制点名约束】"), Some(empty_ids)),
+            ("unavailable-mention", Some("（成员不可用）"), Some(source())),
+            ("legacy-group-mention", Some("【强制点名约束】"), None),
+        ] {
+            let rejected = mgr
+                .send_user_prompt(
+                    &db,
+                    conn_id,
+                    blocks.clone(),
+                    Some(folder_id),
+                    Some(cid),
+                    Some(token.into()),
+                    None,
+                    Some(true),
+                    context.map(str::to_owned),
+                    group_chat,
+                    &path,
+                )
+                .await
+                .expect_err(token);
+            // Web and Desktop both serialize the structured admission error.
+            let http_error = rejected.group_chat_command_error().unwrap();
+            assert!(matches!(
+                http_error.code,
+                crate::app_error::AppErrorCode::InvalidInput
+            ));
+            assert_eq!(
+                http_error.i18n_key.as_deref(),
+                Some(crate::models::group_chat::MENTION_MEMBERS_REMOVED_KEY)
+            );
+            assert_eq!(serde_json::to_value(&rejected).unwrap()["code"], "invalid_input");
+            assert!(commands.try_recv().is_err());
+            assert!(group_chat_send_receipt(path.clone(), room.id.clone(), token.into())
+                .await
+                .unwrap()
+                .is_none());
+        }
+
         let send = || {
             mgr.send_user_prompt(
                 &db,

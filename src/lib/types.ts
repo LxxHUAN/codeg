@@ -9537,6 +9537,7 @@ export interface GroupChatPromptContext {
   roomId: string
   taskContent: string
   expectedBindingRev?: string
+  mentionMemberIds?: string[]
 }
 
 export interface GroupChatFolderTarget {

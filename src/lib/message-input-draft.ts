@@ -6,6 +6,11 @@ import { sanitizeComposerDraftDoc } from "./composer-draft-sanitize"
 
 interface PersistedDraftState {
   text: string
+  selectedMemberIds?: string[]
+}
+
+export interface GroupChatDraft extends PersistedDraftState {
+  selectedMemberIds: string[]
 }
 
 /** v2 draft payload: the composer's Tiptap document (preserves reference badges,
@@ -16,9 +21,9 @@ interface PersistedDraftStateV2 {
 
 const STORAGE_PREFIX = "codeg:message-input-draft:v1"
 const STORAGE_PREFIX_V2 = "codeg:message-input-draft:v2"
-const draftTextCache = new Map<string, string>()
+const draftTextCache = new Map<string, PersistedDraftState>()
 const draftDocCache = new Map<string, JSONContent>()
-const pendingPersistDrafts = new Map<string, string>()
+const pendingPersistDrafts = new Map<string, PersistedDraftState>()
 const pendingPersistDocs = new Map<string, JSONContent>()
 let idlePersistHandle: number | null = null
 let persistenceListenersBound = false
@@ -57,11 +62,11 @@ function flushPendingDraftPersistence(): void {
   pendingPersistDocs.clear()
   idlePersistHandle = null
 
-  for (const [draftKey, text] of textEntries) {
+  for (const [draftKey, draft] of textEntries) {
     try {
       localStorage.setItem(
         storageKeyForDraftKey(draftKey),
-        JSON.stringify({ text })
+        JSON.stringify(draft)
       )
     } catch {
       // Ignore storage quota/permission failures.
@@ -249,33 +254,93 @@ export function sweepOrphanDraftKeys(
 }
 
 export function loadMessageInputDraft(draftKey: string): string | null {
+  return loadTextDraft(draftKey)?.text ?? null
+}
+
+export function loadGroupChatDraft(draftKey: string): GroupChatDraft | null {
+  const draft = loadTextDraft(draftKey, true)
+  return draft
+    ? { text: draft.text, selectedMemberIds: draft.selectedMemberIds ?? [] }
+    : null
+}
+
+function loadTextDraft(
+  draftKey: string,
+  allowLegacyString = false
+): PersistedDraftState | null {
   const cached = draftTextCache.get(draftKey)
-  if (typeof cached === "string") return cached
+  if (cached) return cached
   if (typeof window === "undefined") return null
 
   try {
     const raw = localStorage.getItem(storageKeyForDraftKey(draftKey))
     if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<PersistedDraftState>
-    if (typeof parsed.text !== "string") return null
-    draftTextCache.set(draftKey, parsed.text)
-    return parsed.text
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      if (!allowLegacyString) return null
+      parsed = raw
+    }
+    let draft: PersistedDraftState
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "text" in parsed &&
+      typeof parsed.text === "string"
+    ) {
+      draft = { text: parsed.text }
+      if (
+        "selectedMemberIds" in parsed &&
+        Array.isArray(parsed.selectedMemberIds)
+      ) {
+        draft.selectedMemberIds = [
+          ...new Set(
+            parsed.selectedMemberIds.filter(
+              (id): id is string => typeof id === "string" && id.length > 0
+            )
+          ),
+        ]
+      }
+    } else if (allowLegacyString) {
+      draft = { text: typeof parsed === "string" ? parsed : raw }
+    } else {
+      return null
+    }
+    draftTextCache.set(draftKey, draft)
+    return draft
   } catch {
     return null
   }
 }
 
 export function saveMessageInputDraft(draftKey: string, text: string): void {
-  if (text.length === 0) {
+  saveTextDraft(draftKey, { text })
+}
+
+export function saveGroupChatDraft(
+  draftKey: string,
+  { text, selectedMemberIds }: GroupChatDraft
+): void {
+  saveTextDraft(draftKey, { text, selectedMemberIds })
+}
+
+function saveTextDraft(draftKey: string, draft: PersistedDraftState): void {
+  if (!draft.text && !draft.selectedMemberIds?.length) {
     clearMessageInputDraft(draftKey)
     return
   }
 
-  if (draftTextCache.get(draftKey) === text) return
-  draftTextCache.set(draftKey, text)
+  const cached = draftTextCache.get(draftKey)
+  if (
+    cached?.text === draft.text &&
+    cached.selectedMemberIds === draft.selectedMemberIds
+  )
+    return
+  draftTextCache.set(draftKey, draft)
   if (typeof window === "undefined") return
 
-  pendingPersistDrafts.set(draftKey, text)
+  pendingPersistDrafts.set(draftKey, draft)
   scheduleDraftPersistence()
 }
 

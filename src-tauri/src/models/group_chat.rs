@@ -98,13 +98,17 @@ pub struct GroupChatBinding {
     pub first_turn: bool,
 }
 
-#[derive(Debug, Deserialize)]
+pub(crate) const MENTION_MEMBERS_REMOVED_KEY: &str = "GroupChat.mentionMembersRemoved";
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatPromptContext {
     pub room_id: String,
     pub task_content: String,
     #[serde(default, with = "decimal_revision")]
     pub expected_binding_rev: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_member_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

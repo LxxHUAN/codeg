@@ -17,6 +17,7 @@ import {
   isSupportedGroupLeadAgent,
   parseRoundRoleHeader,
   resolveEffectiveSinglePolicy,
+  resolveGroupChatMentions,
 } from "./group-chat-prompt"
 
 const lead: GroupMemberSpec = {
@@ -142,6 +143,40 @@ describe("group chat execution policy", () => {
 })
 
 describe("group chat orchestration prompts", () => {
+  it("keeps a picked ID even when the body names a different current member", () => {
+    expect(
+      resolveGroupChatMentions("@Reviewer inspect", room.members, ["removed"])
+    ).toEqual({
+      memberIds: ["removed"],
+      ambiguous: false,
+    })
+  })
+
+  it("treats a bare name shared with the lead as ambiguous", () => {
+    expect(
+      resolveGroupChatMentions(
+        "@Reviewer inspect",
+        room.members,
+        [],
+        "Reviewer"
+      )
+    ).toEqual({ memberIds: [], ambiguous: true })
+  })
+
+  it("matches complete names and treats file labels and longer words as plain text", () => {
+    const members = [
+      { ...author, name: "开发" },
+      { ...reviewer, name: "开发 审查" },
+    ]
+    expect(
+      resolveGroupChatMentions(
+        "请@开发，先看文件。参见 [草稿 @开发 审查](file:///repo/draft.md)；@开发 审查员",
+        members,
+        []
+      )
+    ).toEqual({ memberIds: ["author"], ambiguous: false })
+  })
+
   it("assigns actual agents and defines the round and Wiki protocol in group mode", () => {
     const prompt = buildGroupChatInternalContext({
       ...room,

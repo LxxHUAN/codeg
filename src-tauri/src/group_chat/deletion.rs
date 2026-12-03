@@ -581,6 +581,7 @@ mod tests {
                     room_id: room.id.clone(),
                     task_content: "A queued task".into(),
                     expected_binding_rev: 0,
+                    mention_member_ids: None,
                 },
                 web: false,
             },

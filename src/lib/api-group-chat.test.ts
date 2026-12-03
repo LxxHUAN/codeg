@@ -181,6 +181,7 @@ it.each(["desktop", "web"] as const)(
         roomId,
         taskContent: "Review",
         expectedBindingRev: "9007199254740994",
+        mentionMemberIds: ["reviewer-2"],
       }
       await acpPrompt("acp-group", blocks, 2, 3, clientMessageId, null, false, {
         groupChatContext,

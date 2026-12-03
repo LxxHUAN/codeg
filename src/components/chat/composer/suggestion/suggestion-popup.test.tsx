@@ -114,6 +114,69 @@ function popupLayer() {
 }
 
 describe("SuggestionPopup", () => {
+  it("navigates header rows and the file tab in their displayed order", async () => {
+    const chooseMember = vi.fn()
+    const activeOption = vi.fn()
+    const { ref, onSelect } = mountPopup({
+      tabs: ["file"],
+      headerGroups: [
+        {
+          id: "members",
+          label: "Group members",
+          items: [
+            { id: "review-a", label: "Review", detail: "QA · Codex" },
+            { id: "review-b", label: "Review", detail: "Lead · Claude Code" },
+          ],
+          onSelect: chooseMember,
+        },
+      ],
+      onActiveOptionChange: activeOption,
+    })
+    const first = screen.getByRole("option", { name: "Review QA · Codex" })
+    const second = screen.getByRole("option", {
+      name: "Review Lead · Claude Code",
+    })
+    const file = await screen.findByRole("option", { name: /alpha.md/ })
+    expect(first).toHaveAttribute("aria-selected", "true")
+    expect(first.compareDocumentPosition(screen.getByRole("tablist"))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING
+    )
+    act(() => void ref.current?.onKeyDown(key("ArrowDown")))
+    expect(second).toHaveAttribute("aria-selected", "true")
+    expect(activeOption).toHaveBeenLastCalledWith(second.id)
+    expect(ref.current?.onKeyDown(key("Tab", true))).toBe(false)
+    expect(chooseMember).not.toHaveBeenCalled()
+    act(() => void ref.current?.onKeyDown(key("Tab")))
+    expect(chooseMember).toHaveBeenCalledWith("review-b", state.range)
+    act(() => void ref.current?.onKeyDown(key("ArrowDown")))
+    expect(file).toHaveAttribute("aria-selected", "true")
+    act(() => void ref.current?.onKeyDown(key("Enter")))
+    expect(onSelect).toHaveBeenCalledWith(fileRef, state.range)
+  })
+
+  it("supports a header-only picker without fetching or adding reference tabs", async () => {
+    const search = vi.fn(emptySearch)
+    const chooseMember = vi.fn()
+    const { ref } = mountPopup({
+      search,
+      tabs: [],
+      headerGroups: [
+        {
+          id: "members",
+          label: "Group members",
+          items: [{ id: "review", label: "Reviewer" }],
+          onSelect: chooseMember,
+        },
+      ],
+    })
+    expect(screen.queryByRole("tablist")).toBeNull()
+    expect(screen.getByRole("option", { name: "Reviewer" })).toBeVisible()
+    act(() => void ref.current?.onKeyDown(key("Enter")))
+    expect(chooseMember).toHaveBeenCalledWith("review", state.range)
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    expect(search).not.toHaveBeenCalled()
+  })
+
   afterEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()

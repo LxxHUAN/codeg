@@ -10,7 +10,10 @@ use crate::{
         agent_mentions::render_operation_frame,
         prompt_receipt::{PromptReceipt, PromptReceiptSink, ReceiptVia},
     },
-    models::group_chat::{GroupChatPromptContext, GroupChatSendReceipt, GroupChatSendStatus},
+    models::group_chat::{
+        GroupChatPromptContext, GroupChatSendReceipt, GroupChatSendStatus,
+        MENTION_MEMBERS_REMOVED_KEY,
+    },
 };
 
 use GroupChatSendStatus::{Attempted, DeliveryUnknown, NotSent, Queued, Received, Rejected};
@@ -71,6 +74,7 @@ pub(crate) struct GroupChatPrompt {
     binding_rev: i64,
     working_dir: Option<PathBuf>,
     task_content: String,
+    mention_member_ids: Option<Vec<String>>,
     lease: Option<File>,
 }
 
@@ -284,6 +288,22 @@ impl Drop for RoomSendLease {
     }
 }
 
+fn validate_mention_member_ids(
+    room: &GroupChatRoom,
+    ids: Option<&[String]>,
+) -> Result<(), AppCommandError> {
+    if ids.is_some_and(|ids| {
+        ids.iter()
+            .any(|id| !room.members.iter().any(|member| &member.id == id))
+    }) {
+        return Err(AppCommandError::invalid_input(
+            "A selected group member no longer belongs to this room",
+        )
+        .with_i18n(MENTION_MEMBERS_REMOVED_KEY, Default::default()));
+    }
+    Ok(())
+}
+
 impl GroupChatPrompt {
     /// A repeated send returns the original admission without enqueuing twice,
     /// including after the client reconnects to a different ACP connection.
@@ -338,7 +358,14 @@ impl GroupChatPrompt {
                         "Group chat token belongs to a different conversation".into(),
                     ));
                 }
-                return Ok(None);
+                return Ok(Ok(None));
+            }
+            // Existing tokens report their recorded admission. Check member
+            // IDs for new sends before creating a lease or writing a receipt.
+            if let Err(error) =
+                validate_mention_member_ids(&room, context.mention_member_ids.as_deref())
+            {
+                return Ok(Err(error));
             }
             let rejection = if room.conversation_id != Some(conversation_id) {
                 Some("Group chat prompt does not match the room's bound conversation")
@@ -380,7 +407,7 @@ impl GroupChatPrompt {
             if let Some(reason) = rejection {
                 return Err(DbError::Validation(reason.into()));
             }
-            Ok(Some(Arc::new(Self {
+            Ok(Ok(Some(Arc::new(Self {
                 operation: op,
                 conversation_id,
                 db,
@@ -388,10 +415,11 @@ impl GroupChatPrompt {
                 binding_rev: room.binding_rev,
                 working_dir,
                 task_content: context.task_content,
+                mention_member_ids: context.mention_member_ids,
                 lease,
-            })))
+            }))))
         })
-        .await
+        .await?
     }
 
     pub(crate) fn receipt(self: &Arc<Self>) -> PromptReceipt {
@@ -475,6 +503,7 @@ impl PromptReceiptSink for GroupChatPrompt {
             if room.conversation_id != Some(conversation_id) {
                 return Err(command_error(DbError::GroupChatSessionChanged));
             }
+            validate_mention_member_ids(&room, self.mention_member_ids.as_deref())?;
             let row = verify_live_binding(&self.db, &room.id, conversation_id, false).await?;
             if let Some(cwd) = &self.working_dir {
                 admission::check_working_dir(&self.db, &room, row.folder_id, cwd).await?;
@@ -704,6 +733,7 @@ mod tests {
                         room_id: self.room.id.clone(),
                         task_content: task.into(),
                         expected_binding_rev: 0,
+                        mention_member_ids: None,
                     },
                 },
                 token.into(),
@@ -725,6 +755,82 @@ mod tests {
 
         fn task(&self) -> String {
             fs::read_to_string(&self.task).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn group_chat_register_validates_member_ids_against_the_current_roster() {
+        let f = Fixture::new().await;
+        let first = &f.room.members[0];
+        let mut same_name = f.room.members[1].clone();
+        same_name.name = first.name.clone();
+        let update = |members| UpdateGroupChatRoomRequest {
+            members: Some(members),
+            ..Default::default()
+        };
+        update_room(
+            &f.data_dir,
+            &f.room.id,
+            update(vec![first.clone(), same_name.clone()]),
+        )
+        .await
+        .unwrap();
+
+        let register = |token: &'static str, member_ids: Vec<String>, web| {
+            GroupChatPrompt::register(
+                &f.db.conn,
+                GroupChatPromptSource {
+                    data_dir: f.data_dir.clone(),
+                    web,
+                    context: serde_json::from_value(serde_json::json!({
+                        "roomId": f.room.id,
+                        "taskContent": format!("@{} inspect the draft", first.name),
+                        "mentionMemberIds": member_ids,
+                    }))
+                    .unwrap(),
+                },
+                token.into(),
+                f.cid,
+                "conn".into(),
+                None,
+                None,
+            )
+        };
+
+        let admitted = register("valid-mention", vec![first.id.clone()], false)
+            .await
+            .unwrap()
+            .expect("a current member ID should be admitted");
+        update_room(&f.data_dir, &f.room.id, update(vec![same_name.clone()]))
+            .await
+            .unwrap();
+
+        assert!(register("valid-mention", vec![first.id.clone()], false)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(f.receipt("valid-mention").await.status, Queued);
+        let reason = admitted.receipt().attempted().await.unwrap_err();
+        assert!(reason.contains("no longer belongs to this room"));
+        let failed = f.receipt("valid-mention").await;
+        assert_eq!(failed.status, NotSent);
+        assert_eq!(failed.message.as_deref(), Some(reason.as_str()));
+        assert_eq!(f.task(), INITIAL_TASK);
+        drop(admitted);
+
+        for (token, id, web) in [
+            ("removed-mention", first.id.clone(), true),
+            ("unknown-mention", "missing-member".to_owned(), false),
+        ] {
+            let error = register(token, vec![same_name.id.clone(), id], web)
+                .await
+                .err()
+                .expect("stale member IDs must reject the whole send");
+            assert!(matches!(error.code, AppErrorCode::InvalidInput));
+            assert!(group_chat_send_receipt(f.data_dir.clone(), f.room.id.clone(), token.into())
+                .await
+                .unwrap()
+                .is_none());
         }
     }
 

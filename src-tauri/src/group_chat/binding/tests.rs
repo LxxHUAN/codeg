@@ -610,6 +610,7 @@ async fn group_chat_rebind_continues_transcript_agent_session_in_place() {
                         room_id: room.id.clone(),
                         task_content: "Continue".into(),
                         expected_binding_rev: new.room.binding_rev,
+                        mention_member_ids: None,
                     },
                     web: false,
                 }),

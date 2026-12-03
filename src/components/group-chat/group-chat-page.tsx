@@ -4,12 +4,9 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
-  useId,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
-  type RefObject,
 } from "react"
 import { flushSync } from "react-dom"
 import { useTranslations } from "next-intl"
@@ -39,7 +36,6 @@ import {
   type LiveMessage,
 } from "@/contexts/acp-connections-context"
 import { useConversationDetail } from "@/hooks/use-conversation-detail"
-import { useImeGuard } from "@/hooks/use-ime-guard"
 import { useSessionFeedback } from "@/hooks/use-session-feedback"
 import {
   useConversationRuntimeStore,
@@ -72,11 +68,13 @@ import {
   buildConvergeNowFeedback,
   buildGroupChatInternalContext,
   resolveEffectiveSinglePolicy,
+  resolveGroupChatMentions,
 } from "@/lib/group-chat-prompt"
 import {
   clearMessageInputDraft,
-  loadMessageInputDraft,
-  saveMessageInputDraft,
+  loadGroupChatDraft,
+  saveGroupChatDraft,
+  type GroupChatDraft,
 } from "@/lib/message-input-draft"
 import {
   latestActiveTerminalFailure,
@@ -94,6 +92,7 @@ import type {
 import { MemberBar } from "./member-bar"
 import { RoundChainStrip } from "./round-chain-strip"
 import { CollabWikiPanel } from "./collab-wiki-panel"
+import { GroupChatComposer } from "./group-chat-composer"
 import { createGroupChatRoundCache } from "./group-chat-round-cache"
 import { CreateGroupDialog } from "./create-group-dialog"
 import { localizeGroupChatBindingError } from "./group-chat-binding-errors"
@@ -108,6 +107,8 @@ import {
 function roomKey(roomId: string) {
   return "group-chat:" + roomId
 }
+
+const EMPTY_DRAFT: GroupChatDraft = { text: "", selectedMemberIds: [] }
 
 function retainsWikiOnDelete(room: GroupChatRoom) {
   if (
@@ -180,6 +181,20 @@ export function GroupChatPage() {
     }
   }, [attempt])
   const room = rooms.find((r) => r.id === selected) ?? rooms[0]
+  async function refreshRoomMembers(roomId: string, snapshot?: GroupChatRoom) {
+    const latest =
+      snapshot ?? (await groupChatListRooms()).find((r) => r.id === roomId)
+    if (!latest) return
+    setRooms((list) =>
+      list.map((r) =>
+        r.id === roomId &&
+        latest.updatedAt.replace(/Z$/, "") >= r.updatedAt.replace(/Z$/, "")
+          ? { ...r, members: latest.members, updatedAt: latest.updatedAt }
+          : r
+      )
+    )
+  }
+
   async function saveRoom(id: string, request: UpdateGroupChatRoomRequest) {
     if (savingRooms.current.has(id) || isDeleting(id)) return false
     savingRooms.current.add(id)
@@ -419,6 +434,7 @@ export function GroupChatPage() {
               }
               onSaveRoom={(request) => saveRoom(r.id, request)}
               onRebindRoom={(target) => rebindRoom(r, target)}
+              refreshRoomMembers={refreshRoomMembers}
             />
           ))
       ) : (
@@ -489,11 +505,6 @@ interface Binding {
   historyTurnCount: number
 }
 
-interface RoomDraft {
-  rawQuery: string
-  mentions: string[]
-}
-
 interface RoomError {
   message: string
   connection?: boolean
@@ -507,7 +518,7 @@ interface RoomSession {
   binding?: Binding
   rebinding?: boolean
   rebindRequest?: GroupChatRebindFolderRequest
-  lastAttempt?: RoomDraft
+  lastAttempt?: GroupChatDraft
   refreshBinding?: boolean
   settledLiveMessageId?: string
   settlePendingTurn?: (
@@ -528,7 +539,7 @@ interface RoomView {
   deleting?: boolean
 }
 
-interface PendingTurn extends RoomDraft {
+interface PendingTurn extends GroupChatDraft {
   draftVersion: number
   roomId: string
   conversationId: number
@@ -560,12 +571,11 @@ interface SendAttempt {
   release: () => void
 }
 
-interface LocalPendingTurn {
+interface LocalPendingTurn extends GroupChatDraft {
   clientMessageId: string
   roomId: string
   generation: number
   draftVersion: number
-  text: string
   phase: "binding" | "connecting"
 }
 
@@ -701,6 +711,7 @@ function RoomWorkspace({
   onBound,
   onSaveRoom,
   onRebindRoom,
+  refreshRoomMembers,
   isDeleting,
 }: {
   room: GroupChatRoom
@@ -712,6 +723,10 @@ function RoomWorkspace({
   onBound: (r: GroupChatRoom) => void
   onSaveRoom: (request: UpdateGroupChatRoomRequest) => Promise<boolean>
   onRebindRoom: (target: GroupChatFolderTarget) => Promise<boolean>
+  refreshRoomMembers: (
+    roomId: string,
+    snapshot?: GroupChatRoom
+  ) => Promise<void>
   isDeleting: (roomId: string) => boolean
 }) {
   const t = useTranslations()
@@ -766,6 +781,12 @@ function RoomWorkspace({
   const deleting = room.deleting || view?.deleting
   const rebinding = view?.rebinding === true
   const input = useRef<HTMLTextAreaElement>(null)
+  const [selectedMemberIds, setSelectedMemberIds] = useState(
+    () =>
+      loadGroupChatDraft(key)?.selectedMemberIds ??
+      EMPTY_DRAFT.selectedMemberIds
+  )
+  const [ambiguousMention, setAmbiguousMention] = useState(false)
   const [localPendingTurn, setLocalPendingTurn] =
     useState<LocalPendingTurn | null>(null)
   const sending = useRef<SendAttempt | null>(null)
@@ -805,24 +826,42 @@ function RoomWorkspace({
     updateRoomView(room.id, { error: next })
   }
 
-  function draftText() {
-    return input.current?.value ?? loadMessageInputDraft(key) ?? ""
+  function readDraft(): GroupChatDraft {
+    const saved = loadGroupChatDraft(key) ?? EMPTY_DRAFT
+    return { ...saved, text: input.current?.value ?? saved.text }
   }
 
-  function writeDraft(text: string) {
-    if (input.current) input.current.value = text
-    saveMessageInputDraft(key, text)
+  function saveDraft(draft: GroupChatDraft) {
+    saveGroupChatDraft(key, draft)
+    setSelectedMemberIds(draft.selectedMemberIds)
   }
 
-  function restoreDraft(text: string, version: number) {
+  function writeDraft(draft: GroupChatDraft) {
+    if (input.current) input.current.value = draft.text
+    saveDraft(draft)
+  }
+
+  function restoreDraft(draft: GroupChatDraft, version: number) {
     const session = roomSessions.get(room.id)
     if (session?.draftVersion !== version) return
-    if (!draftText() && !loadMessageInputDraft(key)) writeDraft(text)
+    const saved = loadGroupChatDraft(key)
+    if (
+      !input.current?.value &&
+      !saved?.text &&
+      !saved?.selectedMemberIds.length
+    )
+      writeDraft(draft)
   }
 
-  function recordDraft(text: string) {
-    getRoomSession(roomSessions, room.id).draftVersion += 1
-    saveMessageInputDraft(key, text)
+  function recordDraft(draft: GroupChatDraft) {
+    const session = getRoomSession(roomSessions, room.id)
+    session.draftVersion += 1
+    if (draft.selectedMemberIds !== selectedMemberIds) {
+      // An explicit selection edit also revokes the old retry target.
+      delete session.lastAttempt
+    }
+    if (ambiguousMention) setAmbiguousMention(false)
+    saveDraft(draft)
   }
 
   function invalidatePreparation(restore: boolean) {
@@ -831,7 +870,7 @@ function RoomWorkspace({
     getRoomSession(roomSessions, room.id).generation += 1
     attempt.controller.abort()
     if (restore)
-      restoreDraft(attempt.preparation.text, attempt.preparation.draftVersion)
+      restoreDraft(attempt.preparation, attempt.preparation.draftVersion)
     attempt.release()
   }
 
@@ -873,7 +912,7 @@ function RoomWorkspace({
       !pending &&
       isGroupChatConnectionReady(current, saved.cwd, agentType)
     )
-      return Promise.resolve(current)
+      return Promise.resolve({ connection: current, waited: false })
     const bypassStalledPending = force && stalledConnect.current
     const join =
       !bypassStalledPending &&
@@ -894,7 +933,7 @@ function RoomWorkspace({
       signal
     ).then((ready) => {
       stalledConnect.current = false
-      return ready
+      return { connection: ready, waited: true }
     })
   }
 
@@ -1164,7 +1203,7 @@ function RoomWorkspace({
       if (binding?.id === turn.conversationId) {
         binding.first = turn.first
       }
-      restoreDraft(turn.rawQuery, turn.draftVersion)
+      restoreDraft(turn, turn.draftVersion)
     }
     reportTurnEnd(stopReason)
     updateRoomView(turn.roomId, {
@@ -1543,8 +1582,8 @@ function RoomWorkspace({
         submittingFeedback.current = null
     }
   }
-  async function send(draft: RoomDraft) {
-    const query = draft.rawQuery.trim()
+  async function send(draft: GroupChatDraft) {
+    const query = draft.text.trim()
     const current = store.getConnection(key)
     if (
       !query ||
@@ -1558,6 +1597,14 @@ function RoomWorkspace({
       (current?.status === "prompting" && !connectionFailure(current))
     )
       return
+    if (
+      draft.selectedMemberIds.some(
+        (id) => !room.members.some((member) => member.id === id)
+      )
+    ) {
+      reportError(t("GroupChat.mentionMembersRemoved"))
+      return
+    }
     reconnecting.current?.abort()
     reconnecting.current = null
     setConnecting(false)
@@ -1569,7 +1616,8 @@ function RoomWorkspace({
       roomId: room.id,
       generation: ++session.generation,
       draftVersion: session.draftVersion,
-      text: draft.rawQuery,
+      text: draft.text,
+      selectedMemberIds: draft.selectedMemberIds,
       phase: "binding",
     }
     const attempt: SendAttempt = {
@@ -1595,9 +1643,19 @@ function RoomWorkspace({
     }
     sending.current = attempt
     setLocalPendingTurn(preparation)
+    setAmbiguousMention(false)
     reportError()
     session.lastAttempt = draft
-    if (draftText() === draft.rawQuery) writeDraft("")
+    const currentDraft = readDraft()
+    if (
+      currentDraft.text === draft.text &&
+      currentDraft.selectedMemberIds.length ===
+        draft.selectedMemberIds.length &&
+      currentDraft.selectedMemberIds.every(
+        (id, index) => id === draft.selectedMemberIds[index]
+      )
+    )
+      writeDraft(EMPTY_DRAFT)
     const bindingTimer = setTimeout(() => {
       controller.abort(
         new Error(t("Folder.workspaceContext.reloadRequestTimedOut"))
@@ -1608,6 +1666,7 @@ function RoomWorkspace({
       const refreshBinding = session.refreshBinding === true
       let b = refreshBinding ? undefined : session.binding
       let promptRoom = room
+      let rosterRoom = room
       if (id) {
         // Relocating a project keeps the conversation ID. Check its current
         // binding even if this window has no connection on that conversation.
@@ -1616,6 +1675,7 @@ function RoomWorkspace({
           signal
         )
         confirmPreparation()
+        rosterRoom = existing?.room ?? room
         const changed = existing
           ? b
             ? !isSameBinding(b, existing)
@@ -1650,6 +1710,7 @@ function RoomWorkspace({
         confirmPreparation()
         b = fromRoomBinding(result)
         promptRoom = result.room
+        rosterRoom = result.room
         onBound(result.room)
       }
       const saved = b
@@ -1659,13 +1720,22 @@ function RoomWorkspace({
       clearTimeout(bindingTimer)
       connectingForSend = true
       setLocalPendingTurn({ ...preparation, phase: "connecting" })
-      const ready = await waitForConnection(
+      const { connection: ready, waited } = await waitForConnection(
         saved,
         signal,
         refreshBinding || stalledConnect.current,
         connectionTimeout
       )
       confirmPreparation()
+      if (waited && !draft.selectedMemberIds.length && query.includes("@")) {
+        const existing = await raceWithAbort(
+          getExistingGroupChatBinding(room.id),
+          signal
+        )
+        confirmPreparation()
+        if (!existing) throw new Error(t("LiveFeedback.submitFailed"))
+        rosterRoom = existing.room
+      }
       const latest = store.getConnection(key)
       if (
         latest?.connectionId !== ready.connectionId ||
@@ -1674,10 +1744,20 @@ function RoomWorkspace({
         throw new Error(latest?.loadError || latest?.error || connectionError)
       session.refreshBinding = false
       connectingForSend = false
-      const internalContext = buildGroupChatInternalContext(promptRoom, {
-        isFirstTurn: saved.first,
-        mentionMemberIds: draft.mentions,
-      })
+      // Bare names use the latest roster. The server validates explicit IDs.
+      const { memberIds, ambiguous } = resolveGroupChatMentions(
+        query,
+        rosterRoom.members,
+        draft.selectedMemberIds,
+        rosterRoom.lead.name
+      )
+      setAmbiguousMention(ambiguous)
+      if (ambiguous && rosterRoom !== room)
+        void refreshRoomMembers(room.id, rosterRoom)
+      const internalContext = buildGroupChatInternalContext(
+        { ...promptRoom, members: rosterRoom.members },
+        { isFirstTurn: saved.first, mentionMemberIds: memberIds }
+      )
       const token = preparation.clientMessageId
       const blocks = [{ type: "text" as const, text: query }]
       const history = getRuntimeSession(saved.id)?.detail ?? null
@@ -1731,6 +1811,7 @@ function RoomWorkspace({
           roomId: room.id,
           taskContent: query,
           expectedBindingRev: saved.bindingRev,
+          ...(memberIds.length > 0 ? { mentionMemberIds: memberIds } : {}),
         },
         trackTodoGoal: false,
       })
@@ -1748,8 +1829,12 @@ function RoomWorkspace({
         const commandError = extractAppCommandError(cause)
         const code = commandError?.code
         const bindingError = localizeGroupChatBindingError(commandError, t)
+        const invalidMention =
+          code === "invalid_input" &&
+          commandError?.i18n_key === "GroupChat.mentionMembersRemoved"
         if (
-          (bindingError ||
+          (invalidMention ||
+            bindingError ||
             code === "group_chat_not_sent" ||
             code === "group_chat_session_changed" ||
             code === "room_deleting" ||
@@ -1763,8 +1848,11 @@ function RoomWorkspace({
             session.refreshBinding = true
           const settle = session.settlePendingTurn ?? settleTurn
           settle(turn, "rejected", "rollback", {
-            message: bindingError ?? toErrorMessage(cause),
+            message: invalidMention
+              ? t("GroupChat.mentionMembersRemoved")
+              : (bindingError ?? toErrorMessage(cause)),
           })
+          if (invalidMention) void refreshRoomMembers(room.id).catch(() => {})
           return
         }
         turn.dispatchError = {
@@ -1991,10 +2079,12 @@ function RoomWorkspace({
             )}
           </div>
         )}
-        <Composer
+        <GroupChatComposer
           room={room}
           ref={input}
           draftKey={key}
+          selectedMemberIds={selectedMemberIds}
+          ambiguous={ambiguousMention}
           disabled={
             Boolean(deleting) ||
             rebinding ||
@@ -2058,124 +2148,5 @@ function RoomWorkspace({
         />
       )}
     </div>
-  )
-}
-
-function Composer({
-  room,
-  ref,
-  draftKey,
-  disabled,
-  preparing,
-  onDraftChange,
-  send,
-  connectionStatus,
-}: {
-  room: GroupChatRoom
-  ref: RefObject<HTMLTextAreaElement | null>
-  draftKey: string
-  disabled: boolean
-  preparing: boolean
-  onDraftChange: (text: string) => void
-  send: (draft: RoomDraft) => Promise<void>
-  connectionStatus: ReactNode
-}) {
-  const t = useTranslations()
-  const ime = useImeGuard()
-  const responseHintId = useId()
-  useEffect(() => {
-    if (ref.current) ref.current.value = loadMessageInputDraft(draftKey) ?? ""
-  }, [draftKey, ref])
-  return (
-    <form
-      className="space-y-2 border-t p-3"
-      onSubmit={(e) => {
-        e.preventDefault()
-        const rawQuery = ref.current?.value
-        if (disabled || !rawQuery?.trim()) return
-        const names = [...new Set(room.members.map(({ name }) => name))]
-          .filter(Boolean)
-          .sort((a, b) => b.length - a.length)
-          .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        const mentionedNames = new Set(
-          names.length
-            ? Array.from(
-                rawQuery.matchAll(
-                  new RegExp(
-                    String.raw`(?<![A-Za-z0-9_])@(${names.join("|")})(?![A-Za-z0-9_]|\.[\p{L}\p{N}_])`,
-                    "gu"
-                  )
-                ),
-                ([, name]) => name
-              )
-            : []
-        )
-        const mentions = room.members
-          .filter(({ name }) => mentionedNames.has(name))
-          .map(({ id }) => id)
-        void send({ rawQuery, mentions })
-      }}
-    >
-      <div className="flex gap-1 overflow-auto">
-        {room.members.map((m) => (
-          <Button
-            key={m.id}
-            type="button"
-            disabled={disabled}
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              const input = ref.current
-              if (input) {
-                input.setRangeText(
-                  "@" + m.name + " ",
-                  input.selectionStart,
-                  input.selectionEnd,
-                  "end"
-                )
-                onDraftChange(input.value)
-                input.focus()
-              }
-            }}
-          >
-            @{m.name}
-          </Button>
-        ))}
-      </div>
-      <div className="flex items-end gap-2">
-        <textarea
-          ref={ref}
-          rows={2}
-          disabled={disabled && !preparing}
-          aria-label={t("GroupChat.title")}
-          aria-describedby={responseHintId}
-          className="min-w-0 flex-1 resize-none rounded-lg border bg-background p-2 text-sm"
-          onChange={(e) => onDraftChange(e.currentTarget.value)}
-          onCompositionStart={ime.props.onCompositionStart}
-          onCompositionEnd={ime.props.onCompositionEnd}
-          onKeyDown={(e) => {
-            if (ime.isComposing(e)) return
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              !e.altKey &&
-              !e.ctrlKey &&
-              !e.metaKey
-            ) {
-              e.preventDefault()
-              if (e.repeat || disabled) return
-              e.currentTarget.form?.requestSubmit()
-            }
-          }}
-        />
-        {connectionStatus}
-        <Button disabled={disabled} type="submit">
-          {t("LiveFeedback.send")}
-        </Button>
-      </div>
-      <p id={responseHintId} className="text-xs text-muted-foreground">
-        {t("GroupChat.responseHint")}
-      </p>
-    </form>
   )
 }

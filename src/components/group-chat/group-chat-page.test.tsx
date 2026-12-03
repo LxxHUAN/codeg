@@ -54,6 +54,7 @@ const mock = vi.hoisted(() => ({
   delegation: vi.fn(),
   update: vi.fn(),
   rebind: vi.fn(),
+  searchFiles: vi.fn<typeof import("@/lib/api").searchWorkspaceFiles>(),
   fetchFolders: vi.fn(),
   create: vi.fn(),
   chat: vi.fn(),
@@ -92,6 +93,7 @@ vi.mock("@/lib/api", () => ({
   groupChatSyncTask: mock.sync,
   groupChatUpdateRoom: mock.update,
   groupChatRebindFolder: mock.rebind,
+  searchWorkspaceFiles: mock.searchFiles,
   ensureGroupChatBinding: mock.bind,
   getExistingGroupChatBinding: mock.existingBinding,
   getFolder: mock.getFolder,
@@ -461,6 +463,7 @@ beforeEach(() => {
   })
   mock.update.mockResolvedValue({ ...room, conversationId: 17 })
   mock.rebind.mockReset()
+  mock.searchFiles.mockReset().mockResolvedValue([])
   mock.history.mockImplementation(async (id: number) => history(id))
 })
 
@@ -585,6 +588,388 @@ describe("group chat workbench", () => {
       "existing",
       17
     )
+  })
+
+  const secondReviewer = {
+    ...room.members[0],
+    id: "second-reviewer",
+    role: "security",
+    agentType: "codex" as const,
+  }
+  const duplicateRoom = { ...room, members: [...room.members, secondReviewer] }
+  const draftStorageKey = `codeg:message-input-draft:v1:${roomKey}`
+  const openMentions = () =>
+    fireEvent.click(screen.getByRole("button", { name: "插入 @ 引用" }))
+  const selectSecondReviewer = () =>
+    fireEvent.click(screen.getByRole("option", { name: /Reviewer security/ }))
+
+  it("consumes the query on a same-name pick, deduplicates chips, and persists both fields across room switches", async () => {
+    mock.list.mockResolvedValue([duplicateRoom, otherRoom])
+    mount()
+    const input = await screen.findByRole<HTMLTextAreaElement>("textbox")
+    fireEvent.change(input, {
+      target: { value: "请@Rev 保留后文", selectionStart: 5, selectionEnd: 5 },
+    })
+    expect(screen.getByRole("group", { name: "@群成员" })).toBeVisible()
+    selectSecondReviewer()
+    expect(input).toHaveValue("请 保留后文")
+    expect(input.selectionStart).toBe(1)
+    openMentions()
+    selectSecondReviewer()
+    expect(
+      screen.getAllByRole("button", { name: /移除定向成员.*security/ })
+    ).toHaveLength(1)
+    expect(JSON.parse(localStorage.getItem(draftStorageKey)!)).toEqual({
+      text: "请 保留后文",
+      selectedMemberIds: [secondReviewer.id],
+    })
+    fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    expect(getInput()).toHaveValue("")
+    fireEvent.click(screen.getByRole("button", { name: /^Engineering/ }))
+    expect(getInput()).toHaveValue("请 保留后文")
+    fireEvent.click(
+      screen.getByRole("button", { name: /移除定向成员.*security/ })
+    )
+    expect(JSON.parse(localStorage.getItem(draftStorageKey)!)).toEqual({
+      text: "请 保留后文",
+      selectedMemberIds: [],
+    })
+  })
+
+  it("opens after an ASCII word using the @ button and the shortcut consumes the same trigger", async () => {
+    mount()
+    const input = await screen.findByRole("textbox")
+    fireEvent.change(input, { target: { value: "word_2" } })
+    openMentions()
+    expect(input).toHaveValue("word_2 @")
+    expect(screen.getByRole("option", { name: /Reviewer/ })).toBeVisible()
+    fireEvent.change(input, { target: { value: "word_2 @Rev" } })
+    fireEvent.click(screen.getByRole("button", { name: "@Reviewer" }))
+    expect(input).toHaveValue("word_2 ")
+    expect(
+      screen.getByRole("button", { name: /移除定向成员.*Reviewer/ })
+    ).toBeVisible()
+  })
+
+  it("shows member IDs only where identical names and subtitles need disambiguation", async () => {
+    const reviewer = room.members[0]
+    mock.list.mockResolvedValue([
+      {
+        ...room,
+        members: [
+          reviewer,
+          { ...reviewer, id: "review-copy" },
+          { ...reviewer, name: "Independent", id: "independent-member" },
+        ],
+      },
+    ])
+    mount()
+    await screen.findByRole("textbox")
+    expect(
+      screen
+        .getAllByRole("button", { name: "@Reviewer" })
+        .map((button) => button.title)
+    ).toEqual([
+      "review · Claude Code · review",
+      "review · Claude Code · review-copy",
+    ])
+    expect(
+      screen.getByRole("button", { name: "@Independent" })
+    ).toHaveAttribute("title", "review · Claude Code")
+    openMentions()
+    expect(
+      screen.getByRole("option", { name: "Independent review · Claude Code" })
+    ).toBeVisible()
+    fireEvent.click(
+      screen.getByRole("option", {
+        name: "Reviewer review · Claude Code · review",
+      })
+    )
+    openMentions()
+    fireEvent.click(
+      screen.getByRole("option", {
+        name: "Reviewer review · Claude Code · review-copy",
+      })
+    )
+    const chips = within(screen.getByRole("group", { name: "定向成员" }))
+    expect(chips.getByText("review · Claude Code · review")).toBeVisible()
+    expect(chips.getByText("review · Claude Code · review-copy")).toBeVisible()
+  })
+
+  it("blocks Enter on an empty picker and ignores IME keys and intermediate input", async () => {
+    mock.list.mockResolvedValue([
+      { ...room, workspacePath: null, folderId: null },
+    ])
+    mount()
+    const input = await screen.findByRole("textbox")
+    fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: "@没有" } })
+    expect(screen.queryByTestId("mention-popup")).toBeNull()
+    fireEvent.keyDown(input, { key: "Enter" })
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    fireEvent.compositionEnd(input)
+    expect(screen.getByText("无匹配项")).toBeVisible()
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false)
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    fireEvent.keyDown(input, { key: "Escape" })
+    expect(screen.queryByTestId("mention-popup")).toBeNull()
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    expect(mock.searchFiles).not.toHaveBeenCalled()
+  })
+
+  it("never targets a name shared by two members in a legacy string draft", async () => {
+    localStorage.setItem(draftStorageKey, "@Reviewer inspect")
+    mock.list.mockResolvedValue([duplicateRoom])
+    mock.bind.mockResolvedValue(binding(duplicateRoom))
+    mock.existingBinding.mockResolvedValue(binding(duplicateRoom))
+    mount()
+    expect(await screen.findByRole("textbox")).toHaveValue("@Reviewer inspect")
+    fireEvent.click(screen.getByRole("button", { name: "发送" }))
+    expect(
+      await screen.findByText("存在同名成员，请通过 @ 面板点选")
+    ).toBeVisible()
+    await waitFor(() => expect(mock.actions.sendPrompt).toHaveBeenCalledOnce())
+    const options = mock.actions.sendPrompt.mock.lastCall?.[2]
+    expect(options?.internalContext).not.toContain("强制点名约束")
+    expect(options?.groupChatContext?.mentionMemberIds ?? []).toEqual([])
+  })
+
+  it("prompts for an explicit pick when the lead and a member share a bare name", async () => {
+    const sameName = { ...room, lead: { ...room.lead, name: "Reviewer" } }
+    mock.list.mockResolvedValue([sameName])
+    mock.bind.mockResolvedValue(binding(sameName))
+    mock.existingBinding.mockResolvedValue(binding(sameName))
+    mount()
+    await screen.findByRole("textbox")
+    submit("@Reviewer inspect")
+    expect(
+      await screen.findByText(messages.GroupChat.mentionAmbiguous)
+    ).toBeVisible()
+    const options = mock.actions.sendPrompt.mock.lastCall?.[2]
+    expect(options?.internalContext).not.toContain("强制点名约束")
+    expect(options?.groupChatContext).not.toHaveProperty("mentionMemberIds")
+  })
+
+  it("uses the latest binding roster to recognize a newly ambiguous bare name", async () => {
+    const bound = { ...room, conversationId: 17 }
+    mock.list.mockResolvedValue([bound])
+    mock.existingBinding.mockResolvedValue(binding(bound))
+    mount()
+    await screen.findByRole("textbox")
+    await waitFor(() => expect(getInput()).toBeEnabled())
+    mock.existingBinding.mockResolvedValue(binding(duplicateRoom))
+    submit("@Reviewer inspect")
+    expect(
+      await screen.findByText("存在同名成员，请通过 @ 面板点选")
+    ).toBeVisible()
+    await waitFor(() => expect(mock.actions.sendPrompt).toHaveBeenCalledOnce())
+    expect(
+      mock.actions.sendPrompt.mock.lastCall?.[2]?.groupChatContext
+    ).not.toHaveProperty("mentionMemberIds")
+  })
+
+  it("refreshes the roster after waiting for the connection before resolving a bare name", async () => {
+    mock.actions.connect.mockImplementationOnce(async () => {
+      setConnection({ status: "connecting", selectorsReady: false })
+    })
+    mount()
+    await screen.findByRole("textbox")
+    submit("@Reviewer inspect")
+    await waitFor(() => expect(mock.actions.connect).toHaveBeenCalledOnce())
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    expect(mock.existingBinding).not.toHaveBeenCalled()
+    mock.existingBinding.mockResolvedValue(binding(duplicateRoom))
+    await act(async () =>
+      setConnection({ status: "connected", selectorsReady: true })
+    )
+
+    expect(
+      await screen.findByText(messages.GroupChat.mentionAmbiguous)
+    ).toBeVisible()
+    expect(mock.existingBinding).toHaveBeenCalledOnce()
+    expect(mock.existingBinding).toHaveBeenCalledWith(room.id)
+    expect(mock.actions.sendPrompt).toHaveBeenCalledOnce()
+    expect(
+      mock.actions.sendPrompt.mock.lastCall?.[2]?.groupChatContext
+    ).not.toHaveProperty("mentionMemberIds")
+  })
+
+  it("blocks an invalid restored chip even when a same-name member remains", async () => {
+    localStorage.setItem(
+      draftStorageKey,
+      JSON.stringify({
+        text: "@Reviewer inspect",
+        selectedMemberIds: [secondReviewer.id],
+      })
+    )
+    mount()
+    expect(await screen.findByRole("textbox")).toHaveValue("@Reviewer inspect")
+    expect(
+      screen.getByText("定向成员已移除，请删除对应标签或重选成员。")
+    ).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: "发送" }))
+    expect(mock.actions.sendPrompt).not.toHaveBeenCalled()
+    expect(mock.bind).not.toHaveBeenCalled()
+  })
+
+  it("restores and marks a chip rejected against a newer room roster", async () => {
+    mock.list.mockResolvedValueOnce([duplicateRoom]).mockResolvedValue([room])
+    mock.bind.mockResolvedValue(binding(duplicateRoom))
+    mock.actions.sendPrompt.mockRejectedValueOnce({
+      code: "invalid_input",
+      message: "A selected group member no longer belongs to this room",
+      i18n_key: "GroupChat.mentionMembersRemoved",
+    })
+    mount()
+    const input = await screen.findByRole("textbox")
+    fireEvent.change(input, { target: { value: "Inspect @Rev" } })
+    selectSecondReviewer()
+    fireEvent.click(screen.getByRole("button", { name: "发送" }))
+    expect(
+      await screen.findByText("已移除成员（second-reviewer）")
+    ).toBeVisible()
+    expect(input).toHaveValue("Inspect ")
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled()
+    expect(mock.receipt).not.toHaveBeenCalled()
+  })
+
+  it("dispatches a picked ID and restores both fields when admission is rejected", async () => {
+    mock.list.mockResolvedValue([duplicateRoom])
+    mock.bind.mockResolvedValue(binding(duplicateRoom))
+    mock.actions.sendPrompt.mockResolvedValueOnce(false)
+    mount()
+    const input = await screen.findByRole("textbox")
+    fireEvent.change(input, { target: { value: "Inspect @Rev" } })
+    selectSecondReviewer()
+    fireEvent.click(screen.getByRole("button", { name: "发送" }))
+    await waitFor(() => expect(mock.actions.sendPrompt).toHaveBeenCalledOnce())
+    const options = mock.actions.sendPrompt.mock.lastCall?.[2]
+    expect(options?.groupChatContext?.mentionMemberIds).toEqual([
+      secondReviewer.id,
+    ])
+    expect(options?.internalContext).toContain("@Reviewer（second-reviewer）")
+    expect(options?.internalContext).not.toContain("@Reviewer（review）")
+    await waitFor(() => expect(input).toHaveValue("Inspect "))
+    expect(
+      screen.getByRole("button", { name: /移除定向成员.*security/ })
+    ).toBeVisible()
+    fireEvent.click(
+      screen.getByRole("button", { name: /移除定向成员.*security/ })
+    )
+    act(() => latestFailureHandler()?.("retry"))
+    expect(
+      await screen.findByText(
+        messages.Folder.chat.sessionFailure.retryUnavailable
+      )
+    ).toBeVisible()
+    expect(mock.actions.sendPrompt).toHaveBeenCalledOnce()
+  })
+
+  it("does not search files for a legacy room with a path but no folder binding", async () => {
+    mock.list.mockResolvedValue([{ ...room, folderId: null }])
+    mount()
+    await screen.findByRole("textbox")
+    openMentions()
+    expect(screen.getByRole("option", { name: /Reviewer/ })).toBeVisible()
+    expect(screen.queryByRole("tab", { name: "@文件/目录" })).toBeNull()
+    await act(() => new Promise((resolve) => setTimeout(resolve, 180)))
+    expect(mock.searchFiles).not.toHaveBeenCalled()
+  })
+
+  it("cancels old file requests on room switch and inserts a project directory link at the caret", async () => {
+    const otherProject = { ...otherRoom, workspacePath: "D:/new-project" }
+    mock.list.mockResolvedValue([room, otherProject])
+    let finishOldSearch!: (
+      files: Awaited<ReturnType<typeof mock.searchFiles>>
+    ) => void
+    mock.searchFiles
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishOldSearch = resolve
+          })
+      )
+      .mockResolvedValueOnce([{ name: "docs", path: "docs", kind: "dir" }])
+    mount()
+    await screen.findByRole("textbox")
+    expect(mock.searchFiles).not.toHaveBeenCalled()
+    openMentions()
+    await waitFor(() => expect(mock.searchFiles).toHaveBeenCalledOnce())
+    const [oldPath, , oldOptions] = mock.searchFiles.mock.calls[0]
+    expect(oldPath).toBe("D:/project")
+    fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    expect(oldOptions?.signal?.aborted).toBe(true)
+    expect(screen.queryByTestId("mention-popup")).toBeNull()
+    const input = getInput()
+    fireEvent.change(input, {
+      target: { value: "Read @doc now", selectionStart: 9, selectionEnd: 9 },
+    })
+    expect(screen.getByRole("tab", { name: "@文件/目录" })).toBeVisible()
+    await act(async () =>
+      finishOldSearch([{ name: "old.md", path: "old.md", kind: "file" }])
+    )
+    const file = await screen.findByRole("option", { name: /docs/ })
+    expect(mock.searchFiles).toHaveBeenLastCalledWith(
+      "D:/new-project",
+      "doc",
+      expect.anything()
+    )
+    expect(screen.queryByRole("option", { name: /old.md/ })).toBeNull()
+    fireEvent.mouseDown(file)
+    expect(input).toHaveValue("Read [docs](file:///D%3A/new-project/docs) now")
+  })
+
+  it("drops the open search on same-room rebind and queries only the new project when reopened", async () => {
+    const changed = {
+      ...room,
+      folderId: 27,
+      workspacePath: "D:/new-project",
+      bindingRev: "1",
+    }
+    mock.rebind.mockResolvedValueOnce({
+      operationId: "rebind-mention",
+      status: "projected",
+      room: changed,
+      bindingRev: "1",
+      stateRev: "1",
+    })
+    let resolveOldSearch!: (
+      files: Awaited<ReturnType<typeof mock.searchFiles>>
+    ) => void
+    mock.searchFiles.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOldSearch = resolve
+        })
+    )
+    mount()
+    await screen.findByRole("textbox")
+    openMentions()
+    await waitFor(() => expect(mock.searchFiles).toHaveBeenCalledOnce())
+    const oldSignal = mock.searchFiles.mock.lastCall?.[2]?.signal
+    fireEvent.click(screen.getByRole("button", { name: "项目文件夹" }))
+    const dialog = within(screen.getByRole("dialog", { name: "项目文件夹" }))
+    fireEvent.change(dialog.getByLabelText("项目文件夹路径"), {
+      target: { value: changed.workspacePath },
+    })
+    fireEvent.click(dialog.getByRole("button", { name: "保存项目文件夹" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(oldSignal?.aborted).toBe(true)
+    await act(async () =>
+      resolveOldSearch([{ name: "stale.md", path: "stale.md", kind: "file" }])
+    )
+    expect(screen.queryByTestId("mention-popup")).toBeNull()
+    expect(mock.searchFiles).toHaveBeenCalledOnce()
+    openMentions()
+    await waitFor(() =>
+      expect(mock.searchFiles).toHaveBeenLastCalledWith(
+        changed.workspacePath,
+        "",
+        expect.anything()
+      )
+    )
+    expect(screen.queryByRole("option", { name: /stale.md/ })).toBeNull()
   })
 
   it.each([
@@ -935,7 +1320,9 @@ describe("group chat workbench", () => {
     ["owner@Reviewer.example", []],
     ["@Reviewer.example", []],
     ["@Reviewer2", []],
-    ["@Reviewer请帮我看一下", ["review"]],
+    ["@Reviewer请帮我看一下", []],
+    ["@Reviewer/notes", []],
+    ["_@Reviewer", []],
     ["请@Reviewer 快速复核", ["review"]],
     ["下一行\n@Reviewer。", ["review"]],
   ] as const)(
@@ -1585,6 +1972,7 @@ describe("group chat workbench", () => {
       roomId: room.id,
       taskContent: "@Reviewer\ncheck this",
       expectedBindingRev: "0",
+      mentionMemberIds: ["review"],
     })
     expect(buildGroupChatInternalContext).toHaveBeenCalledWith(binding().room, {
       isFirstTurn: true,
@@ -2977,6 +3365,7 @@ describe("group chat workbench", () => {
       roomId: room.id,
       taskContent: "@Reviewer\ncheck access",
       expectedBindingRev: "0",
+      mentionMemberIds: ["review"],
     })
     expect(buildGroupChatInternalContext).toHaveBeenLastCalledWith(
       expect.anything(),
