@@ -157,7 +157,7 @@ pub async fn acp_connect(
 
 fn acp_command_error(error: AcpError) -> AppCommandError {
     error
-        .group_chat_command_error()
+        .command_error()
         .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
 }
 
@@ -277,7 +277,7 @@ pub async fn acp_prompt(
         )
         .await;
     sent.map_err(|e| {
-        if let Some(error) = e.group_chat_command_error() {
+        if let Some(error) = e.command_error() {
             return error;
         }
         let message = e.to_string();
@@ -316,9 +316,10 @@ pub async fn acp_preflight(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpPreflightParams>,
 ) -> Result<Json<PreflightResult>, AppCommandError> {
-    let result = acp_commands::acp_preflight_core(&state.db, params.agent_type, params.force_refresh)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    let result =
+        acp_commands::acp_preflight_core(&state.db, params.agent_type, params.force_refresh)
+            .await
+            .map_err(acp_command_error)?;
     Ok(Json(result))
 }
 
@@ -610,7 +611,7 @@ pub async fn acp_fork(
         )
         .await
         .map_err(|e| {
-            if let Some(error) = e.group_chat_command_error() {
+            if let Some(error) = e.command_error() {
                 return error;
             }
             let message = e.to_string();
@@ -854,6 +855,27 @@ pub async fn acp_update_agent_env(
     .await
     .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(affected))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWorkBuddyNoAutoLaunchParams {
+    request: acp_commands::SetWorkBuddyNoAutoLaunchRequest,
+}
+
+pub async fn acp_set_workbuddy_no_auto_launch(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<SetWorkBuddyNoAutoLaunchParams>,
+) -> Result<Json<acp_commands::SetWorkBuddyNoAutoLaunchResponse>, AppCommandError> {
+    acp_commands::acp_set_workbuddy_no_auto_launch_core(
+        &state.db,
+        &state.connection_manager,
+        &state.data_dir,
+        &state.emitter,
+        params.request,
+    )
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -1759,6 +1781,148 @@ mod tests {
     use super::*;
 
     use crate::acp::agent_mentions::append_agent_routes;
+
+    #[tokio::test]
+    async fn workbuddy_http_toggle_counts_actual_launch_values_and_updates_the_stale_banner() {
+        use axum::http::StatusCode;
+        use serde_json::{json, Value};
+
+        use crate::acp::{types::ConnectionStatus, workbuddy};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, temp.path().into()));
+        let manager = &state.connection_manager;
+        let _active = manager
+            .insert_test_connection_live(
+                "active",
+                AgentType::WorkBuddy,
+                None,
+                state.emitter.clone(),
+            )
+            .await;
+        let _pending = manager
+            .insert_test_connection_live(
+                "pending",
+                AgentType::WorkBuddy,
+                None,
+                state.emitter.clone(),
+            )
+            .await;
+        manager
+            .get_state("pending")
+            .await
+            .unwrap()
+            .write()
+            .await
+            .status = crate::acp::types::ConnectionStatus::Connecting;
+        let _other = manager
+            .insert_test_connection_live("other", AgentType::CodeBuddy, None, state.emitter.clone())
+            .await;
+        acp_commands::acp_update_agent_env_core(
+            AgentType::WorkBuddy,
+            true,
+            BTreeMap::from([
+                (
+                    "WORKBUDDY_HOME".into(),
+                    temp.path().join("offline").to_string_lossy().into_owned(),
+                ),
+                (workbuddy::NO_AUTO_LAUNCH_ENV.into(), "0".into()),
+            ]),
+            None,
+            &state.db,
+            &state.emitter,
+        )
+        .await
+        .unwrap();
+        let runtime_env = acp_commands::build_runtime_env_for_agent(
+            &state.db,
+            AgentType::WorkBuddy,
+            None,
+            temp.path(),
+            false,
+        )
+        .await
+        .unwrap();
+        let fingerprint = acp_commands::fingerprint_config(AgentType::WorkBuddy, &runtime_env);
+        let active_state = manager.get_state("active").await.unwrap();
+        for id in ["active", "pending"] {
+            let mut connections = manager.connections.lock().await;
+            let connection = connections.get_mut(id).unwrap();
+            connection.workbuddy_no_auto_launch = Some(false);
+            connection.config_fingerprint = fingerprint.clone();
+            connection.last_observed_fingerprint = fingerprint.clone();
+        }
+        active_state.write().await.status = ConnectionStatus::Prompting;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        let token = "workbuddy-no-auto-launch-test";
+        let shutdown = state.web_server_state.shutdown_signal();
+        let router =
+            crate::web::router::build_router(state, token.into(), temp.path().into(), shutdown);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |route: &str, body: Value| {
+            client
+                .post(format!("{base}/{route}"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+        };
+        for (enabled, count, stale) in [(false, 0, false), (true, 1, true), (true, 0, true)] {
+            let save = post(
+                "acp_set_workbuddy_no_auto_launch",
+                json!({"request": {"enabled": enabled}}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(save.status(), StatusCode::OK);
+            assert_eq!(
+                save.json::<Value>().await.unwrap(),
+                json!({"enabled": enabled, "staleConnectionCount": count})
+            );
+            assert_eq!(active_state.read().await.config_stale, stale);
+        }
+
+        let installed = workbuddy::installed_executable().is_some();
+        let probe = post("acp_preflight", json!({"agentType": "workbuddy"}))
+            .await
+            .unwrap();
+        if installed {
+            assert_eq!(probe.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                probe.json::<Value>().await.unwrap()["code"],
+                "workbuddy_desktop_required"
+            );
+        } else {
+            assert_eq!(probe.status(), StatusCode::OK);
+            let result: Value = probe.json().await.unwrap();
+            assert_eq!(result["passed"], false);
+            assert_eq!(result["checks"][0]["check_id"], "system_cli");
+        }
+
+        active_state.write().await.status = ConnectionStatus::Connected;
+        let revert = post(
+            "acp_set_workbuddy_no_auto_launch",
+            json!({"request": {"enabled": false}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(revert.status(), StatusCode::OK);
+        assert_eq!(
+            revert.json::<Value>().await.unwrap(),
+            json!({"enabled": false, "staleConnectionCount": 0})
+        );
+        assert!(!active_state.read().await.config_stale);
+        let launch = post("workbuddy_launch_desktop", json!({})).await.unwrap();
+        assert_eq!(launch.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            launch.json::<Value>().await.unwrap()["code"],
+            "not_implemented"
+        );
+        server.abort();
+    }
 
     #[tokio::test]
     async fn group_chat_acp_rejects_an_old_working_directory_without_context() {

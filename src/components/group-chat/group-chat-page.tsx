@@ -28,6 +28,10 @@ import { ComposerConnectionStatus } from "@/components/chat/composer-connection-
 import { ComposerLoadErrorBanner } from "@/components/chat/composer-load-error-banner"
 import { ComposerStatusStrips } from "@/components/chat/composer-status-strips"
 import {
+  useWorkBuddyDesktopRequired,
+  WorkBuddyDesktopRequiredBanner,
+} from "@/components/chat/workbuddy-desktop-required-banner"
+import {
   useAcpActions,
   useAcpEvent,
   useConnectionStore,
@@ -734,6 +738,7 @@ function RoomWorkspace({
   const store = useConnectionStore()
   const key = roomKey(room.id)
   const conn = useConnectionStateById(active ? key : null)
+  const workBuddyDesktopRequired = useWorkBuddyDesktopRequired(store, key)
   const running = conn?.status === "prompting" && !connectionFailure(conn)
   const sessionFeedback = useSessionFeedback({
     connectionId:
@@ -2054,31 +2059,38 @@ function RoomWorkspace({
             />
           </div>
         )}
-        {error && error.message !== loadError && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center gap-2 px-4 text-sm text-destructive"
-          >
-            <span>{error.message}</span>
-            {error.connection && (
-              <Button size="xs" variant="outline" onClick={openAgentSettings}>
-                {t("Folder.chat.acpConnections.actions.openAgentsSettings")}
-              </Button>
-            )}
-            {view?.receiptUncertain && (
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => {
-                  const turn = pendingTurns.get(room.id)
-                  if (turn) void checkSendReceipt(turn)
-                }}
-              >
-                {t("GroupChat.checkSendReceipt")}
-              </Button>
-            )}
+        {workBuddyDesktopRequired && (
+          <div className="px-3 py-2">
+            <WorkBuddyDesktopRequiredBanner />
           </div>
         )}
+        {error &&
+          error.message !== loadError &&
+          !(workBuddyDesktopRequired && error.connection) && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center gap-2 px-4 text-sm text-destructive"
+            >
+              <span>{error.message}</span>
+              {error.connection && (
+                <Button size="xs" variant="outline" onClick={openAgentSettings}>
+                  {t("Folder.chat.acpConnections.actions.openAgentsSettings")}
+                </Button>
+              )}
+              {view?.receiptUncertain && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    const turn = pendingTurns.get(room.id)
+                    if (turn) void checkSendReceipt(turn)
+                  }}
+                >
+                  {t("GroupChat.checkSendReceipt")}
+                </Button>
+              )}
+            </div>
+          )}
         <GroupChatComposer
           room={room}
           ref={input}

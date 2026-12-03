@@ -27,7 +27,8 @@ fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
         | AppErrorCode::ConfigurationInvalid
         | AppErrorCode::DependencyMissing
         | AppErrorCode::NotAGitRepository
-        | AppErrorCode::AuthenticationFailed => StatusCode::UNPROCESSABLE_ENTITY,
+        | AppErrorCode::AuthenticationFailed
+        | AppErrorCode::WorkBuddyDesktopRequired => StatusCode::UNPROCESSABLE_ENTITY,
         AppErrorCode::NetworkError
         | AppErrorCode::DatabaseError
         | AppErrorCode::IoError
@@ -47,6 +48,19 @@ impl IntoResponse for AppCommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbuddy_desktop_required_has_the_same_ipc_and_http_error_envelope() {
+        let error = crate::acp::error::AcpError::WorkBuddyDesktopRequired;
+        let ipc = serde_json::to_value(&error).unwrap();
+        assert_eq!(ipc["code"], "workbuddy_desktop_required");
+        let http = error.command_error().unwrap();
+        assert_eq!(serde_json::to_value(&http).unwrap(), ipc);
+        assert_eq!(
+            http.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
 
     #[test]
     fn command_authentication_failures_are_not_web_session_unauthorized() {

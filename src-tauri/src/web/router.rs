@@ -1539,6 +1539,10 @@ pub fn build_router_with_srn(
             post(handlers::acp::acp_update_agent_env),
         )
         .route(
+            "/acp_set_workbuddy_no_auto_launch",
+            post(handlers::acp::acp_set_workbuddy_no_auto_launch),
+        )
+        .route(
             "/acp_update_agent_config",
             post(handlers::acp::acp_update_agent_config),
         )

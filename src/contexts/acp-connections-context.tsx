@@ -135,8 +135,10 @@ import {
   isTurnFailureCode,
   rejectedPromptText,
   routeAcpError,
+  WORKBUDDY_DESKTOP_REQUIRED,
   type AcpErrorLevel,
 } from "@/lib/acp-error-presentation"
+import { extractAppCommandError } from "@/lib/app-error"
 import { dismissNotification, notify, type NotifyAction } from "@/lib/notify"
 import type { SnapshotPatch } from "@/lib/snapshot-denormalize"
 import {
@@ -3661,6 +3663,7 @@ export interface ConnectPendingInfo {
  */
 export interface ConnectErrorInfo {
   agentType: AgentType
+  code?: string
   /** One line naming what failed ("Codex connection failed", "Claude Code's
    *  ACP adapter is not installed"). */
   title: string
@@ -4188,6 +4191,7 @@ interface TurnFailureState {
 
 export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const t = useTranslations("Folder.chat.acpConnections")
+  const tWorkBuddy = useTranslations("AcpAgentSettings.workbuddy")
   // Separate namespace: the agent-supplied vocabulary this provider has to
   // re-label lives under its own catalogue (see `lib/agent-label-vocabulary`).
   const vocabularyT = useTranslations("AgentVocabulary")
@@ -5617,6 +5621,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       agentLabel: string
     ): string => {
       switch (code) {
+        case WORKBUDDY_DESKTOP_REQUIRED:
+          return tWorkBuddy("desktopRequired")
         case "initialize_timeout":
           return t("backendErrors.initializeTimeout", {
             agent: agentLabel,
@@ -5737,7 +5743,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           return message
       }
     },
-    [t]
+    [t, tWorkBuddy]
   )
 
   /**
@@ -6739,6 +6745,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             e.details,
             agentLabel
           )
+          if (e.code === WORKBUDDY_DESKTOP_REQUIRED) {
+            setConnectError(contextKey, {
+              agentType: "workbuddy",
+              code: e.code,
+              title: text,
+              detail: null,
+              opensAgentSettings: false,
+            })
+          }
 
           // A verdict that the turn FAILED, or a prompt the agent rejected (no
           // code: the message is the agent's own), closes the turn with the
@@ -7025,6 +7040,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       reportConfigOptionVerdict,
       scheduleToolCallUpdateFlush,
       presentBackendError,
+      setConnectError,
       retireTurnFailures,
       sessionFailureNotifyActions,
       sessionNotification,
@@ -8412,7 +8428,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // identifier, since `AcpError::Serialize` flattens to a bare
           // message string and does not expose the error `code` for
           // synchronous Tauri command rejections.
-          if (message.includes("is not installed")) {
+          if (
+            extractAppCommandError(err)?.code === WORKBUDDY_DESKTOP_REQUIRED
+          ) {
+            publishConnectError({
+              agentType,
+              code: WORKBUDDY_DESKTOP_REQUIRED,
+              title: tWorkBuddy("desktopRequired"),
+              detail: null,
+              opensAgentSettings: false,
+            })
+          } else if (message.includes("is not installed")) {
             publishConnectError({
               agentType,
               title: configuredAgent?.is_acp_adapter
@@ -8492,6 +8518,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       setConnectPending,
       setupAttachSubscription,
       t,
+      tWorkBuddy,
       teardownAttachSubscription,
       waitForListenerReady,
     ]

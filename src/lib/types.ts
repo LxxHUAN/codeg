@@ -7023,6 +7023,8 @@ export interface AcpAgentInfo {
   sort_order: number
   installed_version: string | null
   env: Record<string, string>
+  /** The effective host/agent setting, supplied only for WorkBuddy. */
+  workbuddy_no_auto_launch?: boolean
   /**
    * The RESOLVED `CODEG_ACP_HOST_TOOLS` verdict: whether the next launch hands
    * the `fs/*` + `terminal/*` channels — and, with them, codeg-mcp's delegation

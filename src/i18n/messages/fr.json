@@ -1701,7 +1701,23 @@
       "loginHint": "Pas de clé API ? Exécutez « codebuddy » dans un terminal pour vous connecter avec Tencent."
     },
     "workbuddy": {
-      "loginHint": "Connectez-vous à WorkBuddy avec le même compte Windows que Codeg. Codeg lance WorkBuddy si nécessaire."
+      "desktopAccountTitle": "Utiliser le compte WorkBuddy de bureau",
+      "desktopAccountDescription": "Restez connecté à WorkBuddy de bureau avec le compte Windows qui exécute Codeg. Les modèles disponibles proviennent du catalogue de ce compte WorkBuddy.",
+      "cliTitle": "CLI CodeBuddy sans application de bureau",
+      "cliDescription": "Activez la CLI CodeBuddy intégrée à Codeg pour utiliser le mode natif --acp via stdio. CodeBuddy a sa propre connexion et son propre catalogue de modèles, qui peut différer de celui de WorkBuddy.",
+      "openCodeBuddySettings": "Ouvrir les paramètres de CodeBuddy",
+      "noAutoLaunch": "Empêcher le démarrage automatique de WorkBuddy de bureau",
+      "nextConnection": "Ce réglage prend effet au prochain démarrage de la passerelle WorkBuddy par Codeg.",
+      "existingConnections": "S’applique aux nouvelles connexions. Reconnectez les sessions existantes lorsqu’elles sont inactives.",
+      "saveFailed": "Impossible d’enregistrer le réglage de WorkBuddy. {message}",
+      "desktopRequired": "Ouvrez WorkBuddy de bureau, connectez-vous et réessayez.",
+      "desktopRequiredWeb": "Sur la machine qui exécute Codeg, ouvrez manuellement WorkBuddy de bureau et connectez-vous avec le même compte que celui qui exécute Codeg. Réessayez ensuite ici.",
+      "launchDesktop": "Démarrer WorkBuddy de bureau",
+      "launchRequested": "Le démarrage a été demandé. Connectez-vous à WorkBuddy, puis réessayez.",
+      "launchFailed": "Impossible de démarrer WorkBuddy de bureau. {message}",
+      "ipcLabel": "Connexion à WorkBuddy de bureau",
+      "ipcReady": "L’IPC de bureau répond. Codeg vérifie l’autorisation du compte à l’ouverture d’une session.",
+      "ipcUnavailable": "L’IPC de bureau est indisponible. Codeg peut démarrer WorkBuddy à l’ouverture d’une session."
     },
     "minimaxCode": {
       "title": "Configuration de MiniMax Code",

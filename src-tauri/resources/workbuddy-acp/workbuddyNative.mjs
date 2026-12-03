@@ -8,6 +8,20 @@ import { setTimeout as delay } from "node:timers/promises"
 import { createHash, randomBytes, timingSafeEqual } from "crypto"
 import { connectWorkbuddyBroker } from "./workbuddyBroker.mjs"
 import { loadWorkbuddyModelConfig } from "./workbuddyModels.mjs"
+
+export const WORKBUDDY_DESKTOP_REQUIRED = "workbuddy_desktop_required"
+
+function desktopAutoLaunchDisabled() {
+  const value = process.env.CODEG_WORKBUDDY_NO_AUTO_LAUNCH?.trim().toLowerCase()
+  return value === "1" || value === "true"
+}
+
+function desktopRequired() {
+  return Object.assign(new Error("Start WorkBuddy desktop and sign in."), {
+    code: WORKBUDDY_DESKTOP_REQUIRED,
+  })
+}
+
 const cancelled = () => new Error("WorkBuddy worker creation cancelled")
 const brokerMissing = (error) =>
   [
@@ -30,6 +44,7 @@ export async function connectOrStartDesktop(
   try {
     return await connect()
   } catch (error) {
+    signal.throwIfAborted()
     if (!brokerMissing(error)) throw error
   }
   signal.throwIfAborted()
@@ -44,13 +59,14 @@ export async function connectOrStartDesktop(
   }
 }
 
-function launchDesktop(runtime) {
+export async function launchDesktop(runtime, spawnDesktop = spawn) {
+  if (desktopAutoLaunchDisabled()) throw desktopRequired()
   if (!runtime) throw new Error("WorkBuddy desktop executable unavailable")
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
   delete env.NODE_OPTIONS
   return new Promise((resolve, reject) => {
-    const child = spawn(runtime.command, [], {
+    const child = spawnDesktop(runtime.command, [], {
       cwd: path.dirname(runtime.command),
       env,
       detached: true,

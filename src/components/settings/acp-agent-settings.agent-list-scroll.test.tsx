@@ -40,6 +40,10 @@ vi.mock("next/navigation", () => {
   const params = new URLSearchParams()
   return { useSearchParams: () => params }
 })
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  subscribe: vi.fn(async () => () => {}),
+}))
 vi.mock("sonner", () => ({
   toast: {
     success: vi.fn(),

@@ -1701,7 +1701,23 @@
       "loginHint": "No API key? Run “codebuddy” in a terminal to sign in with Tencent."
     },
     "workbuddy": {
-      "loginHint": "Sign in to WorkBuddy with the same Windows user as Codeg. Codeg starts WorkBuddy when needed."
+      "desktopAccountTitle": "Use your WorkBuddy desktop account",
+      "desktopAccountDescription": "Keep WorkBuddy desktop signed in as the same Windows user that runs Codeg. Available models come from that WorkBuddy account.",
+      "cliTitle": "Desktop-free CodeBuddy CLI",
+      "cliDescription": "Enable the CodeBuddy CLI included in Codeg to use native --acp over stdio. It uses its own sign-in and model catalog, which may differ from WorkBuddy’s.",
+      "openCodeBuddySettings": "Open CodeBuddy settings",
+      "noAutoLaunch": "Prevent WorkBuddy desktop from starting automatically",
+      "nextConnection": "This setting takes effect the next time Codeg starts a WorkBuddy bridge.",
+      "existingConnections": "Applies to new connections. Reconnect existing sessions when they are idle.",
+      "saveFailed": "Could not save the WorkBuddy setting. {message}",
+      "desktopRequired": "Start WorkBuddy desktop and sign in, then retry.",
+      "desktopRequiredWeb": "On the host running Codeg, open WorkBuddy desktop and sign in as the user running Codeg. Then retry here.",
+      "launchDesktop": "Start WorkBuddy desktop",
+      "launchRequested": "Launch requested. Sign in to WorkBuddy, then retry.",
+      "launchFailed": "Could not start WorkBuddy desktop. {message}",
+      "ipcLabel": "WorkBuddy desktop connection",
+      "ipcReady": "Desktop IPC is responding. Codeg checks account authorization when a session opens.",
+      "ipcUnavailable": "Desktop IPC is unavailable. Codeg can start WorkBuddy when a session opens."
     },
     "minimaxCode": {
       "title": "MiniMax Code setup",

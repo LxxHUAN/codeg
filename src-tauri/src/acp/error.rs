@@ -10,6 +10,8 @@ pub enum AcpError {
     Protocol(String),
     #[error("agent process exited unexpectedly")]
     ProcessExited,
+    #[error("Start WorkBuddy desktop and sign in.")]
+    WorkBuddyDesktopRequired,
     /// A prompt arrived while this connection already had a turn in flight.
     /// The connection loop processes one turn at a time; a second concurrent
     /// prompt (e.g. two co-controlling clients sending near-simultaneously)
@@ -157,6 +159,7 @@ impl AcpError {
             Self::InitializeTimeout => Some("initialize_timeout"),
             Self::ProbeTimedOut => Some("probe_timed_out"),
             Self::ProcessExited => Some("process_exited"),
+            Self::WorkBuddyDesktopRequired => Some(crate::acp::workbuddy::DESKTOP_REQUIRED_CODE),
             Self::TurnInProgress => Some("turn_in_progress"),
             Self::NoActiveTurn => Some("no_active_turn"),
             Self::FeedbackDisabled => Some("feedback_disabled"),
@@ -186,7 +189,7 @@ impl AcpError {
         }
     }
 
-    pub(crate) fn group_chat_command_error(&self) -> Option<crate::app_error::AppCommandError> {
+    pub(crate) fn command_error(&self) -> Option<crate::app_error::AppCommandError> {
         match self {
             Self::GroupChatNotSent(message) => Some(crate::app_error::AppCommandError::new(
                 crate::app_error::AppErrorCode::GroupChatNotSent,
@@ -197,6 +200,10 @@ impl AcpError {
                 self.to_string(),
             )),
             Self::GroupChatCommand(error) => Some(error.clone()),
+            Self::WorkBuddyDesktopRequired => Some(crate::app_error::AppCommandError::new(
+                crate::app_error::AppErrorCode::WorkBuddyDesktopRequired,
+                self.to_string(),
+            )),
             _ => None,
         }
     }
@@ -207,7 +214,7 @@ impl Serialize for AcpError {
     where
         S: serde::Serializer,
     {
-        if let Some(error) = self.group_chat_command_error() {
+        if let Some(error) = self.command_error() {
             return error.serialize(serializer);
         }
         serializer.serialize_str(&self.to_string())

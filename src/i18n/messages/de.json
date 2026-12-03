@@ -1701,7 +1701,23 @@
       "loginHint": "Kein API-Schlüssel? Führe „codebuddy“ im Terminal aus, um dich mit Tencent anzumelden."
     },
     "workbuddy": {
-      "loginHint": "Melde dich bei WorkBuddy mit demselben Windows-Benutzer wie bei Codeg an. Codeg startet WorkBuddy bei Bedarf."
+      "desktopAccountTitle": "WorkBuddy-Desktop-Konto verwenden",
+      "desktopAccountDescription": "Bleibe in WorkBuddy Desktop mit dem Windows-Benutzer angemeldet, der Codeg ausführt. Die verfügbaren Modelle stammen aus dem Katalog dieses WorkBuddy-Kontos.",
+      "cliTitle": "CodeBuddy CLI ohne Desktop-App",
+      "cliDescription": "Aktiviere die in Codeg enthaltene CodeBuddy CLI, um natives --acp über stdio zu nutzen. CodeBuddy verwendet eine eigene Anmeldung und einen eigenen Modellkatalog, der sich von WorkBuddy unterscheiden kann.",
+      "openCodeBuddySettings": "CodeBuddy-Einstellungen öffnen",
+      "noAutoLaunch": "Automatischen Start von WorkBuddy Desktop verhindern",
+      "nextConnection": "Die Einstellung gilt, sobald Codeg die nächste WorkBuddy-Bridge startet.",
+      "existingConnections": "Gilt für neue Verbindungen. Verbinde bestehende Sitzungen erneut, sobald sie inaktiv sind.",
+      "saveFailed": "Die WorkBuddy-Einstellung konnte nicht gespeichert werden. {message}",
+      "desktopRequired": "Starte WorkBuddy Desktop, melde dich an und versuche es erneut.",
+      "desktopRequiredWeb": "Öffne WorkBuddy Desktop manuell auf dem Rechner, auf dem Codeg läuft. Melde dich mit dem Benutzer an, der Codeg ausführt, und versuche es dann hier erneut.",
+      "launchDesktop": "WorkBuddy Desktop starten",
+      "launchRequested": "Der Start wurde angefordert. Melde dich bei WorkBuddy an und versuche es erneut.",
+      "launchFailed": "WorkBuddy Desktop konnte nicht gestartet werden. {message}",
+      "ipcLabel": "Verbindung zu WorkBuddy Desktop",
+      "ipcReady": "Die Desktop-IPC antwortet. Codeg prüft die Kontoberechtigung beim Öffnen einer Sitzung.",
+      "ipcUnavailable": "Die Desktop-IPC ist nicht erreichbar. Codeg kann WorkBuddy beim Öffnen einer Sitzung starten."
     },
     "minimaxCode": {
       "title": "MiniMax Code einrichten",

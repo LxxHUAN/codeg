@@ -1701,7 +1701,23 @@
       "loginHint": "API 키가 없나요? 터미널에서 ‘codebuddy’를 실행해 Tencent로 로그인하세요."
     },
     "workbuddy": {
-      "loginHint": "Codeg와 동일한 Windows 사용자로 WorkBuddy에 로그인하세요. 필요할 때 Codeg가 WorkBuddy를 시작합니다."
+      "desktopAccountTitle": "WorkBuddy 데스크톱 계정 사용",
+      "desktopAccountDescription": "Codeg를 실행하는 동일한 Windows 사용자로 WorkBuddy 데스크톱에 로그인한 상태를 유지하세요. 사용할 수 있는 모델은 해당 WorkBuddy 계정의 모델 목록을 따릅니다.",
+      "cliTitle": "데스크톱 없이 CodeBuddy CLI 사용",
+      "cliDescription": "Codeg에 포함된 CodeBuddy CLI를 활성화하면 기본 --acp를 stdio로 사용할 수 있습니다. CodeBuddy는 자체 로그인과 모델 목록을 사용하며, 모델 구성은 WorkBuddy와 다를 수 있습니다.",
+      "openCodeBuddySettings": "CodeBuddy 설정 열기",
+      "noAutoLaunch": "WorkBuddy 데스크톱 자동 시작 차단",
+      "nextConnection": "이 설정은 Codeg가 다음 WorkBuddy 브리지를 시작할 때 적용됩니다.",
+      "existingConnections": "새 연결에 적용됩니다. 기존 세션은 유휴 상태에서 다시 연결하세요.",
+      "saveFailed": "WorkBuddy 설정을 저장할 수 없습니다. {message}",
+      "desktopRequired": "WorkBuddy 데스크톱을 시작하고 로그인한 다음 다시 시도하세요.",
+      "desktopRequiredWeb": "Codeg가 실행 중인 호스트에서 Codeg를 실행하는 사용자로 WorkBuddy 데스크톱을 직접 시작하고 로그인한 다음 여기에서 다시 시도하세요.",
+      "launchDesktop": "WorkBuddy 데스크톱 시작",
+      "launchRequested": "시작을 요청했습니다. WorkBuddy에 로그인한 다음 다시 시도하세요.",
+      "launchFailed": "WorkBuddy 데스크톱을 시작할 수 없습니다. {message}",
+      "ipcLabel": "WorkBuddy 데스크톱 연결",
+      "ipcReady": "데스크톱 IPC가 응답합니다. Codeg는 세션을 열 때 계정 권한을 확인합니다.",
+      "ipcUnavailable": "데스크톱 IPC를 사용할 수 없습니다. Codeg는 세션을 열 때 WorkBuddy를 시작할 수 있습니다."
     },
     "minimaxCode": {
       "title": "MiniMax Code 설정",

@@ -1622,6 +1622,10 @@ pub struct AgentConnection {
     /// no-op save (identical values) stays silent. Starts equal to
     /// `config_fingerprint`.
     pub last_observed_fingerprint: String,
+    pub(crate) workbuddy_no_auto_launch: Option<bool>,
+    /// Key a WorkBuddy resume by its requested ID until SessionStarted gives it
+    /// an authoritative ID. This lets concurrent resumes reuse a slow bridge.
+    pub(crate) workbuddy_resume_session_id: Option<String>,
     /// OS process id of the spawned agent subprocess, published by the
     /// `acp::agent_process` `on_spawn` callback. `0` until the process has
     /// launched (or if the pid was never observed). Used only as a shutdown
@@ -2640,7 +2644,7 @@ async fn build_agent(
             }
             let mut merged_env = merge_agent_env(env, runtime_env, scratch);
             if agent_type == AgentType::WorkBuddy {
-                merged_env.retain(|(key, _)| key != "ELECTRON_RUN_AS_NODE");
+                merged_env.retain(|(key, _)| !key.eq_ignore_ascii_case("ELECTRON_RUN_AS_NODE"));
                 merged_env.push(("ELECTRON_RUN_AS_NODE".into(), "1".into()));
             }
             prepend_agent_install_dirs_path(&mut merged_env, agent_type);
@@ -2756,7 +2760,7 @@ pub async fn spawn_agent_connection(
     agent_type: AgentType,
     working_dir: Option<String>,
     session_id: Option<String>,
-    runtime_env: BTreeMap<String, String>,
+    mut runtime_env: BTreeMap<String, String>,
     owner_window_label: String,
     emitter: EventEmitter,
     connections: Arc<tokio::sync::Mutex<HashMap<String, AgentConnection>>>,
@@ -2766,7 +2770,9 @@ pub async fn spawn_agent_connection(
     terminal_shell_config: TerminalShellRuntimeConfig,
     seed: SpawnSeed,
     selection: Option<Arc<crate::acp::selection::SelectionPersister>>,
+    settings_db: Option<&sea_orm::DatabaseConnection>,
 ) -> Result<tokio::sync::oneshot::Receiver<()>, AcpError> {
+    use crate::acp::workbuddy;
     // Use the same cwd for launch settings, the subprocess and session/new.
     let launch_cwd = resolve_working_dir(working_dir.as_deref());
     // Create the authoritative session state up front. Subsequent emit_with_state
@@ -2916,7 +2922,7 @@ pub async fn spawn_agent_connection(
     // directory could not be created) means the child inherits the ambient
     // temp dir exactly as it did before.
     let scratch = crate::acp::scratch_dir::create(agent_type);
-    let (agent, prompt_usage_mode) = match build_agent(
+    let (mut agent, prompt_usage_mode) = match build_agent(
         agent_type,
         &runtime_env,
         &launch_cwd,
@@ -2937,10 +2943,31 @@ pub async fn spawn_agent_connection(
         }
     };
     session_state.write().await.prompt_usage_mode = prompt_usage_mode;
+    let (workbuddy_no_auto_launch, workbuddy_spawn_guard) = if agent_type == AgentType::WorkBuddy {
+        let db = settings_db.ok_or_else(|| AcpError::protocol("Missing WorkBuddy launch settings"))?;
+        let (enabled, guard) = workbuddy::prepare_launch_env(db, &mut runtime_env)
+            .await
+            .map_err(|error| AcpError::protocol(error.to_string()))?;
+        agent = agent.with_env_override(
+            workbuddy::NO_AUTO_LAUNCH_ENV,
+            workbuddy::toggle_env_value(enabled),
+        );
+        (Some(enabled), Some(guard))
+    } else {
+        (None, None)
+    };
+    // Keep the launch lock through the driver's OS spawn, then release it
+    // before Initialize. A spawn failure drops the callback with the guard.
+    let workbuddy_spawn_guard = workbuddy_spawn_guard.map(|guard| std::sync::Mutex::new(Some(guard)));
     let agent = agent
         .on_spawn({
             let child_pid = Arc::clone(&child_pid);
-            move |pid| child_pid.store(pid, std::sync::atomic::Ordering::SeqCst)
+            move |pid| {
+                child_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+                if let Some(guard) = &workbuddy_spawn_guard {
+                    drop(guard.lock().unwrap().take());
+                }
+            }
         })
         // Paired with `on_spawn`: publish 0 again once the process has been
         // reaped, so the shutdown backstop can never `kill_tree` a pid the OS
@@ -3031,7 +3058,7 @@ pub async fn spawn_agent_connection(
     connections.lock().await.insert(
         connection_id.clone(),
         AgentConnection {
-            id: connection_id,
+            id: connection_id.clone(),
             agent_type,
             owner_window_label,
             cmd_tx,
@@ -3041,10 +3068,24 @@ pub async fn spawn_agent_connection(
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_observed_fingerprint: config_fingerprint.clone(),
             config_fingerprint,
+            workbuddy_no_auto_launch,
+            workbuddy_resume_session_id: if agent_type == AgentType::WorkBuddy {
+                session_id.clone()
+            } else {
+                None
+            },
             child_pid,
         },
     );
     drop(room_lock);
+
+    // Fast cold-broker errors can arrive before the Web client subscribes.
+    let (workbuddy_startup_tx, workbuddy_startup_rx) = if workbuddy_no_auto_launch == Some(true) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
 
     // Drive `run_connection` on a dedicated, large-stack thread (see
     // ACP_CONNECTION_STACK_SIZE) rather than a Tokio worker task: its debug
@@ -3092,6 +3133,7 @@ pub async fn spawn_agent_connection(
             claude_projects_dir,
             mcp_env,
             stderr_tail,
+            workbuddy_startup_tx,
         )
         .await;
 
@@ -3183,7 +3225,30 @@ pub async fn spawn_agent_connection(
         )));
     }
 
+    if let Some(rx) = workbuddy_startup_rx {
+        if let Err(error) = wait_for_workbuddy_startup(rx).await {
+            // The dedup caller still holds its lock. Stop a second connect
+            // from reusing this failed resume before the driver reports it.
+            if let Some(conn) = connections.lock().await.get_mut(&connection_id) {
+                conn.workbuddy_resume_session_id = None;
+            }
+            return Err(error);
+        }
+    }
     Ok(session_started_rx)
+}
+
+const WORKBUDDY_STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn wait_for_workbuddy_startup(
+    rx: tokio::sync::oneshot::Receiver<Result<(), AcpError>>,
+) -> Result<(), AcpError> {
+    // Model/worker setup can keep Initialize pending well after the broker is
+    // reachable. The driver's event stream still reports its eventual result.
+    match tokio::time::timeout(WORKBUDDY_STARTUP_WAIT, rx).await {
+        Ok(Ok(result)) => result,
+        _ => Ok(()),
+    }
 }
 
 /// The agent request a permission card answers. `Acp` is a real ACP
@@ -8939,6 +9004,7 @@ async fn run_connection(
     // callback installed by `build_agent`. Read only when a turn ends without
     // agent output, to attach evidence to the synthesized error.
     stderr_tail: Arc<StderrTail>,
+    mut workbuddy_startup: Option<tokio::sync::oneshot::Sender<Result<(), AcpError>>>,
 ) -> Result<(), AcpError> {
     let pending_perms: PendingPermissions =
         Arc::new(tokio::sync::Mutex::new(PermissionQueue::default()));
@@ -9521,6 +9587,9 @@ async fn run_connection(
             .await?
             {
                 Ok(Ok(resp)) => {
+                    if let Some(reporter) = workbuddy_startup.take() {
+                        let _ = reporter.send(Ok(()));
+                    }
                     tracing::info!(
                         "[ACP][{agent_name_for_log}] Initialize responded in {:?}",
                         init_started.elapsed()
@@ -9528,6 +9597,10 @@ async fn run_connection(
                     resp
                 }
                 Ok(Err(e)) => {
+                    if let Some(reporter) = workbuddy_startup.take() {
+                        let _ = reporter
+                            .send(workbuddy_startup_error(agent_type, &e).map_or(Ok(()), Err));
+                    }
                     tracing::error!(
                         "[ACP][{agent_name_for_log}] Initialize failed in {:?}: {e}",
                         init_started.elapsed()
@@ -10687,8 +10760,19 @@ async fn run_connection(
             tracing::info!("[ACP] disconnected during the handshake; stopped it there");
             Ok(())
         }
-        ended => ended.map_err(connection_failure),
+        ended => ended.map_err(|err| {
+            workbuddy_startup_error(agent_type, &err).unwrap_or_else(|| connection_failure(err))
+        }),
     }
+}
+
+fn workbuddy_startup_error(
+    agent_type: AgentType,
+    error: &agent_client_protocol::Error,
+) -> Option<AcpError> {
+    let code = error.data.as_ref()?.get("code")?.as_str()?;
+    (agent_type == AgentType::WorkBuddy && code == crate::acp::workbuddy::DESKTOP_REQUIRED_CODE)
+        .then_some(AcpError::WorkBuddyDesktopRequired)
 }
 
 /// The codeg error a failed connection ends with: the sentinel an inner step
@@ -39880,6 +39964,7 @@ mod tests {
                         cwd.join("claude-projects"),
                         crate::parsers::AgentEnv::inherited(),
                         Arc::new(StderrTail::new()),
+                        None,
                     ));
                     let _ = ended_tx.send(ended);
                 })
@@ -48101,6 +48186,60 @@ mod tests {
             merge_agent_env_with_color(false, &[("FROM_REGISTRY", "registry")], &runtime_env, None);
         assert_eq!(merged_value(&merged, "FROM_REGISTRY"), Some("registry"));
         assert_eq!(merged_value(&merged, "FROM_ROW"), Some("row"));
+    }
+
+    #[test]
+    fn merge_agent_env_keeps_workbuddy_explicit_overrides() {
+        use crate::acp::workbuddy::{no_auto_launch, NO_AUTO_LAUNCH_ENV};
+
+        for (stored, inherited) in [("0", "1"), ("1", "true")] {
+            let row = BTreeMap::from([(NO_AUTO_LAUNCH_ENV.to_string(), stored.to_string())]);
+            let merged = merge_agent_env_with_color(false, &[], &row, None);
+            assert_eq!(merged_value(&merged, NO_AUTO_LAUNCH_ENV), Some(stored));
+            let mut child = std::process::Command::new("WorkBuddy.exe");
+            child.env(NO_AUTO_LAUNCH_ENV, inherited).envs(merged);
+            let effective = child
+                .get_envs()
+                .find(|(key, _)| *key == NO_AUTO_LAUNCH_ENV)
+                .and_then(|(_, value)| value.and_then(|value| value.to_str()));
+            assert_eq!(effective, Some(stored));
+            assert_eq!(no_auto_launch(&row), stored == "1");
+        }
+    }
+
+    #[test]
+    fn workbuddy_startup_reads_the_bridge_code_from_error_data() {
+        let wire_error: agent_client_protocol::Error = serde_json::from_value(serde_json::json!({
+            "code": -32603,
+            "message": "Start WorkBuddy desktop.",
+            "data": { "code": "workbuddy_desktop_required" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            workbuddy_startup_error(AgentType::WorkBuddy, &wire_error),
+            Some(AcpError::WorkBuddyDesktopRequired)
+        ));
+        assert!(workbuddy_startup_error(AgentType::Codex, &wire_error).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workbuddy_startup_returns_fast_failure_but_bounds_wait_for_a_slow_worker() {
+        use std::time::Duration;
+
+        let (report, startup) = tokio::sync::oneshot::channel();
+        let cold_start = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(wait_for_workbuddy_startup(startup), async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            report.send(Err(AcpError::WorkBuddyDesktopRequired)).unwrap();
+        });
+        assert!(matches!(result, Err(AcpError::WorkBuddyDesktopRequired)));
+        assert_eq!(cold_start.elapsed(), Duration::from_millis(1500));
+
+        let (report, startup) = tokio::sync::oneshot::channel();
+        let slow_start = tokio::time::Instant::now();
+        wait_for_workbuddy_startup(startup).await.unwrap();
+        assert_eq!(slow_start.elapsed(), Duration::from_secs(5));
+        assert!(report.is_closed());
     }
 
     /// Cline's registry env (in-process sessions, no self-update; see the
@@ -56838,7 +56977,7 @@ mod wire_mcp_gate_tests {
             Some("mcp__codeg-mcp__delegate_to_agent")
         );
 
-        let wrapped = r#"{"type":"text","text":"{"tasks":[{"status":"completed"}]}"}"#;
+        let wrapped = r#"{"type":"text","text":"{\"tasks\":[{\"status\":\"completed\"}]}"}"#;
         assert_eq!(
             unwrap_codebuddy_deferred_output(AgentType::WorkBuddy, wrapped).as_deref(),
             Some(r#"{"tasks":[{"status":"completed"}]}"#)

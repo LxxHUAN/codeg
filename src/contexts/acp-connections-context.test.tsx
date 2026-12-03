@@ -9520,6 +9520,33 @@ describe("connect failures land on the surface that asked", () => {
     expect(h.toastDismiss).toHaveBeenCalledWith(`acp-connect:${TAB}`)
   })
 
+  it("retains the WorkBuddy desktop-required code for the composer recovery banner", async () => {
+    h.acpGetAgentStatus.mockResolvedValue({
+      agent_type: "workbuddy",
+      enabled: true,
+      available: true,
+      installed_version: "5.11.3",
+      host_tools_agent_mode: false,
+      is_acp_adapter: false,
+    })
+    const error = {
+      code: "workbuddy_desktop_required",
+      message: "raw startup error",
+    }
+    h.acpConnect.mockRejectedValueOnce(error)
+    await mountProvider()
+    await act(async () => {
+      await expect(
+        h.actions!.connect(TAB, "workbuddy", "/tmp/x")
+      ).rejects.toEqual(error)
+    })
+    expect(h.store!.getConnectError(TAB)).toMatchObject({
+      agentType: "workbuddy",
+      code: "workbuddy_desktop_required",
+      title: "desktopRequired",
+    })
+  })
+
   it("retries from the toast only while that failure is still the latest", async () => {
     h.acpConnect.mockRejectedValue(new Error("boom"))
     await mountProvider()

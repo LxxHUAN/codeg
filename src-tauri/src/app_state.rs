@@ -161,7 +161,7 @@ pub fn build_delegation_stack(
     use crate::acp::delegation::spawner::ConnectionSpawner;
     use crate::acp::manager::ConnectionManagerSpawner;
 
-    connection_manager.install_group_chat_context(db_conn.clone(), data_dir.clone());
+    connection_manager.install_runtime_context(db_conn.clone(), data_dir.clone());
     let cm_arc = Arc::new(connection_manager.clone_ref());
     let db_arc = Arc::new(AppDatabase {
         conn: db_conn.clone(),

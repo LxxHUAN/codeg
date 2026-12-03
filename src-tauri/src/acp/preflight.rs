@@ -1,8 +1,8 @@
 use serde::Serialize;
 use std::sync::Mutex;
 
-use crate::acp::binary_cache;
 use crate::acp::registry::{self, AcpAdapterRelation, AcpAgentMeta, AgentDistribution};
+use crate::acp::{binary_cache, error::AcpError, workbuddy};
 use crate::models::agent::AgentType;
 
 /// Cache for npm environment check results.
@@ -90,7 +90,7 @@ pub fn clear_npm_env_cache() {
 pub async fn run_preflight_with_env(
     agent_type: AgentType,
     runtime_env: &std::collections::BTreeMap<String, String>,
-) -> PreflightResult {
+) -> Result<PreflightResult, AcpError> {
     let meta = registry::get_agent_meta(agent_type);
     debug_assert_eq!(meta.agent_type, agent_type);
     let mut checks = match &meta.distribution {
@@ -109,30 +109,11 @@ pub async fn run_preflight_with_env(
         AgentDistribution::System {
             cmd, install_url, ..
         } if agent_type == AgentType::WorkBuddy => {
-            let resolved = tokio::task::spawn_blocking(crate::acp::workbuddy::installed_executable)
+            let resolved = tokio::task::spawn_blocking(workbuddy::installed_executable)
                 .await
                 .ok()
                 .flatten();
-            let mut install_check = build_system_cli_check(cmd, install_url, resolved.as_deref());
-            if resolved.is_none() {
-                install_check.message = if cfg!(windows) {
-                    "Install WorkBuddy desktop, then open it and sign in as the current Windows user."
-                } else {
-                    "This WorkBuddy integration is available on Windows."
-                }
-                .into();
-            }
-            let mut checks = vec![install_check];
-            if resolved.is_some() {
-                checks.push(CheckItem {
-                    check_id: "workbuddy_login".into(),
-                    label: "WorkBuddy account".into(),
-                    status: CheckStatus::Warn,
-                    message: "Sign in to WorkBuddy with the same Windows user. Codeg starts WorkBuddy on demand and checks authorization when it opens a session.".into(),
-                    fixes: vec![],
-                });
-            }
-            checks
+            workbuddy_checks(cmd, install_url, resolved.as_deref(), runtime_env).await?
         }
         AgentDistribution::System {
             cmd, install_url, ..
@@ -185,13 +166,63 @@ pub async fn run_preflight_with_env(
         .iter()
         .all(|c| !matches!(c.status, CheckStatus::Fail));
 
-    PreflightResult {
+    Ok(PreflightResult {
         agent_type,
         agent_name: meta.name.to_string(),
         passed,
         checks,
         adapter,
+    })
+}
+
+async fn workbuddy_checks(
+    cmd: &str,
+    install_url: &str,
+    resolved: Option<&std::path::Path>,
+    runtime_env: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<CheckItem>, AcpError> {
+    let mut install = build_system_cli_check(cmd, install_url, resolved);
+    if matches!(install.status, CheckStatus::Fail) {
+        install.message = if cfg!(windows) {
+            "Install WorkBuddy desktop, then open it and sign in as the current Windows user."
+        } else {
+            "This WorkBuddy integration is available on Windows."
+        }
+        .into();
+        return Ok(vec![install]);
     }
+    let ipc = workbuddy_ipc_check(
+        workbuddy::probe_desktop(runtime_env).await,
+        workbuddy::no_auto_launch(runtime_env),
+    )?;
+    Ok(vec![install, ipc])
+}
+
+fn workbuddy_ipc_check(
+    probe: Result<(), workbuddy::ProbeError>,
+    no_auto_launch: bool,
+) -> Result<CheckItem, AcpError> {
+    let (status, message) = match probe {
+        Ok(()) => (
+            CheckStatus::Pass,
+            "Desktop IPC is responding. Account authorization is checked when a session opens.".into(),
+        ),
+        Err(workbuddy::ProbeError::Unavailable) if no_auto_launch => {
+            return Err(AcpError::WorkBuddyDesktopRequired);
+        }
+        Err(workbuddy::ProbeError::Unavailable) => (
+            CheckStatus::Warn,
+            "Desktop IPC is unavailable. Codeg can start WorkBuddy when a session opens.".into(),
+        ),
+        Err(error) => (CheckStatus::Fail, error.to_string()),
+    };
+    Ok(CheckItem {
+        check_id: "workbuddy_ipc".into(),
+        label: "WorkBuddy desktop connection".into(),
+        status,
+        message,
+        fixes: vec![],
+    })
 }
 
 /// ZCode's own rows: the bridge Codeg launches and the official runtime it
@@ -1095,6 +1126,55 @@ mod system_cli_tests {
     use super::*;
 
     #[test]
+    fn workbuddy_preflight_requires_a_live_handshake_when_auto_launch_is_off() {
+        use workbuddy::ProbeError::Unavailable;
+        assert!(matches!(
+            workbuddy_ipc_check(Err(Unavailable), true),
+            Err(AcpError::WorkBuddyDesktopRequired)
+        ));
+        assert!(matches!(
+            workbuddy_ipc_check(Err(Unavailable), false).unwrap().status,
+            CheckStatus::Warn
+        ));
+        let live = workbuddy_ipc_check(Ok(()), true).unwrap();
+        assert!(matches!(live.status, CheckStatus::Pass));
+        assert!(live
+            .message
+            .contains("Account authorization is checked when a session opens"));
+    }
+
+    #[tokio::test]
+    async fn workbuddy_preflight_keeps_installation_and_broker_faults_distinct() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = std::collections::BTreeMap::from([
+            (workbuddy::NO_AUTO_LAUNCH_ENV.into(), "1".into()),
+            (
+                "WORKBUDDY_HOME".into(),
+                temp.path().join("missing").to_string_lossy().into_owned(),
+            ),
+        ]);
+        let uninstalled = workbuddy_checks("WorkBuddy", workbuddy::INSTALL_URL, None, &env)
+            .await
+            .unwrap();
+        assert_eq!(uninstalled.len(), 1);
+        assert_eq!(uninstalled[0].check_id, "system_cli");
+        assert!(matches!(uninstalled[0].status, CheckStatus::Fail));
+
+        assert!(matches!(
+            workbuddy_checks("WorkBuddy", workbuddy::INSTALL_URL, Some(temp.path()), &env).await,
+            Err(AcpError::WorkBuddyDesktopRequired)
+        ));
+
+        let failure = "WorkBuddy broker HMAC verification failed";
+        for disabled in [false, true] {
+            let check =
+                workbuddy_ipc_check(Err(workbuddy::ProbeError::Invalid(failure)), disabled).unwrap();
+            assert!(matches!(check.status, CheckStatus::Fail));
+            assert_eq!(check.message, failure);
+        }
+    }
+
+    #[test]
     fn a_resolved_system_cli_passes_and_names_its_path() {
         let check = build_system_cli_check(
             "kiro-cli",
@@ -1125,8 +1205,9 @@ mod system_cli_tests {
     // check: nothing is cached, pinned or downloadable to report on.
     #[tokio::test]
     async fn kiro_preflight_is_the_single_system_check() {
-        let result =
-            run_preflight_with_env(AgentType::Kiro, &std::collections::BTreeMap::new()).await;
+        let result = run_preflight_with_env(AgentType::Kiro, &std::collections::BTreeMap::new())
+            .await
+            .unwrap();
         assert_eq!(result.checks.len(), 1);
         assert_eq!(result.checks[0].check_id, "system_cli");
         assert!(result.adapter.is_none());

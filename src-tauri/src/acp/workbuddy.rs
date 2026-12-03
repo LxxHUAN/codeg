@@ -1,6 +1,129 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use sea_orm::DatabaseConnection;
+
+use crate::db::{error::DbError, service::agent_setting_service};
+use crate::models::agent::AgentType;
+
+mod ipc;
+pub(crate) use ipc::ProbeError;
+
 pub const INSTALL_URL: &str = "https://www.workbuddy.cn/";
+pub const NO_AUTO_LAUNCH_ENV: &str = "CODEG_WORKBUDDY_NO_AUTO_LAUNCH";
+pub const DESKTOP_REQUIRED_CODE: &str = "workbuddy_desktop_required";
+
+// Linearize the setting write with the bridge's final DB read and OS spawn.
+pub(crate) static LAUNCH_SETTINGS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn read_no_auto_launch(db: &DatabaseConnection) -> Result<bool, DbError> {
+    let setting = agent_setting_service::get_by_agent_type(db, AgentType::WorkBuddy).await?;
+    let env = crate::commands::acp::build_runtime_env_from_setting(
+        AgentType::WorkBuddy,
+        setting.as_ref(),
+        None,
+    );
+    Ok(no_auto_launch(&env))
+}
+
+pub(super) async fn prepare_launch_env(
+    db: &DatabaseConnection,
+    runtime_env: &mut BTreeMap<String, String>,
+) -> Result<(bool, tokio::sync::MutexGuard<'static, ()>), DbError> {
+    let guard = LAUNCH_SETTINGS_LOCK.lock().await;
+    let enabled = read_no_auto_launch(db).await?;
+    runtime_env.retain(|name, _| !name.eq_ignore_ascii_case(NO_AUTO_LAUNCH_ENV));
+    runtime_env.insert(NO_AUTO_LAUNCH_ENV.into(), toggle_env_value(enabled).into());
+    Ok((enabled, guard))
+}
+
+pub(crate) fn toggle_env_value(enabled: bool) -> &'static str {
+    if enabled { "1" } else { "0" }
+}
+
+fn launch_env_value(runtime_env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    // The spawn applies the sorted env map in order. Windows treats aliases
+    // with different casing as the same key, so the last entry wins.
+    #[cfg(windows)]
+    let configured = runtime_env
+        .iter()
+        .rev()
+        .find_map(|(name, value)| name.eq_ignore_ascii_case(key).then_some(value));
+    #[cfg(not(windows))]
+    let configured = runtime_env.get(key);
+    configured
+        .cloned()
+        .or_else(|| std::env::var(key).ok())
+}
+
+pub(crate) fn no_auto_launch(runtime_env: &BTreeMap<String, String>) -> bool {
+    runtime_env
+        .get(NO_AUTO_LAUNCH_ENV)
+        .cloned()
+        .or_else(|| launch_env_value(runtime_env, NO_AUTO_LAUNCH_ENV))
+        .is_some_and(|value| {
+            value.trim() == "1" || value.trim().eq_ignore_ascii_case("true")
+        })
+}
+
+fn config_home(runtime_env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    launch_env_value(runtime_env, "WORKBUDDY_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            launch_env_value(runtime_env, home_key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(dirs::home_dir)
+                .map(|home| home.join(".workbuddy"))
+        })
+}
+
+pub(crate) async fn probe_desktop(runtime_env: &BTreeMap<String, String>) -> Result<(), ProbeError> {
+    match config_home(runtime_env) {
+        Some(config_dir) => ipc::probe(config_dir, runtime_env).await,
+        None => Err(ProbeError::Invalid("Could not resolve the WorkBuddy configuration directory")),
+    }
+}
+
+#[cfg(feature = "tauri-runtime")]
+pub(crate) fn launch_desktop(
+    runtime_env: &BTreeMap<String, String>,
+) -> Result<(), crate::app_error::AppCommandError> {
+    use crate::app_error::{AppCommandError, AppErrorCode};
+
+    let executable = installed_executable()
+        .filter(|path| path.is_file())
+        .ok_or_else(|| {
+            AppCommandError::new(
+                AppErrorCode::NotFound,
+                "WorkBuddy desktop is not installed.",
+            )
+        })?;
+    let mut command = std::process::Command::new(&executable);
+    if let Some(parent) = executable.parent() {
+        command.current_dir(parent);
+    }
+    if let Some(home) = config_home(runtime_env) {
+        command.env("WORKBUDDY_HOME", home);
+    }
+    command
+        .env_remove("ELECTRON_RUN_AS_NODE")
+        .env_remove("NODE_OPTIONS")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| {
+            AppCommandError::new(
+                AppErrorCode::ExternalCommandFailed,
+                "Could not start WorkBuddy desktop.",
+            )
+            .with_detail(err.to_string())
+        })?;
+    Ok(())
+}
 
 #[cfg(windows)]
 fn valid_executable(path: &Path) -> bool {

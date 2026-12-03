@@ -2426,6 +2426,8 @@ mod tauri_app {
                 acp_commands::acp_uninstall_agent,
                 acp_commands::acp_update_agent_preferences,
                 acp_commands::acp_update_agent_env,
+                acp_commands::acp_set_workbuddy_no_auto_launch,
+                acp_commands::workbuddy_launch_desktop,
                 acp_commands::acp_update_agent_config,
                 acp_commands::acp_update_hermes_config,
                 acp_commands::acp_update_claude_model_picker,

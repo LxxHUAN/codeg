@@ -1994,6 +1994,9 @@ pub struct AcpAgentInfo {
     pub sort_order: i32,
     pub installed_version: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Effective host/agent setting, supplied only for WorkBuddy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workbuddy_no_auto_launch: Option<bool>,
     /// The RESOLVED `CODEG_ACP_HOST_TOOLS` verdict for this agent — whether the
     /// next launch hands the `fs/*` + `terminal/*` channels (and, with them,
     /// codeg-mcp's delegation tools) back to the agent.

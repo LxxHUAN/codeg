@@ -488,8 +488,8 @@ pub struct ConnectionManager {
     /// can sync Telegram topic names without threading the manager through
     /// every `send_prompt_linked` caller. Optional in tests.
     chat_channel: Arc<std::sync::OnceLock<crate::chat_channel::manager::ChatChannelManager>>,
-    // The process-wide room registry used by prompt callers without a launch context.
-    group_chat_context: Arc<std::sync::OnceLock<(DatabaseConnection, PathBuf)>>,
+    // Shared storage for room admission and launch-time WorkBuddy settings.
+    runtime_context: Arc<std::sync::OnceLock<(DatabaseConnection, PathBuf)>>,
     /// Per-agent-type serialization for `probe_agent_options`. Without
     /// this, rapid agent-tab clicks in the settings UI would fan out one
     /// real CLI process per click — each one running up to 60s. The
@@ -766,7 +766,7 @@ impl ConnectionManager {
             terminal_shell_config: TerminalShellRuntimeConfig::new(),
             delegation_injection: Arc::new(std::sync::OnceLock::new()),
             chat_channel: Arc::new(std::sync::OnceLock::new()),
-            group_chat_context: Arc::new(std::sync::OnceLock::new()),
+            runtime_context: Arc::new(std::sync::OnceLock::new()),
             probe_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             question_registration: Arc::new(Mutex::new(())),
@@ -789,7 +789,7 @@ impl ConnectionManager {
             terminal_shell_config: self.terminal_shell_config.clone(),
             delegation_injection: self.delegation_injection.clone(),
             chat_channel: self.chat_channel.clone(),
-            group_chat_context: self.group_chat_context.clone(),
+            runtime_context: self.runtime_context.clone(),
             probe_locks: self.probe_locks.clone(),
             pending_questions: self.pending_questions.clone(),
             question_registration: self.question_registration.clone(),
@@ -808,8 +808,8 @@ impl ConnectionManager {
         let _ = self.delegation_injection.set(injection);
     }
 
-    pub(crate) fn install_group_chat_context(&self, db: DatabaseConnection, data_dir: PathBuf) {
-        let _ = self.group_chat_context.set((db, data_dir));
+    pub(crate) fn install_runtime_context(&self, db: DatabaseConnection, data_dir: PathBuf) {
+        let _ = self.runtime_context.set((db, data_dir));
     }
 
     /// Install the chat-channel manager exactly once during bootstrap so
@@ -880,7 +880,7 @@ impl ConnectionManager {
             terminal_shell_config: TerminalShellRuntimeConfig::new(),
             delegation_injection: Arc::new(std::sync::OnceLock::new()),
             chat_channel: Arc::new(std::sync::OnceLock::new()),
-            group_chat_context: Arc::new(std::sync::OnceLock::new()),
+            runtime_context: Arc::new(std::sync::OnceLock::new()),
             probe_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             question_registration: Arc::new(Mutex::new(())),
@@ -931,6 +931,8 @@ impl ConnectionManager {
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
+            workbuddy_no_auto_launch: None,
+            workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         let mut map = self.connections.lock().await;
@@ -974,6 +976,8 @@ impl ConnectionManager {
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
+            workbuddy_no_auto_launch: None,
+            workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         self.connections.lock().await.insert(id.to_string(), conn);
@@ -1250,6 +1254,7 @@ impl ConnectionManager {
             self.terminal_shell_config.clone(),
             seed,
             Some(self.selection.clone()),
+            self.runtime_context.get().map(|(db, _)| db),
         )
         .await?;
 
@@ -1258,7 +1263,9 @@ impl ConnectionManager {
         // next waiter), aborted (connection died), or the timeout fires.
         // Logged on every wait so production can audit real-world handshake
         // latencies and tune `CODEG_ACP_SPAWN_HANDSHAKE_TIMEOUT_SECS`.
-        if dedup_lock.is_some() {
+        // WorkBuddy can reuse an in-flight resume by its requested session ID.
+        // The caller can attach while the model catalog or worker is still loading.
+        if dedup_lock.is_some() && agent_type != AgentType::WorkBuddy {
             let timeout = self.spawn_handshake_timeout;
             let (outcome, elapsed) = wait_for_session_started(session_started_rx, timeout).await;
             tracing::info!(
@@ -1457,10 +1464,28 @@ impl ConnectionManager {
         stale_count
     }
 
+    pub(crate) async fn count_stale_workbuddy_connections(&self, enabled: bool) -> usize {
+        let connections = self.connections.lock().await;
+        let mut count = 0;
+        for conn in connections.values() {
+            if conn.agent_type == AgentType::WorkBuddy
+                && conn.workbuddy_no_auto_launch != Some(enabled)
+                && matches!(
+                    conn.state.read().await.status,
+                    ConnectionStatus::Connected | ConnectionStatus::Prompting
+                )
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Look up an existing live connection that we can reuse instead of
     /// spawning a new process. Reuse criteria, ALL must hold:
     /// - `session_id` is Some (we never dedup speculative / fresh connects)
-    /// - the connection's `state.external_id` equals `session_id`
+    /// - the connection's `state.external_id` equals `session_id` (or WorkBuddy
+    ///   is still connecting to that requested session ID)
     /// - the connection's `agent_type` equals the requested one
     /// - the connection's `working_dir` equals the requested one (compared as
     ///   `Option<PathBuf>` so canonicalization is the caller's concern)
@@ -1488,7 +1513,11 @@ impl ConnectionManager {
                 continue;
             }
             let state = conn.state.read().await;
-            if state.external_id.as_deref() != Some(session_id) {
+            let connecting_workbuddy_resume = agent_type == AgentType::WorkBuddy
+                && state.status == ConnectionStatus::Connecting
+                && state.external_id.is_none()
+                && conn.workbuddy_resume_session_id.as_deref() == Some(session_id);
+            if state.external_id.as_deref() != Some(session_id) && !connecting_workbuddy_resume {
                 continue;
             }
             if state.working_dir.as_ref() != working_dir {
@@ -1629,7 +1658,7 @@ impl ConnectionManager {
         requested_id: Option<i32>,
         folder_id: Option<i32>,
     ) -> Result<Option<crate::acp::prompt_receipt::PromptReceipt>, AcpError> {
-        let Some((db, data_dir)) = self.group_chat_context.get() else {
+        let Some((db, data_dir)) = self.runtime_context.get() else {
             return Ok(None);
         };
         let (connected_id, cwd, rev, agent, external_id) = {
@@ -7196,6 +7225,8 @@ mod tests {
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
+            workbuddy_no_auto_launch: None,
+            workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
@@ -7783,6 +7814,8 @@ mod tests {
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
+            workbuddy_no_auto_launch: None,
+            workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         mgr.connections
@@ -8532,7 +8565,7 @@ mod tests {
                 .await
                 .expect_err(token);
             // Web and Desktop both serialize the structured admission error.
-            let http_error = rejected.group_chat_command_error().unwrap();
+            let http_error = rejected.command_error().unwrap();
             assert!(matches!(
                 http_error.code,
                 crate::app_error::AppErrorCode::InvalidInput
@@ -9579,6 +9612,8 @@ mod tests {
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
+            workbuddy_no_auto_launch: None,
+            workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         let mgr = ConnectionManager::new();
@@ -10774,6 +10809,125 @@ mod tests {
         assert_eq!(row2.status, ConversationStatus::Cancelled);
     }
 
+    #[tokio::test]
+    async fn workbuddy_launch_reloads_the_saved_toggle_after_a_queued_env_snapshot() {
+        use crate::acp::workbuddy::{self, NO_AUTO_LAUNCH_ENV};
+        use crate::commands::acp::{
+            acp_set_workbuddy_no_auto_launch_core, build_runtime_env_for_agent,
+            SetWorkBuddyNoAutoLaunchRequest,
+        };
+
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = ConnectionManager::new();
+        let save = |enabled| {
+            acp_set_workbuddy_no_auto_launch_core(
+                &db,
+                &mgr,
+                temp.path(),
+                &EventEmitter::Noop,
+                SetWorkBuddyNoAutoLaunchRequest { enabled },
+            )
+        };
+        save(false).await.unwrap();
+        let mut launch_env = build_runtime_env_for_agent(
+            &db,
+            AgentType::WorkBuddy,
+            None,
+            temp.path(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(launch_env[NO_AUTO_LAUNCH_ENV], "0");
+        launch_env.insert(NO_AUTO_LAUNCH_ENV.to_ascii_lowercase(), "0".into());
+        launch_env.insert("WORKBUDDY_HOME".into(), "unchanged".into());
+
+        save(true).await.unwrap();
+        let (enabled, guard) = workbuddy::prepare_launch_env(&db.conn, &mut launch_env)
+            .await
+            .unwrap();
+        assert!(enabled);
+        assert_eq!(launch_env[NO_AUTO_LAUNCH_ENV], "1");
+        assert!(!launch_env.contains_key(&NO_AUTO_LAUNCH_ENV.to_ascii_lowercase()));
+        assert_eq!(launch_env["WORKBUDDY_HOME"], "unchanged");
+        assert!(workbuddy::LAUNCH_SETTINGS_LOCK.try_lock().is_err());
+
+        #[cfg(windows)]
+        {
+            use tokio::io::AsyncReadExt;
+
+            let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe");
+            let agent = crate::acp::agent_process::AcpAgent::from_args([
+                "CODEG_WORKBUDDY_NO_AUTO_LAUNCH=0",
+                cmd.to_str().unwrap(),
+                "/d",
+                "/c",
+                "set",
+                NO_AUTO_LAUNCH_ENV,
+            ])
+            .unwrap()
+            .with_env_override(NO_AUTO_LAUNCH_ENV, &launch_env[NO_AUTO_LAUNCH_ENV]);
+            let (_stdin, mut stdout, _stderr, mut child) = agent.spawn_process().unwrap();
+            let mut value = String::new();
+            stdout.read_to_string(&mut value).await.unwrap();
+            assert!(child.wait().await.unwrap().success());
+            let expected = format!("{NO_AUTO_LAUNCH_ENV}=1");
+            assert!(value.lines().any(|line| line == expected), "{value:?}");
+        }
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn workbuddy_resume_reuses_an_in_flight_connection_until_the_real_id_arrives() {
+        let mgr = ConnectionManager::new();
+        let cwd = PathBuf::from("/tmp/workbuddy-resume");
+        mgr.insert_test_connection(
+            "w",
+            AgentType::WorkBuddy,
+            Some(cwd.clone()),
+            EventEmitter::Noop,
+        )
+        .await;
+        mgr.connections
+            .lock()
+            .await
+            .get_mut("w")
+            .unwrap()
+            .workbuddy_resume_session_id = Some("requested".into());
+        let state = mgr.get_state("w").await.unwrap();
+        state.write().await.status = ConnectionStatus::Connecting;
+
+        let outcome = mgr
+            .spawn_agent_with_outcome(
+                AgentType::WorkBuddy,
+                cwd.to_str().map(str::to_owned),
+                Some("requested".into()),
+                BTreeMap::new(),
+                "test-window".into(),
+                EventEmitter::Noop,
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.connection_id, "w");
+        assert!(outcome.reused);
+        state.write().await.external_id = Some("actual".into());
+        assert!(mgr
+            .find_connection_for_reuse(AgentType::WorkBuddy, Some(&cwd), Some("requested"))
+            .await
+            .is_none());
+        assert_eq!(
+            mgr.find_connection_for_reuse(AgentType::WorkBuddy, Some(&cwd), Some("actual"))
+                .await
+                .as_deref(),
+            Some("w")
+        );
+    }
+
     // ---------- Phase: connection dedup ----------
 
     #[tokio::test]
@@ -11520,6 +11674,8 @@ mod tests {
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
+            workbuddy_no_auto_launch: None,
+            workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         let mgr = Arc::new(ConnectionManager::new());
@@ -12313,6 +12469,8 @@ mod tests {
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
+            workbuddy_no_auto_launch: None,
+            workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         let mgr = ConnectionManager::new();

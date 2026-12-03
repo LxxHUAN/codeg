@@ -3646,6 +3646,8 @@ mod tests {
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
+            workbuddy_no_auto_launch: None,
+            workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }

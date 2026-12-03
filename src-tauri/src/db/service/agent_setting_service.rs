@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::DatabaseConnection;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait,
     IntoActiveModel, QueryFilter, QueryOrder, Set, Statement,
 };
 
+use crate::acp::workbuddy::NO_AUTO_LAUNCH_ENV;
 use crate::db::entities::agent_setting;
 use crate::db::error::DbError;
 use crate::models::agent::AgentType;
@@ -218,25 +219,89 @@ pub async fn update(
 ) -> Result<(), DbError> {
     let agent_type_str = serde_json::to_string(&agent_type)
         .map_err(|e| DbError::Migration(format!("agent_type serialize failed: {e}")))?;
-    let model = agent_setting::Entity::find()
-        .filter(agent_setting::Column::AgentType.eq(agent_type_str.clone()))
-        .one(conn)
-        .await?
-        .ok_or_else(|| DbError::Migration(format!("agent setting not found: {agent_type_str}")))?;
-
-    let mut active = model.into_active_model();
-    active.enabled = Set(patch.enabled);
-    active.env_json = Set(patch.env_json);
     let binding = if patch.binding.provider_id.is_some() {
         patch.binding
     } else {
         ProviderBindingColumns::none()
     };
-    active.model_provider_id = Set(binding.provider_id);
-    active.model_provider_protocol = Set(binding.protocol);
-    active.model_provider_model = Set(binding.model);
-    active.updated_at = Set(Utc::now());
-    active.update(conn).await?;
+    let updated = agent_setting::Entity::update_many()
+        .col_expr(agent_setting::Column::Enabled, Expr::value(patch.enabled))
+        .col_expr(
+            agent_setting::Column::EnvJson,
+            replacement_env(agent_type, patch.env_json),
+        )
+        .col_expr(
+            agent_setting::Column::ModelProviderId,
+            Expr::value(binding.provider_id),
+        )
+        .col_expr(
+            agent_setting::Column::ModelProviderProtocol,
+            Expr::value(binding.protocol),
+        )
+        .col_expr(
+            agent_setting::Column::ModelProviderModel,
+            Expr::value(binding.model),
+        )
+        .col_expr(agent_setting::Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(agent_setting::Column::AgentType.eq(agent_type_str.clone()))
+        .exec(conn)
+        .await?;
+    if updated.rows_affected == 0 {
+        return Err(DbError::Migration(format!(
+            "agent setting not found: {agent_type_str}"
+        )));
+    }
+    Ok(())
+}
+
+// A whole-env save may have been opened before the switch was changed. Copy
+// the current value in the UPDATE itself so neither write order loses it.
+fn replacement_env(agent_type: AgentType, env_json: Option<String>) -> SimpleExpr {
+    if agent_type != AgentType::WorkBuddy {
+        return Expr::value(env_json);
+    }
+    let path = format!("$.{NO_AUTO_LAUNCH_ENV}");
+    Expr::cust_with_values(
+        "CASE WHEN json_type(CASE WHEN json_valid(env_json) THEN env_json END, ?) = 'text' \
+         THEN json_set(COALESCE(?, '{}'), ?, json_extract(env_json, ?)) ELSE ? END",
+        [
+            Some(path.clone()),
+            env_json.clone(),
+            Some(path.clone()),
+            Some(path),
+            env_json,
+        ],
+    )
+}
+
+pub async fn set_workbuddy_no_auto_launch(
+    conn: &DatabaseConnection,
+    enabled: bool,
+) -> Result<(), DbError> {
+    let agent_type = serde_json::to_string(&AgentType::WorkBuddy)
+        .map_err(|e| DbError::Migration(format!("agent_type serialize failed: {e}")))?;
+    let value = if enabled { "1" } else { "0" };
+    let updated = agent_setting::Entity::update_many()
+        .col_expr(
+            agent_setting::Column::EnvJson,
+            Expr::cust_with_values(
+                "json_set(COALESCE(env_json, '{}'), ?, ?)",
+                [format!("$.{NO_AUTO_LAUNCH_ENV}"), value.to_string()],
+            ),
+        )
+        .col_expr(agent_setting::Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(agent_setting::Column::AgentType.eq(agent_type))
+        .filter(Expr::cust(
+            "CASE WHEN env_json IS NULL THEN 1 \
+             WHEN json_valid(env_json) THEN json_type(env_json) = 'object' ELSE 0 END",
+        ))
+        .exec(conn)
+        .await?;
+    if updated.rows_affected == 0 {
+        return Err(DbError::Validation(
+            "WorkBuddy environment could not be updated".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -252,7 +317,10 @@ pub async fn update_preferences(
         .map_err(|e| DbError::Migration(format!("agent_type serialize failed: {e}")))?;
     let updated = agent_setting::Entity::update_many()
         .col_expr(agent_setting::Column::Enabled, Expr::value(enabled))
-        .col_expr(agent_setting::Column::EnvJson, Expr::value(env_json))
+        .col_expr(
+            agent_setting::Column::EnvJson,
+            replacement_env(agent_type, env_json),
+        )
         .col_expr(agent_setting::Column::UpdatedAt, Expr::value(Utc::now()))
         .filter(agent_setting::Column::AgentType.eq(agent_type_str.clone()))
         .exec(conn)
@@ -348,6 +416,93 @@ fn is_sqlite_full_error(err: &DbError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workbuddy_toggle_survives_both_bulk_env_writers() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let agent = AgentType::WorkBuddy;
+        ensure_defaults(
+            conn,
+            &[AgentDefaultInput {
+                agent_type: agent,
+                registry_id: "codeg-workbuddy".into(),
+                default_sort_order: 17,
+            }],
+        )
+        .await
+        .unwrap();
+        let env = |other: &str, stale_switch: &str| {
+            serde_json::json!({
+                "WORKBUDDY_HOME": other,
+                "CODEG_WORKBUDDY_NO_AUTO_LAUNCH": stale_switch,
+            })
+            .to_string()
+        };
+        update_preferences(conn, agent, false, Some(env("initial", "0")))
+            .await
+            .unwrap();
+        set_workbuddy_no_auto_launch(conn, true).await.unwrap();
+        let row = get_by_agent_type(conn, agent).await.unwrap().unwrap();
+        assert!(!row.enabled);
+        assert_eq!(row.sort_order, 17);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row.env_json.unwrap()).unwrap(),
+            serde_json::json!({ "WORKBUDDY_HOME": "initial", "CODEG_WORKBUDDY_NO_AUTO_LAUNCH": "1" })
+        );
+
+        let (toggle, bulk) = tokio::join!(
+            set_workbuddy_no_auto_launch(conn, false),
+            update(
+                conn,
+                agent,
+                AgentSettingsUpdate {
+                    enabled: true,
+                    env_json: Some(env("during", "1")),
+                    binding: ProviderBindingColumns::none(),
+                }
+            ),
+        );
+        toggle.unwrap();
+        bulk.unwrap();
+        update_preferences(conn, agent, true, Some(env("after", "1")))
+            .await
+            .unwrap();
+        let row = get_by_agent_type(conn, agent).await.unwrap().unwrap();
+        assert!(row.enabled);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row.env_json.unwrap()).unwrap(),
+            serde_json::json!({ "WORKBUDDY_HOME": "after", "CODEG_WORKBUDDY_NO_AUTO_LAUNCH": "0" })
+        );
+    }
+
+    #[tokio::test]
+    async fn workbuddy_toggle_preserves_non_string_legacy_env_entries() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let agent = AgentType::WorkBuddy;
+        ensure_defaults(
+            conn,
+            &[AgentDefaultInput {
+                agent_type: agent,
+                registry_id: "codeg-workbuddy".into(),
+                default_sort_order: 17,
+            }],
+        )
+        .await
+        .unwrap();
+        let legacy = serde_json::json!({ "legacy": 42, "WORKBUDDY_HOME": "custom" });
+        update_preferences(conn, agent, true, Some(legacy.to_string()))
+            .await
+            .unwrap();
+        set_workbuddy_no_auto_launch(conn, true).await.unwrap();
+        let row = get_by_agent_type(conn, agent).await.unwrap().unwrap();
+        let env: serde_json::Value = serde_json::from_str(&row.env_json.unwrap()).unwrap();
+        assert_eq!(env[NO_AUTO_LAUNCH_ENV], "1");
+        assert_eq!(env["legacy"], legacy["legacy"]);
+        assert_eq!(env["WORKBUDDY_HOME"], legacy["WORKBUDDY_HOME"]);
+        assert!(crate::acp::workbuddy::read_no_auto_launch(conn).await.unwrap());
+    }
 
     // Every built-in starts enabled. The match above has no catch-all arm for
     // "the rest", so a newly added agent missing from it silently ships

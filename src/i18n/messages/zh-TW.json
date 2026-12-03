@@ -1701,7 +1701,23 @@
       "loginHint": "沒有 API Key？在終端機執行「codebuddy」用騰訊雲帳號登入。"
     },
     "workbuddy": {
-      "loginHint": "請使用與 Codeg 相同的 Windows 使用者登入 WorkBuddy。首次呼叫時，Codeg 會視需要啟動 WorkBuddy。"
+      "desktopAccountTitle": "使用 WorkBuddy 桌面帳號",
+      "desktopAccountDescription": "請使用執行 Codeg 的同一 Windows 使用者開啟 WorkBuddy 桌面版並保持登入。可用模型來自該 WorkBuddy 帳號的模型目錄。",
+      "cliTitle": "無桌面的 CodeBuddy CLI",
+      "cliDescription": "啟用 Codeg 內建的 CodeBuddy CLI，透過原生 --acp 使用 stdio。CodeBuddy 使用自己的登入方式和模型目錄，可用模型可能與 WorkBuddy 不同。",
+      "openCodeBuddySettings": "開啟 CodeBuddy 設定",
+      "noAutoLaunch": "禁止自動啟動 WorkBuddy 桌面版",
+      "nextConnection": "此設定會在下次啟動 WorkBuddy 橋接程序時生效。",
+      "existingConnections": "下次建立連線時生效，現有連線可在閒置時重新連線。",
+      "saveFailed": "無法儲存 WorkBuddy 設定。{message}",
+      "desktopRequired": "請啟動 WorkBuddy 桌面版並登入，然後重試。",
+      "desktopRequiredWeb": "請在執行 Codeg 的主機上，使用執行 Codeg 的同一使用者手動啟動 WorkBuddy 桌面版並登入，然後回到這裡重試。",
+      "launchDesktop": "手動啟動 WorkBuddy 桌面版",
+      "launchRequested": "已要求啟動 WorkBuddy 桌面版。請登入後重試。",
+      "launchFailed": "無法啟動 WorkBuddy 桌面版。{message}",
+      "ipcLabel": "WorkBuddy 桌面連線",
+      "ipcReady": "桌面 IPC 已回應。Codeg 會在開啟工作階段時檢查帳號授權。",
+      "ipcUnavailable": "桌面 IPC 目前無法使用。開啟工作階段時，Codeg 可依需要啟動 WorkBuddy。"
     },
     "minimaxCode": {
       "title": "MiniMax Code 設定",

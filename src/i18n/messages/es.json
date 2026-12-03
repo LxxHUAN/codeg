@@ -1701,7 +1701,23 @@
       "loginHint": "¿Sin clave de API? Ejecuta «codebuddy» en una terminal para entrar con Tencent."
     },
     "workbuddy": {
-      "loginHint": "Inicia sesión en WorkBuddy con el mismo usuario de Windows que Codeg. Codeg inicia WorkBuddy cuando es necesario."
+      "desktopAccountTitle": "Usar tu cuenta de WorkBuddy de escritorio",
+      "desktopAccountDescription": "Mantén iniciada la sesión en WorkBuddy de escritorio con el mismo usuario de Windows que ejecuta Codeg. Los modelos disponibles proceden del catálogo de esa cuenta de WorkBuddy.",
+      "cliTitle": "CodeBuddy CLI sin aplicación de escritorio",
+      "cliDescription": "Activa la CLI de CodeBuddy incluida en Codeg para usar el modo nativo --acp mediante stdio. CodeBuddy usa su propio inicio de sesión y catálogo de modelos, que puede diferir del de WorkBuddy.",
+      "openCodeBuddySettings": "Abrir los ajustes de CodeBuddy",
+      "noAutoLaunch": "Impedir el inicio automático de WorkBuddy de escritorio",
+      "nextConnection": "El ajuste se aplica la próxima vez que Codeg inicie el puente de WorkBuddy.",
+      "existingConnections": "Se aplica a las conexiones nuevas. Vuelve a conectar las sesiones existentes cuando estén inactivas.",
+      "saveFailed": "No se pudo guardar el ajuste de WorkBuddy. {message}",
+      "desktopRequired": "Abre WorkBuddy de escritorio, inicia sesión y vuelve a intentarlo.",
+      "desktopRequiredWeb": "En el equipo donde se ejecuta Codeg, abre manualmente WorkBuddy de escritorio e inicia sesión con el mismo usuario que ejecuta Codeg. Después, vuelve a intentarlo aquí.",
+      "launchDesktop": "Iniciar WorkBuddy de escritorio",
+      "launchRequested": "Se solicitó el inicio. Inicia sesión en WorkBuddy y vuelve a intentarlo.",
+      "launchFailed": "No se pudo iniciar WorkBuddy de escritorio. {message}",
+      "ipcLabel": "Conexión con WorkBuddy de escritorio",
+      "ipcReady": "La IPC de escritorio responde. Codeg comprueba la autorización de la cuenta al abrir una sesión.",
+      "ipcUnavailable": "La IPC de escritorio no está disponible. Codeg puede iniciar WorkBuddy al abrir una sesión."
     },
     "minimaxCode": {
       "title": "Configuración de MiniMax Code",

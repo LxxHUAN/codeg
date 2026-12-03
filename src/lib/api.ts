@@ -906,6 +906,25 @@ export async function acpUpdateAgentEnv(
   })
 }
 
+export async function acpSetWorkBuddyNoAutoLaunch(
+  enabled: boolean
+): Promise<{ enabled: boolean; staleConnectionCount: number }> {
+  const request = { enabled }
+  return getTransport().call(
+    "acp_set_workbuddy_no_auto_launch",
+    isDesktop() && !isRemoteDesktopMode() ? request : { request }
+  )
+}
+
+export async function workbuddyLaunchDesktop(): Promise<void> {
+  if (!isDesktop() || isRemoteDesktopMode()) {
+    throw new Error(
+      "WorkBuddy desktop launch requires a local Codeg desktop window."
+    )
+  }
+  return getTransport().call("workbuddy_launch_desktop", {})
+}
+
 /** A provider binding as `acp_update_agent_env` takes it: the provider, the
  *  format to talk it in (the agent's first one it serves when null), and the
  *  agent's own model value for it. */

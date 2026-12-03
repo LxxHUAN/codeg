@@ -23,6 +23,7 @@ import {
   getCachedSelectors,
   useAcpActions,
   useAcpEvent,
+  useOptionalConnectionStore,
 } from "@/contexts/acp-connections-context"
 import { ActivityLiveProvider } from "@/components/message/activity/activity-live-context"
 import {
@@ -70,6 +71,10 @@ import {
 import { useConversationTodo } from "@/components/todo/use-conversation-todo"
 import { SessionConfigStaleBanner } from "@/components/chat/session-config-stale-banner"
 import { PiProjectTrustBanner } from "@/components/chat/pi-project-trust-banner"
+import {
+  useWorkBuddyDesktopRequired,
+  WorkBuddyDesktopRequiredBanner,
+} from "@/components/chat/workbuddy-desktop-required-banner"
 import { FeedbackNotesDisplay } from "@/components/chat/feedback-notes-display"
 import { FeedbackDialog } from "@/components/chat/feedback-dialog"
 import { AgentDiagnosticsDialog } from "@/components/settings/agent-diagnostics-dialog"
@@ -2717,6 +2722,9 @@ const ConversationTabView = memo(function ConversationTabView({
       topBanner={
         <>
           <SessionConfigStaleBanner contextKey={tabId} />
+          {selectedAgent === "workbuddy" && (
+            <WorkBuddyConnectionBanner contextKey={tabId} />
+          )}
           <PiProjectTrustBanner
             contextKey={tabId}
             agentType={selectedAgent}
@@ -3006,6 +3014,13 @@ const GROUP_EDGE_EPSILON = 0.1
  * instead of corner overlays — no reserve. Self-subscribed so sidebar/aux/zoom
  * toggles re-render these slivers, not the whole panel.
  */
+function WorkBuddyConnectionBanner({ contextKey }: { contextKey: string }) {
+  const store = useOptionalConnectionStore()
+  return useWorkBuddyDesktopRequired(store, contextKey) ? (
+    <WorkBuddyDesktopRequiredBanner />
+  ) : null
+}
+
 function SplitStripCornerReserve({ side }: { side: "left" | "right" }) {
   const isMobile = useIsMobile()
   const { isOpen: sidebarOpen } = useSidebarContext()

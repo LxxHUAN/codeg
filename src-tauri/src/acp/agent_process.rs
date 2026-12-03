@@ -305,6 +305,14 @@ impl AcpAgent {
         self
     }
 
+    pub(super) fn with_env_override(mut self, name: &str, value: &str) -> Self {
+        if let McpServer::Stdio(stdio) = &mut self.server {
+            stdio.env.retain(|env| !env.name.eq_ignore_ascii_case(name));
+            stdio.env.push(EnvVariable::new(name, value));
+        }
+        self
+    }
+
     /// Register a callback invoked once with the OS process id (pid) of the
     /// spawned agent process, right after it launches.
     ///

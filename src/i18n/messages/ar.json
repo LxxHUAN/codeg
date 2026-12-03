@@ -1701,7 +1701,23 @@
       "loginHint": "لا تملك مفتاح API؟ شغّل «codebuddy» في الطرفية لتسجيل الدخول عبر Tencent."
     },
     "workbuddy": {
-      "loginHint": "سجّل الدخول إلى WorkBuddy بحساب Windows نفسه الذي تستخدمه مع Codeg. يشغّل Codeg تطبيق WorkBuddy عند الحاجة."
+      "desktopAccountTitle": "استخدام حساب WorkBuddy لسطح المكتب",
+      "desktopAccountDescription": "أبقِ جلسة تسجيل الدخول في WorkBuddy لسطح المكتب مفتوحة باستخدام مستخدم Windows نفسه الذي يشغّل Codeg. تأتي النماذج المتاحة من دليل النماذج الخاص بحساب WorkBuddy هذا.",
+      "cliTitle": "واجهة CodeBuddy دون تطبيق سطح المكتب",
+      "cliDescription": "فعّل واجهة سطر أوامر CodeBuddy المضمّنة في Codeg لاستخدام وضع --acp الأصلي عبر stdio. يستخدم CodeBuddy طريقة تسجيل الدخول ودليل النماذج الخاصين به، وقد تختلف النماذج المتاحة عن WorkBuddy.",
+      "openCodeBuddySettings": "فتح إعدادات CodeBuddy",
+      "noAutoLaunch": "منع التشغيل التلقائي لتطبيق WorkBuddy لسطح المكتب",
+      "nextConnection": "يسري هذا الإعداد في المرة التالية التي يشغّل فيها Codeg جسر WorkBuddy.",
+      "existingConnections": "يسري على الاتصالات الجديدة. أعد توصيل الجلسات الحالية عندما تصبح خاملة.",
+      "saveFailed": "تعذّر حفظ إعداد WorkBuddy. {message}",
+      "desktopRequired": "شغّل WorkBuddy لسطح المكتب وسجّل الدخول، ثم أعد المحاولة.",
+      "desktopRequiredWeb": "على الجهاز الذي يشغّل Codeg، افتح WorkBuddy لسطح المكتب يدويًا وسجّل الدخول بالمستخدم نفسه الذي يشغّل Codeg. ثم أعد المحاولة هنا.",
+      "launchDesktop": "تشغيل WorkBuddy لسطح المكتب",
+      "launchRequested": "أُرسل طلب التشغيل. سجّل الدخول إلى WorkBuddy، ثم أعد المحاولة.",
+      "launchFailed": "تعذّر تشغيل WorkBuddy لسطح المكتب. {message}",
+      "ipcLabel": "الاتصال بتطبيق WorkBuddy لسطح المكتب",
+      "ipcReady": "يستجيب اتصال IPC لتطبيق سطح المكتب. يتحقق Codeg من صلاحية الحساب عند فتح جلسة.",
+      "ipcUnavailable": "اتصال IPC لتطبيق سطح المكتب غير متاح. يمكن لـ Codeg تشغيل WorkBuddy عند فتح جلسة."
     },
     "minimaxCode": {
       "title": "إعداد MiniMax Code",

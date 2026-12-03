@@ -1701,7 +1701,23 @@
       "loginHint": "Sem chave de API? Execute “codebuddy” em um terminal para entrar com a Tencent."
     },
     "workbuddy": {
-      "loginHint": "Inicie sessão no WorkBuddy com o mesmo utilizador do Windows que o Codeg. O Codeg inicia o WorkBuddy quando necessário."
+      "desktopAccountTitle": "Usar a conta do WorkBuddy para computador",
+      "desktopAccountDescription": "Mantenha a sessão iniciada no WorkBuddy para computador com o mesmo utilizador do Windows que executa o Codeg. Os modelos disponíveis provêm do catálogo dessa conta WorkBuddy.",
+      "cliTitle": "CodeBuddy CLI sem aplicação de computador",
+      "cliDescription": "Ative a CLI CodeBuddy incluída no Codeg para usar o modo nativo --acp por stdio. O CodeBuddy utiliza autenticação e catálogo de modelos próprios, que podem diferir dos do WorkBuddy.",
+      "openCodeBuddySettings": "Abrir as definições do CodeBuddy",
+      "noAutoLaunch": "Impedir o arranque automático do WorkBuddy para computador",
+      "nextConnection": "A definição entra em vigor na próxima vez que o Codeg iniciar a ponte do WorkBuddy.",
+      "existingConnections": "Aplica-se a novas ligações. Volte a ligar as sessões existentes quando estiverem inativas.",
+      "saveFailed": "Não foi possível guardar a definição do WorkBuddy. {message}",
+      "desktopRequired": "Abra o WorkBuddy para computador, inicie sessão e tente novamente.",
+      "desktopRequiredWeb": "No computador que executa o Codeg, abra manualmente o WorkBuddy para computador e inicie sessão com o mesmo utilizador que executa o Codeg. Depois, tente novamente aqui.",
+      "launchDesktop": "Iniciar o WorkBuddy para computador",
+      "launchRequested": "O arranque foi solicitado. Inicie sessão no WorkBuddy e tente novamente.",
+      "launchFailed": "Não foi possível iniciar o WorkBuddy para computador. {message}",
+      "ipcLabel": "Ligação ao WorkBuddy para computador",
+      "ipcReady": "A IPC da aplicação está a responder. O Codeg verifica a autorização da conta ao abrir uma sessão.",
+      "ipcUnavailable": "A IPC da aplicação está indisponível. O Codeg pode iniciar o WorkBuddy ao abrir uma sessão."
     },
     "minimaxCode": {
       "title": "Configuração do MiniMax Code",

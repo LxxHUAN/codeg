@@ -1701,7 +1701,23 @@
       "loginHint": "没有 API Key？在终端运行 “codebuddy” 用腾讯云账号登录。"
     },
     "workbuddy": {
-      "loginHint": "请使用与 Codeg 相同的 Windows 用户登录 WorkBuddy。首次调用时，Codeg 会按需启动 WorkBuddy。"
+      "desktopAccountTitle": "复用 WorkBuddy 桌面账号",
+      "desktopAccountDescription": "请使用运行 Codeg 的同一 Windows 用户打开 WorkBuddy 桌面端并保持登录。可用模型来自该 WorkBuddy 账号的模型目录。",
+      "cliTitle": "完全无桌面纯 CLI",
+      "cliDescription": "启用 Codeg 已内置的 CodeBuddy CLI，通过原生 --acp 使用 stdio。CodeBuddy 使用自己的登录方式和模型目录，可用模型可能与 WorkBuddy 不同。",
+      "openCodeBuddySettings": "打开 CodeBuddy 设置",
+      "noAutoLaunch": "禁止自动拉起 WorkBuddy 桌面",
+      "nextConnection": "此设置在下次启动 WorkBuddy 桥进程时生效。",
+      "existingConnections": "下次新连接生效，现有连接可在空闲后重连。",
+      "saveFailed": "保存 WorkBuddy 设置失败。{message}",
+      "desktopRequired": "请启动 WorkBuddy 桌面并登录，然后重试。",
+      "desktopRequiredWeb": "请在运行 Codeg 的主机上，使用运行 Codeg 的同一用户手动启动 WorkBuddy 桌面并登录，然后回到这里重试。",
+      "launchDesktop": "手动启动 WorkBuddy 桌面",
+      "launchRequested": "已请求启动 WorkBuddy 桌面。请登录后重试。",
+      "launchFailed": "启动 WorkBuddy 桌面失败。{message}",
+      "ipcLabel": "WorkBuddy 桌面连接",
+      "ipcReady": "桌面 IPC 已响应。Codeg 会在打开会话时检查账号授权。",
+      "ipcUnavailable": "桌面 IPC 当前不可用。打开会话时，Codeg 可按需启动 WorkBuddy。"
     },
     "minimaxCode": {
       "title": "MiniMax Code 设置",

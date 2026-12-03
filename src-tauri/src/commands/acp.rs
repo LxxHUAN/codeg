@@ -11505,10 +11505,22 @@ pub(crate) fn build_runtime_env_from_setting(
     setting: Option<&crate::db::entities::agent_setting::Model>,
     local_config_json: Option<&str>,
 ) -> BTreeMap<String, String> {
-    let mut merged = setting
-        .and_then(|model| model.env_json.as_deref())
-        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
-        .unwrap_or_default();
+    let saved_env = setting.and_then(|model| model.env_json.as_deref());
+    let mut merged = if agent_type == AgentType::WorkBuddy {
+        // A legacy non-string, unrelated value must not mask the saved switch.
+        saved_env
+            .and_then(|raw| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(key, value)| value.as_str().map(|value| (key, value.to_owned())))
+            .collect()
+    } else {
+        saved_env
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
+            .unwrap_or_default()
+    };
 
     let Some(raw_config_json) = local_config_json else {
         return merged;
@@ -12050,17 +12062,15 @@ pub async fn acp_preflight_core(
     if force_refresh.unwrap_or(false) {
         preflight::clear_npm_env_cache();
     }
-    let runtime_env = if agent_type == AgentType::ZCode {
-        agent_setting_service::get_by_agent_type(&db.conn, agent_type)
+    let runtime_env = if matches!(agent_type, AgentType::ZCode | AgentType::WorkBuddy) {
+        let setting = agent_setting_service::get_by_agent_type(&db.conn, agent_type)
             .await
-            .map_err(|error| AcpError::protocol(error.to_string()))?
-            .and_then(|setting| setting.env_json)
-            .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(&value).ok())
-            .unwrap_or_default()
+            .map_err(|error| AcpError::protocol(error.to_string()))?;
+        build_runtime_env_from_setting(agent_type, setting.as_ref(), None)
     } else {
         BTreeMap::new()
     };
-    Ok(preflight::run_preflight_with_env(agent_type, &runtime_env).await)
+    preflight::run_preflight_with_env(agent_type, &runtime_env).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -12188,9 +12198,21 @@ pub(crate) fn fingerprint_config(
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
+    let workbuddy = agent_type == AgentType::WorkBuddy;
+    let workbuddy_key = crate::acp::workbuddy::NO_AUTO_LAUNCH_ENV;
+    if workbuddy {
+        // An inherited or legacy spelling of the same effective toggle still
+        // launches the bridge with the same canonical value.
+        hasher.update(workbuddy_key);
+        hasher.update([0u8]);
+        hasher.update(crate::acp::workbuddy::toggle_env_value(
+            crate::acp::workbuddy::no_auto_launch(runtime_env),
+        ));
+        hasher.update([0u8]);
+    }
     // BTreeMap iterates in sorted key order → deterministic across calls.
     for (k, v) in runtime_env {
-        if is_volatile_fingerprint_key(k) {
+        if is_volatile_fingerprint_key(k) || (workbuddy && k.eq_ignore_ascii_case(workbuddy_key)) {
             continue;
         }
         hasher.update(k.as_bytes());
@@ -13419,10 +13441,7 @@ pub(crate) async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgen
             }
         };
 
-        let mut env = setting
-            .and_then(|m| m.env_json.as_deref())
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(s).ok())
-            .unwrap_or_default();
+        let mut env = build_runtime_env_from_setting(agent_type, setting, None);
         let local_config_json = load_agent_local_config_json(agent_type);
         // Not for OpenCode, whose local config is its own file (see
         // `build_runtime_env_from_setting`).
@@ -13582,6 +13601,8 @@ pub(crate) async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgen
             installed_version: local_installed_version,
             host_tools_agent_mode: !crate::acp::host_tools_policy::HostToolsPolicy::from_env(&env)
                 .hosts_channels(),
+            workbuddy_no_auto_launch: (agent_type == AgentType::WorkBuddy)
+                .then(|| crate::acp::workbuddy::no_auto_launch(&env)),
             env,
             config_json,
             config_file_path: agent_local_config_path(agent_type)
@@ -13949,6 +13970,95 @@ pub(crate) async fn acp_update_agent_env_core(
 
     emit_acp_agents_updated(emitter, "env_updated", Some(agent_type));
     Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SetWorkBuddyNoAutoLaunchRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWorkBuddyNoAutoLaunchResponse {
+    pub enabled: bool,
+    pub stale_connection_count: usize,
+}
+
+pub(crate) async fn acp_set_workbuddy_no_auto_launch_core(
+    db: &AppDatabase,
+    manager: &ConnectionManager,
+    data_dir: &Path,
+    emitter: &EventEmitter,
+    request: SetWorkBuddyNoAutoLaunchRequest,
+) -> Result<SetWorkBuddyNoAutoLaunchResponse, AppCommandError> {
+    use crate::acp::workbuddy;
+
+    let agent_type = AgentType::WorkBuddy;
+    agent_setting_service::ensure_defaults(
+        &db.conn,
+        &[agent_setting_service::AgentDefaultInput {
+            agent_type,
+            registry_id: registry::registry_id_for(agent_type).to_string(),
+            default_sort_order: i32::MAX / 2,
+        }],
+    )
+    .await?;
+    let _launch_guard = workbuddy::LAUNCH_SETTINGS_LOCK.lock().await;
+    let previous = workbuddy::read_no_auto_launch(&db.conn).await?;
+    agent_setting_service::set_workbuddy_no_auto_launch(&db.conn, request.enabled).await?;
+    let stale_connection_count = if previous == request.enabled {
+        0
+    } else {
+        let count = manager.count_stale_workbuddy_connections(request.enabled).await;
+        if let Ok(env) = build_runtime_env_for_agent(db, agent_type, None, data_dir, true).await {
+            // Reuse the session banner and preserve staleness from other config edits.
+            manager
+                .refresh_connection_staleness(
+                    &HashMap::from([(agent_type, fingerprint_config(agent_type, &env))]),
+                    ConfigStaleKind::AgentConfig,
+                )
+                .await;
+        }
+        count
+    };
+    emit_acp_agents_updated(emitter, "env_updated", Some(agent_type));
+    Ok(SetWorkBuddyNoAutoLaunchResponse {
+        enabled: request.enabled,
+        stale_connection_count,
+    })
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn acp_set_workbuddy_no_auto_launch(
+    enabled: bool,
+    db: State<'_, AppDatabase>,
+    manager: State<'_, ConnectionManager>,
+    app: tauri::AppHandle,
+) -> Result<SetWorkBuddyNoAutoLaunchResponse, AppCommandError> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map(|path| crate::paths::resolve_effective_data_dir(&path))
+        .unwrap_or_else(|_| PathBuf::from("."));
+    acp_set_workbuddy_no_auto_launch_core(
+        &db,
+        &manager,
+        &data_dir,
+        &EventEmitter::from_app(&app),
+        SetWorkBuddyNoAutoLaunchRequest { enabled },
+    )
+    .await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn workbuddy_launch_desktop(db: State<'_, AppDatabase>) -> Result<(), AppCommandError> {
+    let setting = agent_setting_service::get_by_agent_type(&db.conn, AgentType::WorkBuddy).await?;
+    let runtime_env = build_runtime_env_from_setting(AgentType::WorkBuddy, setting.as_ref(), None);
+    tokio::task::spawn_blocking(move || crate::acp::workbuddy::launch_desktop(&runtime_env))
+        .await
+        .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
 }
 
 #[cfg(feature = "tauri-runtime")]

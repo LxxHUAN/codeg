@@ -149,6 +149,8 @@ pub enum AppErrorCode {
     RoomDeleting,
     RoomLockTimeout,
     TodoVersionConflict,
+    #[serde(rename = "workbuddy_desktop_required")]
+    WorkBuddyDesktopRequired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
