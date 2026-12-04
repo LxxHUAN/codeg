@@ -774,14 +774,69 @@ impl DecodedState {
         if let Some(repo) = &self.repo_path {
             return Some(repo.clone());
         }
-        if let Some(uri) = self.workspace_uris.last() {
-            let path = uri.strip_prefix("file://").unwrap_or(uri);
-            if !path.trim().is_empty() {
-                return Some(path.to_string());
-            }
-        }
-        self.shell_cwd.borrow().clone()
+        self.workspace_uris
+            .iter()
+            .rev()
+            .find_map(|uri| workspace_uri_to_path(uri))
+            .or_else(|| self.shell_cwd.borrow().clone())
     }
+}
+
+fn workspace_uri_to_path(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once(':').unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case("file") {
+        return (!raw.trim().is_empty()).then(|| raw.to_owned());
+    }
+
+    let hierarchy = rest.split(['?', '#']).next()?;
+    let (authority, path) = match hierarchy.strip_prefix("//") {
+        Some(rest) => rest.split_at(rest.find('/')?),
+        None => ("", hierarchy),
+    };
+    let authority = decode_percent_strict(authority)?;
+    let is_drive = |segment: &str| matches!(segment.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    let drive_authority = is_drive(&authority);
+    let local = authority.is_empty() || authority.eq_ignore_ascii_case("localhost");
+    let (host, path) = match (local, path.strip_prefix("//")) {
+        (true, Some(unc)) => {
+            let (host, path) = unc.split_at(unc.find('/')?);
+            (Some(decode_percent_strict(host)?), path)
+        }
+        (true, None) => (None, path),
+        (false, _) => (Some(authority), path),
+    };
+    let decoded = decode_percent_strict(path.strip_prefix('/')?)?;
+    let path = decoded.trim_end_matches('/');
+    let first_segment = path.split('/').next()?;
+    match host {
+        Some(host) if drive_authority => Some(format!("{host}/{path}")),
+        Some(host) => {
+            let valid_byte = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+            let valid_host = host.eq_ignore_ascii_case("wsl$")
+                || (host.bytes().all(valid_byte) && host.bytes().any(|b| b.is_ascii_alphanumeric()));
+            let valid_share = !first_segment.trim().is_empty()
+                && !matches!(first_segment, "." | "..")
+                && !first_segment.contains(':');
+            (valid_host && valid_share).then(|| format!("//{host}/{path}"))
+        }
+        None if is_drive(path) => Some(format!("{path}/")),
+        None if is_drive(first_segment) => Some(path.to_owned()),
+        None => Some(format!("/{path}")),
+    }
+}
+
+fn decode_percent_strict(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    for (offset, _) in raw.match_indices('%') {
+        let escape = raw.as_bytes().get(offset + 1..offset + 3)?;
+        let escaped_separator = matches!(escape, [b'2', b'f' | b'F'] | [b'5', b'c' | b'C']);
+        if escaped_separator || escape == b"00" || !escape.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+    }
+    let decoded = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?;
+    (!decoded.contains(['\0', '\\'])).then_some(decoded)
 }
 
 /// Decode `agent.v1.ConversationStateStructure` (the DAG root).
@@ -2040,6 +2095,14 @@ mod tests {
     /// Build a chats/<md5>/<uuid>/store.db fixture with one agent turn
     /// (user prompt + thinking + text + shell tool + edit tool + mcp tool).
     fn build_fixture(root: &Path) -> (PathBuf, String) {
+        build_fixture_with_workspace(root, &[], Some("/Users/me/proj"))
+    }
+
+    fn build_fixture_with_workspace(
+        root: &Path,
+        uris: &[&str],
+        repo_path: Option<&str>,
+    ) -> (PathBuf, String) {
         let chat_id = "0198c9aa-1111-2222-3333-444455556666";
         let chat_dir = root
             .join("chats")
@@ -2154,14 +2217,19 @@ mod tests {
         let mut timing = Vec::new();
         field_varint(1, 5_000, &mut timing);
         field_varint(2, 1_783_584_000_000, &mut timing);
-        let mut repo = Vec::new();
-        field_str(1, "/Users/me/proj", &mut repo);
-        field_str(2, "main", &mut repo);
         let mut state = Vec::new();
         field_bytes(8, &turn_id, &mut state);
         field_bytes(5, &token_details, &mut state);
         field_bytes(14, &timing, &mut state);
-        field_bytes(21, &repo, &mut state);
+        for &uri in uris {
+            field_str(9, uri, &mut state);
+        }
+        if let Some(repo_path) = repo_path {
+            let mut repo = Vec::new();
+            field_str(1, repo_path, &mut repo);
+            field_str(2, "main", &mut repo);
+            field_bytes(21, &repo, &mut state);
+        }
         field_varint(26, 1_783_583_999_000, &mut state);
         let root_id = store.put_blob(&state);
 
@@ -2175,6 +2243,128 @@ mod tests {
         }));
 
         (root.join("chats"), chat_id.to_string())
+    }
+
+    #[test]
+    fn workspace_uri_wire_cases() {
+        const REMOTE: &str = "vscode-remote://ssh-remote+box/p%20/";
+        let cases = [
+            ("file:///c%3A/Work/%E9%A1%B9%E7%9B%AE/", "c:/Work/项目"),
+            ("file:///C:/Work/my%20repo", "C:/Work/my repo"),
+            ("file://c%3a/p", "c:/p"),
+            ("FILE://LOCALHOST/p/", "/p"),
+            ("file://%6Cocalhost/p", "/p"),
+            ("file:/p/a:b/", "/p/a:b"),
+            ("file:///C:notes", "/C:notes"),
+            ("file:///", "/"),
+            ("file:///c%3A", "c:/"),
+            ("file:///C:////", "C:/"),
+            ("file://Srv/share/", "//Srv/share"),
+            ("file://Srv/share", "//Srv/share"),
+            ("file://Srv/share/p/", "//Srv/share/p"),
+            ("file://wsl%24/Ubuntu/p", "//wsl$/Ubuntu/p"),
+            ("file://wsl$/Ubuntu/p", "//wsl$/Ubuntu/p"),
+            ("file://wsl.localhost/Ubuntu/p", "//wsl.localhost/Ubuntu/p"),
+            ("file:////Srv/share/p", "//Srv/share/p"),
+            ("file://localhost//Srv/share/", "//Srv/share"),
+            ("file:///a/%2e%2e/p", "/a/../p"),
+            ("file:///p ", "/p "),
+            ("file:///p?q%#f", "/p"),
+            ("file:///p#f?q", "/p"),
+            ("file:///p%3Fq%23r?x#z", "/p?q#r"),
+            ("file:///p/a%23%2530+%2B%25%3F", "/p/a#%30++%?"),
+            ("file:///a%252Fb", "/a%2Fb"),
+            (r" C:\repo\50%+#\ ", r" C:\repo\50%+#\ "),
+            (r"\\Srv\share\p\", r"\\Srv\share\p\"),
+            ("/p/", "/p/"),
+            ("C:notes", "C:notes"),
+            ("relative/p", "relative/p"),
+            (REMOTE, REMOTE),
+            ("https://h/p#f", "https://h/p#f"),
+        ];
+        for (uri, expected) in cases {
+            let mut root = Vec::new();
+            field_str(9, uri, &mut root);
+            let actual = decode_state(&root).workspace_path();
+            assert_eq!(actual.as_deref(), Some(expected), "{uri:?}");
+            if expected == "//Srv/share" {
+                assert_eq!(folder_name_from_path(actual.as_deref().unwrap()), "share");
+            }
+        }
+
+        #[rustfmt::skip]
+        let bad_inputs = [
+            "", "   ",
+            "file:", "file:relative", "file://", "file://localhost", "file://Srv",
+            "file://Srv/", "file://Srv//share", "file://Srv/%20/p",
+            "file://Srv/%2e%2e/share", "file://Srv/./p", "file://Srv/C:/p",
+            "file://///Srv/share", "file://user@srv/share", "file://srv:7/share", "file://[::1]/share",
+            "file://wsl%2524/Ubuntu/p", "file://s%2Fr/share", "file://%FF/share",
+            "file://s%00rv/share", "file://srv%/share",
+            "file:///p%", "file:///p%A", "file:///p%ZZ", "file:///p%FF",
+            "file:///p%00", "file:///a\0b", "file:///a%2fb", "file:///a%5Cb", r"file:///p\q",
+        ];
+        for bad in bad_inputs {
+            let mut root = Vec::new();
+            field_str(9, bad, &mut root);
+            assert_eq!(decode_state(&root).workspace_path(), None, "{bad:?}");
+
+            let mut history = Vec::new();
+            field_str(9, "file:///older", &mut history);
+            field_str(9, "file:///newer%20repo", &mut history);
+            field_str(9, bad, &mut history);
+            assert_eq!(
+                decode_state(&history).workspace_path().as_deref(),
+                Some("/newer repo"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_uri_sqlite_list_and_detail() {
+        const URI: &str = "file:///c%3A/Work/%E9%A1%B9%E7%9B%AE/";
+        const REMOTE: &str = "vscode-remote://ssh-remote+box/home/repo%20name";
+        const UNC: &str = "//Srv/share/p";
+        #[rustfmt::skip]
+        let cases = [
+            (&[URI, "file:///bad%"][..], None, false, Some(("c:/Work/项目", "项目")), Some(r"c:\Work\项目")),
+            (&["file:///%FF"][..], None, false, None, None),
+            (&[URI, REMOTE][..], None, false, Some((REMOTE, "repo%20name")), Some(REMOTE)),
+            (&[URI][..], Some("/git/repo"), false, Some(("/git/repo", "repo")), None),
+            (&[URI][..], Some("/git/repo"), true, Some(("/acp/repo", "repo")), None),
+            (&["file://Srv/share/p/"][..], None, false, Some((UNC, "p")), Some(r"\\Srv\share\p")),
+        ];
+        for (uris, repo, sidecar, expected_list, filter) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let (chats, chat_id) = build_fixture_with_workspace(tmp.path(), uris, repo);
+            if sidecar {
+                let acp_sessions = tmp.path().join("acp-sessions");
+                std::fs::create_dir_all(&acp_sessions).unwrap();
+                let session = acp_sessions.join(&chat_id);
+                let source = chats
+                    .join("d41d8cd98f00b204e9800998ecf8427e")
+                    .join(&chat_id);
+                std::fs::rename(source, &session).unwrap();
+                std::fs::write(session.join("meta.json"), r#"{"cwd":" /acp/repo "}"#).unwrap();
+            }
+            let parser = crate::parsers::sanitized(CursorParser::with_base_dir(chats));
+            let list = parser.list_conversations().unwrap();
+            assert_eq!(list.len(), 1);
+            let summary = &list[0];
+            let (path, name) = expected_list.unzip();
+            assert_eq!(summary.folder_path.as_deref(), path, "{uris:?}");
+            assert_eq!(summary.folder_name.as_deref(), name, "{uris:?}");
+            if let Some(filter) = filter {
+                assert!(crate::parsers::path_eq_for_matching(
+                    summary.folder_path.as_deref().unwrap(),
+                    filter
+                ));
+            }
+            let detail = parser.get_conversation(&chat_id).unwrap();
+            let expected_detail = path.unwrap_or("/Users/me/proj");
+            assert_eq!(detail.summary.folder_path.as_deref(), Some(expected_detail));
+        }
     }
 
     #[test]
