@@ -25,21 +25,24 @@
 //! Cancellation flow per the MCP 2024-11-05 / 2025-11-25 cancellation utility:
 //!
 //! 1. Companion receives `tools/call` with JSON-RPC `id = X`, mints an opaque
-//!    `external_handle`, registers `X → (handle, cancel_tx)` in
+//!    `external_handle`, registers `X → (generation, handle, cancel_tx)` in
 //!    [`InflightCalls`], and kicks off the broker round-trip.
 //! 2. If `notifications/cancelled` for `requestId = X` arrives, the
 //!    notification handler pops the entry, fires `cancel_tx`, and sends a
 //!    `BrokerMessage::Cancel { external_handle }` to the broker.
 //! 3. The `tools/call` task observes `cancel_tx`, abandons its UDS read,
 //!    and returns `None` — the binary suppresses the response per spec.
-//! 4. If the round-trip completes before the cancel arrives, the entry is
-//!    removed normally and the response goes out on stdout; a late cancel
-//!    notification finds nothing and is silently ignored.
+//! 4. A completed round-trip may respond only after removing its own
+//!    generation. Once cancellation removes that entry, even a ready result
+//!    is suppressed.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Mutex};
@@ -559,6 +562,7 @@ async fn probe_assistant_support(socket_path: &str) -> Option<(bool, bool)> {
 /// JSON-RPC `id` can wake the round-trip task and trigger a broker-side
 /// cancel.
 pub struct InflightEntry {
+    generation: u64,
     /// Companion-minted opaque handle threaded through the broker, for the
     /// tools that START a child — `delegate_to_agent` and `resume_delegation`
     /// — where a `notifications/cancelled` during setup must tear down the
@@ -578,6 +582,7 @@ pub struct InflightEntry {
 #[derive(Default)]
 pub struct InflightCalls {
     inner: Mutex<HashMap<String, InflightEntry>>,
+    next_generation: AtomicU64,
     /// Back-to-back empty `check_user_feedback` deliveries. One companion
     /// serves one agent connection, so this is the loop that agent is in.
     feedback_poll: FeedbackPollGuard,
@@ -588,12 +593,39 @@ impl InflightCalls {
         Self::default()
     }
 
-    async fn register(&self, id_key: String, entry: InflightEntry) {
-        self.inner.lock().await.insert(id_key, entry);
+    async fn try_register(
+        &self,
+        id_key: String,
+        external_handle: Option<String>,
+        cancel_tx: oneshot::Sender<()>,
+    ) -> Option<u64> {
+        let mut entries = self.inner.lock().await;
+        let Entry::Vacant(slot) = entries.entry(id_key) else {
+            return None;
+        };
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        slot.insert(InflightEntry {
+            generation,
+            external_handle,
+            cancel_tx,
+        });
+        Some(generation)
+    }
+
+    async fn is_active(&self, id_key: &str) -> bool {
+        self.inner.lock().await.contains_key(id_key)
     }
 
     async fn take(&self, id_key: &str) -> Option<InflightEntry> {
         self.inner.lock().await.remove(id_key)
+    }
+
+    async fn take_if_generation(&self, id_key: &str, generation: u64) -> Option<InflightEntry> {
+        let mut entries = self.inner.lock().await;
+        entries
+            .get(id_key)
+            .filter(|entry| entry.generation == generation)?;
+        entries.remove(id_key)
     }
 
     /// Drain every in-flight entry, clearing the registry. Called at
@@ -635,8 +667,7 @@ pub enum LineAction {
     /// Asynchronous tools/call — the binary should spawn the round-trip
     /// task and only write a response if the future returns `Some`.
     Spawn(SpawnedCall),
-    /// Notification or no-op (parse errors with `id = null`). Nothing to
-    /// emit on stdout.
+    /// Notification or duplicate active request. Nothing to emit on stdout.
     Silent,
 }
 
@@ -696,6 +727,10 @@ pub async fn dispatch_line(
     }
 
     let id = req.id.expect("checked is_none");
+    let id_key = request_id_key(&id);
+    if req.method != "tools/call" && inflight.is_active(&id_key).await {
+        return duplicate_active_id(&id_key);
+    }
     match req.method.as_str() {
         "initialize" => LineAction::Respond(ok(
             id,
@@ -757,9 +792,21 @@ pub async fn dispatch_line(
             }
             LineAction::Respond(ok(id, json!({ "tools": tools })))
         }
-        "tools/call" => build_tools_call_spawn(ctx.clone(), inflight, id, req.params).await,
+        "tools/call" => {
+            let action =
+                build_tools_call_spawn(ctx.clone(), inflight.clone(), id, req.params).await;
+            if matches!(action, LineAction::Respond(_)) && inflight.is_active(&id_key).await {
+                return duplicate_active_id(&id_key);
+            }
+            action
+        }
         _ => LineAction::Respond(err(id, -32601, format!("method not found: {}", req.method))),
     }
+}
+
+fn duplicate_active_id(id_key: &str) -> LineAction {
+    tracing::warn!(request_id = id_key, "ignoring duplicate active JSON-RPC id");
+    LineAction::Silent
 }
 
 /// Remove the parent-declared disabled agents from `delegate_to_agent`'s
@@ -1204,11 +1251,16 @@ async fn build_tools_call_spawn(
             let req = BrokerFeedbackRequest {
                 token: ctx.token.clone(),
             };
-            // Feedback uses a dedicated spawn so it can COMMIT delivery only when
-            // the round-trip wins the cancel race (i.e. the result actually goes
-            // to the agent). A cancel that suppresses the response sends no
-            // commit, leaving the notes pending for the next check.
-            register_and_spawn_feedback(inflight, id, socket, ctx.token.clone(), req).await
+            let token = ctx.token;
+            let round_trip_socket = socket.clone();
+            let round_trip =
+                Box::pin(async move { client_feedback_round_trip(&round_trip_socket, &req).await });
+            register_and_spawn_feedback(inflight, id, round_trip, move |outcome| {
+                Box::pin(async move {
+                    commit_feedback_after_delivery(&socket, &token, &outcome).await;
+                })
+            })
+            .await
         }
         "ask_user_question" => {
             // Validate + parse the schema HERE so a malformed call gets a
@@ -1721,15 +1773,12 @@ async fn register_and_spawn(
 ) -> LineAction {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let id_key = request_id_key(&id);
-    inflight
-        .register(
-            id_key.clone(),
-            InflightEntry {
-                external_handle,
-                cancel_tx,
-            },
-        )
-        .await;
+    let Some(generation) = inflight
+        .try_register(id_key.clone(), external_handle, cancel_tx)
+        .await
+    else {
+        return duplicate_active_id(&id_key);
+    };
 
     let id_for_response = id.clone();
     let id_key_for_task = id_key.clone();
@@ -1742,12 +1791,18 @@ async fn register_and_spawn(
         // is dispatched).
         let response = tokio::select! {
             biased;
-            _ = cancel_rx => {
-                let _ = inflight_for_task.take(&id_key_for_task).await;
-                None
-            }
+            _ = cancel_rx => None,
             rt = round_trip => {
-                let _ = inflight_for_task.take(&id_key_for_task).await;
+                let Some(entry) = inflight_for_task
+                    .take_if_generation(&id_key_for_task, generation)
+                    .await
+                else {
+                    return SpawnResult {
+                        response: None,
+                        after_relay: None,
+                    };
+                };
+                drop(entry);
                 match rt {
                     Ok(resp) => Some(ok(id_for_response, render(&resp.outcome))),
                     Err(e) => Some(err(
@@ -1779,8 +1834,8 @@ async fn register_and_spawn(
 /// read time). Two guards compose to make delivery at-least-once. First, if the
 /// cancel branch wins the biased select the result is `response: None` with no
 /// `after_relay`, so the check is suppressed and never committed (the notes stay
-/// pending for the next check). Second, when the round-trip wins, `after_relay`
-/// is built but only fires once the stdout relay succeeds; a failed or
+/// pending for the next check). Second, after the round-trip claims its own
+/// entry, `after_relay` only fires once the stdout relay succeeds; a failed or
 /// never-reached write (a dying companion, a broken agent stdin) skips the
 /// commit entirely. So a note flips to `Delivered` only after it was actually
 /// put in front of the agent. The sole irreducible boundary is the agent
@@ -1790,21 +1845,14 @@ async fn register_and_spawn(
 async fn register_and_spawn_feedback(
     inflight: Arc<InflightCalls>,
     id: Value,
-    socket: String,
-    token: String,
-    req: BrokerFeedbackRequest,
+    round_trip: BoxFuture<'static, std::io::Result<BrokerResponse>>,
+    commit_after_relay: impl FnOnce(Value) -> BoxFuture<'static, ()> + Send + 'static,
 ) -> LineAction {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let id_key = request_id_key(&id);
-    inflight
-        .register(
-            id_key.clone(),
-            InflightEntry {
-                external_handle: None,
-                cancel_tx,
-            },
-        )
-        .await;
+    let Some(generation) = inflight.try_register(id_key.clone(), None, cancel_tx).await else {
+        return duplicate_active_id(&id_key);
+    };
 
     let id_for_response = id.clone();
     let id_key_for_task = id_key.clone();
@@ -1814,14 +1862,22 @@ async fn register_and_spawn_feedback(
             biased;
             _ = cancel_rx => {
                 // Cancelled before delivery → suppress AND do not commit.
-                let _ = inflight_for_task.take(&id_key_for_task).await;
                 SpawnResult {
                     response: None,
                     after_relay: None,
                 }
             }
-            rt = client_feedback_round_trip(&socket, &req) => {
-                let _ = inflight_for_task.take(&id_key_for_task).await;
+            rt = round_trip => {
+                let Some(entry) = inflight_for_task
+                    .take_if_generation(&id_key_for_task, generation)
+                    .await
+                else {
+                    return SpawnResult {
+                        response: None,
+                        after_relay: None,
+                    };
+                };
+                drop(entry);
                 match rt {
                     Ok(resp) => {
                         // Relay-then-commit: render the agent-facing result now,
@@ -1839,10 +1895,8 @@ async fn register_and_spawn_feedback(
                             id_for_response,
                             inflight_for_task.render_observed_feedback(&outcome),
                         );
-                        let commit: futures_util::future::BoxFuture<'static, ()> =
-                            Box::pin(async move {
-                                commit_feedback_after_delivery(&socket, &token, &outcome).await;
-                            });
+                        let commit: BoxFuture<'static, ()> =
+                            Box::pin(async move { commit_after_relay(outcome).await });
                         SpawnResult {
                             response: Some(response),
                             after_relay: Some(commit),
@@ -5122,15 +5176,10 @@ mod tests {
         // Pre-seed an inflight entry with a known cancel_tx; verify the
         // notification handler trips it.
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
-        inflight
-            .register(
-                request_id_key(&Value::from(7)),
-                InflightEntry {
-                    external_handle: Some("h-7".into()),
-                    cancel_tx,
-                },
-            )
+        let generation = inflight
+            .try_register(request_id_key(&Value::from(7)), None, cancel_tx)
             .await;
+        assert!(generation.is_some());
 
         let line = r#"{
             "jsonrpc":"2.0",
@@ -5139,8 +5188,6 @@ mod tests {
         }"#;
         let action = dispatch_line(&ctx(), inflight.clone(), line).await;
         assert!(matches!(action, LineAction::Silent));
-        // The cancel channel should now be tripped (best-effort
-        // `client_cancel` to a bogus socket failed silently — that's fine).
         assert!(cancel_rx.try_recv().is_ok());
         // Entry has been pulled.
         let map = inflight.inner.lock().await;
@@ -5158,6 +5205,217 @@ mod tests {
         let action = dispatch_line(&ctx(), inflight.clone(), line).await;
         assert!(matches!(action, LineAction::Silent));
         assert!(inflight.inner.lock().await.is_empty());
+    }
+
+    async fn spawn_fixture(
+        inflight: &Arc<InflightCalls>,
+        id: Value,
+        feedback: bool,
+        handle: Option<&str>,
+        round_trip: BoxFuture<'static, std::io::Result<BrokerResponse>>,
+    ) -> LineAction {
+        if feedback {
+            register_and_spawn_feedback(inflight.clone(), id, round_trip, |_| {
+                Box::pin(std::future::ready(()))
+            })
+            .await
+        } else {
+            register_and_spawn(
+                inflight.clone(),
+                id,
+                handle.map(str::to_owned),
+                round_trip,
+                Value::clone,
+            )
+            .await
+        }
+    }
+
+    fn spawned(action: LineAction) -> BoxFuture<'static, SpawnResult> {
+        let LineAction::Spawn(call) = action else {
+            panic!("expected a spawned call");
+        };
+        call.future
+    }
+
+    async fn ready_call(
+        inflight: &Arc<InflightCalls>,
+        feedback: bool,
+        transport_error: bool,
+    ) -> BoxFuture<'static, SpawnResult> {
+        let reply = if transport_error {
+            Err(std::io::Error::other("transport failed"))
+        } else {
+            Ok(BrokerResponse {
+                outcome: json!({"count": 0, "feedback": []}),
+            })
+        };
+        let round_trip = Box::pin(std::future::ready(reply));
+        spawned(spawn_fixture(inflight, json!(42), feedback, None, round_trip).await)
+    }
+
+    async fn cancel_fixture(inflight: &Arc<InflightCalls>) {
+        handle_cancel_notification(&ctx(), inflight, &json!({"requestId": 42})).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_active_id_is_silent_and_preserves_first_call() {
+        let ctx = ctx();
+        // Reaching the broker probe would block here before it could do any I/O.
+        let _probe = ctx.assistant_support.known.lock().await;
+        for (first, duplicate) in [(false, false), (true, true), (false, true), (true, false)] {
+            let inflight = Arc::new(InflightCalls::new());
+            let reply = Box::pin(std::future::ready(Ok(feedback_resp_with_ids(&["first"]))));
+            let call =
+                spawned(spawn_fixture(&inflight, json!(42), first, Some("first"), reply).await);
+            let (polled_tx, mut polled_rx) = oneshot::channel();
+            let round_trip = Box::pin(async move {
+                polled_tx.send(()).unwrap();
+                std::future::pending().await
+            });
+            let action = spawn_fixture(
+                &inflight,
+                json!(42),
+                duplicate,
+                Some("duplicate"),
+                round_trip,
+            )
+            .await;
+            assert!(
+                matches!(action, LineAction::Silent),
+                "duplicate registration returned a second action (feedback: {first}, {duplicate})"
+            );
+            assert_eq!(
+                polled_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+
+            for (method, params) in [
+                ("initialize", Value::Null),
+                ("tools/list", Value::Null),
+                ("unknown-method", Value::Null),
+                ("tools/call", json!({"name": "unknown-tool"})),
+                ("tools/call", json!({"name": "ask_user_question"})),
+                ("tools/call", json!({"name": "get_delegation_status"})),
+            ] {
+                let line = json!({"jsonrpc": "2.0", "id": 42, "method": method, "params": params});
+                let line = line.to_string();
+                let mut action = std::pin::pin!(dispatch_line(&ctx, inflight.clone(), &line));
+                assert!(
+                    matches!(
+                        futures_util::poll!(&mut action),
+                        std::task::Poll::Ready(LineAction::Silent)
+                    ),
+                    "inline action collided with the first call: {line}"
+                );
+            }
+            {
+                let map = inflight.inner.lock().await;
+                assert_eq!(
+                    map["42"].external_handle.as_deref(),
+                    (!first).then_some("first")
+                );
+                assert!(!map["42"].cancel_tx.is_closed());
+            }
+            let response = call.await.response.expect("first call must still respond");
+            assert_eq!(response.id, json!(42));
+            assert!(response.result.is_some());
+            assert!(inflight.inner.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_and_string_ids_remain_distinct_under_cancel() {
+        let inflight = Arc::new(InflightCalls::new());
+        let number = ready_call(&inflight, false, false).await;
+        let reply = Box::pin(std::future::ready(Ok(feedback_resp_with_ids(&[]))));
+        let string = spawned(spawn_fixture(&inflight, json!("42"), true, None, reply).await);
+        assert_eq!(inflight.inner.lock().await.len(), 2);
+        cancel_fixture(&inflight).await;
+        assert!(number.await.response.is_none());
+        assert_eq!(string.await.response.unwrap().id, json!("42"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_old_spawn_and_raced_completion_cannot_evict_or_respond() {
+        for feedback in [false, true] {
+            let inflight = Arc::new(InflightCalls::new());
+            let old = ready_call(&inflight, feedback, false).await;
+            cancel_fixture(&inflight).await;
+            let new = ready_call(&inflight, feedback, false).await;
+            let old = old.await;
+            assert!(old.response.is_none() && old.after_relay.is_none());
+            let reuse_responded = new.await.response.is_some();
+
+            for transport_error in [false, true] {
+                for cancelled in [true, false] {
+                    let inflight = Arc::new(InflightCalls::new());
+                    let mut call = ready_call(&inflight, feedback, transport_error).await;
+                    let guard = inflight.inner.lock().await;
+                    let mut cancel = std::pin::pin!(cancel_fixture(&inflight));
+                    let mut next = std::pin::pin!(ready_call(&inflight, false, false));
+                    // Queue cancellation and reuse ahead of the ready result's lock acquisition.
+                    if cancelled {
+                        assert!(futures_util::poll!(&mut cancel).is_pending());
+                        assert!(futures_util::poll!(&mut next).is_pending());
+                    }
+                    assert!(futures_util::poll!(&mut call).is_pending());
+                    drop(guard);
+                    let replacement = if cancelled {
+                        cancel.await;
+                        Some(next.await)
+                    } else {
+                        None
+                    };
+                    let result = call.await;
+                    let observed = feedback && !cancelled && !transport_error;
+                    assert_eq!(
+                        (reuse_responded, result.response.is_some()),
+                        (true, !cancelled),
+                        "(reuse responds, old ready result responds), feedback={feedback}, error={transport_error}, cancelled={cancelled}"
+                    );
+                    let code = result.response.and_then(|r| r.error).map(|e| e.code);
+                    assert_eq!(code, (transport_error && !cancelled).then_some(-32603));
+                    assert_eq!(result.after_relay.is_some(), observed);
+                    assert_eq!(
+                        inflight.feedback_poll.state.lock().unwrap().empty_streak,
+                        u32::from(observed)
+                    );
+                    if let Some(replacement) = replacement {
+                        assert_eq!(replacement.await.response.unwrap().id, json!(42));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn feedback_spawn_defers_commit_and_suppresses_on_cancel() {
+        let inflight = Arc::new(InflightCalls::new());
+        let (commit_tx, mut committed) = oneshot::channel();
+        let reply = Box::pin(std::future::ready(Ok(feedback_resp_with_ids(&["f1"]))));
+        let action = register_and_spawn_feedback(inflight.clone(), json!(42), reply, |outcome| {
+            Box::pin(async move { commit_tx.send(outcome).unwrap() })
+        })
+        .await;
+        let result = spawned(action).await;
+        let response = serde_json::to_string(&result.response.unwrap()).unwrap();
+        assert!(!response.contains("_commit_ids"));
+        assert!(!response.contains("f1"));
+        assert_eq!(
+            committed.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        result.after_relay.unwrap().await;
+        assert_eq!(committed.try_recv().unwrap()["_commit_ids"], json!(["f1"]));
+
+        let cancelled = ready_call(&inflight, true, false).await;
+        cancel_fixture(&inflight).await;
+        let cancelled = cancelled.await;
+        assert!(cancelled.response.is_none() && cancelled.after_relay.is_none());
+        let failed = ready_call(&inflight, true, true).await.await;
+        assert_eq!(failed.response.unwrap().error.unwrap().code, -32603);
+        assert!(failed.after_relay.is_none());
     }
 
     #[test]
@@ -6744,7 +7002,6 @@ mod tests {
 
     // -- commit-on-delivery protocol (the at-least-once delivery guarantee) ---
 
-    #[cfg(unix)]
     fn feedback_resp_with_ids(ids: &[&str]) -> BrokerResponse {
         BrokerResponse {
             outcome: json!({
@@ -6802,17 +7059,10 @@ mod tests {
             .unwrap();
         });
 
-        let inflight = Arc::new(InflightCalls::new());
-        let action = register_and_spawn_feedback(
-            inflight,
-            Value::from(1),
-            sock,
-            "tok".into(),
-            BrokerFeedbackRequest {
-                token: "tok".into(),
-            },
-        )
-        .await;
+        let mut ctx = ctx_with(FEEDBACK_ONLY);
+        ctx.socket_path = sock;
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_user_feedback"}}"#;
+        let action = dispatch_line(&ctx, Arc::new(InflightCalls::new()), line).await;
         let LineAction::Spawn(call) = action else {
             panic!("expected Spawn")
         };
