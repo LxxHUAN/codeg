@@ -709,7 +709,7 @@ pub(crate) fn split_legacy_group_chat_prompt(text: &str) -> Option<(&str, &str)>
         })
         .peekable();
     lines.next()?;
-    if lines.next()?.2 != ""
+    if !lines.next()?.2.is_empty()
         || lines.next()?.2 != "## 你的身份"
         || lines.next()?.2 != LEGACY_GROUP_IDENTITY
     {
@@ -2219,21 +2219,45 @@ fn find_subsequence(file_lines: &[String], needles: &[&str]) -> Option<usize> {
 
 /// Extract the last path component as the folder name.
 pub fn folder_name_from_path(path: &str) -> String {
-    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return path
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
 }
 
 /// Normalize a filesystem path string for tolerant cross-platform comparison.
 /// This intentionally does not hit the filesystem (no canonicalize), and only
 /// normalizes separators/casing differences that commonly break exact matching.
 pub fn normalize_path_for_matching(path: &str) -> String {
+    normalize_path_for_matching_impl(path, cfg!(target_os = "windows"))
+}
+
+fn normalize_path_for_matching_impl(path: &str, windows_rules: bool) -> String {
     let mut normalized = path.trim().replace('\\', "/");
 
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(stripped) = normalized.strip_prefix("//?/") {
-            normalized = stripped.to_string();
+    if windows_rules {
+        normalized.make_ascii_lowercase();
+        if let Some(rest) = normalized.strip_prefix("//?/") {
+            if let Some(after_unc) = rest.strip_prefix("unc/") {
+                if let Some((host, after_host)) = after_unc.split_once('/') {
+                    let share = after_host.split('/').next().unwrap_or_default();
+                    if !host.is_empty() && host != "?" && !share.is_empty() {
+                        normalized = format!("//{after_unc}");
+                    }
+                }
+            } else if is_windows_drive_rooted(rest) {
+                normalized = rest.to_string();
+            }
         }
-        normalized = normalized.to_ascii_lowercase();
     }
 
     while normalized.ends_with('/') {
@@ -2251,6 +2275,10 @@ pub fn normalize_path_for_matching(path: &str) -> String {
     }
 
     normalized
+}
+
+fn is_windows_drive_rooted(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 pub fn path_eq_for_matching(left: &str, right: &str) -> bool {
@@ -2916,6 +2944,110 @@ mod tests {
         path_eq_for_matching, subagent_transcript_paths, title_from_user_text,
     };
     use crate::models::{MessageTurn, SessionStats, TurnRole, TurnUsage};
+
+    #[test]
+    fn windows_matching_recognizes_equivalent_absolute_paths() {
+        let normalize = |path: &str| super::normalize_path_for_matching_impl(path, true);
+        let equivalent = |a: &str, b: &str| {
+            assert_eq!(normalize(a), normalize(b), "{a:?} and {b:?}");
+            #[cfg(target_os = "windows")]
+            {
+                assert!(path_eq_for_matching(a, b));
+                assert!(path_eq_for_matching(b, a));
+            }
+        };
+        for extended in [
+            r"\\?\UNC\Srv\Share\P\\",
+            r"\\?\uNc\Srv\Share\P",
+            "//?/UnC/Srv/Share/P/",
+        ] {
+            assert_eq!(normalize(extended), "//srv/share/p");
+            for plain in ["//Srv/Share/P", r"\\Srv\Share\P"] {
+                equivalent(extended, plain);
+            }
+        }
+        equivalent(r"\\?\UNC\wsl$\Ubuntu\repo", "//wsl$/Ubuntu/repo");
+        equivalent(
+            r"\\?\UNC\wsl.localhost\Ubuntu\repo",
+            "//wsl.localhost/Ubuntu/repo",
+        );
+        assert_ne!(
+            normalize("//wsl$/Ubuntu/repo"),
+            normalize("//wsl.localhost/Ubuntu/repo")
+        );
+        equivalent(r"\\?\C:\Users\Demo\", "C:/Users/Demo");
+        equivalent(r"\\?\C:\", "C:/");
+        assert_eq!(normalize("C:/"), "c:/");
+        assert_ne!(normalize(r"\\?\C:\"), normalize("c:"));
+    }
+
+    #[test]
+    fn extended_unc_does_not_match_a_relative_path() {
+        let extended = r"\\?\UNC\Srv\Share\P";
+        let relative = "unc/srv/share/p";
+        #[cfg(target_os = "windows")]
+        assert!(!path_eq_for_matching(extended, relative));
+        assert_ne!(
+            super::normalize_path_for_matching_impl(extended, true),
+            super::normalize_path_for_matching_impl(relative, true)
+        );
+    }
+
+    #[test]
+    fn windows_matching_preserves_other_verbatim_prefixes() {
+        let normalize = |path: &str| super::normalize_path_for_matching_impl(path, true);
+        for (input, expected) in [
+            (r"\\?\UNC", "//?/unc"),
+            (r"\\?\UNC\", "//?/unc"),
+            (r"\\?\UNC\Srv\", "//?/unc/srv"),
+            (r"\\?\UNC\\Share", "//?/unc//share"),
+            (r"\\?\UNC\?\C:\a", "//?/unc/?/c:/a"),
+            (r"\\?\Volume{id}\a", "//?/volume{id}/a"),
+            (r"\\?\C:", "//?/c:"),
+        ] {
+            let actual = normalize(input);
+            assert_eq!(actual, expected, "{input:?}");
+            assert_eq!(normalize(&actual), actual);
+        }
+    }
+
+    #[test]
+    fn non_windows_matching_preserves_case_and_prefix() {
+        let normalize = |path: &str| super::normalize_path_for_matching_impl(path, false);
+        assert_eq!(normalize("//?/uNc/Srv/Share///"), "//?/uNc/Srv/Share");
+        assert_ne!(normalize("/Users/Repo"), normalize("/Users/repo"));
+        assert_eq!(
+            path_eq_for_matching("/Users/Repo", "/Users/repo"),
+            cfg!(target_os = "windows")
+        );
+    }
+
+    #[test]
+    fn folder_labels_preserve_roots_and_component_whitespace() {
+        for (input, expected) in [
+            (r"D:\Work/Repo\\", "Repo"),
+            ("/Users/a/proj///", "proj"),
+            ("//Srv/Share/", "Share"),
+            (r"\\?\UNC\Srv\Share\", "Share"),
+            (r"C:\", "C:"),
+            ("C:/", "C:"),
+            ("C:///", "C:"),
+            (r"\\?\C:\", "C:"),
+            ("/", "/"),
+            ("///", "/"),
+            (r"\", r"\"),
+            (r"\\\\", r"\"),
+            ("", ""),
+            ("   ", "   "),
+            ("/work/Repo /", "Repo "),
+            (
+                "vscode-remote://ssh-remote+box/home/repo%20name",
+                "repo%20name",
+            ),
+        ] {
+            assert_eq!(super::folder_name_from_path(input), expected, "{input:?}");
+        }
+    }
 
     #[test]
     fn folded_spend_rides_the_turn_speaking_then_matched_by_time_not_order() {
