@@ -58,6 +58,8 @@
     "sessionReverted": "Reverted",
     "sessionSkippedLocked": "Protected fields skipped: {fields}",
     "sessionUndoTurn": "Undo this turn",
+    "sessionUndoConflict": "This turn can’t be undone because a goal changed or is still in use.",
+    "sessionUndoLegacyConflict": "This turn predates goal version tracking and can’t be safely undone.",
     "sessionRebindGoal": "Rebind to goal",
     "sessionRelationContinue": "Continue",
     "sessionRelationSplit": "Split",

@@ -387,8 +387,9 @@ const ConversationTabView = memo(function ConversationTabView({
     conversationId: dbConversationId,
     enabled: isTodoEligible,
   })
-  const { bindDraftConversation, finalizeDraftOptOut } = todo
-  const trackTodoGoal = todo.eligible ? todo.trackingEnabled : undefined
+  const { bindDraftConversation, finalizeDraftOptOut, getTrackingRequest } =
+    todo
+  const trackTodoGoal = getTrackingRequest(null)
   const todoToggle = useMemo(
     () =>
       todo.eligible && !todo.loading ? (
@@ -1388,7 +1389,7 @@ const ConversationTabView = memo(function ConversationTabView({
         // conversation_id pinned so the backend reuses our row instead of
         // creating a duplicate.
         return lifecycleSend(draft, selectedModeIdArg, {
-          trackTodoGoal,
+          trackTodoGoal: getTrackingRequest(persistedId),
           folderId,
           conversationId: persistedId,
           // The backend echoes this as the broadcast UserMessage's message_id,
@@ -1405,6 +1406,8 @@ const ConversationTabView = memo(function ConversationTabView({
           onNotSent,
           onTurnInProgress,
           onSendFailed,
+        }).then((sent) => {
+          if (sent === true) finalizeDraftOptOut(persistedId)
         })
       }
       // Only a persisted conversation has a message to edit.
@@ -1562,7 +1565,7 @@ const ConversationTabView = memo(function ConversationTabView({
           // Now that the row exists, kick off the actual prompt with the
           // conversation_id pinned so the backend adopts our row instead of
           // creating a duplicate one.
-          await lifecycleSend(draft, selectedModeIdArg, {
+          const sent = await lifecycleSend(draft, selectedModeIdArg, {
             trackTodoGoal,
             folderId: sendFolderId,
             conversationId: newConversationId,
@@ -1571,7 +1574,7 @@ const ConversationTabView = memo(function ConversationTabView({
             onTurnInProgress,
             onSendFailed,
           })
-          if (!optOutPersisted) {
+          if (sent === true && !optOutPersisted) {
             finalizeDraftOptOut(newConversationId)
           }
         } catch (e) {
@@ -1622,6 +1625,7 @@ const ConversationTabView = memo(function ConversationTabView({
       lifecycleSend,
       bindDraftConversation,
       finalizeDraftOptOut,
+      getTrackingRequest,
       trackTodoGoal,
       pinTab,
       refreshConversations,
@@ -2071,7 +2075,6 @@ const ConversationTabView = memo(function ConversationTabView({
       setSendSignal((prev) => prev + 1)
       setSyncState(effectiveConversationId, "awaiting_persist")
       lifecycleSend(draft, null, {
-        trackTodoGoal,
         clientMessageId: optimisticTurn.id,
         // Rejected because a turn was already in flight — roll back the
         // optimistic turn and re-queue so it isn't stranded or lost.
@@ -2102,7 +2105,6 @@ const ConversationTabView = memo(function ConversationTabView({
       connStatus,
       effectiveConversationId,
       lifecycleSend,
-      trackTodoGoal,
       setSyncState,
     ]
   )
@@ -2155,7 +2157,6 @@ const ConversationTabView = memo(function ConversationTabView({
         setSendSignal((prev) => prev + 1)
         setSyncState(effectiveConversationId, "awaiting_persist")
         lifecycleSend(draft, null, {
-          trackTodoGoal,
           clientMessageId: optimisticTurn.id,
           // Rejected because the keep-planning turn was still in flight — roll
           // back the optimistic turn and re-queue at the tail so it isn't lost.
@@ -2186,7 +2187,6 @@ const ConversationTabView = memo(function ConversationTabView({
       mqEnqueue,
       effectiveConversationId,
       lifecycleSend,
-      trackTodoGoal,
       setSyncState,
     ]
   )

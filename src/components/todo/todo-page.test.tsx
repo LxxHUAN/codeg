@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
+import { toast } from "sonner"
 import { beforeEach, expect, it, vi } from "vitest"
 import { AuxPanelTodoTab } from "@/components/layout/aux-panel-todo-tab"
 import {
@@ -341,6 +342,43 @@ it("reviews a real turn, restores pending on rebind and refreshes on undo", asyn
   })
   expect(todoListGoals).toHaveBeenCalledTimes(3)
   expect(nav).not.toHaveTextContent("1")
+})
+
+it("keeps a turn pending and reports an undo conflict in Triage", async () => {
+  const failure = vi.spyOn(toast, "error").mockImplementation(() => "")
+  vi.mocked(todoListTurnEvents).mockResolvedValue([turn])
+  vi.mocked(todoUndoConversationTurnEvent).mockRejectedValueOnce({
+    code: "undo_conflict",
+    message: "The goal changed",
+    data: {
+      conflicts: [
+        {
+          goalId: first.id,
+          reason: "version_mismatch",
+          expectedRev: 2,
+          currentRev: 3,
+        },
+      ],
+    },
+  })
+  try {
+    const user = userEvent.setup()
+    mount()
+    const nav = await screen.findByRole("button", {
+      name: new RegExp(messages.Todo.triage),
+    })
+    await user.click(nav)
+    await user.click(
+      await screen.findByRole("button", { name: messages.Todo.sessionUndoTurn })
+    )
+    await waitFor(() =>
+      expect(failure).toHaveBeenCalledWith(messages.Todo.sessionUndoConflict)
+    )
+    expect(nav).toHaveTextContent("1")
+    expect(screen.queryByText(messages.Todo.sessionReverted)).toBeNull()
+  } finally {
+    failure.mockRestore()
+  }
 })
 
 it("takes Ctrl+K before global search, jumps to a goal and releases the shortcut on unmount", async () => {

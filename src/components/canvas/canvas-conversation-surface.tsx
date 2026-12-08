@@ -392,8 +392,9 @@ export function CanvasConversationSurface({
     conversationId: dbConversationId,
     enabled: isTodoEligible,
   })
-  const { bindDraftConversation, finalizeDraftOptOut } = todo
-  const trackTodoGoal = todo.eligible ? todo.trackingEnabled : undefined
+  const { bindDraftConversation, finalizeDraftOptOut, getTrackingRequest } =
+    todo
+  const trackTodoGoal = getTrackingRequest(null)
   const todoToggle = useMemo(
     () =>
       todo.eligible && !todo.loading ? (
@@ -758,12 +759,14 @@ export function CanvasConversationSurface({
       const persistedId = dbConversationIdRef.current
       if (persistedId) {
         lifecycleSend(draft, selectedModeIdArg, {
-          trackTodoGoal,
+          trackTodoGoal: getTrackingRequest(persistedId),
           folderId: boundFolderId ?? undefined,
           conversationId: persistedId,
           clientMessageId: optimisticTurn.id,
           onTurnInProgress,
           onSendFailed,
+        }).then((sent) => {
+          if (sent === true) finalizeDraftOptOut(persistedId)
         })
         return
       }
@@ -852,7 +855,7 @@ export function CanvasConversationSurface({
           setCreatedConversationId(newId)
           refreshConversations()
           onConversationCreated?.(newId, sendFolderId)
-          await lifecycleSend(draft, selectedModeIdArg, {
+          const sent = await lifecycleSend(draft, selectedModeIdArg, {
             trackTodoGoal,
             folderId: sendFolderId,
             conversationId: newId,
@@ -860,7 +863,7 @@ export function CanvasConversationSurface({
             onTurnInProgress,
             onSendFailed,
           })
-          if (!optOutPersisted) {
+          if (sent === true && !optOutPersisted) {
             finalizeDraftOptOut(newId)
           }
         } catch (e) {
@@ -903,6 +906,7 @@ export function CanvasConversationSurface({
       lifecycleSend,
       bindDraftConversation,
       finalizeDraftOptOut,
+      getTrackingRequest,
       trackTodoGoal,
       onConversationCreated,
       refreshConversations,

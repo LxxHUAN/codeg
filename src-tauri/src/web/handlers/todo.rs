@@ -207,7 +207,7 @@ pub async fn todo_undo_conversation_turn_event(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<ConversationRequest<UndoConversationTurnEventRequest>>,
 ) -> Result<Json<TodoConversationContext>, AppCommandError> {
-    Ok(Json(service::undo_conversation_turn_event(&state.db.conn, &params.request.event_id, Some(&state.emitter)).await?))
+    Ok(Json(crate::commands::todo::undo_turn_event_core(&state.db, params.request, &state.emitter).await?))
 }
 
 pub async fn todo_rebind_conversation_turn_event(
@@ -364,6 +364,72 @@ mod tests {
     use super::*;
     use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
     use crate::web::event_bridge::EventEmitter;
+
+    #[tokio::test]
+    async fn todo_undo_conflict_is_the_same_ipc_payload_and_routed_http_409() {
+        use crate::db::entities::todo_conversation_turn_event as event;
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+        use crate::models::AgentType;
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+        use serde_json::{json, Value};
+
+        const TOKEN: &str = "todo-undo-contract-token";
+        let db = fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = seed_folder(&db, dir.path().to_str().unwrap()).await;
+        let cid = seed_conversation(&db, folder, AgentType::Codex).await;
+        let app = Arc::new(AppState::new_for_test(db, dir.path().to_owned()));
+        let goal = todo_create_goal(Extension(app.clone()), Json(serde_json::from_value(json!({
+            "request": { "title": "Current goal" }
+        })).unwrap())).await.unwrap().0;
+        let snapshot = json!({
+            "after_active_goal_id": goal.id,
+            "touched_goals": [{
+                "id": goal.id, "title": "Old title", "description_md": "", "subgoals_md": "",
+                "status": "active", "locked_fields_json": "[]", "after_rev": goal.rev
+            }],
+            "created_goals": [], "created_links": []
+        });
+        let router = crate::web::router::build_router(
+            app.clone(), TOKEN.into(), dir.path().to_owned(), app.web_server_state.shutdown_signal(),
+        );
+        let server = axum_test::TestServer::new(router).unwrap();
+        for (reason, expected) in [
+            ("legacy_version_unknown", None),
+            ("version_mismatch", Some(goal.write_version - 1)),
+        ] {
+            event::ActiveModel {
+                id: Set(reason.into()),
+                conversation_id: Set(cid),
+                turn_key: Set(reason.into()),
+                goal_id: Set(Some(goal.id.clone())),
+                relation: Set("continue".into()),
+                source: Set("agent".into()),
+                before_snapshot_json: Set(snapshot.to_string()),
+                undo_after_versions_json: Set(expected.map(|version| json!({ (&goal.id): version }).to_string())),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }.insert(&app.db.conn).await.unwrap();
+
+            let body = json!({ "request": { "eventId": reason } });
+            let ipc = crate::commands::todo::undo_turn_event_core(
+                &app.db, serde_json::from_value(body["request"].clone()).unwrap(), &EventEmitter::Noop,
+            ).await.unwrap_err();
+            let response = server.post("/api/todo_undo_conversation_turn_event")
+                .authorization_bearer(TOKEN).json(&body).await;
+            assert_eq!(response.status_code(), StatusCode::CONFLICT);
+            let web = response.json::<Value>();
+            assert_eq!(web, serde_json::to_value(ipc).unwrap());
+            assert_eq!(web["code"], "undo_conflict");
+            assert_eq!(web["data"]["conflicts"], json!([{
+                "goalId": goal.id, "reason": reason, "expectedRev": expected,
+                "currentRev": expected.map(|_| goal.write_version),
+            }]));
+            let saved = event::Entity::find_by_id(reason).one(&app.db.conn).await.unwrap().unwrap();
+            assert_eq!(saved.reverted_at, None);
+            assert_eq!(saved.undo_result_json, None);
+        }
+    }
 
     #[tokio::test]
     async fn todo_update_conflict_is_the_same_ipc_payload_and_http_409() {

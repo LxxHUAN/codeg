@@ -22,6 +22,14 @@ pub(crate) async fn update_goal_core(
     Ok(result)
 }
 
+pub(crate) async fn undo_turn_event_core(
+    db: &AppDatabase,
+    request: UndoConversationTurnEventRequest,
+    emitter: &EventEmitter,
+) -> Result<TodoConversationContext, AppCommandError> {
+    Ok(service::undo_conversation_turn_event(&db.conn, &request.event_id, Some(emitter)).await?)
+}
+
 #[cfg(feature = "tauri-runtime")]
 fn data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, DbError> {
     let fallback = app.path().app_data_dir().map_err(|e| DbError::Validation(e.to_string()))?;
@@ -48,7 +56,9 @@ pub async fn todo_link_conversation_goal(db: tauri::State<'_, AppDatabase>, app:
 pub async fn todo_unlink_conversation_goal(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: UnlinkConversationGoalRequest) -> Result<TodoConversationContext, AppCommandError> { Ok(service::unlink_conversation_goal(&db.conn, request, Some(&EventEmitter::from_app(&app))).await?) }
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
-pub async fn todo_undo_conversation_turn_event(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: UndoConversationTurnEventRequest) -> Result<TodoConversationContext, AppCommandError> { Ok(service::undo_conversation_turn_event(&db.conn, &request.event_id, Some(&EventEmitter::from_app(&app))).await?) }
+pub async fn todo_undo_conversation_turn_event(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: UndoConversationTurnEventRequest) -> Result<TodoConversationContext, AppCommandError> {
+    undo_turn_event_core(&db, request, &EventEmitter::from_app(&app)).await
+}
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 pub async fn todo_rebind_conversation_turn_event(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: RebindConversationTurnEventRequest) -> Result<TodoConversationContext, AppCommandError> { Ok(service::rebind_conversation_turn_event(&db.conn, request, Some(&EventEmitter::from_app(&app))).await?) }

@@ -1585,6 +1585,7 @@ async fn send_chat_prompt_linked(
     conversation_id: i32,
     text: &str,
 ) -> Result<(), crate::acp::error::AcpError> {
+    // The linked send inherits the saved TODO policy when a channel reattaches.
     conn_mgr
         .send_prompt_linked(
             &AppDatabase { conn: db.clone() },
@@ -2076,6 +2077,88 @@ mod tests {
             &blocks[0],
             PromptInputBlock::Text { text } if text == "first task prompt"
         ));
+    }
+
+    #[tokio::test]
+    async fn topic_followup_after_disconnect_preserves_todo_tracking() {
+        use crate::db::{entities::todo_conversation_state, service::todo_service};
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+
+        for enabled in [true, false] {
+            let db = fresh_in_memory_db().await;
+            let data_dir = tempfile::tempdir().unwrap();
+            let folder_path = data_dir.path().to_str().unwrap();
+            let folder_id = seed_folder(&db, folder_path).await;
+            let cid = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
+            let channel_id = seed_chat_channel(&db).await;
+            let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
+            conversation_service::bind_external_id(&db.conn, cid, "saved-session", &[])
+                .await
+                .unwrap();
+            let original = todo_conversation_state::ActiveModel {
+                conversation_id: Set(cid),
+                tracking_enabled: Set(enabled),
+                updated_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }.insert(&db.conn).await.unwrap();
+            thread_binding_service::upsert_for_target(
+                &db.conn,
+                &target,
+                "telegram",
+                cid,
+                Some("disconnected".into()),
+                "sender-1",
+                None,
+            )
+            .await
+            .unwrap();
+
+            let conn_mgr = ConnectionManager::new();
+            let mut commands = conn_mgr
+                .insert_test_connection_live(
+                    "reattached",
+                    AgentType::OpenCode,
+                    Some(data_dir.path().to_owned()),
+                    EventEmitter::Noop,
+                )
+                .await;
+            conn_mgr.get_state("reattached").await.unwrap().write().await.external_id =
+                Some("saved-session".into());
+            let bridge = Arc::new(Mutex::new(SessionBridge::new()));
+            let message = handle_followup(FollowupRequest {
+                db: &db.conn,
+                text: "resume the saved task",
+                channel_id,
+                sender_id: "sender-1",
+                target: &target,
+                conn_mgr: &conn_mgr,
+                emitter: &EventEmitter::Noop,
+                bridge: &bridge,
+                data_dir: data_dir.path(),
+                lang: Lang::En,
+                prefix: "/",
+            })
+            .await;
+
+            assert_eq!(message.body, i18n::message_sent(Lang::En));
+            assert!(matches!(commands.try_recv(), Ok(ConnectionCommand::Prompt { .. })));
+            let binding = thread_binding_service::get_by_target(&db.conn, &target)
+                .await.unwrap().unwrap();
+            assert_eq!(binding.connection_id.as_deref(), Some("reattached"));
+            let saved = todo_conversation_state::Entity::find_by_id(cid)
+                .one(&db.conn).await.unwrap().unwrap();
+            assert_eq!(saved, original);
+            for request in [false, true] {
+                assert_eq!(
+                    todo_service::configure_turn_tracking(&db.conn, None, cid, Some(request), saved.lineage_epoch)
+                        .await.unwrap(),
+                    Some(request),
+                );
+                let saved = todo_conversation_state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap();
+                assert_eq!(saved.tracking_enabled, request);
+                assert_eq!(saved.policy_origin.as_deref(), Some("user"));
+            }
+        }
     }
 
     #[tokio::test]

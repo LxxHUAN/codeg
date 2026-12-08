@@ -58,6 +58,8 @@
     "sessionReverted": "已撤销",
     "sessionSkippedLocked": "已跳过受保护字段：{fields}",
     "sessionUndoTurn": "撤销本轮变更",
+    "sessionUndoConflict": "目标已变更或仍在使用，无法撤销此回合。",
+    "sessionUndoLegacyConflict": "这个回合没有保存目标版本，无法安全撤销。",
     "sessionRebindGoal": "改绑目标",
     "sessionRelationContinue": "继续当前目标",
     "sessionRelationSplit": "拆分小目标",

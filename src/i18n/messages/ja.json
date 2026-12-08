@@ -58,6 +58,8 @@
     "sessionReverted": "取り消し済み",
     "sessionSkippedLocked": "保護された項目をスキップ：{fields}",
     "sessionUndoTurn": "このターンを取り消す",
+    "sessionUndoConflict": "目標が変更されたか、まだ使用中のため、このターンを取り消せません。",
+    "sessionUndoLegacyConflict": "このターンには目標のバージョンが保存されていないため、安全に取り消せません。",
     "sessionRebindGoal": "別の目標に再紐付け",
     "sessionRelationContinue": "継続",
     "sessionRelationSplit": "分割",

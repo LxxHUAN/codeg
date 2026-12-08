@@ -93,6 +93,19 @@ export function isTodoVersionConflict(error: unknown): boolean {
   return extractAppCommandError(error)?.code === "todo_version_conflict"
 }
 
+export function todoUndoConflictKey(error: unknown) {
+  const commandError = extractAppCommandError(error)
+  if (commandError?.code !== "undo_conflict") return null
+  const conflicts = commandError.data?.conflicts
+  return Array.isArray(conflicts) &&
+    conflicts.some(
+      (conflict: unknown) =>
+        asObject(conflict)?.reason === "legacy_version_unknown"
+    )
+    ? "sessionUndoLegacyConflict"
+    : "sessionUndoConflict"
+}
+
 export function toErrorMessage(error: unknown): string {
   const appError = extractAppCommandError(error)
   if (appError) {

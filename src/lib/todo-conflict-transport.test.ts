@@ -1,6 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest"
 import { invoke } from "@tauri-apps/api/core"
-import { isTodoVersionConflict } from "./app-error"
+import {
+  extractAppCommandError,
+  isTodoVersionConflict,
+  todoUndoConflictKey,
+} from "./app-error"
 import { TauriTransport } from "./transport/tauri-transport"
 import { WebTransport } from "./transport/web-transport"
 
@@ -35,6 +39,44 @@ it("recognizes the same version conflict from real IPC and HTTP transport adapte
     expect(
       isTodoVersionConflict({ code: "turn_in_progress", message: "Busy" })
     ).toBe(false)
+  } finally {
+    http.destroy()
+  }
+})
+
+it("preserves undo conflict details from IPC and HTTP", async () => {
+  const body = {
+    code: "undo_conflict",
+    message: "Unsafe to undo",
+    data: {
+      conflicts: [
+        {
+          goalId: "goal",
+          reason: "version_mismatch",
+          expectedRev: 2,
+          currentRev: 3,
+        },
+      ],
+    },
+  }
+  vi.mocked(invoke).mockRejectedValue(body)
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify(body), { status: 409 }))
+  )
+  const http = new WebTransport("http://localhost")
+  try {
+    for (const transport of [new TauriTransport(), http]) {
+      const failure = await transport
+        .call("todo_undo_conversation_turn_event", {
+          request: { eventId: "turn" },
+        })
+        .catch((error: unknown) => error)
+      expect(todoUndoConflictKey(failure)).toBe("sessionUndoConflict")
+      expect(extractAppCommandError(failure)?.data).toEqual(body.data)
+    }
   } finally {
     http.destroy()
   }

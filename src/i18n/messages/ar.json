@@ -58,6 +58,8 @@
     "sessionReverted": "تم التراجع",
     "sessionSkippedLocked": "تم تخطي الحقول المحمية: {fields}",
     "sessionUndoTurn": "التراجع عن هذه الجولة",
+    "sessionUndoConflict": "يتعذر التراجع عن هذه الجولة لأن أحد الأهداف تغيّر أو لا يزال قيد الاستخدام.",
+    "sessionUndoLegacyConflict": "لم يُحفظ إصدار الهدف لهذه الجولة، لذا يتعذر التراجع عنها بأمان.",
     "sessionRebindGoal": "إعادة الربط بهدف آخر",
     "sessionRelationContinue": "متابعة",
     "sessionRelationSplit": "تقسيم",

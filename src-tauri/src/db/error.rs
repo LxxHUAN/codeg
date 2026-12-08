@@ -1,5 +1,14 @@
 use serde::Serialize;
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoUndoConflict {
+    pub goal_id: Option<String>,
+    pub reason: &'static str,
+    pub expected_rev: Option<i64>,
+    pub current_rev: Option<i64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("database error: {0}")]
@@ -19,6 +28,8 @@ pub enum DbError {
     Conflict(String),
     #[error("TODO goal {0} was changed by another writer")]
     TodoVersionConflict(String),
+    #[error("The TODO turn could not be undone because its changes are no longer safe to revert")]
+    UndoConflict(Vec<TodoUndoConflict>),
     #[error("This group chat is being deleted")]
     RoomDeleting,
     #[error("Timed out waiting for the group chat room lock")]

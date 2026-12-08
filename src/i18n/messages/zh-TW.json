@@ -58,6 +58,8 @@
     "sessionReverted": "已復原",
     "sessionSkippedLocked": "已略過受保護欄位：{fields}",
     "sessionUndoTurn": "復原本輪變更",
+    "sessionUndoConflict": "目標已變更或仍在使用，無法復原此回合。",
+    "sessionUndoLegacyConflict": "這個回合未儲存目標版本，無法安全復原。",
     "sessionRebindGoal": "改綁目標",
     "sessionRelationContinue": "繼續目前目標",
     "sessionRelationSplit": "拆分小目標",

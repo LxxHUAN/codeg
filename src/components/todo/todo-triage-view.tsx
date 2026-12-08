@@ -2,7 +2,11 @@
 
 import { useState } from "react"
 import { useTranslations } from "next-intl"
-import { isTodoVersionConflict, toErrorMessage } from "@/lib/app-error"
+import {
+  isTodoVersionConflict,
+  todoUndoConflictKey,
+  toErrorMessage,
+} from "@/lib/app-error"
 import { getActiveTransportGeneration } from "@/lib/transport"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -91,7 +95,10 @@ export function TodoTurnCard({
       if (isTodoVersionConflict(error)) {
         toast.error(t("goalWriteConflict"))
         void onRefresh()
-      } else toast.error(toErrorMessage(error))
+      } else {
+        const key = todoUndoConflictKey(error)
+        toast.error(key ? t(key) : toErrorMessage(error))
+      }
     } finally {
       setBusy(false)
     }

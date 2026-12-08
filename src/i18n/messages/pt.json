@@ -58,6 +58,8 @@
     "sessionReverted": "Revertido",
     "sessionSkippedLocked": "Campos protegidos ignorados: {fields}",
     "sessionUndoTurn": "Desfazer este turno",
+    "sessionUndoConflict": "Não é possível desfazer este turno porque uma meta mudou ou ainda está em uso.",
+    "sessionUndoLegacyConflict": "Este turno não tem uma versão da meta salva e não pode ser desfeito com segurança.",
     "sessionRebindGoal": "Associar a outro objetivo",
     "sessionRelationContinue": "Continuar",
     "sessionRelationSplit": "Dividir",

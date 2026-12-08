@@ -58,6 +58,8 @@
     "sessionReverted": "Revertido",
     "sessionSkippedLocked": "Campos protegidos omitidos: {fields}",
     "sessionUndoTurn": "Deshacer este turno",
+    "sessionUndoConflict": "No se puede deshacer este turno porque un objetivo cambió o sigue en uso.",
+    "sessionUndoLegacyConflict": "Este turno no tiene una versión del objetivo guardada y no se puede deshacer de forma segura.",
     "sessionRebindGoal": "Asignar a otro objetivo",
     "sessionRelationContinue": "Continuar",
     "sessionRelationSplit": "Dividir",

@@ -8,6 +8,9 @@ pub struct Model {
     pub tracking_enabled: bool,
     pub active_goal_id: Option<String>,
     pub last_synced_turn_key: Option<String>,
+    pub lineage_epoch: i64,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub policy_origin: Option<String>,
     pub updated_at: DateTimeUtc,
 }
 

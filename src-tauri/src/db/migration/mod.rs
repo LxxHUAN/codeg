@@ -74,6 +74,7 @@ mod m20261202_000001_group_chat_conversation_owner;
 mod m20261202_000002_delegation_task;
 mod m20261202_000003_group_chat_room_run;
 mod m20261202_000004_group_chat_binding_recovery;
+mod m20261202_000005_todo_lineage_undo;
 mod m20261208_000001_group_chat_delete_scope;
 pub struct Migrator;
 
@@ -155,6 +156,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000002_delegation_task::Migration),
             Box::new(m20261202_000003_group_chat_room_run::Migration),
             Box::new(m20261202_000004_group_chat_binding_recovery::Migration),
+            Box::new(m20261202_000005_todo_lineage_undo::Migration),
             Box::new(m20261208_000001_group_chat_delete_scope::Migration),
         ]
     }

@@ -275,6 +275,8 @@ pub struct SessionState {
     /// as this session's — an epoch taken at the tick itself would classify
     /// them as copied history and drop them.
     pub external_id_changed_at: Option<std::time::SystemTime>,
+    /// The manager persists the fork's SessionStarted in its two-row transaction.
+    pub(crate) fork_started_seq: Option<u64>,
     pub agent_type: AgentType,
     /// Counter semantics of the adapter definition used for this launch.
     pub(crate) prompt_usage_mode: crate::acp::reported_usage::PromptUsageMode,
@@ -1120,6 +1122,7 @@ impl SessionState {
             last_error: None,
             session_started_tx: None,
             event_seq: 0,
+            fork_started_seq: None,
             last_activity_at: Utc::now(),
             event_stream: Arc::new(ConnectionEventStream::new()),
             recent_events: RecentEventsBuffer::new(),

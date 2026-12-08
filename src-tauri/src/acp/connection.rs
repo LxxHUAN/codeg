@@ -14210,7 +14210,11 @@ async fn handle_fork_or_exit(
     let original_session_id = fork_info.original_session_id;
     let inherited_selection = crate::models::ConversationSelection {
         mode_id: inherited_mode_id.clone(),
-        composer_mode_id: state.read().await.composer_mode_id.clone(),
+        composer_mode_id: {
+            let mut s = state.write().await;
+            s.fork_started_seq = Some(s.event_seq);
+            s.composer_mode_id.clone()
+        },
         config_values: inherited_config_values.clone(),
     };
     let _ = fork_info
@@ -14357,13 +14361,12 @@ async fn handle_fork_or_exit(
     // starts empty and accumulates from the fork point — the pre-fork turns
     // stay in the parent's transcript, which is what forking means.
     record_transcript_header(agent_type, &new_sid, cwd_string);
-    emit_with_state(
-        state,
-        emitter,
-        AcpEvent::SessionStarted {
+    emit_with_state_built(state, emitter, |state| {
+        state.fork_started_seq = Some(state.event_seq + 1);
+        Some(AcpEvent::SessionStarted {
             session_id: new_sid.clone(),
-        },
-    )
+        })
+    })
     .await;
     emit_session_modes(state, emitter, session.modes()).await;
     apply_and_emit_session_config_options(

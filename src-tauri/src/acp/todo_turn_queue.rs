@@ -32,7 +32,7 @@ type Completion = watch::Receiver<Option<bool>>;
 #[derive(Debug, Default)]
 pub(crate) struct TodoTurnQueue {
     tails: Mutex<HashMap<i32, Completion>>,
-    deferred_enables: Mutex<HashMap<i32, Arc<()>>>,
+    deferred_enables: Mutex<HashMap<(i32, i64), Arc<()>>>,
 }
 
 pub(crate) struct PendingTodoCompletion {
@@ -40,6 +40,7 @@ pub(crate) struct PendingTodoCompletion {
     pub(crate) db: DatabaseConnection,
     pub(crate) emitter: EventEmitter,
     pub(crate) conversation_id: i32,
+    pub(crate) lineage_epoch: i64,
     pub(crate) turn_key: String,
     pub(crate) meta: Option<PendingTodoTurnMeta>,
 }
@@ -61,6 +62,7 @@ impl PendingTodoCompletion {
             db,
             emitter,
             conversation_id,
+            lineage_epoch,
             turn_key,
             meta,
         } = self;
@@ -74,7 +76,7 @@ impl PendingTodoCompletion {
                     )
                     .await
                 } else {
-                    todo_service::mark_conversation_turn_skipped(&db, conversation_id, &turn_key)
+                    todo_service::mark_conversation_turn_skipped(&db, conversation_id, &turn_key, lineage_epoch)
                         .await?;
                     Ok(None)
                 }
@@ -101,20 +103,21 @@ impl TodoTurnQueue {
         self.tails.lock().unwrap().contains_key(&cid)
     }
 
-    pub(crate) fn requested_tracking(&self, cid: i32, request: Option<bool>) -> Option<bool> {
+    pub(crate) fn requested_tracking(&self, cid: i32, lineage_epoch: i64, request: Option<bool>) -> Option<bool> {
         let mut enables = self.deferred_enables.lock().unwrap();
+        let key = (cid, lineage_epoch);
         if request == Some(false) {
-            enables.remove(&cid);
+            enables.remove(&key);
         }
-        request.or_else(|| enables.contains_key(&cid).then_some(true))
+        request.or_else(|| enables.contains_key(&key).then_some(true))
     }
 
-    pub(crate) fn defer_enable(&self, cid: i32) -> Arc<()> {
+    pub(crate) fn defer_enable(&self, cid: i32, lineage_epoch: i64) -> Arc<()> {
         let token = Arc::new(());
         self.deferred_enables
             .lock()
             .unwrap()
-            .insert(cid, token.clone());
+            .insert((cid, lineage_epoch), token.clone());
         token
     }
 
@@ -123,8 +126,10 @@ impl TodoTurnQueue {
         db: &DatabaseConnection,
         emitter: &EventEmitter,
         cid: i32,
+        lineage_epoch: i64,
         token: Arc<()>,
     ) -> Result<(), DbError> {
+        let key = (cid, lineage_epoch);
         let result = retry_db_write(|| async {
             let txn = db.begin().await?;
             txn.execute_unprepared(
@@ -135,14 +140,14 @@ impl TodoTurnQueue {
                 .deferred_enables
                 .lock()
                 .unwrap()
-                .get(&cid)
+                .get(&key)
                 .is_some_and(|value| Arc::ptr_eq(value, &token));
             if !current {
                 txn.rollback().await?;
                 return Ok(false);
             }
             let enabled =
-                todo_service::configure_turn_tracking(&txn, None, cid, Some(true)).await?;
+                todo_service::configure_turn_tracking(&txn, None, cid, Some(true), lineage_epoch).await?;
             txn.commit().await?;
             Ok(enabled == Some(true))
         })
@@ -150,10 +155,10 @@ impl TodoTurnQueue {
         {
             let mut enables = self.deferred_enables.lock().unwrap();
             if enables
-                .get(&cid)
+                .get(&key)
                 .is_some_and(|value| Arc::ptr_eq(value, &token))
             {
-                enables.remove(&cid);
+                enables.remove(&key);
             }
         }
         if result? {
@@ -375,11 +380,12 @@ mod tests {
         let app = crate::db::AppDatabase { conn: db.clone() };
         let folder = seed_folder(&app, "/tmp/consecutive-todo-retries").await;
         let cid = seed_conversation(&app, folder, AgentType::Codex).await;
-        todo_service::configure_turn_tracking(&db, None, cid, Some(true))
+        todo_service::configure_turn_tracking(&db, None, cid, Some(true), 1)
             .await
             .unwrap();
         let meta = |key: &str| PendingTodoTurnMeta {
             conversation_id: cid,
+            lineage_epoch: 1,
             turn_key: key.into(),
             first_prompt_title: None,
             user_prompt_preview: None,

@@ -224,6 +224,12 @@ impl AppCommandError {
     pub fn db(err: DbError) -> Self {
         let code = match err {
             DbError::TodoVersionConflict(_) => AppErrorCode::TodoVersionConflict,
+            DbError::UndoConflict(conflicts) => {
+                return Self::new(
+                    AppErrorCode::UndoConflict,
+                    "The TODO turn could not be undone because its changes are no longer safe to revert",
+                ).with_data(serde_json::json!({ "conflicts": conflicts }));
+            }
             DbError::GroupChatSessionChanged => AppErrorCode::GroupChatSessionChanged,
             DbError::RoomDeleting => AppErrorCode::RoomDeleting,
             DbError::RoomLockTimeout => AppErrorCode::RoomLockTimeout,

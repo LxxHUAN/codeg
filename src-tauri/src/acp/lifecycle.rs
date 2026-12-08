@@ -351,6 +351,15 @@ pub(crate) async fn handle_event(
     handle_event_inner(db_conn, manager, envelope, broker, known, &mut None).await
 }
 
+fn conversation_id_for_session_event(state: &SessionState, seq: u64) -> Option<i32> {
+    // The fork manager owns the two-row commit. Old transcript metadata
+    // must not change the newly bound row.
+    if state.fork_started_seq.is_some_and(|fork_seq| seq <= fork_seq) {
+        return None;
+    }
+    state.conversation_id
+}
+
 async fn handle_event_inner(
     db_conn: &DatabaseConnection,
     manager: &ConnectionManager,
@@ -374,17 +383,16 @@ async fn handle_event_inner(
             };
             let (conversation_id, agent_type) = {
                 let snap = state_arc.read().await;
-                (snap.conversation_id, snap.agent_type)
+                (
+                    conversation_id_for_session_event(&snap, envelope.seq),
+                    snap.agent_type,
+                )
             };
             if let Some(cid) = conversation_id {
                 // Guarded bind: the row may already be bound to a DIFFERENT
-                // session. That is legitimate for a fork (which has already
-                // inserted the sibling holding the outgoing id, so this is a
-                // plain re-point) and for a custom agent continuing its
-                // conversation under a new session (`continues`), and
-                // destructive otherwise — a session re-minted under a live
-                // binding would otherwise overwrite the id the row's whole
-                // history hangs off. See codeg#500.
+                // session when a custom agent continues its conversation
+                // under a new session (`continues`). The guarded bind also
+                // preserves history when an unrelated session is re-minted.
                 let continues = crate::acp::continued_session_ids(agent_type, session_id);
                 let preserved =
                     conversation_service::bind_external_id(db_conn, cid, session_id, &continues)
@@ -523,7 +531,8 @@ async fn handle_event_inner(
             else {
                 return Ok(());
             };
-            let conversation_id = { state_arc.read().await.conversation_id };
+            let conversation_id =
+                conversation_id_for_session_event(&*state_arc.read().await, envelope.seq);
             // Title published before the first prompt binds the row: drop it.
             // `emit_conversation_update` never caches an unbound title, so a
             // later resend is still accepted. Failing that, the next detail
@@ -560,7 +569,8 @@ async fn handle_event_inner(
             else {
                 return Ok(());
             };
-            let conversation_id = { state_arc.read().await.conversation_id };
+            let conversation_id =
+                conversation_id_for_session_event(&*state_arc.read().await, envelope.seq);
             if let Some(cid) = conversation_id {
                 // Continues is the row's current pointer (the file we are
                 // leaving), not SessionState.external_id — after the first
@@ -3841,6 +3851,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reloaded.external_id.as_deref(), Some("newer-sess"));
+    }
+
+    #[tokio::test]
+    async fn handle_event_ignores_stale_transcript_metadata_after_fork() {
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/test-fork-rollover").await;
+        let conv =
+            conversation_service::create(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+                .await
+                .unwrap();
+        conversation_service::bind_external_id(&db.conn, conv.id, "fork-sess", &[])
+            .await
+            .unwrap();
+        let mgr = ConnectionManager::new();
+        let conn = fake_connection_with_state("c1", Some(conv.id));
+        {
+            let mut state = conn.state.write().await;
+            state.external_id = Some("fork-sess".into());
+            state.fork_started_seq = Some(10);
+        }
+        mgr.connections.lock().await.insert("c1".to_string(), conn);
+
+        for (seq, payload) in [
+            (
+                9,
+                AcpEvent::TranscriptRolledOver {
+                    transcript_id: "old-transcript".into(),
+                },
+            ),
+            (
+                10,
+                AcpEvent::NativeSessionTitle {
+                    title: "Old title".into(),
+                },
+            ),
+        ] {
+            let env = EventEnvelope {
+                seq,
+                connection_id: "c1".into(),
+                payload,
+            };
+            handle_event(&db.conn, &mgr, &env, None, None)
+                .await
+                .unwrap();
+        }
+        let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.external_id.as_deref(), Some("fork-sess"));
+        assert_eq!(reloaded.title, conv.title);
     }
 
     #[tokio::test]

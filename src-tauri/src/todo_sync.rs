@@ -206,6 +206,7 @@ pub struct TodoTurnPromptMeta {
 #[derive(Debug, Clone)]
 pub struct PendingTodoTurnMeta {
     pub conversation_id: i32,
+    pub lineage_epoch: i64,
     pub turn_key: String,
     pub first_prompt_title: Option<String>,
     pub user_prompt_preview: Option<String>,

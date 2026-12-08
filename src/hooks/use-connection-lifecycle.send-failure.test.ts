@@ -172,11 +172,12 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
 
     const { result } = renderLifecycle()
     await act(async () => {
-      result.current.handleSend(draft(), null, {
-        onTurnInProgress,
-        onSendFailed,
-      })
-      await flush()
+      await expect(
+        result.current.handleSend(draft(), null, {
+          onTurnInProgress,
+          onSendFailed,
+        })
+      ).resolves.toBe(false)
     })
 
     expect(onTurnInProgress).toHaveBeenCalledTimes(1)
@@ -184,16 +185,21 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
     expect(toastError).not.toHaveBeenCalled()
   })
 
-  it("does not toast on a successful send", async () => {
-    sendPrompt.mockResolvedValue(undefined)
+  it("reports whether a prompt was sent without toasting", async () => {
+    sendPrompt.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const onNotSent = vi.fn()
 
     const { result } = renderLifecycle()
     await act(async () => {
-      result.current.handleSend(draft())
-      await flush()
+      await expect(
+        result.current.handleSend(draft(), null, { onNotSent })
+      ).resolves.toBe(false)
+      await expect(
+        result.current.handleSend(draft(), null, { onNotSent })
+      ).resolves.toBe(true)
     })
 
-    expect(sendPrompt).toHaveBeenCalledTimes(1)
+    expect(onNotSent).toHaveBeenCalledTimes(1)
     expect(toastError).not.toHaveBeenCalled()
   })
 })

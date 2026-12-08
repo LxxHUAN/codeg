@@ -103,7 +103,7 @@ export interface UseConnectionLifecycleReturn {
        */
       onSendFailed?: (error: unknown) => void
     }
-  ) => Promise<void>
+  ) => Promise<boolean>
   /** `saveAsDefault`: the pick also becomes the new-conversation default —
    *  only for an explicit pick in a draft (codeg#1179). */
   handleSetConfigOption: (
@@ -559,11 +559,13 @@ export function useConnectionLifecycle({
           // calls before CurrentModeUpdate arrives from the agent.
           modeIdRef.current = modeId
         }
-        if (!(await sendPrompt(draft.blocks, opts))) opts?.onNotSent?.()
+        if ((await sendPrompt(draft.blocks, opts)) === true) return true
+        opts?.onNotSent?.()
+        return false
       })().catch((e: unknown) => {
         if (e instanceof RewindRefusedError && opts?.onRewindRefused) {
           opts.onRewindRefused(e.reason)
-          return
+          return false
         }
         if (e instanceof TurnBusyError) {
           // A turn was already in flight on the connection (another
@@ -571,7 +573,7 @@ export function useConnectionLifecycle({
           // observed yet). Not an error — the draft is re-queued by the caller
           // so it auto-sends when the current turn finishes.
           onTurnInProgress?.()
-          return
+          return false
         }
         if (e instanceof ConversationMovedError) {
           // The conversation was moved to another project and this connection
@@ -592,7 +594,7 @@ export function useConnectionLifecycle({
           })
           void useAppWorkspaceStore.getState().refreshConversations()
           onSendFailed?.(e)
-          return
+          return false
         }
         console.error("[ConnLifecycle] sendPrompt:", e)
         // The composer already cleared itself (sends are fire-and-forget), so
@@ -614,6 +616,7 @@ export function useConnectionLifecycle({
         // flushing). Runs after the toast so the state rollback can't hide
         // the failure.
         onSendFailed?.(e)
+        return false
       })
     },
     [connSetMode, sendPrompt, contextKey, touchActivity, t]

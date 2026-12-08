@@ -58,6 +58,8 @@
     "sessionReverted": "되돌림",
     "sessionSkippedLocked": "보호된 필드 건너뜀: {fields}",
     "sessionUndoTurn": "이 턴 실행 취소",
+    "sessionUndoConflict": "목표가 변경되었거나 아직 사용 중이어서 이 턴을 되돌릴 수 없습니다.",
+    "sessionUndoLegacyConflict": "이 턴에 저장된 목표 버전이 없어 안전하게 되돌릴 수 없습니다.",
     "sessionRebindGoal": "다른 목표에 다시 연결",
     "sessionRelationContinue": "계속",
     "sessionRelationSplit": "분할",

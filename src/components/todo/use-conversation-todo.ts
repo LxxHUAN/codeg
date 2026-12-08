@@ -14,13 +14,17 @@ import {
   getActiveTransportGeneration,
   onActiveTransportChange,
 } from "@/lib/transport"
-import { toErrorMessage } from "@/lib/app-error"
+import { todoUndoConflictKey, toErrorMessage } from "@/lib/app-error"
 import {
   TODO_CONVERSATION_SYNC_EVENT,
   type TodoConversationContext,
   type TodoConversationSyncEventPayload,
 } from "@/lib/types"
 import { announceTodoChanged, TODO_CHANGED_EVENT } from "./todo-shared"
+
+// The saved canvas card mounts a new hook instance after the draft binds.
+const pendingDraftOptOuts = new Set<number>()
+onActiveTransportChange(() => pendingDraftOptOuts.clear())
 
 export function useConversationTodo({
   conversationId,
@@ -33,7 +37,7 @@ export function useConversationTodo({
   const [backend, setBackend] = useState(getActiveTransportGeneration)
   const [draftTracking, setDraftTracking] = useState({
     conversationId,
-    enabled: true,
+    enabled: conversationId == null || !pendingDraftOptOuts.has(conversationId),
   })
   const draftTrackingEnabled =
     draftTracking.conversationId === conversationId
@@ -45,7 +49,6 @@ export function useConversationTodo({
   const mutatingRef = useRef(false)
   const pendingRefreshRef = useRef(false)
   const reqGenRef = useRef(0)
-  const pendingDraftOptOutRef = useRef<number | null>(null)
   const suppressSelfEventRef = useRef(false)
   useEffect(
     () =>
@@ -53,7 +56,6 @@ export function useConversationTodo({
         ++reqGenRef.current
         mutatingRef.current = false
         pendingRefreshRef.current = false
-        pendingDraftOptOutRef.current = null
         setMutating(false)
         setContext(null)
         setDraftTracking({ conversationId: null, enabled: true })
@@ -93,10 +95,7 @@ export function useConversationTodo({
     try {
       const result = await todoGetConversationContext(conversationId)
       if (generation === reqGenRef.current) {
-        if (
-          pendingDraftOptOutRef.current === conversationId &&
-          result.trackingEnabled
-        ) {
+        if (pendingDraftOptOuts.has(conversationId) && result.trackingEnabled) {
           const effective = { ...result, trackingEnabled: false }
           setContext(effective)
           setDraftTracking({ conversationId, enabled: false })
@@ -189,7 +188,7 @@ export function useConversationTodo({
   }, [conversationId, enabled, refresh, announceOwnChange, backend, t])
 
   const mutate = useCallback(
-    async (action: () => Promise<TodoConversationContext>) => {
+    async (action: () => Promise<TodoConversationContext | void>) => {
       if (mutatingRef.current || backend !== getActiveTransportGeneration())
         return
       mutatingRef.current = true
@@ -197,14 +196,20 @@ export function useConversationTodo({
       const generation = ++reqGenRef.current
       try {
         const result = await action()
-        if (generation === reqGenRef.current) {
-          setContext(result)
+        if (
+          generation === reqGenRef.current &&
+          backend === getActiveTransportGeneration()
+        ) {
+          if (result) setContext(result)
+          else pendingRefreshRef.current = true
           setLoadFailure(null)
           announceOwnChange()
         }
       } catch (error) {
-        if (backend === getActiveTransportGeneration())
-          toast.error(toErrorMessage(error))
+        if (backend === getActiveTransportGeneration()) {
+          const key = todoUndoConflictKey(error)
+          toast.error(key ? t(key) : toErrorMessage(error))
+        }
       } finally {
         if (backend === getActiveTransportGeneration()) {
           mutatingRef.current = false
@@ -216,43 +221,51 @@ export function useConversationTodo({
         }
       }
     },
-    [announceOwnChange, refresh, backend]
+    [announceOwnChange, refresh, backend, t]
   )
 
   const bindDraftConversation = useCallback(
     (newConversationId: number, enabled: boolean, optOutPersisted: boolean) => {
+      if (backend !== getActiveTransportGeneration()) return
       setDraftTracking({ conversationId: newConversationId, enabled })
       if (!enabled && !optOutPersisted) {
-        pendingDraftOptOutRef.current = newConversationId
-      } else if (pendingDraftOptOutRef.current === newConversationId) {
-        pendingDraftOptOutRef.current = null
+        pendingDraftOptOuts.add(newConversationId)
+      } else {
+        pendingDraftOptOuts.delete(newConversationId)
       }
     },
-    []
+    [backend]
   )
-  const finalizeDraftOptOut = useCallback((newConversationId: number) => {
-    if (pendingDraftOptOutRef.current === newConversationId) {
-      pendingDraftOptOutRef.current = null
-      announceTodoChanged()
-    }
-  }, [])
+  const finalizeDraftOptOut = useCallback(
+    (newConversationId: number) => {
+      if (backend !== getActiveTransportGeneration()) return
+      if (pendingDraftOptOuts.delete(newConversationId)) announceTodoChanged()
+    },
+    [backend]
+  )
+  const getTrackingRequest = useCallback(
+    (id: number | null) => {
+      if (backend !== getActiveTransportGeneration()) return undefined
+      // Only a draft opt-out can still need persistence at send time. A
+      // persisted conversation follows its server policy, including after fork.
+      if (id != null) return pendingDraftOptOuts.has(id) ? false : undefined
+      return enabled && !draftTrackingEnabled ? false : undefined
+    },
+    [backend, enabled, draftTrackingEnabled]
+  )
   const toggleTracking = useCallback(
     (next: boolean) => {
-      if (
-        conversationId != null &&
-        pendingDraftOptOutRef.current === conversationId
-      ) {
-        pendingDraftOptOutRef.current = null
-      }
+      if (backend !== getActiveTransportGeneration()) return
       if (conversationId == null) {
         setDraftTracking({ conversationId, enabled: next })
         return
       }
+      pendingDraftOptOuts.delete(conversationId)
       void mutate(() =>
         todoUpdateConversationState({ conversationId, trackingEnabled: next })
       )
     },
-    [conversationId, mutate]
+    [backend, conversationId, mutate]
   )
 
   const setActiveGoal = (activeGoalId: string | null) => {
@@ -272,7 +285,10 @@ export function useConversationTodo({
       void mutate(() => todoUnlinkConversationGoal({ conversationId, goalId }))
   }
   const undoEvent = (eventId: string) =>
-    void mutate(() => todoUndoConversationTurnEvent({ eventId }))
+    void mutate(async () => {
+      // An idempotent replay returns the saved snapshot. Refresh the live view.
+      await todoUndoConversationTurnEvent({ eventId })
+    })
   const rebindEvent = (eventId: string, targetGoalId: string) =>
     void mutate(() =>
       todoRebindConversationTurnEvent({ eventId, targetGoalId })
@@ -289,6 +305,7 @@ export function useConversationTodo({
     toggleTracking,
     bindDraftConversation,
     finalizeDraftOptOut,
+    getTrackingRequest,
     setActiveGoal,
     linkGoal,
     unlinkGoal,

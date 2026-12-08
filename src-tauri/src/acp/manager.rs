@@ -46,6 +46,11 @@ use super::todo_turn_queue::{PendingTodoCompletion, PreviousTurn, TodoTurnQueue,
 use crate::db::service::todo_service;
 use crate::web::event_bridge::{emit_with_state, emit_with_state_gated, EventEmitter};
 
+enum TodoPromptTracking {
+    Conversation(Option<bool>),
+    Omit,
+}
+
 /// Cap on the number of prompt-text chars kept in the `user_prompt_sent`
 /// preview. Past this, `truncate_str` keeps this many chars and appends a short
 /// `...` marker (so the rendered string can be a few chars longer). Bounds the
@@ -1889,7 +1894,7 @@ impl ConnectionManager {
             conversation_id,
             delegation,
             None,
-            Some(false),
+            None,
         )
         .await
     }
@@ -1926,7 +1931,7 @@ impl ConnectionManager {
             None,
             None,
             None,
-            track_todo_goal,
+            TodoPromptTracking::Conversation(track_todo_goal),
             false,
         )
         .await
@@ -2103,7 +2108,7 @@ impl ConnectionManager {
                 None,
                 receipt,
                 rewind,
-                track_todo_goal,
+                TodoPromptTracking::Conversation(track_todo_goal),
                 group_prompt.is_some(),
             )
             .await;
@@ -2153,7 +2158,7 @@ impl ConnectionManager {
             reply_token,
             None,
             None,
-            Some(false),
+            TodoPromptTracking::Omit,
             false,
         )
         .await
@@ -2187,7 +2192,7 @@ impl ConnectionManager {
             None,
             Some(receipt),
             None,
-            Some(false),
+            TodoPromptTracking::Omit,
             false,
         )
         .await
@@ -2221,7 +2226,7 @@ impl ConnectionManager {
             None,
             None,
             None,
-            Some(false),
+            TodoPromptTracking::Omit,
             false,
         )
         .await
@@ -2243,7 +2248,7 @@ impl ConnectionManager {
         // An edited message's rewind, done in the same step as its admission
         // (see `send_user_prompt`).
         rewind: Option<crate::acp::rewind::RewindTarget>,
-        track_todo_goal: Option<bool>,
+        todo_tracking: TodoPromptTracking,
         group_prompt: bool,
     ) -> Result<Option<i32>, AcpError> {
         // Reject an empty prompt up front, BEFORE any side effects: linking /
@@ -2814,9 +2819,12 @@ impl ConnectionManager {
         // row would be stuck until a follow-up `send_prompt_linked` re-flipped it.
         let mut pending_todo_turn = None;
         let mut todo_timeout = None;
-        if delegation.is_none() && !group_prompt {
-            if let Some(cid) = conversation_id_for_status {
-                let requested_tracking = self.todo_turns.requested_tracking(cid, track_todo_goal);
+        if let (TodoPromptTracking::Conversation(track_todo_goal), Some(cid), false) = (
+            todo_tracking, conversation_id_for_status, delegation.is_some() || group_prompt,
+        ) {
+            let lineage = todo_service::conversation_lineage_epoch(&db.conn, cid).await;
+            if let Ok(lineage_epoch) = lineage {
+                let requested_tracking = self.todo_turns.requested_tracking(cid, lineage_epoch, track_todo_goal);
                 let turn_key = user_message
                     .as_ref()
                     .map(|(id, _)| id.clone())
@@ -2832,18 +2840,18 @@ impl ConnectionManager {
                 let mut meta = None;
                 let eligible = if previous == PreviousTurn::TimedOut {
                     tracing::warn!(conversation_id = cid, %turn_key, "TODO context omitted while the previous turn commits");
-                    todo_timeout = Some((cid, turn_key.clone(), state_arc.read().await.turns_completed));
+                    todo_timeout = Some((cid, lineage_epoch, turn_key.clone(), state_arc.read().await.turns_completed, track_todo_goal == Some(true)));
                     true
                 } else {
-                    match todo_service::configure_turn_tracking(&db.conn, Some(&emitter), cid, requested_tracking).await {
+                    match todo_service::configure_turn_tracking(&db.conn, Some(&emitter), cid, requested_tracking, lineage_epoch).await {
                         Ok(Some(enabled)) => {
                             if enabled && previous == PreviousTurn::Ready {
                                 match todo_service::build_turn_injection(&db.conn, cid, turn_key.clone(), first_prompt_title.clone(), user_prompt_preview.clone()).await {
-                                    Ok(Some((suffix, prepared))) => {
+                                    Ok(Some((suffix, prepared))) if prepared.lineage_epoch == lineage_epoch => {
                                         append_todo_sync(&mut internal_suffix, &suffix);
                                         meta = Some(prepared);
                                     }
-                                    Ok(None) => {}
+                                    Ok(_) => {}
                                     Err(error) => tracing::warn!(conversation_id = cid, %error, "TODO injection preparation failed"),
                                 }
                             }
@@ -2859,9 +2867,11 @@ impl ConnectionManager {
                 if eligible {
                     pending_todo_turn = Some(PendingTodoCompletion {
                         queue: self.todo_turns.clone(), db: db.conn.clone(), emitter: emitter.clone(),
-                        conversation_id: cid, turn_key, meta,
+                        conversation_id: cid, lineage_epoch, turn_key, meta,
                     });
                 }
+            } else if let Err(error) = lineage {
+                tracing::warn!(conversation_id = cid, %error, "TODO lineage lookup failed");
             }
         }
 
@@ -2901,15 +2911,15 @@ impl ConnectionManager {
         {
             Ok(()) => {
                 let sent_after_todo_timeout = todo_timeout.is_some();
-                if let Some((cid, turn_key, admitted_at)) = todo_timeout {
+                if let Some((cid, lineage_epoch, turn_key, admitted_at, explicitly_enabled)) = todo_timeout {
                     todo_service::emit_turn_sync_status(&emitter, cid, "turn_sync_timeout");
                     let (db, state, emitter) = (db.conn.clone(), state_arc.clone(), emitter.clone());
                     let (manager, title) = (self.clone_ref(), first_prompt_title.clone());
-                    let enable = (track_todo_goal == Some(true)).then(|| self.todo_turns.defer_enable(cid));
+                    let enable = explicitly_enabled.then(|| self.todo_turns.defer_enable(cid, lineage_epoch));
                     tokio::spawn(async move {
                         let status = super::todo_turn_queue::persist_timed_out_send(&db, &state, &emitter, cid, &turn_key, admitted_at);
                         let tracking = async {
-                            if let Some(token) = enable { manager.todo_turns.persist_enable(&db, &emitter, cid, token).await?; }
+                            if let Some(token) = enable { manager.todo_turns.persist_enable(&db, &emitter, cid, lineage_epoch, token).await?; }
                             Ok::<_, crate::db::error::DbError>(())
                         };
                         let (status, tracking) = tokio::join!(status, tracking);
@@ -3632,6 +3642,7 @@ impl ConnectionManager {
         let db_conn = db.conn.clone();
         let conn_id_for_task = conn_id.to_string();
         let selection = self.selection.clone();
+        let manager = self.clone_ref();
         let handle = tokio::spawn(async move {
             // Holding the owned guard for the whole task is what shields the
             // persistence from caller cancellation.
@@ -3671,7 +3682,16 @@ impl ConnectionManager {
                 )
                 .await;
                 drop(owners);
-                let sibling_id = sibling_id?;
+                let sibling_id = match sibling_id {
+                    Ok(id) => id,
+                    Err(error) => {
+                        // The adapter already forked, but SQLite kept the old
+                        // ownership. Retire this connection before another
+                        // prompt can run with the old conversation's policy.
+                        let _ = manager.disconnect(&conn_id_for_task).await;
+                        return Err(error);
+                    }
+                };
 
                 // Fork mutates the sidebar in two ways the rest of the system
                 // never sees otherwise: the current row's title (`[Fork] …`) and
@@ -3692,6 +3712,8 @@ impl ConnectionManager {
                     &emitter, &db_conn, sibling_id,
                 )
                 .await;
+                todo_service::emit_turn_sync_status(&emitter, conversation_id, "forked");
+                todo_service::emit_turn_sync_status(&emitter, sibling_id, "forked");
                 if let Ok(sibling) =
                     crate::db::service::conversation_service::get_by_id(&db_conn, sibling_id)
                         .await
@@ -3906,22 +3928,9 @@ impl ConnectionManager {
                     }
                     active.update(txn).await?;
 
-                    // The lifecycle subscriber may have got here first. Its
-                    // `SessionStarted{S2}` handler now runs the guarded
-                    // `bind_external_id`, which preserves S1 on its own row
-                    // when nothing else holds it — and that race is real, not
-                    // theoretical: the fork reply is sent to us BEFORE
-                    // `handle_fork_or_exit` emits `SessionStarted{S2}` (see
-                    // `connection.rs`), so this detached persistence task and
-                    // the lifecycle worker run concurrently from that point.
-                    //
-                    // Inserting a second S1 row would not merely duplicate it:
-                    // `idx_conversation_external_agent` is UNIQUE over
-                    // `(external_id, agent_type)`, so the INSERT would fail and
-                    // roll back the whole fork. Adopt whatever already holds S1
-                    // instead and return ITS id — the caller feeds that straight
-                    // into `ForkResultInfo.sibling_conversation_id` and the
-                    // sidebar upsert, both of which must name a real row.
+                    // A prior ordinary session bind may already have
+                    // preserved S1. Adopt that row to keep the unique
+                    // (external_id, agent_type) claim and its history.
                     if let Some(existing) = conversation::Entity::find()
                         .filter(conversation::Column::ExternalId.eq(original_session_id.clone()))
                         .filter(conversation::Column::AgentType.eq(agent_type_str.clone()))
@@ -3941,6 +3950,7 @@ impl ConnectionManager {
                                 .exec(txn)
                                 .await?;
                         }
+                        todo_service::fork_conversation_todo(txn, conversation_id, existing.id).await?;
                         return Ok(existing.id);
                     }
 
@@ -3984,6 +3994,7 @@ impl ConnectionManager {
                         inserted.id,
                     )
                     .await?;
+                    todo_service::fork_conversation_todo(txn, conversation_id, inserted.id).await?;
                     Ok(inserted.id)
                 })
             })
@@ -6491,7 +6502,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 None,
                 attempt.as_ref().map(|attempt| attempt.receipt()),
                 None,
-                Some(false),
+                TodoPromptTracking::Omit,
                 false,
             )
             .await
@@ -6615,7 +6626,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 None,
                 attempt.as_ref().map(|attempt| attempt.receipt()),
                 None,
-                Some(false),
+                TodoPromptTracking::Omit,
                 false,
             )
             .await
@@ -9082,7 +9093,7 @@ mod tests {
 
         let cid = send(None, "optimistic-first").await.unwrap().unwrap();
         assert!(matches!(commands.try_recv().unwrap(), ConnectionCommand::Prompt { internal_suffix, .. } if !internal_suffix.is_empty()));
-        todo_service::configure_turn_tracking(&db.conn, None, cid, Some(false)).await.unwrap();
+        todo_service::configure_turn_tracking(&db.conn, None, cid, Some(false), 1).await.unwrap();
         conversation_service::update_status(&db.conn, cid, ConversationStatus::PendingReview).await.unwrap();
         let release = mgr.todo_turns.hold(cid, db.conn.clone());
         let writer = db.conn.begin().await.unwrap();
@@ -12006,6 +12017,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fork_moves_todo_history_and_fences_queued_writes() {
+        use sea_orm::ConnectionTrait;
+        use crate::db::entities::{
+            todo_conversation_state as todo_state, todo_conversation_turn_event as todo_event,
+            todo_conversation_turn_receipt as todo_receipt, todo_goal,
+        };
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/fork-todo").await;
+        let cid = seed_conversation(&db, folder, AgentType::ClaudeCode).await;
+        conversation_service::bind_external_id(&db.conn, cid, "old-thread", &[]).await.unwrap();
+        todo_service::configure_turn_tracking(&db.conn, None, cid, Some(true), 1).await.unwrap();
+        let prepare = |key: &str| todo_service::build_turn_injection(&db.conn, cid, key.to_owned(), None, None);
+        let (_, history) = prepare("historical-turn").await.unwrap().unwrap();
+        todo_service::commit_conversation_turn_todo(&db.conn, &history, None).await.unwrap();
+        let previous = todo_service::get_conversation_context(&db.conn, cid).await.unwrap();
+        let event_id = &previous.recent_events[0].id;
+        let goal_id = previous.active_goal_id.as_ref().unwrap();
+        todo_service::mark_conversation_turn_skipped(&db.conn, cid, "historical-receipt", 1).await.unwrap();
+
+        db.conn.execute_unprepared(
+            "CREATE TRIGGER reject_fork_epoch BEFORE UPDATE OF lineage_epoch ON todo_conversation_state
+             WHEN NEW.lineage_epoch > OLD.lineage_epoch BEGIN SELECT RAISE(ABORT, 'test fork rollback'); END;",
+        ).await.unwrap();
+        assert!(ConnectionManager::persist_fork_outcome(
+            &db.conn, cid, "new-thread".into(), "old-thread".into(), None, false,
+        ).await.is_err());
+        assert_eq!(conversation::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().external_id.as_deref(), Some("old-thread"));
+        assert_eq!(todo_event::Entity::find_by_id(event_id).one(&db.conn).await.unwrap().unwrap().conversation_id, cid);
+        db.conn.execute_unprepared("DROP TRIGGER reject_fork_epoch").await.unwrap();
+
+        let (_, late) = prepare("late-event").await.unwrap().unwrap();
+        let (mgr, join) = manager_with_fake_fork("c-todo", cid, "new-thread", "old-thread").await;
+        let release = mgr.todo_turns.hold(cid, db.conn.clone());
+        let enable_token = mgr.todo_turns.defer_enable(cid, 1);
+        for (turn_key, meta) in [("late-event", Some(late)), ("late-receipt", None)] {
+            PendingTodoCompletion {
+                queue: mgr.todo_turns.clone(), db: db.conn.clone(), emitter: EventEmitter::Noop,
+                conversation_id: cid, lineage_epoch: 1, turn_key: turn_key.into(), meta,
+            }.enqueue(Some(r#"<codeg-todo>{"relation":"create_goal","ops":[{"op":"create_goal","title":"Stale"}]}</codeg-todo>"#.into()));
+        }
+
+        let sibling = mgr.fork_session(&db, "c-todo", None, None, None).await.unwrap().sibling_conversation_id;
+        join.await.unwrap();
+        let old = todo_state::Entity::find_by_id(sibling).one(&db.conn).await.unwrap().unwrap();
+        let new = todo_state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap();
+        assert!(old.tracking_enabled);
+        assert_eq!(old.last_synced_turn_key.as_deref(), Some("historical-turn"));
+        assert_eq!(old.active_goal_id.as_ref(), Some(goal_id));
+        assert_eq!(new.lineage_epoch, old.lineage_epoch + 1);
+        assert!(!new.tracking_enabled);
+        assert_eq!(new.policy_origin.as_deref(), Some("fork"));
+        assert_eq!(new.last_synced_turn_key, None);
+        assert_eq!(new.active_goal_id, None);
+        let history = todo_event::Entity::find_by_id(event_id).one(&db.conn).await.unwrap().unwrap();
+        assert_eq!((history.conversation_id, history.lineage_epoch), (sibling, 1));
+        let receipt = todo_receipt::Entity::find_by_id((sibling, "historical-receipt".to_owned()))
+            .one(&db.conn).await.unwrap().unwrap();
+        assert_eq!(receipt.lineage_epoch, 1);
+
+        mgr.todo_turns.persist_enable(&db.conn, &EventEmitter::Noop, cid, 1, enable_token).await.unwrap();
+        assert_eq!(todo_state::Entity::find_by_id(cid).one(&db.conn).await.unwrap(), Some(new.clone()));
+        // Once the fork is explicitly re-enabled, stale writes still lose their fence.
+        todo_service::configure_turn_tracking(&db.conn, None, cid, Some(true), new.lineage_epoch).await.unwrap();
+        release.send(()).unwrap();
+        assert_eq!(mgr.todo_turns.wait_for_previous(cid, Duration::from_secs(3)).await, PreviousTurn::Ready);
+        let forked = todo_service::get_conversation_context(&db.conn, cid).await.unwrap();
+        assert!(forked.recent_events.is_empty() && forked.linked_goals.is_empty());
+        assert!(todo_receipt::Entity::find_by_id((cid, "late-receipt".to_owned())).one(&db.conn).await.unwrap().is_none());
+        assert_eq!(todo_state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().last_synced_turn_key, None);
+
+        let undone = todo_service::undo_conversation_turn_event(&db.conn, event_id, None).await.unwrap();
+        assert_eq!(undone.conversation_id, sibling);
+        assert!(undone.linked_goals.is_empty());
+        assert!(todo_goal::Entity::find_by_id(goal_id).one(&db.conn).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn fork_session_sibling_keeps_the_conversations_tags() {
         use crate::db::service::conversation_tag_service;
         use crate::db::test_helpers;
@@ -12572,6 +12662,7 @@ mod tests {
             .await
             .expect_err("fork against a missing row must error");
         let _ = join.await;
+        assert!(mgr.get_state("c-missing").await.is_none());
         assert!(
             err.to_string().contains("not found"),
             "error should mention the missing row, got: {err}"

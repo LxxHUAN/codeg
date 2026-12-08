@@ -17,6 +17,11 @@ pub struct Model {
     pub skipped_locked_json: String,
     #[sea_orm(column_type = "Text")]
     pub before_snapshot_json: String,
+    pub lineage_epoch: i64,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub undo_after_versions_json: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub undo_result_json: Option<String>,
     pub reverted_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
 }

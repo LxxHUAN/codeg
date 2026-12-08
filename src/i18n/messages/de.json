@@ -58,6 +58,8 @@
     "sessionReverted": "Rückgängig gemacht",
     "sessionSkippedLocked": "Geschützte Felder übersprungen: {fields}",
     "sessionUndoTurn": "Diese Runde rückgängig machen",
+    "sessionUndoConflict": "Dieser Zug kann nicht rückgängig gemacht werden, weil ein Ziel geändert wurde oder noch verwendet wird.",
+    "sessionUndoLegacyConflict": "Für diesen Zug wurde keine Zielversion gespeichert. Er kann daher nicht sicher rückgängig gemacht werden.",
     "sessionRebindGoal": "Anderem Ziel zuordnen",
     "sessionRelationContinue": "Fortsetzen",
     "sessionRelationSplit": "Aufteilen",

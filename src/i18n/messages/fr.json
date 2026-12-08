@@ -58,6 +58,8 @@
     "sessionReverted": "Annulé",
     "sessionSkippedLocked": "Champs protégés ignorés : {fields}",
     "sessionUndoTurn": "Annuler ce tour",
+    "sessionUndoConflict": "Impossible d’annuler ce tour, car un objectif a changé ou est encore utilisé.",
+    "sessionUndoLegacyConflict": "Aucune version d’objectif n’a été enregistrée pour ce tour. Il ne peut pas être annulé en toute sécurité.",
     "sessionRebindGoal": "Associer à un autre objectif",
     "sessionRelationContinue": "Continuer",
     "sessionRelationSplit": "Diviser",
