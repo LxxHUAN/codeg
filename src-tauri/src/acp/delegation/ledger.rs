@@ -1,6 +1,9 @@
 //! Durable task state shared by Desktop IPC and the Web runtime.
 
 #[cfg(test)]
+mod workspace_lease_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -8,13 +11,15 @@ mod tests {
         ledger: &Arc<DelegationLedger>,
         parent_id: i32,
     ) -> Arc<DelegationAttempt> {
+        let cwd = ledger.data_dir.join(format!("workspace-{parent_id}"));
+        std::fs::create_dir_all(&cwd).unwrap();
         let request = DelegationRequest {
             parent_connection_id: "parent".into(),
             parent_conversation_id: parent_id,
             parent_tool_use_id: "tool".into(),
             agent_type: AgentType::Codex,
             task: "test task".into(),
-            working_dir: None,
+            working_dir: Some(cwd.to_string_lossy().into_owned()),
             requested_working_dir: None,
             external_handle: None,
             assistant: None,
@@ -31,6 +36,7 @@ mod tests {
                 &request,
                 Some(&turn),
                 None,
+                WorkspaceAccess::Writable,
             )
             .await
             .unwrap()
@@ -316,7 +322,7 @@ input.on('line', line => {
     }
 
     #[tokio::test]
-    async fn reservation_serializes_with_the_transaction_that_closes_the_round() {
+    async fn delegation_reservation_serializes_with_the_transaction_that_closes_the_round() {
         use crate::{
             db::test_helpers,
             group_chat::{self, room_run::RoomRunSource},
@@ -340,7 +346,7 @@ input.on('line', line => {
             data_dir: data.to_owned(),
             room_id: room.id.clone(),
         };
-        let run = source.begin(EventEmitter::Noop, None, None).await.unwrap();
+        let run = source.begin(EventEmitter::Noop, None, None, None).await.unwrap();
         let ledger = Arc::new(DelegationLedger::new(db.conn.clone(), data.to_owned()));
         let request = DelegationRequest {
             parent_connection_id: "lead".into(),
@@ -364,7 +370,13 @@ input.on('line', line => {
             }),
         };
         let Reservation::New(_first) = ledger
-            .reserve("first-child".into(), &request, Some(&turn), None)
+            .reserve(
+                "first-child".into(),
+                &request,
+                Some(&turn),
+                None,
+                WorkspaceAccess::Writable,
+            )
             .await
             .unwrap()
         else {
@@ -388,7 +400,13 @@ input.on('line', line => {
 
         // WAL readers still see an active round while its closing writer has
         // the write slot. Registration must wait and read the committed state.
-        let reserving = ledger.reserve("late-child".into(), &request, Some(&turn), None);
+        let reserving = ledger.reserve(
+            "late-child".into(),
+            &request,
+            Some(&turn),
+            None,
+            WorkspaceAccess::Writable,
+        );
         tokio::pin!(reserving);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut reserving)
@@ -414,25 +432,38 @@ use std::time::Duration;
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, DbBackend, DbErr, EntityTrait, QueryFilter, Set, Statement,
-    TransactionTrait,
+    DatabaseTransaction, DbBackend, DbErr, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    Statement, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use crate::acp::execution_identity::ExecutionIdentity;
 use crate::acp::prompt_receipt::DelegationHandoffGuard;
 use crate::app_error::{AppCommandError, AppErrorCode};
-use crate::db::entities::{conversation, delegation_task as task, room_run};
-use crate::group_chat::{lock_delegation_room, room_run::begin_write};
+use crate::db::entities::{
+    conversation, delegation_task as task, delegation_workspace_lease as lease, room_run,
+};
+use crate::db::error::DbError;
+use crate::group_chat::{
+    delegation_workspace_wiki, lock_delegation_room, locked_delegation_room_wiki,
+    open_delegation_room_lock,
+};
 use crate::models::AgentType;
 
-use super::broker::{cap_completed_text, COMPLETED_TEXT_CAP};
+use super::broker::{cap_completed_text, with_dispatch_note, COMPLETED_TEXT_CAP};
 use super::types::{
     DelegationAssistant, DelegationOutcome, DelegationProgress, DelegationRequest,
     DelegationTaskReport, TaskStatus,
 };
+use super::workspace_lease::{
+    self, parent_foreground_holder_id, AdmissionPolicy, DispatchReceipt, ForegroundLease,
+    LeaseHolder, Workspace, WorkspaceAccess, DELEGATION, FOREGROUND, LAUNCHING, PRE_HANDOFF,
+};
 
-const ACTIVE: [&str; 2] = ["reserved", "running"];
+const ACTIVE: [&str; 3] = ["reserved", "running", "stopping"];
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+const ADMISSION_RETRY: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DelegationRoom {
@@ -458,15 +489,6 @@ impl DelegationRoom {
         let lock = lock_delegation_room(data_dir, &self.room_id).await?;
         self.require_active(conn).await?;
         Ok(lock)
-    }
-
-    async fn begin_active(
-        &self,
-        conn: &DatabaseConnection,
-    ) -> Result<DatabaseTransaction, AppCommandError> {
-        let tx = begin_write(conn, &self.room_id).await?;
-        self.require_active(&tx).await?;
-        Ok(tx)
     }
 
     async fn require_active(&self, conn: &impl ConnectionTrait) -> Result<(), AppCommandError> {
@@ -524,6 +546,8 @@ pub struct DelegationAttempt {
     pub(super) id: String,
     pub(super) epoch: i64,
     pub(super) room: Option<DelegationRoom>,
+    pub(super) workspace_path: PathBuf,
+    pub(super) dispatch: Option<DispatchReceipt>,
     parent_execution: Option<ParentExecution>,
     execution: OnceLock<DelegationExecution>,
     setup_canceled: OnceLock<Arc<Mutex<bool>>>,
@@ -592,23 +616,58 @@ impl DelegationAttempt {
     ) -> Result<(), AppCommandError> {
         let encoded = serde_json::to_string(&identity)
             .map_err(|error| AppCommandError::io_error(error.to_string()))?;
-        let written = task::Entity::update_many()
+        self.persist_execution(&encoded, true).await
+    }
+
+    pub(super) async fn arm_workspace(&self) -> Result<(), AppCommandError> {
+        self.persist_execution(LAUNCHING, false).await
+    }
+
+    async fn persist_execution(
+        &self,
+        encoded: &str,
+        captured: bool,
+    ) -> Result<(), AppCommandError> {
+        let tx = self.ledger.conn.begin().await.map_err(db_error)?;
+        let mut update = task::Entity::update_many()
             .col_expr(
-                task::Column::ExecutionIdentityJson,
-                sea_orm::sea_query::Expr::value(encoded),
+                task::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now()),
             )
             .filter(task::Column::TaskId.eq(&self.id))
             .filter(task::Column::AttemptEpoch.eq(self.epoch))
-            .filter(task::Column::Status.is_in(ACTIVE))
-            .exec(&self.ledger.conn)
-            .await
-            .map_err(db_error)?;
+            .filter(task::Column::Status.is_in(ACTIVE));
+        if captured {
+            update = update.col_expr(
+                task::Column::ExecutionIdentityJson,
+                sea_orm::sea_query::Expr::value(encoded),
+            );
+        } else {
+            update = update.filter(task::Column::StopReason.is_null());
+        }
+        let written = update.exec(&tx).await.map_err(db_error)?;
         if written.rows_affected != 1 {
             return Err(AppCommandError::new(
                 AppErrorCode::RoomStopping,
                 "The delegation was canceled before recording its process",
             ));
         }
+        lease::Entity::update_many()
+            .col_expr(
+                lease::Column::ProcessIdentityJson,
+                sea_orm::sea_query::Expr::value(encoded),
+            )
+            .col_expr(
+                lease::Column::HeartbeatAt,
+                sea_orm::sea_query::Expr::value(now()),
+            )
+            .filter(lease::Column::HolderTaskId.eq(&self.id))
+            .filter(lease::Column::OwnerInstance.eq(&self.ledger.owner_id))
+            .filter(lease::Column::ReleasedAt.is_null())
+            .exec(&tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
         Ok(())
     }
 
@@ -641,7 +700,7 @@ impl DelegationAttempt {
         let task = self.ledger.task_gate(&self.id).await?;
         if let Some(parent) = &self.parent_execution {
             self.ledger
-                .check_room_parent(parent, self.room.as_ref())
+                .check_room_parent(&self.ledger.conn, parent, self.room.as_ref())
                 .await?;
         }
         let row = self.ledger.get(&self.id).await.map_err(db_error)?;
@@ -761,6 +820,10 @@ impl Drop for DelegationAttempt {
 
 #[async_trait::async_trait]
 impl crate::acp::prompt_receipt::PromptReceiptSink for DelegationAttempt {
+    fn holds_delegation_workspace_lease(&self) -> bool {
+        true
+    }
+
     async fn attempted(&self, _op_id: &str) -> Result<(), String> {
         Ok(())
     }
@@ -935,33 +998,36 @@ impl DelegationLedger {
                 "Invalid delegation task identifier",
             ));
         }
-        let dir = self.data_dir.join("delegation-handoffs");
-        // A task gate is shared by this task's attempts and by other runtime
-        // instances. As with owner locks, never unlink a live gate.
+        self.lock_gate("delegation-handoffs", task_id, Instant::now() + ADMISSION_TIMEOUT)
+            .await
+    }
+
+    async fn workspace_gate(&self, deadline: Instant) -> Result<File, AppCommandError> {
+        self.lock_gate("delegation-owners", ".workspace-admission", deadline)
+            .await
+    }
+
+    async fn lock_gate(&self, directory: &str, name: &str, deadline: Instant) -> Result<File, AppCommandError> {
+        let dir = self.data_dir.join(directory);
         std::fs::create_dir_all(&dir).map_err(AppCommandError::io)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join(task_id))
+            .open(dir.join(name))
             .map_err(AppCommandError::io)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
+        while Instant::now() < deadline {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
                 Err(TryLockError::WouldBlock) => {
-                    return Err(AppCommandError::new(
-                        AppErrorCode::RoomLockTimeout,
-                        "Timed out waiting for the delegation handoff",
-                    ));
+                    tokio::time::sleep_until((Instant::now() + ADMISSION_RETRY).min(deadline)).await;
                 }
                 Err(TryLockError::Error(error)) => return Err(AppCommandError::io(error)),
             }
         }
+        Err(AppCommandError::from(DbError::RoomLockTimeout)
+            .with_detail("Timed out waiting for delegation admission"))
     }
 
     pub fn try_owner_lock(&self, owner: Option<&str>) -> Result<Option<File>, AppCommandError> {
@@ -994,12 +1060,13 @@ impl DelegationLedger {
 
     async fn parent_scope(
         &self,
+        conn: &impl ConnectionTrait,
         parent_conversation_id: i32,
         current_room: Option<&DelegationRoom>,
     ) -> Result<(Option<DelegationRoom>, Option<task::Model>), AppCommandError> {
         let parent = conversation::Entity::find_by_id(parent_conversation_id)
             .filter(conversation::Column::DeletedAt.is_null())
-            .one(&self.conn)
+            .one(conn)
             .await
             .map_err(db_error)?
             .ok_or_else(|| {
@@ -1021,7 +1088,11 @@ impl DelegationLedger {
         }
         let old_task_id = parent.delegation_call_id.as_deref();
         if let Some(task_id) = old_task_id {
-            if let Some(row) = self.get(task_id).await.map_err(db_error)? {
+            if let Some(row) = task::Entity::find_by_id(task_id)
+                .one(conn)
+                .await
+                .map_err(db_error)?
+            {
                 if row.child_conversation_id == Some(parent_conversation_id) {
                     return Ok((DelegationRoom::from_row(&row), Some(row)));
                 }
@@ -1039,11 +1110,7 @@ impl DelegationLedger {
              ) SELECT id FROM ancestry WHERE group_room_id IS NOT NULL LIMIT 1",
             [parent_conversation_id.into()],
         );
-        if sea_orm::ConnectionTrait::query_one(&self.conn, ancestor)
-            .await
-            .map_err(db_error)?
-            .is_some()
-        {
+        if conn.query_one(ancestor).await.map_err(db_error)?.is_some() {
             return Err(AppCommandError::new(
                 AppErrorCode::GroupChatSessionChanged,
                 "The historical delegation has no active group chat round",
@@ -1054,10 +1121,14 @@ impl DelegationLedger {
 
     async fn check_room_parent(
         &self,
+        conn: &impl ConnectionTrait,
         parent: &ParentExecution,
         room: Option<&DelegationRoom>,
     ) -> Result<(), AppCommandError> {
-        let row = self.get(&parent.id).await.map_err(db_error)?;
+        let row = task::Entity::find_by_id(&parent.id)
+            .one(conn)
+            .await
+            .map_err(db_error)?;
         if row.as_ref().is_some_and(|row| {
             row.attempt_epoch == parent.epoch
                 && row.owner_instance.as_deref() == Some(&self.owner_id)
@@ -1075,6 +1146,7 @@ impl DelegationLedger {
 
     async fn validate_room_parent(
         &self,
+        conn: &impl ConnectionTrait,
         room: Option<&DelegationRoom>,
         parent_id: Option<&str>,
         parent_execution: Option<ParentExecution>,
@@ -1090,8 +1162,471 @@ impl DelegationLedger {
                     "The caller does not own the parent delegation execution",
                 )
             })?;
-        self.check_room_parent(&parent, Some(room)).await?;
+        self.check_room_parent(conn, &parent, Some(room)).await?;
         Ok(Some(parent))
+    }
+
+    async fn workspace_wiki(
+        &self,
+        room_id: Option<&str>,
+    ) -> Result<Option<PathBuf>, AppCommandError> {
+        match room_id {
+            Some(room_id) => delegation_workspace_wiki(&self.data_dir, room_id)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn lock_workspace_and_room(
+        &self,
+        room_id: Option<&str>,
+        expected_wiki: Option<&Path>,
+    ) -> Result<(File, Option<File>), AppCommandError> {
+        let deadline = Instant::now() + ADMISSION_TIMEOUT;
+        let Some(room_id) = room_id else {
+            return Ok((self.workspace_gate(deadline).await?, None));
+        };
+        let (dir, room) = open_delegation_room_lock(&self.data_dir, room_id).await?;
+        loop {
+            // Only attempt the room lock while holding workspace admission.
+            // A busy room must never keep unrelated workspaces from admitting.
+            let workspace = self.workspace_gate(deadline).await?;
+            match room.try_lock() {
+                Ok(()) => {
+                    let wiki = locked_delegation_room_wiki(&dir, room_id).await?;
+                    if Some(wiki.as_path()) != expected_wiki {
+                        return Err(DbError::GroupChatSessionChanged.into());
+                    }
+                    return Ok((workspace, Some(room)));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    drop(workspace);
+                    tokio::time::sleep_until((Instant::now() + ADMISSION_RETRY).min(deadline)).await;
+                }
+                Err(TryLockError::Error(error)) => return Err(AppCommandError::io(error)),
+            }
+        }
+    }
+
+    fn occupied_slots(parent_id: i32) -> sea_orm::Select<task::Entity> {
+        task::Entity::find()
+            .filter(task::Column::ParentConversationId.eq(parent_id))
+            .filter(task::Column::ReleasedAt.is_null())
+            .filter(
+                Condition::any()
+                    .add(task::Column::Status.is_in(["reserved", "running", "stopping"]))
+                    // A terminal result can be visible while its ACP driver
+                    // is still stopping. Historical imports have no owner.
+                    .add(task::Column::OwnerInstance.is_not_null()),
+            )
+    }
+
+    async fn require_slot(
+        tx: &DatabaseTransaction,
+        parent_id: i32,
+        agent_type: &str,
+        policy: &AdmissionPolicy,
+    ) -> Result<(), AppCommandError> {
+        let occupied = Self::occupied_slots(parent_id);
+        if occupied.clone().count(tx).await.map_err(db_error)? >= u64::from(policy.max_parallel) {
+            return Err(DbError::ParentAtCapacity.into());
+        }
+        if !policy.allow_same_agent
+            && occupied
+                .filter(task::Column::AgentType.eq(agent_type))
+                .one(tx)
+                .await
+                .map_err(db_error)?
+                .is_some()
+        {
+            let mut error = AppCommandError::from(DbError::ParentAtCapacity);
+            error.data = Some(Box::new(serde_json::json!({
+                "reason": "same_agent_already_running",
+                "agent_type": agent_type,
+            })));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn charge_budget(
+        tx: &DatabaseTransaction,
+        parent_id: i32,
+        scope_id: &str,
+        limit: u32,
+        now: &str,
+    ) -> Result<(), AppCommandError> {
+        let result = tx
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO delegation_parent_budget
+               (parent_conversation_id, parent_scope_id, budget_used, budget_limit, updated_at)
+             VALUES (?, ?, 1, ?, ?)
+             ON CONFLICT (parent_conversation_id, parent_scope_id) DO UPDATE
+             SET budget_used = budget_used + 1, updated_at = excluded.updated_at
+             WHERE budget_used < budget_limit",
+                [
+                    parent_id.into(),
+                    scope_id.into(),
+                    i64::from(limit).into(),
+                    now.into(),
+                ],
+            ))
+            .await
+            .map_err(db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::ParentBudgetExhausted.into());
+        }
+        Ok(())
+    }
+
+    fn with_dispatch_error(
+        mut error: AppCommandError,
+        receipt: &DispatchReceipt,
+    ) -> AppCommandError {
+        let data = error.data.get_or_insert_with(|| Box::new(serde_json::json!({})));
+        data["dispatch"] = serde_json::json!(receipt);
+        error
+    }
+
+    async fn insert_workspace(
+        &self,
+        tx: &DatabaseTransaction,
+        workspace: &Workspace,
+        task_id: &str,
+        access: WorkspaceAccess,
+        now: &str,
+    ) -> Result<(), AppCommandError> {
+        workspace
+            .insert(
+                tx,
+                &LeaseHolder {
+                    kind: DELEGATION,
+                    id: task_id,
+                    group_id: &uuid::Uuid::new_v4().to_string(),
+                    owner: &self.owner_id,
+                    process_identity_json: None,
+                },
+                access,
+                now,
+            )
+            .await
+            .map_err(db_error)
+    }
+
+    pub(crate) async fn reserve_foreground(
+        self: &Arc<Self>,
+        path: PathBuf,
+        room_id: Option<&str>,
+        turn_id: String,
+        pid: Arc<AtomicU32>,
+    ) -> Result<ForegroundLease, AppCommandError> {
+        self.ensure_owner()?;
+        let wiki = self.workspace_wiki(room_id).await?;
+        let workspace = Workspace::resolve(path, wiki.clone()).await?;
+        self.reconcile_admission(&workspace, None, WorkspaceAccess::Writable).await?;
+        let (_workspace_gate, _room_gate) =
+            self.lock_workspace_and_room(room_id, wiki.as_deref()).await?;
+        let tx = workspace_lease::begin_write(&self.conn).await?;
+        workspace.admit(&tx, WorkspaceAccess::Writable, None).await?;
+        let group_id = uuid::Uuid::new_v4().to_string();
+        workspace
+            .insert(
+                &tx,
+                &LeaseHolder {
+                    kind: FOREGROUND,
+                    id: &turn_id,
+                    group_id: &group_id,
+                    owner: &self.owner_id,
+                    process_identity_json: Some(PRE_HANDOFF),
+                },
+                WorkspaceAccess::Writable,
+                &now(),
+            )
+            .await
+            .map_err(db_error)?;
+        // Once committed, RAII owns release even if the prompt was withdrawn
+        // or the ACP command was dropped before local handoff.
+        let guard = ForegroundLease::new(self.clone(), turn_id, group_id, pid, false);
+        tx.commit().await.map_err(db_error)?;
+        Ok(guard)
+    }
+
+    async fn reconcile_admission(
+        &self,
+        workspace: &Workspace,
+        parent_id: Option<i32>,
+        access: WorkspaceAccess,
+    ) -> Result<(), AppCommandError> {
+        // Process probes and OS locks are deliberately outside the writer.
+        // Admission rechecks every predicate inside the writer afterward.
+        self.reconcile_unleased_tasks(workspace, access).await?;
+        let mut tasks = std::collections::HashSet::new();
+        let mut foreground = std::collections::HashSet::new();
+        for row in workspace.overlaps(&self.conn).await.map_err(db_error)? {
+            if row.owner_instance == self.owner_id {
+                continue;
+            }
+            if let Some(id) = row.holder_task_id {
+                tasks.insert(id);
+            } else if let Some(group) = row.lease_group_id.as_ref() {
+                if foreground.insert(group.clone()) {
+                    self.reconcile_foreground(&row).await?;
+                }
+            }
+        }
+        if let Some(parent_id) = parent_id {
+            for row in Self::occupied_slots(parent_id)
+                .filter(task::Column::OwnerInstance.ne(&self.owner_id))
+                .all(&self.conn)
+                .await
+                .map_err(db_error)?
+            {
+                tasks.remove(&row.task_id);
+                self.recover_orphan(&row).await?;
+            }
+        }
+        for id in tasks {
+            if let Some(row) = self.get(&id).await.map_err(db_error)? {
+                self.recover_orphan(&row).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_foreground_leases(&self) -> Result<(), AppCommandError> {
+        let mut groups = std::collections::HashSet::new();
+        for row in lease::Entity::find()
+            .filter(lease::Column::HolderKind.eq(FOREGROUND))
+            .filter(lease::Column::OwnerInstance.ne(&self.owner_id))
+            .filter(lease::Column::ReleasedAt.is_null())
+            .all(&self.conn)
+            .await
+            .map_err(db_error)?
+        {
+            if row
+                .lease_group_id
+                .as_ref()
+                .is_some_and(|group| groups.insert(group.clone()))
+            {
+                self.reconcile_foreground(&row).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_foreground(&self, row: &lease::Model) -> Result<(), AppCommandError> {
+        let Some(_owner) = self.try_owner_lock(Some(&row.owner_instance))? else {
+            return Ok(());
+        };
+        let Some(current) = lease::Entity::find_by_id(row.lease_id)
+            .filter(lease::Column::ReleasedAt.is_null())
+            .one(&self.conn)
+            .await
+            .map_err(db_error)?
+        else {
+            return Ok(());
+        };
+        if let Some(group) = current.lease_group_id {
+            let released = match current.process_identity_json.as_deref() {
+                None | Some(PRE_HANDOFF) => true,
+                Some(identity) => process_released(identity, &row.holder_id).await,
+            };
+            if released {
+                self.release_foreground(&group, &row.owner_instance)
+                    .await
+                    .map_err(db_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn release_foreground(
+        &self,
+        group: &str,
+        owner: &str,
+    ) -> Result<(), DbErr> {
+        // A canceled first-link update may already have changed holder_id.
+        // The immutable lease group still owns every row for that prompt.
+        lease::Entity::update_many()
+            .col_expr(
+                lease::Column::ReleasedAt,
+                sea_orm::sea_query::Expr::value(now()),
+            )
+            .filter(lease::Column::LeaseGroupId.eq(group))
+            .filter(lease::Column::HolderKind.eq(FOREGROUND))
+            .filter(lease::Column::OwnerInstance.eq(owner))
+            .filter(lease::Column::ReleasedAt.is_null())
+            .exec(&self.conn)
+            .await?;
+        Ok(())
+    }
+
+    fn active_task_leases(task_id: &str) -> sea_orm::Select<lease::Entity> {
+        lease::Entity::find()
+            .filter(lease::Column::HolderTaskId.eq(task_id))
+            .filter(lease::Column::ReleasedAt.is_null())
+    }
+
+    async fn legacy_workspace(&self, row: &task::Model) -> Option<Workspace> {
+        let path = PathBuf::from(row.workspace_key.as_deref()?);
+        if !path.is_absolute() {
+            return None;
+        }
+        let wiki = self.workspace_wiki(row.room_id.as_deref()).await.ok().flatten();
+        if let Some(wiki) = wiki {
+            if let Ok(workspace) = Workspace::resolve(path.clone(), Some(wiki)).await {
+                return Some(workspace);
+            }
+        }
+        // A removed room or Wiki does not make the driver's checkout safe.
+        Workspace::resolve(path, None).await.ok()
+    }
+
+    async fn reconcile_unleased_tasks(
+        &self,
+        workspace: &Workspace,
+        access: WorkspaceAccess,
+    ) -> Result<(), AppCommandError> {
+        // Stage 6 tasks without workspace rows cannot be found through overlaps
+        // or through a different parent's occupied slots. Startup recovery can
+        // also still be running when the first prompt arrives.
+        let legacy = task::Entity::find()
+            .from_raw_sql(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT t.* FROM delegation_task t
+                 WHERE t.released_at IS NULL AND t.owner_instance <> ?
+                   AND t.execution_identity_json IS NOT NULL AND t.workspace_key IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM delegation_workspace_lease l
+                       WHERE l.holder_task_id = t.task_id AND l.released_at IS NULL)",
+                [self.owner_id.as_str().into()],
+            ))
+            .all(&self.conn)
+            .await
+            .map_err(db_error)?;
+        for row in legacy {
+            if self.recover_orphan(&row).await?.is_some_and(|task| task.released_at.is_some())
+                || Self::active_task_leases(&row.task_id)
+                    .one(&self.conn)
+                    .await
+                    .map_err(db_error)?
+                    .is_some()
+            {
+                continue;
+            }
+            // Another recovery may still be probing the owner, or two legacy
+            // writers may share a key that only one can backfill at a time.
+            let legacy_workspace = self.legacy_workspace(&row).await;
+            if let Some(error) =
+                workspace.unleased_task_conflict(legacy_workspace.as_ref(), access, &row.task_id)
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn backfill_orphan_workspace(
+        &self,
+        row: &task::Model,
+        identity: &str,
+    ) -> Result<(), AppCommandError> {
+        let (Some(owner), Some(workspace)) =
+            (row.owner_instance.as_deref(), self.legacy_workspace(row).await)
+        else {
+            return Ok(());
+        };
+        let tx = workspace_lease::begin_write(&self.conn).await?;
+        let current = task::Entity::find_by_id(&row.task_id)
+            .filter(task::Column::AttemptEpoch.eq(row.attempt_epoch))
+            .filter(task::Column::OwnerInstance.eq(owner))
+            .filter(task::Column::ReleasedAt.is_null())
+            .one(&tx)
+            .await
+            .map_err(db_error)?;
+        if current.is_some()
+            && Self::active_task_leases(&row.task_id)
+                .one(&tx)
+                .await
+                .map_err(db_error)?
+                .is_none()
+        {
+            let overlaps = workspace.overlaps(&tx).await.map_err(db_error)?;
+            let writer_exists = workspace.lease_keys().any(|key| {
+                overlaps.iter().any(|lease| {
+                    lease.workspace_key == key && lease.holder_kind == DELEGATION && lease.mode == "write"
+                })
+            });
+            if !writer_exists {
+                workspace.insert(
+                    &tx,
+                    &LeaseHolder {
+                        kind: DELEGATION,
+                        id: &row.task_id,
+                        group_id: &uuid::Uuid::new_v4().to_string(),
+                        owner,
+                        process_identity_json: Some(identity),
+                    },
+                    WorkspaceAccess::Writable,
+                    &now(),
+                ).await.map_err(db_error)?;
+            }
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
+    pub(super) async fn recover_orphan(
+        &self,
+        row: &task::Model,
+    ) -> Result<Option<task::Model>, AppCommandError> {
+        if row.released_at.is_some() {
+            return Ok(None);
+        }
+        let Some(_owner) = self.try_owner_lock(row.owner_instance.as_deref())? else {
+            return Ok(None);
+        };
+        // Repeat the read after proving the owner is gone. It may have
+        // published a new process identity between the snapshot and the lock.
+        let Some(current) = self.get(&row.task_id).await.map_err(db_error)? else {
+            return Ok(None);
+        };
+        if current.owner_instance != row.owner_instance
+            || current.attempt_epoch != row.attempt_epoch
+            || current.released_at.is_some()
+        {
+            return Ok(Some(current));
+        }
+        let active_lease = Self::active_task_leases(&current.task_id)
+            .one(&self.conn)
+            .await
+            .map_err(db_error)?;
+        let execution = active_lease
+            .as_ref()
+            .and_then(|lease| lease.process_identity_json.as_deref())
+            .or(current.execution_identity_json.as_deref());
+        // NULL on a new delegation lease means the durable spawn gate never
+        // opened. LAUNCHING means we cannot know whether the driver started.
+        if let Some(identity) = execution {
+            if !process_released(identity, &row.task_id).await {
+                if active_lease.is_none() {
+                    self.backfill_orphan_workspace(&current, identity).await?;
+                }
+                return Ok(None);
+            }
+        } else if active_lease.is_some() && current.started_at.is_some() {
+            return Ok(None);
+        }
+        if is_active(&current) {
+            let outcome = Terminal::canceled("runtime_interrupted", current.child_conversation_id);
+            self.finish(&current.task_id, current.attempt_epoch, &outcome)
+                .await
+                .map_err(db_error)?;
+        }
+        self.release(&current.task_id, current.attempt_epoch)
+            .await
+            .map_err(db_error)?;
+        self.get(&current.task_id).await.map_err(db_error)
     }
 
     pub(super) async fn reserve(
@@ -1100,6 +1635,7 @@ impl DelegationLedger {
         req: &DelegationRequest,
         turn: Option<&ParentTurn>,
         parent_execution: Option<ParentExecution>,
+        access: WorkspaceAccess,
     ) -> Result<Reservation, AppCommandError> {
         let turn_key = turn
             .filter(|turn| turn.conversation_id == req.parent_conversation_id)
@@ -1108,42 +1644,119 @@ impl DelegationLedger {
                 AppCommandError::invalid_input("The parent has no active delegation turn")
             })?;
         self.ensure_owner()?;
-        let (room, parent_task) = self
-            .parent_scope(
-                req.parent_conversation_id,
-                turn.and_then(|turn| turn.room.as_ref()),
-            )
+        let current_room = turn.and_then(|turn| turn.room.as_ref());
+        let (room, _) = self
+            .parent_scope(&self.conn, req.parent_conversation_id, current_room)
             .await?;
-        let root_task_id = parent_task
-            .as_ref()
-            .map_or_else(|| id.clone(), |parent| parent.root_task_id.clone());
-        let parent_task_id = parent_task.map(|parent| parent.task_id);
-        let _guard = match &room {
-            Some(room) => Some(lock_delegation_room(&self.data_dir, &room.room_id).await?),
-            None => None,
-        };
-        let parent_execution = self
-            .validate_room_parent(room.as_ref(), parent_task_id.as_deref(), parent_execution)
+        let wiki = self
+            .workspace_wiki(room.as_ref().map(|room| room.room_id.as_str()))
             .await?;
-        let task_spec_json = serde_json::json!({
+        let cwd = crate::acp::connection::resolve_working_dir(req.working_dir.as_deref());
+        let workspace = Workspace::resolve(cwd, wiki.clone()).await;
+        if let Ok(workspace) = &workspace {
+            self.reconcile_admission(workspace, Some(req.parent_conversation_id), access)
+                .await?;
+        }
+        let mut task_spec = serde_json::json!({
             "agent_type": req.agent_type,
             "task": req.task,
             "working_dir": req.working_dir,
             "requested_working_dir": req.requested_working_dir,
             "assistant": req.assistant,
-        })
-        .to_string();
+        });
+        // Keep existing hashes for requests that did not declare read-only.
+        if access != WorkspaceAccess::Writable {
+            task_spec["declared_read_only"] = true.into();
+        }
+        let task_spec_json = task_spec.to_string();
         let request_id = req.external_handle.clone();
         let request_hash = request_id
             .as_ref()
             .map(|_| format!("{:x}", Sha256::digest(task_spec_json.as_bytes())));
+        let (_workspace_gate, _room_gate) = self
+            .lock_workspace_and_room(
+                room.as_ref().map(|room| room.room_id.as_str()),
+                wiki.as_deref(),
+            )
+            .await?;
+        let tx = workspace_lease::begin_write(&self.conn).await?;
+        let (latest_room, parent_task) = self
+            .parent_scope(&tx, req.parent_conversation_id, current_room)
+            .await?;
+        if latest_room != room {
+            return Err(AppCommandError::new(
+                AppErrorCode::GroupChatSessionChanged,
+                "The delegation's parent room changed",
+            ));
+        }
+        if let Some(request_id) = &request_id {
+            if let Some(row) = task::Entity::find()
+                .filter(task::Column::ParentConversationId.eq(req.parent_conversation_id))
+                .filter(task::Column::RequestId.eq(request_id))
+                .one(&tx)
+                .await
+                .map_err(db_error)?
+            {
+                if row.request_hash == request_hash && row.parent_turn_key == turn_key {
+                    tx.commit().await.map_err(db_error)?;
+                    return Ok(Reservation::Existing(Box::new(row)));
+                }
+                return Err(AppCommandError::new(
+                    AppErrorCode::IdempotencyConflict,
+                    "This delegation request id already belongs to a different call",
+                ));
+            }
+        }
+        if let Some(room) = &room {
+            room.require_active(&tx).await?;
+        }
+        let root_task_id = parent_task
+            .as_ref()
+            .map_or_else(|| id.clone(), |parent| parent.root_task_id.clone());
+        let parent_task_id = parent_task.map(|parent| parent.task_id);
+        let parent_execution = self
+            .validate_room_parent(
+                &tx,
+                room.as_ref(),
+                parent_task_id.as_deref(),
+                parent_execution,
+            )
+            .await?;
+        let policy = AdmissionPolicy::load(&tx).await?;
+        let workspace = workspace?;
+        let dispatch = policy.receipt(access, &id);
+        let expected_holder_id = parent_foreground_holder_id(req.parent_conversation_id, turn_key);
+        workspace
+            .admit(
+                &tx,
+                access,
+                expected_holder_id
+                    .as_deref()
+                    .map(|id| (self.owner_id.as_str(), id)),
+            )
+            .await
+            .map_err(|error| Self::with_dispatch_error(error, &dispatch))?;
+        let agent = req.agent_type.as_wire().into_owned();
+        Self::require_slot(&tx, req.parent_conversation_id, &agent, &policy)
+            .await
+            .map_err(|error| Self::with_dispatch_error(error, &dispatch))?;
+        let scope = room.as_ref().map_or(turn_key, |room| &room.run_id);
         let now = now();
+        Self::charge_budget(
+            &tx,
+            req.parent_conversation_id,
+            scope,
+            policy.budget_limit,
+            &now,
+        )
+        .await
+            .map_err(|error| Self::with_dispatch_error(error, &dispatch))?;
         let row = task::ActiveModel {
             task_id: Set(id.clone()),
             parent_conversation_id: Set(req.parent_conversation_id),
             parent_turn_key: Set(turn_key.to_string()),
             parent_tool_use_id: Set(Some(req.parent_tool_use_id.clone())),
-            agent_type: Set(req.agent_type.as_wire().into_owned()),
+            agent_type: Set(agent),
             assistant_snapshot: Set(req
                 .assistant
                 .as_ref()
@@ -1151,17 +1764,14 @@ impl DelegationLedger {
             room_id: Set(room.as_ref().map(|room| room.room_id.clone())),
             run_id: Set(room.as_ref().map(|room| room.run_id.clone())),
             generation: Set(room.as_ref().map(|room| room.generation)),
-            workspace_key: Set(req.working_dir.clone()),
+            workspace_key: Set(Some(workspace.key().to_owned())),
             root_task_id: Set(root_task_id),
             status: Set("reserved".into()),
-            request_id: Set(request_id.clone()),
-            request_hash: Set(request_hash.clone()),
+            request_id: Set(request_id),
+            request_hash: Set(request_hash),
             created_at: Set(now.clone()),
-            updated_at: Set(now),
-            parent_scope_id: Set(Some(
-                room.as_ref()
-                    .map_or_else(|| turn_key.to_string(), |room| room.run_id.clone()),
-            )),
+            updated_at: Set(now.clone()),
+            parent_scope_id: Set(Some(scope.to_owned())),
             task_spec_json: Set(Some(task_spec_json)),
             auth_scope_json: Set(Some(
                 serde_json::json!({
@@ -1173,62 +1783,73 @@ impl DelegationLedger {
             )),
             parent_task_id: Set(parent_task_id),
             owner_instance: Set(Some(self.owner_id.clone())),
+            requested_mode: Set(Some(dispatch.requested_mode.clone())),
+            effective_mode: Set(Some(dispatch.effective_mode.clone())),
+            downgrade_reason: Set(dispatch.reason.clone()),
             ..Default::default()
-        };
-        let inserted = if let Some(room) = &room {
-            let tx = room.begin_active(&self.conn).await?;
-            let inserted = row.insert(&tx).await;
-            if inserted.is_ok() {
-                tx.commit().await.map_err(db_error)?;
-            } else {
-                tx.rollback().await.map_err(db_error)?;
-            }
-            inserted
-        } else {
-            row.insert(&self.conn).await
-        };
-        match inserted {
-            Ok(row) => Ok(Reservation::New(self.attempt(row, parent_execution))),
-            Err(error) => {
-                if let Some(request_id) = request_id {
-                    let existing = task::Entity::find()
-                        .filter(task::Column::ParentConversationId.eq(req.parent_conversation_id))
-                        .filter(task::Column::RequestId.eq(request_id))
-                        .one(&self.conn)
-                        .await
-                        .map_err(db_error)?;
-                    if let Some(row) = existing {
-                        if row.request_hash == request_hash && row.parent_turn_key == turn_key {
-                            return Ok(Reservation::Existing(Box::new(row)));
-                        }
-                        return Err(AppCommandError::invalid_input(
-                            "This delegation request id already belongs to a different call",
-                        ));
-                    }
-                }
-                Err(db_error(error))
-            }
         }
+        .insert(&tx)
+        .await
+        .map_err(db_error)?;
+        self.insert_workspace(&tx, &workspace, &id, access, &now)
+            .await?;
+        tx.commit().await.map_err(db_error)?;
+        dispatch.log_downgrade(workspace.key());
+        Ok(Reservation::New(self.attempt(
+            row,
+            parent_execution,
+            workspace.path,
+        )))
     }
 
     pub(super) async fn resume(
         self: &Arc<Self>,
         row: &task::Model,
+        turn: Option<&ParentTurn>,
         parent_execution: Option<ParentExecution>,
+        working_dir: PathBuf,
+        access: WorkspaceAccess,
     ) -> Result<Option<Arc<DelegationAttempt>>, AppCommandError> {
         self.ensure_owner()?;
         let room = DelegationRoom::from_row(row);
-        let _guard = match &room {
-            Some(room) => Some(lock_delegation_room(&self.data_dir, &room.room_id).await?),
-            None => None,
-        };
+        let room_id = room.as_ref().map(|room| room.room_id.as_str());
+        let wiki = self.workspace_wiki(room_id).await?;
+        let workspace = Workspace::resolve(working_dir, wiki.clone()).await?;
+        self.reconcile_admission(&workspace, Some(row.parent_conversation_id), access)
+            .await?;
+        let (_workspace_gate, _room_gate) =
+            self.lock_workspace_and_room(room_id, wiki.as_deref()).await?;
+        let tx = workspace_lease::begin_write(&self.conn).await?;
+        if let Some(room) = &room {
+            room.require_active(&tx).await?;
+        }
         let parent_execution = self
             .validate_room_parent(
+                &tx,
                 room.as_ref(),
                 row.parent_task_id.as_deref(),
                 parent_execution,
             )
             .await?;
+        let policy = AdmissionPolicy::load(&tx).await?;
+        let dispatch = policy.receipt(access, &row.task_id);
+        let expected_holder_id = turn
+            .filter(|turn| turn.conversation_id == row.parent_conversation_id)
+            .and_then(|turn| turn.key.as_deref())
+            .and_then(|key| parent_foreground_holder_id(row.parent_conversation_id, key));
+        workspace
+            .admit(
+                &tx,
+                access,
+                expected_holder_id
+                    .as_deref()
+                    .map(|id| (self.owner_id.as_str(), id)),
+            )
+            .await
+            .map_err(|error| Self::with_dispatch_error(error, &dispatch))?;
+        Self::require_slot(&tx, row.parent_conversation_id, &row.agent_type, &policy)
+            .await
+            .map_err(|error| Self::with_dispatch_error(error, &dispatch))?;
         let now = now();
         let statement = Statement::from_sql_and_values(
             DbBackend::Sqlite,
@@ -1237,38 +1858,53 @@ impl DelegationLedger {
                child_turn_key = NULL, result_text = NULL, result_state = 'pending',
                result_bytes = NULL, truncated = 0, result_progress_json = NULL,
                started_at = NULL, finished_at = NULL, released_at = NULL,
-               execution_identity_json = NULL, updated_at = ?
+               execution_identity_json = NULL, updated_at = ?, workspace_key = ?,
+               requested_mode = ?, effective_mode = ?, downgrade_reason = ?
              WHERE task_id = ? AND attempt_epoch = ? AND status = 'canceled'
                AND released_at IS NOT NULL
                AND error_code = 'canceled' AND result_state <> 'legacy_missing' RETURNING *",
             [
                 self.owner_id.clone().into(),
-                now.into(),
+                now.clone().into(),
+                workspace.key().into(),
+                dispatch.requested_mode.into(),
+                dispatch.effective_mode.into(),
+                dispatch.reason.into(),
                 row.task_id.clone().into(),
                 row.attempt_epoch.into(),
             ],
         );
-        let transaction = match &room {
-            Some(room) => room.begin_active(&self.conn).await?,
-            None => self.conn.begin().await.map_err(db_error)?,
-        };
         let row = task::Entity::find()
             .from_raw_sql(statement)
-            .one(&transaction)
+            .one(&tx)
             .await
             .map_err(db_error)?;
-        transaction.commit().await.map_err(db_error)?;
-        Ok(row.map(|row| self.attempt(row, parent_execution)))
+        if let Some(row) = &row {
+            // Resume revives the same task. Reacquire a slot and workspace
+            // fence without charging the new-task budget again.
+            self.insert_workspace(&tx, &workspace, &row.task_id, access, &now)
+                .await?;
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(row.map(|row| {
+            if let Some(dispatch) = dispatch_receipt(&row) {
+                dispatch.log_downgrade(workspace.key());
+            }
+            self.attempt(row, parent_execution, workspace.path)
+        }))
     }
 
     fn attempt(
         self: &Arc<Self>,
         row: task::Model,
         parent_execution: Option<ParentExecution>,
+        workspace_path: PathBuf,
     ) -> Arc<DelegationAttempt> {
         Arc::new(DelegationAttempt {
             ledger: self.clone(),
             room: DelegationRoom::from_row(&row),
+            dispatch: dispatch_receipt(&row),
+            workspace_path,
             parent_execution,
             id: row.task_id,
             epoch: row.attempt_epoch,
@@ -1334,7 +1970,7 @@ impl DelegationLedger {
                  result_text = ?, result_state = ?, result_bytes = ?, truncated = ?,
                  result_progress_json = ?, started_at = COALESCE(?, started_at),
                  finished_at = ?, updated_at = ?
-             WHERE task_id = ? AND attempt_epoch = ? AND status IN ('reserved', 'running') RETURNING *",
+             WHERE task_id = ? AND attempt_epoch = ? AND status IN ('reserved', 'running', 'stopping') RETURNING *",
             [
                 status.into(),
                 outcome.error_code.clone().into(),
@@ -1445,12 +2081,26 @@ impl DelegationLedger {
                 DbBackend::Sqlite,
                 "UPDATE delegation_task SET released_at = ?, updated_at = ?
              WHERE task_id = ? AND attempt_epoch = ? AND released_at IS NULL
-               AND status NOT IN ('reserved', 'running')
+               AND status NOT IN ('reserved', 'running', 'stopping')
              RETURNING room_id, run_id",
-                [now.clone().into(), now.into(), task_id.into(), epoch.into()],
+                [
+                    now.clone().into(),
+                    now.clone().into(),
+                    task_id.into(),
+                    epoch.into(),
+                ],
             ))
             .await?;
         if let Some(row) = &row {
+            lease::Entity::update_many()
+                .col_expr(
+                    lease::Column::ReleasedAt,
+                    sea_orm::sea_query::Expr::value(now),
+                )
+                .filter(lease::Column::HolderTaskId.eq(task_id))
+                .filter(lease::Column::ReleasedAt.is_null())
+                .exec(&tx)
+                .await?;
             let room_id: Option<String> = row.try_get("", "room_id")?;
             let run_id: Option<String> = row.try_get("", "run_id")?;
             if let (Some(room_id), Some(run_id)) = (room_id, run_id) {
@@ -1464,6 +2114,33 @@ impl DelegationLedger {
     }
 }
 
+async fn process_released(encoded: &str, holder: &str) -> bool {
+    if encoded == LAUNCHING {
+        return false;
+    }
+    let result = match serde_json::from_str::<ExecutionIdentity>(encoded) {
+        Ok(identity) => identity.reconcile_release().await,
+        Err(error) => Err(AppCommandError::io_error(error.to_string())),
+    };
+    match result {
+        Ok(released) => released,
+        Err(error) => {
+            tracing::warn!(%holder, %error, "Workspace lease process identity could not be verified");
+            false
+        }
+    }
+}
+
+pub(super) fn dispatch_receipt(row: &task::Model) -> Option<DispatchReceipt> {
+    Some(DispatchReceipt {
+        task_id: row.task_id.clone(),
+        requested_mode: row.requested_mode.clone()?,
+        effective_mode: row.effective_mode.clone()?,
+        reason: row.downgrade_reason.clone(),
+        retryable: false,
+    })
+}
+
 pub(super) fn db_error(error: DbErr) -> AppCommandError {
     AppCommandError::database_error("Delegation ledger operation failed")
         .with_detail(error.to_string())
@@ -1475,7 +2152,7 @@ pub(super) fn is_active(row: &task::Model) -> bool {
 
 pub(super) fn status(row: &task::Model) -> TaskStatus {
     match row.status.as_str() {
-        "reserved" | "running" => TaskStatus::Running,
+        "reserved" | "running" | "stopping" => TaskStatus::Running,
         "completed" => TaskStatus::Completed,
         "canceled" => TaskStatus::Canceled,
         "failed" => TaskStatus::Failed,
@@ -1499,7 +2176,7 @@ pub(super) fn report(row: &task::Model) -> DelegationTaskReport {
             let end = chrono::DateTime::parse_from_rfc3339(end).ok()?;
             Some((end - start).num_milliseconds().max(0) as u64)
         });
-    DelegationTaskReport {
+    let report = DelegationTaskReport {
         task_id: Some(row.task_id.clone()),
         status,
         child_conversation_id: row.child_conversation_id,
@@ -1537,7 +2214,8 @@ pub(super) fn report(row: &task::Model) -> DelegationTaskReport {
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok()),
     }
-    .with_assistant(assistant.as_ref())
+    .with_assistant(assistant.as_ref());
+    with_dispatch_note(report, row.downgrade_reason.as_deref())
 }
 
 fn now() -> String {

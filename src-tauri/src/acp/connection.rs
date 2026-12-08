@@ -1127,6 +1127,7 @@ pub enum ConnectionCommand {
         receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
         /// Structured group chat sends are outside conversation TODO tracking.
         group_prompt: bool,
+        workspace_lease: Option<crate::acp::delegation::workspace_lease::ForegroundLease>,
     },
     SetMode {
         mode_id: String,
@@ -7361,7 +7362,7 @@ async fn emit_prompt_capabilities(
     .await;
 }
 
-fn resolve_working_dir(working_dir: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_working_dir(working_dir: Option<&str>) -> PathBuf {
     match working_dir {
         Some(dir) => {
             let path = PathBuf::from(dir);
@@ -16159,6 +16160,7 @@ async fn run_conversation_loop(
                 reply_token,
                 receipt,
                 group_prompt,
+                mut workspace_lease,
             }) => {
                 // Fingerprint the outgoing prompt for the background watcher's
                 // foreground/out-of-turn classifier BEFORE the blocks are
@@ -16289,6 +16291,9 @@ async fn run_conversation_loop(
                         receipt.attempted().await
                     };
                     if let Err(why) = attempted {
+                        if let Some(lease) = &mut workspace_lease {
+                            lease.finish().await;
+                        }
                         receipt.finish_room_run("not_sent").await;
                         tracing::warn!(
                             "[ACP][{conn_id}] a prompt was not written: its sender withdrew it ({why})"
@@ -16327,20 +16332,30 @@ async fn run_conversation_loop(
                 }
                 // Hold the final admission fence through the local projection and
                 // synchronous ACP handoff. A rejected turn never reaches either.
-                let handoff = match &receipt {
-                    Some(receipt) => match &receipt.room_run {
-                        Some(run) => run
-                            .lock_handoff()
-                            .await
-                            .map(crate::acp::prompt_receipt::DelegationHandoffGuard::room),
-                        None => receipt.sink.delegation_handoff(None).await,
-                    },
-                    None => Ok(crate::acp::prompt_receipt::DelegationHandoffGuard::default()),
-                };
+                let handoff = async {
+                    let guard = match &receipt {
+                        Some(receipt) => match &receipt.room_run {
+                            Some(run) => run
+                                .lock_handoff()
+                                .await
+                                .map(crate::acp::prompt_receipt::DelegationHandoffGuard::room),
+                            None => receipt.sink.delegation_handoff(None).await,
+                        },
+                        None => Ok(crate::acp::prompt_receipt::DelegationHandoffGuard::default()),
+                    }?;
+                    if let Some(lease) = &mut workspace_lease {
+                        lease.identify().await?;
+                    }
+                    Ok::<_, crate::app_error::AppCommandError>(guard)
+                }
+                .await;
                 let guard = match handoff {
                     Ok(guard) => guard,
                     Err(error) => {
                         let error = AcpError::from(error);
+                        if let Some(lease) = &mut workspace_lease {
+                            lease.finish().await;
+                        }
                         if let Some(receipt) = &receipt {
                             receipt.not_sent(&error.to_string()).await;
                             receipt.finish_room_run("not_sent").await;
@@ -16429,6 +16444,9 @@ async fn run_conversation_loop(
                 // Use Box::pin (heap) instead of tokio::pin! (stack) so the
                 // future can be moved into a background task on cancel.
                 let prepared = cx.prepare_request_to(Agent, prompt_request);
+                if let Some(lease) = &mut workspace_lease {
+                    lease.handed_off();
+                }
                 let mut prompt_response = Box::pin(prepared.block_task());
                 if let Some(run) = receipt
                     .as_ref()
@@ -16774,6 +16792,11 @@ async fn run_conversation_loop(
                             if let Some(receipt) = receipt.as_ref() {
                                 report_prompt_receipt_response(receipt, &prompt_result, group_prompt)
                                     .await;
+                            }
+                            if let Some(lease) = &mut workspace_lease {
+                                if prompt_result.as_ref().err().is_none_or(|error| !prompt_rejection_is_terminal(error)) {
+                                    lease.finish().await;
+                                }
                             }
                             let response = match prompt_result {
                                 Ok(response) => response,
@@ -17441,10 +17464,16 @@ async fn run_conversation_loop(
                                         answered
                                     });
                                     let receipt = receipt.clone();
+                                    let mut workspace_lease = workspace_lease.take();
                                     tokio::spawn(async move {
                                         let answer = prompt_response.await;
                                         if let Some(answered) = answered {
                                             let _ = answered.send(tokio::time::Instant::now());
+                                        }
+                                        if let Some(lease) = &mut workspace_lease {
+                                            if answer.as_ref().err().is_none_or(|error| !prompt_rejection_is_terminal(error)) {
+                                                lease.finish().await;
+                                            }
                                         }
                                         // The cancelled turn's answer is still
                                         // the agent's answer to this request.
@@ -40118,6 +40147,7 @@ mod tests {
                     reply_token: None,
                     receipt: None,
                     group_prompt: false,
+                    workspace_lease: None,
                 })
                 .await
                 .expect("the connection is running");
@@ -40138,6 +40168,7 @@ mod tests {
                     reply_token: None,
                     receipt: Some(receipt),
                     group_prompt: false,
+                    workspace_lease: None,
                 })
                 .await
                 .expect("the connection is running");
@@ -51691,6 +51722,7 @@ mod tests {
                     reply_token: None,
                     receipt: None,
                     group_prompt: false,
+                    workspace_lease: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -52859,6 +52891,7 @@ mod tests {
                     reply_token: None,
                     receipt: None,
                     group_prompt: false,
+                    workspace_lease: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -53116,6 +53149,7 @@ mod tests {
                     reply_token: None,
                     receipt: None,
                     group_prompt: false,
+                    workspace_lease: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -53504,6 +53538,7 @@ mod tests {
                     reply_token: None,
                     receipt: None,
                     group_prompt: false,
+                    workspace_lease: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -54290,6 +54325,7 @@ mod tests {
                     reply_token: None,
                     receipt: None,
                     group_prompt: false,
+                    workspace_lease: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -54414,6 +54450,7 @@ mod tests {
                     room_run: None,
                 }),
                 group_prompt: true,
+                workspace_lease: None,
             }).await.unwrap();
             driver.until("rejected turn", |event| {
                 matches!(event, AcpEvent::TurnComplete { stop_reason, .. } if stop_reason == "rejected")
@@ -54675,6 +54712,7 @@ mod tests {
                         reply_token: None,
                         receipt: None,
                         group_prompt: false,
+                        workspace_lease: None,
                     })
                     .await
                     .expect("the loop is running");
@@ -54800,6 +54838,7 @@ mod tests {
             reply_token: None,
             receipt: None,
             group_prompt: false,
+            workspace_lease: None,
         }
     }
 

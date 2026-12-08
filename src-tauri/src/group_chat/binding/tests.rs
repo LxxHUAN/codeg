@@ -123,7 +123,7 @@ async fn group_chat_rebind_heals_an_open_run_whose_foreground_and_children_are_r
         room_id: room.id.clone(),
         data_dir: f.data.clone(),
     };
-    let run = source.begin(EventEmitter::Noop, None, None).await.unwrap();
+    let run = source.begin(EventEmitter::Noop, None, None, None).await.unwrap();
     run.finish("end_turn").await;
     f.db.conn
         .execute(sql(

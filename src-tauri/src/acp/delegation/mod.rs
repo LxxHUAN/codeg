@@ -59,6 +59,8 @@ pub mod service;
 pub mod spawner;
 pub mod transport;
 pub mod types;
+#[cfg(feature = "runtime-core")]
+pub(crate) mod workspace_lease;
 
 /// Canonical titles written onto a parent tool call that was announced
 /// identity-less (Cursor's `"MCP: tool"` — see

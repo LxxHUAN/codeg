@@ -30,6 +30,14 @@ pub enum DbError {
     TodoVersionConflict(String),
     #[error("The TODO turn could not be undone because its changes are no longer safe to revert")]
     UndoConflict(Vec<TodoUndoConflict>),
+    #[error(
+        "The workspace overlaps an active lease. Use an isolated worktree or wait for release."
+    )]
+    WorkspaceLeaseConflict(serde_json::Value),
+    #[error("The parent delegation budget is exhausted")]
+    ParentBudgetExhausted,
+    #[error("The parent is at delegation capacity")]
+    ParentAtCapacity,
     #[error("This group chat is being deleted")]
     RoomDeleting,
     #[error("Timed out waiting for the group chat room lock")]

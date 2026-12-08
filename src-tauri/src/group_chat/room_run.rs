@@ -15,7 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::{
-    acp::{error::AcpError, execution_identity::ExecutionIdentity, manager::ConnectionManager},
+    acp::{
+        delegation::workspace_lease::{LAUNCHING, PRE_HANDOFF},
+        error::AcpError,
+        execution_identity::ExecutionIdentity,
+        manager::ConnectionManager,
+    },
     app_state::AppState,
     db::entities::{delegation_task, group_chat_room_state as anchor, room_run as runs},
     models::group_chat::{GroupChatRunControlRequest, GroupChatRunState, GroupChatRunStatus},
@@ -108,6 +113,8 @@ enum OutboxEntry {
         steering_delivered: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         execution: Option<ExecutionIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_lease_group_id: Option<String>,
     },
     Request {
         request_id: String,
@@ -638,6 +645,7 @@ impl RoomRunSource {
         emitter: EventEmitter,
         execution: Option<ExecutionIdentity>,
         child_pid: Option<Arc<AtomicU32>>,
+        workspace_lease_group_id: Option<&str>,
     ) -> Result<Arc<RoomRunHandle>, AppCommandError> {
         let data_dir = self.data_dir.clone();
         let room_id = self.room_id.clone();
@@ -677,6 +685,7 @@ impl RoomRunSource {
             settled: None,
             steering_delivered: false,
             execution,
+            workspace_lease_group_id: workspace_lease_group_id.map(str::to_owned),
         }];
         runs::ActiveModel {
             room_id: Set(self.room_id.clone()),
@@ -1000,15 +1009,14 @@ async fn recover_run_foreground(
             OutboxEntry::Foreground {
                 settled: None,
                 execution,
+                workspace_lease_group_id,
                 ..
-            } => Some(execution),
+            } => Some((execution, workspace_lease_group_id)),
             _ => None,
         });
-        if let Some(execution) = pending {
-            if let Some(execution) = execution {
-                if !execution.reconcile_release().await? {
-                    return Ok(());
-                }
+        if let Some((execution, group)) = pending {
+            if !foreground_execution_released(&source.conn, execution, group.as_deref()).await? {
+                return Ok(());
             }
             settle_foreground(source, &latest.run_id, "runtime_restarted", emitter).await?;
         }
@@ -1016,6 +1024,51 @@ async fn recover_run_foreground(
     drop(lease);
     let _ = fs::remove_file(path);
     Ok(())
+}
+
+async fn foreground_execution_released(
+    conn: &DatabaseConnection,
+    execution: Option<ExecutionIdentity>,
+    workspace_lease_group_id: Option<&str>,
+) -> Result<bool, AppCommandError> {
+    if let Some(group) = workspace_lease_group_id {
+        // The room can register before it has a PID. Follow its exact lease
+        // group to the identity later persisted by the ACP command.
+        let row = conn.query_one(sql(
+            "SELECT process_identity_json FROM delegation_workspace_lease
+             WHERE holder_kind = 'foreground' AND released_at IS NULL
+               AND lease_group_id = ? LIMIT 1",
+            [group.into()],
+        )).await.map_err(database)?;
+        let Some(row) = row else {
+            return Ok(true);
+        };
+        let identity: Option<String> = row.try_get("", "process_identity_json").map_err(database)?;
+        return match identity.as_deref() {
+            None | Some(PRE_HANDOFF) => Ok(true),
+            Some(LAUNCHING) => Ok(false),
+            Some(identity) => serde_json::from_str::<ExecutionIdentity>(identity)
+                .map_err(|error| AppCommandError::io_error(error.to_string()))?
+                .reconcile_release()
+                .await,
+        };
+    }
+    let Some(execution) = execution else {
+        return Ok(true);
+    };
+    // Older outboxes have only the process identity. Never reap an identity
+    // that is still covered by a foreground lease.
+    let leased = conn.query_one(sql(
+        "SELECT 1 FROM delegation_workspace_lease
+         WHERE holder_kind = 'foreground' AND released_at IS NULL
+           AND process_identity_json = ? LIMIT 1",
+        [serde_json::json!(execution).to_string().into()],
+    )).await.map_err(database)?.is_some();
+    if leased {
+        execution.reconcile_release().await
+    } else {
+        execution.reap_unleased_orphan().await
+    }
 }
 
 fn launch_stop(runtime: GroupChatRuntime, room_id: String, run_id: String) {

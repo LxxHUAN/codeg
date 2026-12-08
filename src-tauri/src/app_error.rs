@@ -115,7 +115,7 @@ pub const CONFIG_SYNC_I18N_KEY_CREDENTIALS_UNREADABLE: &str =
 /// would let anyone who can write to the share undo the setting.
 pub const CONFIG_SYNC_I18N_KEY_NOT_ENCRYPTED: &str = "configSync.error.notEncrypted";
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppErrorCode {
     InvalidInput,
@@ -224,6 +224,14 @@ impl AppCommandError {
     pub fn db(err: DbError) -> Self {
         let code = match err {
             DbError::TodoVersionConflict(_) => AppErrorCode::TodoVersionConflict,
+            DbError::WorkspaceLeaseConflict(ref data) => {
+                let mut error = Self::new(AppErrorCode::WorkspaceLeaseConflict, err.to_string())
+                    .with_data(data.clone());
+                error.retryable = Some(false);
+                return error;
+            }
+            DbError::ParentBudgetExhausted => AppErrorCode::ParentBudgetExhausted,
+            DbError::ParentAtCapacity => AppErrorCode::ParentAtCapacity,
             DbError::UndoConflict(conflicts) => {
                 return Self::new(
                     AppErrorCode::UndoConflict,
@@ -239,9 +247,11 @@ impl AppCommandError {
             }
         };
         let mut error = Self::new(code, err.to_string());
-        if matches!(code, AppErrorCode::RoomLockTimeout) {
-            error.retryable = Some(true);
-        }
+        error.retryable = match code {
+            AppErrorCode::RoomLockTimeout | AppErrorCode::ParentAtCapacity => Some(true),
+            AppErrorCode::ParentBudgetExhausted => Some(false),
+            _ => None,
+        };
         error
     }
 

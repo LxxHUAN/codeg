@@ -978,13 +978,21 @@ async fn lock_registered_room(
     data_dir: &Path,
     id: &str,
 ) -> Result<(PathBuf, File), AppCommandError> {
+    let (dir, file) = open_registered_room_for_mutation(data_dir, id).await?;
+    let lock = wait_for_lock(file, ROOM_LOCK_WAIT)
+        .await
+        .map_err(command_error)?;
+    Ok((dir, lock))
+}
+
+async fn open_registered_room_for_mutation(
+    data_dir: &Path,
+    id: &str,
+) -> Result<(PathBuf, File), AppCommandError> {
     let data_dir = data_dir.to_owned();
     let room_id = id.to_owned();
     let dir = run_blocking(move || existing_rooms_dir(&data_dir, &room_id)).await?;
     let file = open_room_for_mutation(&dir, id).await?;
-    let file = wait_for_lock(file, ROOM_LOCK_WAIT)
-        .await
-        .map_err(command_error)?;
     Ok((dir, file))
 }
 
@@ -1031,16 +1039,50 @@ pub(crate) async fn lock_delegation_room(
     data_dir: &Path,
     room_id: &str,
 ) -> Result<File, AppCommandError> {
-    let gone = |error: AppCommandError| {
-        if matches!(error.code, AppErrorCode::NotFound) {
-            command_error(DbError::RoomDeleting)
-        } else {
-            error
-        }
-    };
-    let (dir, lock) = lock_registered_room(data_dir, room_id).await.map_err(gone)?;
-    require_active(&read_room(&dir, room_id).await.map_err(gone)?)?;
+    let (dir, file) = open_delegation_room_lock(data_dir, room_id).await?;
+    let lock = wait_for_lock(file, ROOM_LOCK_WAIT)
+        .await
+        .map_err(command_error)?;
+    locked_delegation_room_wiki(&dir, room_id).await?;
     Ok(lock)
+}
+
+fn delegation_room_gone(error: AppCommandError) -> AppCommandError {
+    if matches!(error.code, AppErrorCode::NotFound) {
+        command_error(DbError::RoomDeleting)
+    } else {
+        error
+    }
+}
+
+pub(crate) async fn open_delegation_room_lock(
+    data_dir: &Path,
+    room_id: &str,
+) -> Result<(PathBuf, File), AppCommandError> {
+    open_registered_room_for_mutation(data_dir, room_id)
+        .await
+        .map_err(delegation_room_gone)
+}
+
+pub(crate) async fn locked_delegation_room_wiki(
+    dir: &Path,
+    room_id: &str,
+) -> Result<PathBuf, AppCommandError> {
+    let room = read_room(dir, room_id).await.map_err(delegation_room_gone)?;
+    require_active(&room)?;
+    Ok(PathBuf::from(room.collab_dir))
+}
+
+pub(crate) async fn delegation_workspace_wiki(
+    data_dir: &Path,
+    room_id: &str,
+) -> Result<PathBuf, AppCommandError> {
+    let root = data_dir.to_owned();
+    let id = room_id.to_owned();
+    let dir = run_blocking(move || existing_rooms_dir(&root, &id)).await?;
+    let room = read_room(&dir, room_id).await?;
+    require_active(&room)?;
+    Ok(PathBuf::from(room.collab_dir))
 }
 
 fn require_active(room: &GroupChatRoom) -> Result<(), DbError> {

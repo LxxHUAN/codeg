@@ -44,6 +44,9 @@ pub struct Model {
     pub parent_task_id: Option<String>,
     pub owner_instance: Option<String>,
     pub execution_identity_json: Option<String>,
+    pub requested_mode: Option<String>,
+    pub effective_mode: Option<String>,
+    pub downgrade_reason: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

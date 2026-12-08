@@ -61,6 +61,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delegation_admission_errors_use_the_same_ipc_and_http_envelope() {
+        use crate::{acp::error::AcpError, db::error::DbError};
+
+        for (error, code, status, retryable) in [
+            (
+                DbError::WorkspaceLeaseConflict(serde_json::json!({"holder_kind": "foreground"})),
+                "workspace_lease_conflict",
+                StatusCode::CONFLICT,
+                false,
+            ),
+            (
+                DbError::ParentBudgetExhausted,
+                "parent_budget_exhausted",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                false,
+            ),
+            (
+                DbError::ParentAtCapacity,
+                "parent_at_capacity",
+                StatusCode::TOO_MANY_REQUESTS,
+                true,
+            ),
+        ] {
+            let ipc_error = AcpError::from(AppCommandError::from(error));
+            assert_eq!(ipc_error.code(), Some(code));
+            let ipc = serde_json::to_value(&ipc_error).unwrap();
+            assert_eq!(ipc["code"], code);
+            assert_eq!(ipc["retryable"], retryable);
+            if code == "workspace_lease_conflict" {
+                assert_eq!(ipc["data"]["holder_kind"], "foreground");
+            }
+            let http = ipc_error.command_error().unwrap();
+            assert_eq!(serde_json::to_value(&http).unwrap(), ipc);
+            assert_eq!(http.into_response().status(), status);
+        }
+    }
+
+    #[test]
     fn workbuddy_desktop_required_has_the_same_ipc_and_http_error_envelope() {
         let error = crate::acp::error::AcpError::WorkBuddyDesktopRequired;
         let ipc = serde_json::to_value(&error).unwrap();

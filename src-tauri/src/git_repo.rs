@@ -31,6 +31,27 @@ pub fn is_git_repo(path: &Path) -> bool {
     path.join(".git").exists()
 }
 
+/// Resolve the Git directory shared by a checkout and its linked worktrees.
+/// Workspace admission treats an unreadable pointer as an error.
+pub(crate) fn workspace_git_metadata(root: &Path) -> Result<Option<PathBuf>, AppCommandError> {
+    let marker = root.join(".git");
+    let metadata = match fs::symlink_metadata(&marker) {
+        Ok(_) => fs::metadata(&marker).map_err(AppCommandError::io)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(AppCommandError::io(error)),
+    };
+    if metadata.is_dir() {
+        return marker.canonicalize().map(Some).map_err(AppCommandError::io);
+    }
+    if !metadata.is_file() {
+        return Err(AppCommandError::invalid_input(
+            "Invalid workspace Git metadata",
+        ));
+    }
+    let (metadata, _) = git_metadata_from_pointer(root, &marker)?;
+    Ok(Some(metadata))
+}
+
 /// The main working tree `path` belongs to, when `path` is a **linked git
 /// worktree** (`git worktree add`). `None` for a normal repo, a submodule or
 /// other plain gitlink, a worktree of a bare repo, and anything unreadable.
@@ -52,41 +73,42 @@ pub fn main_worktree_root(path: &Path) -> Option<PathBuf> {
     if !fs::symlink_metadata(&dot_git).ok()?.file_type().is_file() {
         return None;
     }
-    let pointer = fs::read_to_string(&dot_git).ok()?;
+    let (common, linked) = git_metadata_from_pointer(path, &dot_git).ok()?;
+    if !linked || common.file_name()? != OsStr::new(".git") {
+        return None;
+    }
+    Some(crate::paths::simplify_verbatim_path(common.parent()?))
+}
+
+fn git_metadata_from_pointer(
+    root: &Path,
+    marker: &Path,
+) -> Result<(PathBuf, bool), AppCommandError> {
+    let pointer = fs::read_to_string(marker).map_err(AppCommandError::io)?;
     let gitdir = pointer
         .lines()
         .find_map(|line| line.strip_prefix("gitdir:"))
         .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-
-    let private = PathBuf::from(gitdir);
-    let private = if private.is_absolute() {
-        private
-    } else {
-        path.join(private)
-    };
-    let private = fs::canonicalize(&private).ok()?;
-
-    let commondir = fs::read_to_string(private.join("commondir")).ok()?;
-    let commondir = commondir.trim();
-    if commondir.is_empty() {
-        return None;
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppCommandError::invalid_input("Invalid .git workspace pointer"))?;
+    let private = root
+        .join(gitdir)
+        .canonicalize()
+        .map_err(AppCommandError::io)?;
+    match fs::read_to_string(private.join("commondir")) {
+        Ok(common) if !common.trim().is_empty() => {
+            let common = private
+                .join(common.trim())
+                .canonicalize()
+                .map_err(AppCommandError::io)?;
+            Ok((common, true))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok((private, false)),
+        Err(error) => Err(AppCommandError::io(error)),
+        Ok(_) => Err(AppCommandError::invalid_input(
+            "Invalid Git common directory",
+        )),
     }
-    let common = PathBuf::from(commondir);
-    let common = if common.is_absolute() {
-        common
-    } else {
-        private.join(common)
-    };
-    let common = fs::canonicalize(&common).ok()?;
-
-    // Only a non-bare repo keeps its shared git dir at `<root>/.git`. A bare
-    // repo's is the repository directory itself, and it has no working tree to
-    // group under.
-    if common.file_name()? != OsStr::new(".git") {
-        return None;
-    }
-    Some(crate::paths::simplify_verbatim_path(common.parent()?))
 }
 
 /// Preflight guard for git commands. Short-circuits with a typed error code

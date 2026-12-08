@@ -63,7 +63,7 @@ async fn stop_in_another_runtime_blocks_handoff_and_waits_for_foreground_settlem
     let room = Room::new().await;
     let run = room
         .source(&room.owner)
-        .begin(room.owner.emitter.clone(), None, None)
+        .begin(room.owner.emitter.clone(), None, None, None)
         .await
         .unwrap();
     let stopped = group_chat_stop_round_core(room.observer.clone(), request(&run, "stop"))
@@ -77,7 +77,7 @@ async fn stop_in_another_runtime_blocks_handoff_and_waits_for_foreground_settlem
     assert!(matches!(stale_handoff.code, AppErrorCode::RoomStopping));
     let still_stopping = room
         .source(&room.observer)
-        .begin(room.observer.emitter.clone(), None, None)
+        .begin(room.observer.emitter.clone(), None, None, None)
         .await
         .err()
         .unwrap();
@@ -102,7 +102,7 @@ async fn stop_in_another_runtime_blocks_handoff_and_waits_for_foreground_settlem
 
     let next = room
         .source(&room.observer)
-        .begin(room.observer.emitter.clone(), None, None)
+        .begin(room.observer.emitter.clone(), None, None, None)
         .await
         .unwrap();
     assert_eq!(next.generation, run.generation + 1);
@@ -122,7 +122,7 @@ async fn collect_keeps_the_round_open_until_its_durable_child_finishes() {
     let room = Room::new().await;
     let run = room
         .source(&room.owner)
-        .begin(room.owner.emitter.clone(), None, None)
+        .begin(room.owner.emitter.clone(), None, None, None)
         .await
         .unwrap();
     room.owner
@@ -162,7 +162,7 @@ async fn collect_keeps_the_round_open_until_its_durable_child_finishes() {
     );
     let still_collecting = room
         .source(&room.observer)
-        .begin(room.observer.emitter.clone(), None, None)
+        .begin(room.observer.emitter.clone(), None, None, None)
         .await
         .err()
         .unwrap();
@@ -215,7 +215,7 @@ async fn drained_runs_heal_on_query_restart_and_begin() {
         let room = Room::new().await;
         let run = room
             .source(&room.owner)
-            .begin(room.owner.emitter.clone(), None, None)
+            .begin(room.owner.emitter.clone(), None, None, None)
             .await
             .unwrap();
         let now = timestamp(Utc::now());
@@ -274,7 +274,7 @@ async fn drained_runs_heal_on_query_restart_and_begin() {
             }
             "begin" => {
                 let next = room.source(&room.observer)
-                    .begin(room.observer.emitter.clone(), None, None)
+                    .begin(room.observer.emitter.clone(), None, None, None)
                     .await.unwrap();
                 assert_eq!(next.generation, run.generation + 1);
                 // Keep the new foreground alive through the revision assertion.
@@ -307,7 +307,7 @@ async fn collecting_retries_steering_and_records_pull_delivery_only_after_ack() 
     let room = Room::new().await;
     let run = room
         .source(&room.owner)
-        .begin(room.owner.emitter.clone(), None, None)
+        .begin(room.owner.emitter.clone(), None, None, None)
         .await
         .unwrap();
     let connection = "foreground";
@@ -402,7 +402,7 @@ async fn restart_reconciles_only_after_the_foreground_os_lease_releases() {
     let mut room = Room::with_db(temp, db);
     let run = room
         .source(&room.owner)
-        .begin(room.owner.emitter.clone(), None, None)
+        .begin(room.owner.emitter.clone(), None, None, None)
         .await
         .unwrap();
     let before = room.observe().await;
@@ -460,7 +460,7 @@ async fn restart_reconciles_only_after_the_foreground_os_lease_releases() {
     assert!(persisted.finished_at.is_some());
     let next = room
         .source(&room.observer)
-        .begin(room.observer.emitter.clone(), None, None)
+        .begin(room.observer.emitter.clone(), None, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -501,7 +501,7 @@ async fn recovery_with_a_stale_foreground_snapshot_preserves_the_running_driver(
     let dir = existing_rooms_dir(&source.data_dir, &source.room_id).unwrap();
     for draining in [false, true] {
         let run = source
-            .begin(EventEmitter::Noop, execution, None)
+            .begin(EventEmitter::Noop, execution, None, None)
             .await
             .unwrap();
         let stale = load(&source.conn, &room.room_id, &run.run_id)
@@ -534,7 +534,7 @@ async fn recovery_with_a_stale_foreground_snapshot_preserves_the_running_driver(
         } else {
             Some(
                 source
-                    .begin(EventEmitter::Noop, execution, None)
+                    .begin(EventEmitter::Noop, execution, None, None)
                     .await
                     .unwrap(),
             )
@@ -558,4 +558,59 @@ async fn recovery_with_a_stale_foreground_snapshot_preserves_the_running_driver(
             next.finish("end_turn").await;
         }
     }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn workspace_lease_room_recovery_follows_the_identity_captured_after_registration() {
+    use crate::acp::delegation::ledger::DelegationLedger;
+
+    let room = Room::new().await;
+    let source = room.source(&room.owner);
+    let dir = existing_rooms_dir(&source.data_dir, &source.room_id).unwrap();
+    let ledger = Arc::new(DelegationLedger::new(source.conn.clone(), source.data_dir.clone()));
+    let pid = Arc::new(AtomicU32::new(0));
+    let mut foreground = ledger.reserve_foreground(
+        room.temp.path().to_owned(), Some(&room.room_id), "conn:lead:turn:0".into(),
+        pid.clone(),
+    ).await.unwrap();
+    let run = source.begin(EventEmitter::Noop, None, Some(pid.clone()), foreground.group_id())
+        .await.unwrap();
+    let snapshot = load(&source.conn, &room.room_id, &run.run_id).await.unwrap().unwrap();
+    let recover = || recover_run_foreground(&source, &dir, &EventEmitter::Noop, &snapshot);
+    let still_pending = || async {
+        let current = load(&source.conn, &room.room_id, &run.run_id).await.unwrap().unwrap();
+        foreground_pending(&decode(&current).unwrap())
+    };
+
+    foreground.identify().await.unwrap();
+    foreground.handed_off();
+    drop(run.lease.lock().unwrap().take());
+    recover().await.unwrap();
+    assert!(still_pending().await, "handoff without a PID must stay pending");
+
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = tokio::process::Command::new("ping.exe");
+        command.args(["-n", "30", "127.0.0.1"]).creation_flags(0x08000000);
+        command
+    };
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30");
+        command
+    };
+    let mut driver = command.stdout(std::process::Stdio::null()).kill_on_drop(true).spawn().unwrap();
+    pid.store(driver.id().unwrap(), Ordering::Release);
+    foreground.identify().await.unwrap();
+    recover().await.unwrap();
+    assert!(still_pending().await);
+    assert!(driver.try_wait().unwrap().is_none());
+
+    driver.kill().await.unwrap();
+    driver.wait().await.unwrap();
+    recover().await.unwrap();
+    assert!(!still_pending().await);
+    foreground.finish().await;
 }

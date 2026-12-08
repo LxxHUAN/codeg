@@ -617,7 +617,7 @@ mod tests {
             data_dir: data.clone(),
             room_id: room.id.clone(),
         };
-        let run = source.begin(EventEmitter::Noop, None, None).await.unwrap();
+        let run = source.begin(EventEmitter::Noop, None, None, None).await.unwrap();
         let error = delete_room_with_cleanup(
             db.conn.clone(),
             EventEmitter::Noop,

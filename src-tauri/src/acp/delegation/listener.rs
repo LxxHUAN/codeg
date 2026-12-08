@@ -880,21 +880,24 @@ impl DelegationListener {
                 serde_json::Value::Object(rename_input),
             )
             .await;
-        let Some(parent_conversation_id) = self
+        let Some(turn) = self
             .parent_lookup
-            .current_conversation_id(&entry.parent_connection_id)
+            .current_delegation_turn(&entry.parent_connection_id)
             .await
         else {
             return cancel("parent has no active conversation");
         };
         self.broker
-            .resume_delegation(ResumeDelegationRequest {
-                parent_connection_id: entry.parent_connection_id,
-                parent_conversation_id,
-                task_id: req.task_id,
-                reason: req.reason,
-                external_handle: req.external_handle,
-            })
+            .resume_delegation_from_turn(
+                ResumeDelegationRequest {
+                    parent_connection_id: entry.parent_connection_id,
+                    parent_conversation_id: turn.conversation_id,
+                    task_id: req.task_id,
+                    reason: req.reason,
+                    external_handle: req.external_handle,
+                },
+                turn.key.is_some().then_some(&turn),
+            )
             .await
     }
 
@@ -1404,7 +1407,14 @@ impl DelegationListener {
             assistant,
             asked: Some(asked),
         };
-        self.broker.start_delegation_from_turn(delegation_req, Some(parent_turn)).await
+        let read_only = req
+            .input
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.broker
+            .start_delegation_with_access(delegation_req, Some(parent_turn), read_only)
+            .await
     }
 
     async fn assistant_not_found(&self, asked: &str) -> DelegationTaskReport {

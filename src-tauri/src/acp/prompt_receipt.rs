@@ -55,6 +55,11 @@ impl ReceiptVia {
 /// Where a connection reports on a prompt carrying a receipt.
 #[async_trait::async_trait]
 pub trait PromptReceiptSink: Send + Sync {
+    /// The broker already reserved a workspace lease for this prompt.
+    fn holds_delegation_workspace_lease(&self) -> bool {
+        false
+    }
+
     /// A delegation holds its admission lock for a synchronous local handoff.
     async fn delegation_handoff(
         &self,

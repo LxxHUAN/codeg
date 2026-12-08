@@ -186,6 +186,13 @@ impl AcpError {
                 crate::app_error::AppErrorCode::BindingRevConflict => Some("binding_rev_conflict"),
                 crate::app_error::AppErrorCode::RoomRebinding => Some("room_rebinding"),
                 crate::app_error::AppErrorCode::SessionBusy => Some("session_busy"),
+                crate::app_error::AppErrorCode::WorkspaceLeaseConflict => {
+                    Some("workspace_lease_conflict")
+                }
+                crate::app_error::AppErrorCode::ParentBudgetExhausted => {
+                    Some("parent_budget_exhausted")
+                }
+                crate::app_error::AppErrorCode::ParentAtCapacity => Some("parent_at_capacity"),
                 _ => None,
             },
             Self::Protocol(_) => None,

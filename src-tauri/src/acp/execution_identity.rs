@@ -26,14 +26,26 @@ impl ExecutionIdentity {
     /// Call only after proving the owning runtime is gone. A live driver
     /// with the same process identity can outlive the host's lock.
     pub(crate) async fn reconcile_release(self) -> Result<bool, AppCommandError> {
-        tokio::task::spawn_blocking(move || self.reconcile_blocking())
+        self.reconcile(false).await
+    }
+
+    /// The pre-workspace-lease room recovery path owns its orphan cleanup.
+    pub(crate) async fn reap_unleased_orphan(self) -> Result<bool, AppCommandError> {
+        self.reconcile(true).await
+    }
+
+    async fn reconcile(self, reap: bool) -> Result<bool, AppCommandError> {
+        if self.pid == 0 || self.start_stamp == 0 {
+            return Ok(false);
+        }
+        tokio::task::spawn_blocking(move || self.reconcile_blocking(reap))
             .await
             .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
             .map_err(AppCommandError::io)
     }
 
     #[cfg(windows)]
-    fn reconcile_blocking(self) -> io::Result<bool> {
+    fn reconcile_blocking(self, reap: bool) -> io::Result<bool> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::{
             Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -74,6 +86,9 @@ impl ExecutionIdentity {
         if start != self.start_stamp {
             return Ok(true);
         }
+        if !reap {
+            return Ok(false);
+        }
         if let Err(error) = kill_tree::blocking::kill_tree(self.pid) {
             tracing::warn!(pid = self.pid, %error, "Could not terminate orphaned ACP process tree");
         }
@@ -81,7 +96,7 @@ impl ExecutionIdentity {
     }
 
     #[cfg(unix)]
-    fn reconcile_blocking(self) -> io::Result<bool> {
+    fn reconcile_blocking(self, _reap: bool) -> io::Result<bool> {
         if let Some(start) = process_start(self.pid) {
             return Ok(start != self.start_stamp);
         }
@@ -99,7 +114,7 @@ impl ExecutionIdentity {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn reconcile_blocking(self) -> io::Result<bool> {
+    fn reconcile_blocking(self, _reap: bool) -> io::Result<bool> {
         Ok(process_start(self.pid).is_some_and(|start| start != self.start_stamp))
     }
 }
@@ -127,7 +142,9 @@ mod tests {
         };
         assert!(recycled.reconcile_release().await.unwrap());
         assert!(child.try_wait().unwrap().is_none());
-        let _ = identity.reconcile_release().await.unwrap();
+        assert!(!identity.reconcile_release().await.unwrap());
+        assert!(child.try_wait().unwrap().is_none());
+        let _ = identity.reap_unleased_orphan().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
             .await
             .unwrap()

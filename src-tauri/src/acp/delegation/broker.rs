@@ -1025,9 +1025,18 @@ fn command_outcome(error: AppCommandError, child_id: Option<i32>) -> DelegationO
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| "delegation_error".into());
+    let message = if error.retryable.is_some() || error.data.is_some() {
+        let admission = serde_json::json!({
+            "retryable": error.retryable,
+            "data": error.data,
+        });
+        format!("{} {admission}", error.message)
+    } else {
+        error.message
+    };
     DelegationOutcome::Err {
         code,
-        message: error.message,
+        message,
         child_conversation_id: child_id,
     }
 }
@@ -1038,6 +1047,39 @@ fn command_report(
     error: AppCommandError,
 ) -> DelegationTaskReport {
     report_from_outcome(task_id, agent, &command_outcome(error, None), None)
+}
+
+fn declares_read_only(mode: Option<&str>) -> bool {
+    matches!(mode, Some("read_only" | "read-only"))
+}
+
+pub(super) fn with_dispatch_note(
+    mut report: DelegationTaskReport,
+    reason: Option<&str>,
+) -> DelegationTaskReport {
+    let note = match reason {
+        Some("sandbox_not_enforced_fail_closed") => {
+            "Read-only access is advisory. The task holds an exclusive write lease."
+        }
+        Some("parallel_rollout_disabled") => "Parallel delegation is disabled for this dispatch.",
+        Some("max_parallel_is_one") => "The configured delegation capacity is one.",
+        _ => return report,
+    };
+    report.message = Some(match report.message {
+        Some(message) => format!("{message} {note}"),
+        None => note.to_owned(),
+    });
+    report
+}
+
+fn with_dispatch_meta(
+    mut meta: serde_json::Value,
+    attempt: Option<&DelegationAttempt>,
+) -> serde_json::Value {
+    if let Some(dispatch) = attempt.and_then(|attempt| attempt.dispatch.as_ref()) {
+        meta["codeg.delegation.admission"] = serde_json::json!({ "dispatch": dispatch });
+    }
+    meta
 }
 
 fn spawn_outcome(error: SpawnerError, child_id: Option<i32>) -> DelegationOutcome {
@@ -1387,6 +1429,7 @@ enum StatusClass {
     Running {
         report: DelegationTaskReport,
         child_connection_id: String,
+        downgrade_reason: Option<String>,
     },
     /// Reserved locally or running in another runtime; no local ACP state.
     LedgerRunning(DelegationTaskReport),
@@ -1412,6 +1455,9 @@ fn classify_locked(inner: &PendingInner, parent_connection_id: &str, task_id: &s
         Some(r) if r.parent_connection_id == parent_connection_id => StatusClass::Running {
             report: running_report(task_id, r),
             child_connection_id: r.child_connection_id.clone(),
+            downgrade_reason: r.attempt.as_ref()
+                .and_then(|attempt| attempt.dispatch.as_ref())
+                .and_then(|dispatch| dispatch.reason.clone()),
         },
         Some(_) => StatusClass::Settled(unknown_report(task_id)),
         None => StatusClass::NotInMemory,
@@ -1783,6 +1829,10 @@ impl DelegationBroker {
         self
     }
 
+    pub(crate) fn ledger(&self) -> Option<&Arc<DelegationLedger>> {
+        self.ledger.as_ref()
+    }
+
     pub fn install_room_event_emitter(&self, emitter: EventEmitter) {
         let _ = self.room_emitter.set(emitter);
     }
@@ -1810,7 +1860,11 @@ impl DelegationBroker {
         emitter: &EventEmitter,
     ) -> Result<(), AppCommandError> {
         self.install_room_event_emitter(emitter.clone());
-        self.reconcile_tasks(None, None).await
+        self.reconcile_tasks(None, None).await?;
+        if let Some(ledger) = &self.ledger {
+            ledger.reconcile_foreground_leases().await?;
+        }
+        Ok(())
     }
 
     pub async fn reconcile_room_tasks(
@@ -1843,53 +1897,17 @@ impl DelegationBroker {
         ledger: &DelegationLedger,
         row: &delegation_task::Model,
     ) -> Result<Option<delegation_task::Model>, AppCommandError> {
-        if !ledger::is_active(row) && (row.released_at.is_some() || row.owner_instance.is_none()) {
-            return Ok(None);
-        }
-        let Some(owner_lease) = ledger.try_owner_lock(row.owner_instance.as_deref())? else {
-            return Ok(None);
-        };
-        // The owner may have published its child identity and prompt between
-        // our first read and acquiring its released OS lock.
-        let Some(current) = ledger.get(&row.task_id).await.map_err(ledger::db_error)? else {
-            return Ok(None);
-        };
-        if current.owner_instance != row.owner_instance
-            || current.attempt_epoch != row.attempt_epoch
-            || current.released_at.is_some()
+        let recovered = ledger.recover_orphan(row).await?;
+        if recovered
+            .as_ref()
+            .is_some_and(|current| current.released_at.is_some())
+            && row.released_at.is_none()
         {
-            return Ok(Some(current));
-        }
-        let row = &current;
-        if let Some(identity) = row.execution_identity_json.as_deref() {
-            let identity: crate::acp::execution_identity::ExecutionIdentity =
-                serde_json::from_str(identity)
-                    .map_err(|error| AppCommandError::io_error(error.to_string()))?;
-            if !identity.reconcile_release().await? {
-                return Ok(None);
-            }
-        }
-        let finished = if ledger::is_active(row) {
-            let outcome = Terminal::canceled("runtime_interrupted", row.child_conversation_id);
-            ledger
-                .finish(&row.task_id, row.attempt_epoch, &outcome)
-                .await
-                .map_err(ledger::db_error)?
-        } else {
-            None
-        };
-        let released = ledger
-            .release(&row.task_id, row.attempt_epoch)
-            .await
-            .map_err(ledger::db_error)?;
-        drop(owner_lease);
-        if finished.is_some() || released {
             self.result_notify.notify_waiters();
             self.notify_room(DelegationRoom::from_row(row).as_ref())
                 .await;
-            return ledger.get(&row.task_id).await.map_err(ledger::db_error);
         }
-        Ok(None)
+        Ok(recovered)
     }
 
     /// The caller has closed the room/run gate and released the room lock.
@@ -2891,8 +2909,17 @@ impl DelegationBroker {
         req: DelegationRequest,
         turn: Option<ParentTurn>,
     ) -> DelegationTaskReport {
+        self.start_delegation_with_access(req, turn, false).await
+    }
+
+    pub(super) async fn start_delegation_with_access(
+        &self,
+        req: DelegationRequest,
+        turn: Option<ParentTurn>,
+        declared_read_only: bool,
+    ) -> DelegationTaskReport {
         let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
-        self.start_delegation_inner(req, turn.as_ref())
+        self.start_delegation_inner(req, turn.as_ref(), declared_read_only)
             .await
             .with_assistant(identity.as_ref())
     }
@@ -2901,6 +2928,7 @@ impl DelegationBroker {
         &self,
         mut req: DelegationRequest,
         turn: Option<&ParentTurn>,
+        declared_read_only: bool,
     ) -> DelegationTaskReport {
         let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
         // Register this setup as the VERY FIRST thing — before the pre-cancel
@@ -3093,6 +3121,14 @@ impl DelegationBroker {
             );
         }
 
+        let (mode, config) = launch_preferences(
+            req.assistant.as_ref(),
+            cfg.agent_defaults.get(&req.agent_type),
+        );
+        let access = super::workspace_lease::WorkspaceAccess::classify(
+            declared_read_only || declares_read_only(mode.as_deref()),
+            false, // None of the current adapters attests to enforced read-only execution.
+        );
         let call_id = uuid::Uuid::new_v4().to_string();
         let attempt = match &self.ledger {
             Some(ledger) => match ledger
@@ -3101,28 +3137,46 @@ impl DelegationBroker {
                     &req,
                     turn,
                     self.parent_execution(&req.parent_connection_id).await,
+                    access,
                 )
                 .await
             {
                 Ok(Reservation::New(attempt)) => {
+                    self.publish_admission(
+                        &req.parent_connection_id,
+                        &req.parent_tool_use_id,
+                        attempt.dispatch.as_ref(),
+                        None,
+                    )
+                    .await;
                     self.notify_room(attempt.room.as_ref()).await;
                     Some(attempt)
                 }
                 Ok(Reservation::Existing(row)) => {
                     self.drop_inflight(inflight_id).await;
+                    self.publish_admission(
+                        &req.parent_connection_id,
+                        &req.parent_tool_use_id,
+                        ledger::dispatch_receipt(&row).as_ref(),
+                        None,
+                    )
+                    .await;
                     return ledger::report(&row);
                 }
                 Err(error) => {
                     self.drop_inflight(inflight_id).await;
+                    self.publish_admission(
+                        &req.parent_connection_id,
+                        &req.parent_tool_use_id,
+                        None,
+                        Some(&error),
+                    )
+                    .await;
                     return command_report(None, Some(req.agent_type), error);
                 }
             },
             None => None,
         };
-        let (mode, config) = launch_preferences(
-            req.assistant.as_ref(),
-            cfg.agent_defaults.get(&req.agent_type),
-        );
         if !self.arm_spawn(inflight_id, attempt.as_deref()).await {
             return self
                 .finish_setup(
@@ -3134,7 +3188,14 @@ impl DelegationBroker {
                 .await;
         }
         if let Some(attempt) = &attempt {
-            if let Err(error) = attempt.lock_for_handoff(None).await {
+            let admission = match attempt.lock_for_handoff(None).await {
+                Ok(guard) => {
+                    drop(guard);
+                    attempt.arm_workspace().await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = admission {
                 self.drop_inflight(inflight_id).await;
                 return self
                     .finish_setup(
@@ -3146,12 +3207,20 @@ impl DelegationBroker {
                     .await;
             }
         }
+        let working_dir = attempt
+            .as_ref()
+            .map(|attempt| {
+                crate::paths::simplify_verbatim_path(&attempt.workspace_path)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .or(req.working_dir);
         let child_connection_id = match self
             .spawner
             .spawn(
                 &req.parent_connection_id,
                 req.agent_type,
-                req.working_dir,
+                working_dir,
                 mode,
                 config,
                 attempt.clone(),
@@ -3421,16 +3490,19 @@ impl DelegationBroker {
         self.write_meta_if_real(
             &task.parent_connection_id,
             &task.parent_tool_use_id,
-            build_delegation_meta(
-                "running",
-                Some(&task.child_connection_id),
-                Some(task.child_conversation_id),
-                None,
-                None,
-                None,
-                Some(&task.task_preview),
-                Some(&task.task_id),
-                task.assistant.as_ref(),
+            with_dispatch_meta(
+                build_delegation_meta(
+                    "running",
+                    Some(&task.child_connection_id),
+                    Some(task.child_conversation_id),
+                    None,
+                    None,
+                    None,
+                    Some(&task.task_preview),
+                    Some(&task.task_id),
+                    task.assistant.as_ref(),
+                ),
+                task.attempt.as_deref(),
             ),
         )
         .await;
@@ -3450,6 +3522,11 @@ impl DelegationBroker {
         let agent = task.agent_type;
         let child_id = task.child_conversation_id;
         let epoch = task.attempt.as_ref().map(|attempt| attempt.epoch);
+        let downgrade_reason = task
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.dispatch.as_ref())
+            .and_then(|receipt| receipt.reason.clone());
         let handle = task.external_handle.clone();
         let duration = task.started_at.elapsed().as_millis() as u64;
         let task_and_outcome = {
@@ -3513,11 +3590,12 @@ impl DelegationBroker {
         if let Some(epoch) = epoch {
             self.watch_attempt(task_id.clone(), epoch);
         }
-        if resuming {
+        let ack = if resuming {
             resume_ack(task_id, child_id, agent)
         } else {
             running_ack(task_id, child_id, agent)
-        }
+        };
+        with_dispatch_note(ack, downgrade_reason.as_deref())
     }
 
     /// Complete a delegation from the ACP lifecycle. The connection identity
@@ -3683,16 +3761,19 @@ impl DelegationBroker {
         self.write_meta_if_real(
             &task.parent_connection_id,
             &task.parent_tool_use_id,
-            build_delegation_meta(
-                status,
-                Some(&task.child_connection_id),
-                Some(task.child_conversation_id),
-                code,
-                preview.as_deref(),
-                Some(duration),
-                Some(&task.task_preview),
-                Some(&task.task_id),
-                task.assistant.as_ref(),
+            with_dispatch_meta(
+                build_delegation_meta(
+                    status,
+                    Some(&task.child_connection_id),
+                    Some(task.child_conversation_id),
+                    code,
+                    preview.as_deref(),
+                    Some(duration),
+                    Some(&task.task_preview),
+                    Some(&task.task_id),
+                    task.assistant.as_ref(),
+                ),
+                task.attempt.as_deref(),
             ),
         )
         .await;
@@ -3704,6 +3785,28 @@ impl DelegationBroker {
             task.agent_type,
             task.assistant.as_ref(),
             outcome_to_summary(outcome, duration),
+        )
+        .await;
+    }
+
+    async fn publish_admission(
+        &self,
+        parent_connection_id: &str,
+        parent_tool_use_id: &str,
+        dispatch: Option<&super::workspace_lease::DispatchReceipt>,
+        error: Option<&AppCommandError>,
+    ) {
+        let metadata = if let Some(error) = error {
+            serde_json::json!({ "error": error })
+        } else if let Some(dispatch) = dispatch {
+            serde_json::json!({ "dispatch": dispatch })
+        } else {
+            return;
+        };
+        self.write_meta_if_real(
+            parent_connection_id,
+            parent_tool_use_id,
+            serde_json::json!({ "codeg.delegation.admission": metadata }),
         )
         .await;
     }
@@ -4374,6 +4477,7 @@ impl DelegationBroker {
                 StatusClass::Running {
                     mut report,
                     child_connection_id,
+                    downgrade_reason,
                 } => {
                     match blocked {
                         // A blocked child's last reply is stale by definition —
@@ -4388,7 +4492,7 @@ impl DelegationBroker {
                     // The steps it got through stay true while it waits, so
                     // they ride along either way.
                     report.progress = self.live_reply_lookup.progress(&child_connection_id).await;
-                    report
+                    with_dispatch_note(report, downgrade_reason.as_deref())
                 }
                 StatusClass::NotInMemory => self.status_from_db(parent_conversation_id, id).await,
             };
@@ -4616,6 +4720,10 @@ impl DelegationBroker {
     /// while meta writes / events reuse the row's original
     /// `parent_tool_use_id` so the parent's original delegation card re-binds
     /// to the resumed child.
+    pub async fn resume_delegation(&self, req: ResumeDelegationRequest) -> DelegationTaskReport {
+        self.resume_delegation_from_turn(req, None).await
+    }
+
     #[tracing::instrument(
         name = "delegation_resume",
         skip_all,
@@ -4625,7 +4733,11 @@ impl DelegationBroker {
             child_connection_id = tracing::field::Empty,
         )
     )]
-    pub async fn resume_delegation(&self, req: ResumeDelegationRequest) -> DelegationTaskReport {
+    pub(super) async fn resume_delegation_from_turn(
+        &self,
+        req: ResumeDelegationRequest,
+        turn: Option<&ParentTurn>,
+    ) -> DelegationTaskReport {
         // Same parent-cancel coverage contract as `start_delegation`: register
         // the in-flight setup FIRST so a parent cancel landing anywhere from
         // here to park reaches it; deregistered on every exit path.
@@ -4676,7 +4788,7 @@ impl DelegationBroker {
         }
 
         if self.ledger.is_some() {
-            return self.resume_from_ledger(req, inflight_id, cfg).await;
+            return self.resume_from_ledger(req, inflight_id, cfg, turn).await;
         }
 
         // --- In-memory gate ---------------------------------------------------
@@ -4795,6 +4907,7 @@ impl DelegationBroker {
         req: ResumeDelegationRequest,
         inflight_id: u64,
         cfg: DelegationConfig,
+        turn: Option<&ParentTurn>,
     ) -> DelegationTaskReport {
         let ledger = self
             .ledger
@@ -4855,7 +4968,7 @@ impl DelegationBroker {
         // the ledger's outcome decides whether the task is resumable.
         context.status = stored.status;
         let identity = context.assistant.identity();
-        self.resume_with_context(req, inflight_id, cfg, true, context, Some(row))
+        self.resume_with_context(req, inflight_id, cfg, true, context, Some((row, turn)))
             .await
             .with_assistant(identity.as_ref())
     }
@@ -4933,8 +5046,9 @@ impl DelegationBroker {
         cfg: DelegationConfig,
         claimed: bool,
         ctx: ChildResumeContext,
-        ledger_row: Option<delegation_task::Model>,
+        ledger_resume: Option<(delegation_task::Model, Option<&ParentTurn>)>,
     ) -> DelegationTaskReport {
+        let (ledger_row, turn) = ledger_resume.unzip();
         let identity = ctx.assistant.identity();
         if ctx.parent_id != Some(req.parent_conversation_id) {
             self.drop_inflight(inflight_id).await;
@@ -5044,6 +5158,14 @@ impl DelegationBroker {
         };
 
         let call_id = req.task_id.clone();
+        let (mode, config) = launch_preferences(assistant, cfg.agent_defaults.get(&ctx.agent_type));
+        let access = super::workspace_lease::WorkspaceAccess::classify(
+            declares_read_only(mode.as_deref())
+                || ledger_row
+                    .as_ref()
+                    .is_some_and(|row| row.requested_mode.as_deref() == Some("read")),
+            false,
+        );
         let attempt = match (&self.ledger, ledger_row.as_ref()) {
             (Some(ledger), Some(row)) => {
                 if self
@@ -5061,7 +5183,13 @@ impl DelegationBroker {
                     );
                 }
                 match ledger
-                    .resume(row, self.parent_execution(&req.parent_connection_id).await)
+                    .resume(
+                        row,
+                        turn.flatten(),
+                        self.parent_execution(&req.parent_connection_id).await,
+                        crate::acp::connection::resolve_working_dir(Some(&working_dir)),
+                        access,
+                    )
                     .await
                 {
                     Ok(Some(attempt)) => {
@@ -5076,13 +5204,20 @@ impl DelegationBroker {
                     }
                     Err(error) => {
                         self.drop_inflight(inflight_id).await;
+                        if let Some(tool_use_id) = ctx.parent_tool_use_id.as_deref() {
+                            self.publish_admission(
+                                &req.parent_connection_id,
+                                tool_use_id,
+                                None,
+                                Some(&error),
+                            ).await;
+                        }
                         return command_report(Some(call_id), Some(ctx.agent_type), error);
                     }
                 }
             }
             _ => None,
         };
-        let (mode, config) = launch_preferences(assistant, cfg.agent_defaults.get(&ctx.agent_type));
         if !self.arm_spawn(inflight_id, attempt.as_deref()).await {
             let canceled = canceled_setup("parent canceled", Some(ctx.child_conversation_id));
             return self
@@ -5096,6 +5231,29 @@ impl DelegationBroker {
                 )
                 .await;
         }
+        if let Some(attempt) = &attempt {
+            if let Err(error) = attempt.arm_workspace().await {
+                self.drop_inflight(inflight_id).await;
+                return self
+                    .finish_resume_setup(
+                        Some(attempt),
+                        ledger_row.as_ref(),
+                        None,
+                        call_id,
+                        ctx.agent_type,
+                        command_outcome(error, None),
+                    )
+                    .await;
+            }
+        }
+        let working_dir = attempt
+            .as_ref()
+            .map(|attempt| {
+                crate::paths::simplify_verbatim_path(&attempt.workspace_path)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or(working_dir);
         let spawned = match self
             .spawner
             .spawn_for_resume(
@@ -10746,7 +10904,13 @@ mod tests {
             room: None,
         };
         let Reservation::New(attempt) = ledger
-            .reserve(task_id.clone(), &req, Some(&turn), None)
+            .reserve(
+                task_id.clone(),
+                &req,
+                Some(&turn),
+                None,
+                super::super::workspace_lease::WorkspaceAccess::Writable,
+            )
             .await
             .unwrap()
         else {
@@ -10822,6 +10986,104 @@ mod tests {
                 conversation::ConversationStatus::Cancelled
             );
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_lease_spawn_failure_releases_workspace_and_reports_downgrade() {
+        use crate::db::entities::delegation_workspace_lease as lease;
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        let db = fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        let folder = seed_folder(&db, &cwd.to_string_lossy()).await;
+        let parent = seed_conversation(&db, folder, AgentType::Codex).await;
+        let mock = Arc::new(MockSpawner::new());
+        let meta = Arc::new(MockMetaWriter::new());
+        let broker =
+            DelegationBroker::with_meta_writer(mock.clone(), shallow_lookup(), meta.clone())
+                .with_ledger(DelegationLedger::new(
+                    db.conn.clone(),
+                    dir.path().to_owned(),
+                ));
+        enable_delegation(&broker).await;
+        let mut req = request(parent, "tool");
+        req.working_dir = Some(cwd.to_string_lossy().into_owned());
+        let turn = || ParentTurn {
+            conversation_id: parent,
+            key: Some("turn".into()),
+            room: None,
+        };
+        mock.queue_spawn(Err(SpawnerError::Spawn("test failure".into())))
+            .await;
+        let failed = broker
+            .start_delegation_with_access(req.clone(), Some(turn()), true)
+            .await;
+        assert_eq!(failed.error_code.as_deref(), Some("spawn_failed"));
+        assert!(failed.message.as_deref().unwrap().contains("exclusive write lease"));
+        let task_id = failed.task_id.as_deref().unwrap();
+        assert_eq!(broker.status_from_db(Some(parent), task_id).await.message, failed.message);
+        let released = lease::Entity::find()
+            .filter(lease::Column::HolderTaskId.eq(task_id))
+            .one(&db.conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(released.released_at.is_some());
+        let calls = meta.snapshot().await;
+        let dispatch = &calls[0].meta["codeg.delegation.admission"]["dispatch"];
+        assert_eq!(dispatch["reason"], "sandbox_not_enforced_fail_closed");
+        assert_eq!(dispatch["task_id"], task_id);
+        mock.queue_spawn(Ok("next-child".into())).await;
+        mock.queue_send(Ok(42)).await;
+        assert_eq!(
+            broker
+                .start_delegation_from_turn(req, Some(turn()))
+                .await
+                .status,
+            TaskStatus::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn delegation_admission_errors_preserve_retryable_conflict_receipt_and_meta() {
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+        use std::sync::atomic::AtomicU32;
+
+        let db = fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = seed_folder(&db, &dir.path().to_string_lossy()).await;
+        let parent = seed_conversation(&db, folder, AgentType::Codex).await;
+        let meta = Arc::new(MockMetaWriter::new());
+        let broker = DelegationBroker::with_meta_writer(
+            Arc::new(MockSpawner::new()), shallow_lookup(), meta.clone(),
+        ).with_ledger(DelegationLedger::new(db.conn, dir.path().to_owned()));
+        enable_delegation(&broker).await;
+        let mut foreground = broker.ledger().unwrap().reserve_foreground(
+            dir.path().to_owned(), None, "conn:other:turn:0".into(),
+            Arc::new(AtomicU32::new(0)),
+        ).await.unwrap();
+        let mut req = request(parent, "tool");
+        req.working_dir = Some(dir.path().to_string_lossy().into_owned());
+        let report = broker.start_delegation_from_turn(req, Some(ParentTurn {
+            conversation_id: parent,
+            key: Some("turn".into()),
+            room: None,
+        })).await;
+        assert_eq!(report.error_code.as_deref(), Some("workspace_lease_conflict"));
+        let message = report.message.unwrap();
+        let structured: serde_json::Value = serde_json::from_str(&message[message.find('{').unwrap()..]).unwrap();
+        let calls = meta.snapshot().await;
+        let error = &calls[0].meta["codeg.delegation.admission"]["error"];
+        assert_eq!(structured["retryable"], false);
+        assert_eq!(structured["data"]["conflict_resource"], "checkout");
+        assert_eq!(structured["data"]["holder_id"], "conn:other:turn:0");
+        assert_eq!(structured["data"]["suggestion"], "use_isolated_worktree");
+        assert_eq!(structured["retryable"], error["retryable"]);
+        assert_eq!(structured["data"], error["data"]);
+        foreground.finish().await;
     }
 
     #[tokio::test]
@@ -10916,6 +11178,7 @@ mod tests {
         let parent = seed_conversation(&db, folder, AgentType::ClaudeCode).await;
         let mut context = resume_ctx(TaskStatus::Completed);
         context.parent_id = Some(parent);
+        context.working_dir = Some(dir.path().to_string_lossy().into_owned());
         let (mock, _, broker) = resume_harness(Some(context)).await;
         let broker = broker.with_ledger(DelegationLedger::new(db.conn, dir.path().to_owned()));
         mock.queue_spawn(Ok("first-child".into())).await;

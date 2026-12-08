@@ -1651,6 +1651,65 @@ impl ConnectionManager {
         None
     }
 
+    async fn reserve_prompt_workspace(
+        &self,
+        conn_id: &str,
+        receipt: Option<&crate::acp::prompt_receipt::PromptReceipt>,
+    ) -> Result<Option<crate::acp::delegation::workspace_lease::ForegroundLease>, AcpError> {
+        if receipt.is_some_and(|receipt| receipt.sink.holds_delegation_workspace_lease()) {
+            return Ok(None);
+        }
+        let Some(broker) = self.delegation_broker() else {
+            return Ok(None);
+        };
+        let Some(ledger) = broker.ledger() else {
+            return Ok(None);
+        };
+        let (state, pid) = {
+            let connections = self.connections.lock().await;
+            let conn = connections
+                .get(conn_id)
+                .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
+            (conn.state.clone(), conn.child_pid.clone())
+        };
+        let (path, turn_id) = {
+            let state = state.read().await;
+            if state.turn_in_flight {
+                return Err(AcpError::TurnInProgress);
+            }
+            let path = state
+                .working_dir
+                .clone()
+                .unwrap_or_else(|| crate::acp::connection::resolve_working_dir(None));
+            let turn_id = crate::acp::delegation::workspace_lease::foreground_holder_id(
+                state.conversation_id,
+                conn_id,
+                state.turns_completed,
+            );
+            (path, turn_id)
+        };
+        let room_id = receipt
+            .and_then(|receipt| receipt.room_source.as_ref())
+            .map(|source| source.room_id.as_str());
+        ledger
+            .reserve_foreground(path, room_id, turn_id, pid)
+            .await
+            .map(Some)
+            .map_err(AcpError::from)
+    }
+
+    async fn finish_prompt_workspace_on_error<T>(
+        result: Result<T, AcpError>,
+        workspace_lease: &mut Option<crate::acp::delegation::workspace_lease::ForegroundLease>,
+    ) -> Result<T, AcpError> {
+        if result.is_err() {
+            if let Some(lease) = workspace_lease {
+                lease.finish().await;
+            }
+        }
+        result
+    }
+
     /// Forwards a prompt to the connection's command channel without
     /// touching `prompt_lock`. Internal helper — both `send_prompt` and
     /// `send_prompt_linked` acquire the lock externally and then call
@@ -1667,130 +1726,148 @@ impl ConnectionManager {
         mut receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
         pending_todo_turn: Option<PendingTodoCompletion>,
         group_prompt: bool,
+        mut workspace_lease: Option<crate::acp::delegation::workspace_lease::ForegroundLease>,
         // The token of a `RewindHold` this prompt is the edited message for.
         hold_token: Option<&str>,
     ) -> Result<(), AcpError> {
-        // Reject an empty prompt BEFORE touching the concurrency gate. An empty
-        // prompt produces no turn — and thus no `TurnComplete` to clear the gate
-        // — so enqueuing one with the gate set would wedge the connection into
-        // rejecting every future send. `map_prompt_blocks` is 1:1, so empty
-        // input blocks is the only way the loop could see an empty prompt; we
-        // stop it here at the single shared enqueue path.
-        if blocks.is_empty() {
-            return Err(AcpError::protocol(
-                "prompt must contain at least one content block".to_string(),
-            ));
-        }
-        if strip_route_separator_from_prompt(&mut blocks) {
-            tracing::debug!(
-                "[ACP][{conn_id}] removed the reserved routing separator from an outgoing prompt"
-            );
-        }
-        let (cmd_tx, state_arc, emitter, child_identity, child_pid) = {
-            let connections = self.connections.lock().await;
-            let conn = connections
-                .get(conn_id)
-                .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
-            (
-                conn.cmd_tx.clone(),
-                conn.state.clone(),
-                conn.emitter.clone(),
-                conn.child_identity.clone(),
-                conn.child_pid.clone(),
-            )
-        };
-        // Concurrency gate: reject a second prompt while a turn is already in
-        // flight on this connection. Reserve channel capacity FIRST — that
-        // `reserve().await` is the only point that can block or be cancelled.
-        // Then check+set the gate and hand the command to the permit
-        // synchronously: because there is NO await between setting
-        // `turn_in_flight` and the infallible `permit.send`, a dropped/cancelled
-        // future can never strand the flag true (it is either never set — when
-        // cancelled during reserve or the lock acquisition — or always followed
-        // by the enqueue). The flag is set BEFORE the enqueue so it is in place
-        // before the loop can dequeue and clear it on `TurnComplete`. Without
-        // the gate the second `Prompt` would queue behind the active turn and be
-        // silently dropped by the loop's in-turn handler (`_ => {}`) while the
-        // caller saw success.
-        let permit = cmd_tx
-            .reserve()
-            .await
-            .map_err(|_| AcpError::ProcessExited)?;
-        if let Some(receipt) = &mut receipt {
-            if let Some(source) = receipt.room_source.take() {
-                // All callers hold the connection's prompt lock. Recheck
-                // before registering a durable round for a queued prompt.
-                {
-                    let state = state_arc.read().await;
-                    let message_id = hold_token.or_else(|| user_message.as_ref().map(|(id, _)| id.as_str()));
-                    if state.turn_in_flight || crate::acp::rewind::hold_blocks(state.rewind_hold.as_ref(), message_id) {
-                        return Err(AcpError::TurnInProgress);
-                    }
-                }
-                let execution = child_identity.get().cloned().transpose()?.flatten();
-                receipt.room_run = Some(source.begin(emitter, execution, Some(child_pid)).await?);
+        let result = async {
+            // Reject an empty prompt BEFORE touching the concurrency gate. An empty
+            // prompt produces no turn — and thus no `TurnComplete` to clear the gate
+            // — so enqueuing one with the gate set would wedge the connection into
+            // rejecting every future send. `map_prompt_blocks` is 1:1, so empty
+            // input blocks is the only way the loop could see an empty prompt; we
+            // stop it here at the single shared enqueue path.
+            if blocks.is_empty() {
+                return Err(AcpError::protocol(
+                    "prompt must contain at least one content block".to_string(),
+                ));
             }
-        }
-        let delegation_guard = match &receipt {
-            Some(receipt) => {
-                let child_turn = {
+            if strip_route_separator_from_prompt(&mut blocks) {
+                tracing::debug!(
+                    "[ACP][{conn_id}] removed the reserved routing separator from an outgoing prompt"
+                );
+            }
+            let (cmd_tx, state_arc, emitter, child_identity, child_pid) = {
+                let connections = self.connections.lock().await;
+                let conn = connections
+                    .get(conn_id)
+                    .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
+                (
+                    conn.cmd_tx.clone(),
+                    conn.state.clone(),
+                    conn.emitter.clone(),
+                    conn.child_identity.clone(),
+                    conn.child_pid.clone(),
+                )
+            };
+            // Concurrency gate: reject a second prompt while a turn is already in
+            // flight on this connection. Reserve channel capacity FIRST — that
+            // `reserve().await` is the only point that can block or be cancelled.
+            // Then check+set the gate and hand the command to the permit
+            // synchronously: because there is NO await between setting
+            // `turn_in_flight` and the infallible `permit.send`, a dropped/cancelled
+            // future can never strand the flag true (it is either never set — when
+            // cancelled during reserve or the lock acquisition — or always followed
+            // by the enqueue). The flag is set BEFORE the enqueue so it is in place
+            // before the loop can dequeue and clear it on `TurnComplete`. Without
+            // the gate the second `Prompt` would queue behind the active turn and be
+            // silently dropped by the loop's in-turn handler (`_ => {}`) while the
+            // caller saw success.
+            let permit = cmd_tx
+                .reserve()
+                .await
+                .map_err(|_| AcpError::ProcessExited)?;
+            if let Some(lease) = &mut workspace_lease {
+                let (conversation_id, turn) = {
                     let state = state_arc.read().await;
-                    state.conversation_id.map(|id| {
-                        (id, format!("{conn_id}:turn:{}", state.turns_completed))
-                    })
+                    (state.conversation_id, state.turns_completed)
                 };
-                Some(receipt.sink.delegation_handoff(child_turn).await?)
+                if let Some(conversation_id) = conversation_id {
+                    // The linked-prompt path can create or adopt the conversation
+                    // after it reserves the workspace, especially on a first turn.
+                    lease.bind_conversation(conversation_id, conn_id, turn).await?;
+                }
             }
-            None => None,
-        };
-        {
-            let mut s = state_arc.write().await;
-            if s.turn_in_flight {
-                // Names the gate, not just the outcome: the linked path checks
-                // the same flag once before its side effects and again here, and
-                // the two lines share a module target with no file/line in the
-                // default format — identical text would be unattributable.
-                tracing::debug!(
-                    connection_id = %conn_id,
-                    "[ACP] prompt rejected at the send gate: a turn is already in flight"
-                );
-                return Err(AcpError::TurnInProgress);
+            if let Some(receipt) = &mut receipt {
+                if let Some(source) = receipt.room_source.take() {
+                    // All callers hold the connection's prompt lock. Recheck
+                    // before registering a durable round for a queued prompt.
+                    {
+                        let state = state_arc.read().await;
+                        let message_id = hold_token.or_else(|| user_message.as_ref().map(|(id, _)| id.as_str()));
+                        if state.turn_in_flight || crate::acp::rewind::hold_blocks(state.rewind_hold.as_ref(), message_id) {
+                            return Err(AcpError::TurnInProgress);
+                        }
+                    }
+                    let execution = child_identity.get().cloned().transpose()?.flatten();
+                    let group = workspace_lease.as_ref().and_then(|lease| lease.group_id());
+                    receipt.room_run = Some(source.begin(emitter, execution, Some(child_pid), group).await?);
+                }
             }
-            // A rewound session is reserved for its edited message (see
-            // `RewindHold`); that message releases it.
-            let message_id =
-                hold_token.or_else(|| user_message.as_ref().map(|(id, _)| id.as_str()));
-            if crate::acp::rewind::hold_blocks(s.rewind_hold.as_ref(), message_id) {
-                tracing::debug!(
-                    connection_id = %conn_id,
-                    "[ACP] prompt rejected at the send gate: the session waits for an edited message"
-                );
-                return Err(AcpError::TurnInProgress);
-            }
-            s.rewind_hold = None;
-            s.pending_todo_turn = pending_todo_turn;
-            s.turn_in_flight = true;
-            if let Some(receipt) = receipt
-                .as_ref()
-                .filter(|receipt| receipt.sink.holds_room_send_lease())
+            let delegation_guard = match &receipt {
+                Some(receipt) => {
+                    let child_turn = {
+                        let state = state_arc.read().await;
+                        state.conversation_id.map(|id| {
+                            (id, format!("{conn_id}:turn:{}", state.turns_completed))
+                        })
+                    };
+                    Some(receipt.sink.delegation_handoff(child_turn).await?)
+                }
+                None => None,
+            };
             {
-                s.group_chat_activity = Some(receipt.clone());
+                let mut s = state_arc.write().await;
+                if s.turn_in_flight {
+                    // Names the gate, not just the outcome: the linked path checks
+                    // the same flag once before its side effects and again here, and
+                    // the two lines share a module target with no file/line in the
+                    // default format — identical text would be unattributable.
+                    tracing::debug!(
+                        connection_id = %conn_id,
+                        "[ACP] prompt rejected at the send gate: a turn is already in flight"
+                    );
+                    return Err(AcpError::TurnInProgress);
+                }
+                // A rewound session is reserved for its edited message (see
+                // `RewindHold`); that message releases it.
+                let message_id =
+                    hold_token.or_else(|| user_message.as_ref().map(|(id, _)| id.as_str()));
+                if crate::acp::rewind::hold_blocks(s.rewind_hold.as_ref(), message_id) {
+                    tracing::debug!(
+                        connection_id = %conn_id,
+                        "[ACP] prompt rejected at the send gate: the session waits for an edited message"
+                    );
+                    return Err(AcpError::TurnInProgress);
+                }
+                s.rewind_hold = None;
+                s.pending_todo_turn = pending_todo_turn;
+                s.turn_in_flight = true;
+                if let Some(receipt) = receipt
+                    .as_ref()
+                    .filter(|receipt| receipt.sink.holds_room_send_lease())
+                {
+                    s.group_chat_activity = Some(receipt.clone());
+                }
             }
+            let room_run = receipt.as_ref().and_then(|receipt| receipt.room_run.clone());
+            permit.send(ConnectionCommand::Prompt {
+                blocks,
+                user_message,
+                internal_suffix,
+                reply_token,
+                receipt,
+                group_prompt,
+                workspace_lease: workspace_lease.take(),
+            });
+            drop(delegation_guard);
+            if let Some(run) = room_run {
+                run.watch(self.clone_ref(), conn_id.to_owned());
+            }
+            Ok(())
         }
-        let room_run = receipt.as_ref().and_then(|receipt| receipt.room_run.clone());
-        permit.send(ConnectionCommand::Prompt {
-            blocks,
-            user_message,
-            internal_suffix,
-            reply_token,
-            receipt,
-            group_prompt,
-        });
-        drop(delegation_guard);
-        if let Some(run) = room_run {
-            run.watch(self.clone_ref(), conn_id.to_owned());
-        }
-        Ok(())
+        .await;
+        Self::finish_prompt_workspace_on_error(result, &mut workspace_lease).await
     }
 
     /// Clone the connection's `prompt_lock` under a short connections-map lock.
@@ -1855,8 +1932,24 @@ impl ConnectionManager {
             .await
             .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
         let receipt = self.admit_bound_room_prompt(&state, None, None).await?;
-        self.send_prompt_inner(conn_id, blocks, None, Vec::new(), None, receipt, None, false, None)
-            .await
+        let workspace_lease = if blocks.is_empty() {
+            None
+        } else {
+            self.reserve_prompt_workspace(conn_id, receipt.as_ref()).await?
+        };
+        self.send_prompt_inner(
+            conn_id,
+            blocks,
+            None,
+            Vec::new(),
+            None,
+            receipt,
+            None,
+            false,
+            workspace_lease,
+            None,
+        )
+        .await
     }
 
     /// Send a prompt while ensuring a `Conversation` DB row is bound to this
@@ -2126,6 +2219,7 @@ impl ConnectionManager {
                         | "room_lock_timeout"
                         | "binding_rev_conflict"
                         | "room_rebinding"
+                        | "workspace_lease_conflict"
                 )
             ) {
                 return Err(AcpError::GroupChatNotSent(message));
@@ -2388,103 +2482,114 @@ impl ConnectionManager {
                 .await?;
         }
 
-        // Re-hydrate uploaded image attachments (web / remote-workspace mode
-        // sends empty-payload marker blocks with a `file://` uri into the
-        // uploads root; see `prompt_hydration`). Deliberately placed AFTER
-        // admission — the connection-exists check (`clone_prompt_lock` above)
-        // and the busy reject — so garbage or concurrent prompts never
-        // trigger file reads, and the prompt lock we hold serializes
-        // hydration per connection (a natural concurrency bound). Still
-        // BEFORE any side effect (linking / row creation / status flip) and
-        // before the `user_blocks_from_prompt` projection below, so a failure
-        // aborts cleanly and the viewer broadcast, the sender echo, and the
-        // agent all see the full bytes.
-        crate::acp::prompt_hydration::hydrate_prompt_blocks(
-            &mut blocks,
-            &crate::paths::codeg_uploads_root(),
-        )
-        .await?;
+        let mut workspace_lease = self
+            .reserve_prompt_workspace(conn_id, receipt.as_ref())
+            .await?;
 
-        // An edited message: cut the session back to just before the message
-        // it replaces, still before any side effect and under the prompt lock,
-        // so the prompt below is the cut session's first turn — no other
-        // prompt, fork or rewind takes the lock in between, and the hold keeps
-        // out the one path that does not take it. A declined rewind changes
-        // nothing and sends nothing.
-        let hold_token = match rewind.as_ref() {
-            None => None,
-            Some(target) => {
-                // Everything the admission below can still refuse is checked
-                // first: a cut the edited prompt then fails to follow would
-                // leave the conversation shortened with nothing in its place.
-                // An edited message replaces one in an existing row — this
-                // connection's, or the one the caller names (the first-link
-                // adoption below; a NEW row needs nothing rewound).
-                if !already_linked && conversation_id.is_none() {
-                    return Err(AcpError::protocol(
-                        "Editing a message requires its conversation".to_string(),
-                    ));
-                }
-                if delegation.is_some() {
-                    return Err(AcpError::protocol(
-                        "Editing a message is not available for a delegated prompt".to_string(),
-                    ));
-                }
-                // The first-link adoption below binds the caller's row to the
-                // session this connection runs, and refuses when another row
-                // holds that session (a stale reconnect after a fork). Cutting
-                // the session first would then leave it shortened with no
-                // prompt. An edit adopts only the row that already names it.
-                if !already_linked {
-                    let row_id = conversation_id.unwrap_or_default();
-                    let row = conversation_service::get_by_id(&db.conn, row_id)
-                        .await
-                        .map_err(|e| AcpError::protocol(e.to_string()))?;
-                    let session = state_arc.read().await.external_id.clone();
-                    if session.is_none() || row.external_id != session {
+        let prepared = async {
+            // Re-hydrate uploaded image attachments (web / remote-workspace mode
+            // sends empty-payload marker blocks with a `file://` uri into the
+            // uploads root; see `prompt_hydration`). Deliberately placed AFTER
+            // admission — the connection-exists check (`clone_prompt_lock` above)
+            // and the busy reject — so garbage or concurrent prompts never
+            // trigger file reads, and the prompt lock we hold serializes
+            // hydration per connection (a natural concurrency bound). Still
+            // BEFORE any side effect (linking / row creation / status flip) and
+            // before the `user_blocks_from_prompt` projection below, so a failure
+            // aborts cleanly and the viewer broadcast, the sender echo, and the
+            // agent all see the full bytes.
+            crate::acp::prompt_hydration::hydrate_prompt_blocks(
+                &mut blocks,
+                &crate::paths::codeg_uploads_root(),
+            )
+            .await?;
+
+            // An edited message: cut the session back to just before the message
+            // it replaces, still before any side effect and under the prompt lock,
+            // so the prompt below is the cut session's first turn — no other
+            // prompt, fork or rewind takes the lock in between, and the hold keeps
+            // out the one path that does not take it. A declined rewind changes
+            // nothing and sends nothing.
+            let hold_token = match rewind.as_ref() {
+                None => None,
+                Some(target) => {
+                    // Everything the admission below can still refuse is checked
+                    // first: a cut the edited prompt then fails to follow would
+                    // leave the conversation shortened with nothing in its place.
+                    // An edited message replaces one in an existing row — this
+                    // connection's, or the one the caller names (the first-link
+                    // adoption below; a NEW row needs nothing rewound).
+                    if !already_linked && conversation_id.is_none() {
                         return Err(AcpError::protocol(
-                            "This conversation is not the session the agent is running; \
-                             reopen it and edit the message again"
-                                .to_string(),
+                            "Editing a message requires its conversation".to_string(),
                         ));
                     }
+                    if delegation.is_some() {
+                        return Err(AcpError::protocol(
+                            "Editing a message is not available for a delegated prompt".to_string(),
+                        ));
+                    }
+                    // The first-link adoption below binds the caller's row to the
+                    // session this connection runs, and refuses when another row
+                    // holds that session (a stale reconnect after a fork). Cutting
+                    // the session first would then leave it shortened with no
+                    // prompt. An edit adopts only the row that already names it.
+                    if !already_linked {
+                        let row_id = conversation_id.unwrap_or_default();
+                        let row = conversation_service::get_by_id(&db.conn, row_id)
+                            .await
+                            .map_err(|e| AcpError::protocol(e.to_string()))?;
+                        let session = state_arc.read().await.external_id.clone();
+                        if session.is_none() || row.external_id != session {
+                            return Err(AcpError::protocol(
+                                "This conversation is not the session the agent is running; \
+                                 reopen it and edit the message again"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    let token = client_message_id
+                        .clone()
+                        .filter(|id| !id.trim().is_empty())
+                        .unwrap_or_else(|| format!("rewind-{}", uuid::Uuid::new_v4()));
+                    let outcome = self
+                        .rewind_locked(
+                            db,
+                            conn_id,
+                            &state_arc,
+                            bound_conversation_id.or(conversation_id),
+                            target,
+                            &token,
+                        )
+                        .await?;
+                    if !outcome.rewound {
+                        return Err(AcpError::RewindRefused(outcome.reason.unwrap_or_else(
+                            || crate::acp::rewind::REASON_UNAVAILABLE.to_string(),
+                        )));
+                    }
+                    Some(token)
                 }
-                let token = client_message_id
-                    .clone()
-                    .filter(|id| !id.trim().is_empty())
-                    .unwrap_or_else(|| format!("rewind-{}", uuid::Uuid::new_v4()));
-                let outcome = self
-                    .rewind_locked(
-                        db,
-                        conn_id,
-                        &state_arc,
-                        bound_conversation_id.or(conversation_id),
-                        target,
-                        &token,
-                    )
-                    .await?;
-                if !outcome.rewound {
-                    return Err(AcpError::RewindRefused(outcome.reason.unwrap_or_else(
-                        || crate::acp::rewind::REASON_UNAVAILABLE.to_string(),
-                    )));
-                }
-                Some(token)
-            }
-        };
+            };
 
-        if group_prompt {
-            let session_id = state_arc.read().await.external_id.clone().ok_or_else(|| {
-                AcpError::protocol("Group chat connection has no initialized agent session")
-            })?;
-            let cid = conversation_id.ok_or_else(|| AcpError::protocol("Group chat conversation is missing"))?;
-            let folder = folder_id.ok_or_else(|| AcpError::protocol("Group chat folder is missing"))?;
-            if !crate::group_chat::claim_agent_session(&db.conn, cid, folder, agent_type, &session_id)
-                .await
-                .map_err(|error| AcpError::protocol(error.to_string()))?
-            {
-                return Err(AcpError::GroupChatSessionChanged);
+            if group_prompt {
+                let session_id = state_arc.read().await.external_id.clone().ok_or_else(|| {
+                    AcpError::protocol("Group chat connection has no initialized agent session")
+                })?;
+                let cid = conversation_id.ok_or_else(|| AcpError::protocol("Group chat conversation is missing"))?;
+                let folder = folder_id.ok_or_else(|| AcpError::protocol("Group chat folder is missing"))?;
+                if !crate::group_chat::claim_agent_session(&db.conn, cid, folder, agent_type, &session_id)
+                    .await
+                    .map_err(|error| AcpError::protocol(error.to_string()))?
+                {
+                    return Err(AcpError::GroupChatSessionChanged);
+                }
             }
+
+            Ok(hold_token)
         }
+        .await;
+        let hold_token =
+            Self::finish_prompt_workspace_on_error(prepared, &mut workspace_lease).await?;
 
         // CANCELLATION SHIELD around the first link, same shape and for the same
         // reason as `fork_session` below.
@@ -2743,11 +2848,10 @@ impl ConnectionManager {
                 }
                 (outcome, guard)
             });
-            let (outcome, guard) = handle.await.map_err(|e| {
-                AcpError::protocol(format!("conversation link phase failed to join: {e}"))
-            })?;
-            outcome?;
-            guard
+            let linked = handle.await
+                .map_err(|e| AcpError::protocol(format!("conversation link phase failed to join: {e}")))
+                .and_then(|(outcome, guard)| outcome.map(|()| guard));
+            Self::finish_prompt_workspace_on_error(linked, &mut workspace_lease).await?
         };
 
         let conversation_id_for_status = state_arc.read().await.conversation_id;
@@ -2880,9 +2984,10 @@ impl ConnectionManager {
         // status write moves off this ordinary prompt's send path.
         if todo_timeout.is_none() {
             if let Some(cid) = conversation_id_for_status {
-                conversation_service::update_status(&db.conn, cid, ConversationStatus::InProgress)
+                let updated = conversation_service::update_status(&db.conn, cid, ConversationStatus::InProgress)
                     .await
-                    .map_err(|e| AcpError::protocol(e.to_string()))?;
+                    .map_err(|e| AcpError::protocol(e.to_string()));
+                Self::finish_prompt_workspace_on_error(updated, &mut workspace_lease).await?;
                 emit_with_state(
                     &state_arc,
                     &emitter,
@@ -2905,6 +3010,7 @@ impl ConnectionManager {
                 receipt,
                 pending_todo_turn,
                 group_prompt,
+                workspace_lease,
                 hold_token.as_deref(),
             )
             .await
@@ -9600,6 +9706,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_lease_prompt_admission_preserves_per_connection_serialization() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("repo");
+        let subdir = cwd.join("sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let manager = ConnectionManager::new();
+        crate::app_state::build_delegation_stack(&manager, db.conn, root.path().to_owned());
+        let mut first =
+            insert_live_connection(&manager, "first", AgentType::Codex, Some(cwd)).await;
+        let mut second =
+            insert_live_connection(&manager, "second", AgentType::Codex, Some(subdir)).await;
+
+        manager
+            .send_prompt("first", one_text_block())
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.send_prompt("first", one_text_block()).await,
+            Err(AcpError::TurnInProgress)
+        ));
+        let error = manager
+            .send_prompt("second", one_text_block())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some("workspace_lease_conflict"));
+        assert!(second.try_recv().is_err());
+
+        let Some(ConnectionCommand::Prompt {
+            workspace_lease: Some(mut lease),
+            ..
+        }) = first.recv().await
+        else {
+            panic!("the foreground command must carry its lease")
+        };
+        lease.finish().await;
+        manager
+            .send_prompt("second", one_text_block())
+            .await
+            .unwrap();
+        assert!(matches!(
+            second.try_recv(),
+            Ok(ConnectionCommand::Prompt { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn workspace_lease_prompt_admission_links_the_first_prompt_to_its_conversation() {
+        use crate::db::entities::delegation_workspace_lease as lease;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let root = tempfile::tempdir().unwrap();
+        let folder = crate::db::test_helpers::seed_folder(&db, &root.path().to_string_lossy()).await;
+        let manager = ConnectionManager::new();
+        crate::app_state::build_delegation_stack(&manager, db.conn.clone(), root.path().to_owned());
+        let mut commands = insert_live_connection(
+            &manager, "new-parent", AgentType::Codex, Some(root.path().to_owned()),
+        ).await;
+        let conversation = manager.send_prompt_linked(
+            &db, "new-parent", one_text_block(), Some(folder), None, None,
+        ).await.unwrap().unwrap();
+        let row = lease::Entity::find().filter(lease::Column::ReleasedAt.is_null())
+            .one(&db.conn).await.unwrap().unwrap();
+        assert_eq!(row.holder_id, format!("conv:{conversation}:new-parent:turn:0"));
+        let Some(ConnectionCommand::Prompt { workspace_lease: Some(mut lease), .. }) =
+            commands.recv().await
+        else {
+            panic!("the first linked prompt must carry its lease");
+        };
+        lease.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_lease_prompt_admission_releases_on_a_closed_command_channel() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = ConnectionManager::new();
+        crate::app_state::build_delegation_stack(&manager, db.conn, root.path().to_owned());
+        let cwd = Some(root.path().to_owned());
+        let closed = insert_live_connection(&manager, "closed", AgentType::Codex, cwd.clone()).await;
+        let _retry = insert_live_connection(&manager, "retry", AgentType::Codex, cwd).await;
+        drop(closed);
+        assert!(matches!(
+            manager.send_prompt("closed", one_text_block()).await,
+            Err(AcpError::ProcessExited)
+        ));
+        manager.send_prompt("retry", one_text_block()).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn send_prompt_linked_rejects_second_prompt_while_turn_in_flight() {
         // Two clients co-controlling one connection can send near-
         // simultaneously. The first accepted prompt marks the turn in flight;
@@ -9979,6 +10176,7 @@ mod tests {
                 reply_token: None,
                 receipt: None,
                 group_prompt: false,
+                workspace_lease: None,
             })
             .await
             .unwrap();
@@ -9996,6 +10194,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         );
         let res = tokio::time::timeout(std::time::Duration::from_millis(50), fut).await;
@@ -10035,20 +10234,53 @@ mod tests {
 
         let (blocks, user) = prompt(Some("optimistic-other"));
         let other = mgr
-            .send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None, false, None)
+            .send_prompt_inner(
+                conn_id,
+                blocks,
+                user,
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
             .await;
         assert!(matches!(other, Err(AcpError::TurnInProgress)));
         let (blocks, user) = prompt(None);
         let anonymous = mgr
-            .send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None, false, None)
+            .send_prompt_inner(
+                conn_id,
+                blocks,
+                user,
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
             .await;
         assert!(matches!(anonymous, Err(AcpError::TurnInProgress)));
         assert!(!state.read().await.turn_in_flight);
 
         let (blocks, user) = prompt(Some("optimistic-edit"));
-        mgr.send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None, false, None)
-            .await
-            .expect("the edited message is admitted");
+        mgr.send_prompt_inner(
+            conn_id,
+            blocks,
+            user,
+            Vec::new(),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("the edited message is admitted");
         let s = state.read().await;
         assert!(s.turn_in_flight);
         assert!(s.rewind_hold.is_none());
