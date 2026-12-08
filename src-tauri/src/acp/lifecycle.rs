@@ -15,11 +15,13 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::acp::delegation::broker::{DelegationBroker, DelegationMatchKey};
-use crate::acp::delegation::types::{DelegationError, DelegationOutcome, DelegationSuccess};
+use crate::acp::delegation::types::{
+    DelegationError, DelegationOutcome, DelegationSuccess, TaskStatus,
+};
 use crate::acp::internal_bus::InternalEventBus;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::session_state::{SessionState, TurnStatusWriter};
@@ -181,7 +183,18 @@ async fn handle_event_with_retry(
     broker: Option<&Arc<DelegationBroker>>,
     known: Option<&ConnHandle>,
 ) {
-    match handle_event(db_conn, manager, envelope, broker, known).await {
+    // Keep the broker's decision if persisting the conversation needs a retry.
+    let mut delegation_completion = None;
+    match handle_event_inner(
+        db_conn,
+        manager,
+        envelope,
+        broker,
+        known,
+        &mut delegation_completion,
+    )
+    .await
+    {
         Ok(()) => return,
         Err(e) => {
             tracing::warn!(
@@ -192,7 +205,16 @@ async fn handle_event_with_retry(
     }
     for (attempt, backoff) in HANDLE_EVENT_RETRY_BACKOFFS.iter().enumerate() {
         tokio::time::sleep(*backoff).await;
-        match handle_event(db_conn, manager, envelope, broker, known).await {
+        match handle_event_inner(
+            db_conn,
+            manager,
+            envelope,
+            broker,
+            known,
+            &mut delegation_completion,
+        )
+        .await
+        {
             Ok(()) => return,
             Err(e) => {
                 let attempt_num = attempt + 2;
@@ -249,20 +271,14 @@ pub(crate) fn turn_complete_status(stop_reason: &str) -> Option<ConversationStat
 
 /// The conversation-status write a `TurnComplete` makes: the row first, then
 /// `ConversationStatusChanged`, so any subscriber that observes the event can
-/// assume the row is already at the target status. Shared by the lifecycle
-/// worker and a CLI run's fallback for a turn the worker never got; whichever
-/// claimed the turn (`SessionState::claim_turn_status`) is the one that calls
-/// it.
-pub(crate) async fn write_turn_status(
+/// assume the row is already at the target status.
+async fn write_turn_status(
     db_conn: &DatabaseConnection,
     state: &Arc<RwLock<SessionState>>,
     emitter: &EventEmitter,
     conversation_id: i32,
-    stop_reason: &str,
+    status: ConversationStatus,
 ) -> Result<(), DbError> {
-    let Some(status) = turn_complete_status(stop_reason) else {
-        return Ok(());
-    };
     conversation_service::update_status(db_conn, conversation_id, status.clone()).await?;
     emit_with_state(
         state,
@@ -282,30 +298,26 @@ pub(crate) async fn write_turn_status(
 /// [`write_turn_status`] for a turn whose connection was already dropped when
 /// its `TurnComplete` got here: written only over a row still `InProgress`.
 ///
-/// A delegation child is left alone. Its broker call is not completed on this
-/// path, so the trailing `Disconnected` cancels it — and the row has to stay in
-/// step with that (`Cancelled`), or `resume_delegation` would take it for a
-/// finished child and refuse to resume it.
+/// A dropped delegation child is written only when its terminal event was
+/// forwarded to the broker. Otherwise the broker's disconnect path owns it.
 async fn write_dropped_turn_status(
     db_conn: &DatabaseConnection,
     state: &Arc<RwLock<SessionState>>,
     emitter: &EventEmitter,
     conversation_id: i32,
-    stop_reason: &str,
+    status: ConversationStatus,
+    forwarded: bool,
 ) -> Result<(), DbError> {
     use crate::db::entities::conversation;
     use sea_orm::EntityTrait;
 
-    let Some(status) = turn_complete_status(stop_reason) else {
-        return Ok(());
-    };
-    let row = conversation::Entity::find_by_id(conversation_id)
-        .one(db_conn)
-        .await?;
-    // A delegation child's status is the delegation flow's; an ask
-    // conversation (which also has a parent) is the user's, like a root.
-    if row.is_none_or(|row| row.kind == conversation::ConversationKind::Delegate) {
-        return Ok(());
+    if !forwarded {
+        let row = conversation::Entity::find_by_id(conversation_id)
+            .one(db_conn)
+            .await?;
+        if row.is_none_or(|row| row.kind == conversation::ConversationKind::Delegate) {
+            return Ok(());
+        }
     }
     let changed = conversation_service::update_status_if(
         db_conn,
@@ -328,12 +340,24 @@ async fn write_dropped_turn_status(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_event(
     db_conn: &DatabaseConnection,
     manager: &ConnectionManager,
     envelope: &EventEnvelope,
     broker: Option<&Arc<DelegationBroker>>,
     known: Option<&ConnHandle>,
+) -> Result<(), DbError> {
+    handle_event_inner(db_conn, manager, envelope, broker, known, &mut None).await
+}
+
+async fn handle_event_inner(
+    db_conn: &DatabaseConnection,
+    manager: &ConnectionManager,
+    envelope: &EventEnvelope,
+    broker: Option<&Arc<DelegationBroker>>,
+    known: Option<&ConnHandle>,
+    delegation_completion: &mut Option<TaskStatus>,
 ) -> Result<(), DbError> {
     match &envelope.payload {
         // NOTE: parent-side `delegate_to_agent` tool_call_id capture used to
@@ -416,14 +440,13 @@ pub(crate) async fn handle_event(
             // settled from the handle the worker kept, but only off a row
             // nobody has moved since (`InProgress`): whoever dropped it may
             // have settled the row already (a CLI run's fallback leaving a
-            // user's `Completed` alone, a task cancel), and the broker is not
-            // told — its own disconnect path already answers for the child.
+            // user's `Completed` alone, a task cancel).
             let Some(((state_arc, emitter), live)) =
                 live_or_known(manager, &envelope.connection_id, known).await
             else {
                 return Ok(());
             };
-            let (conversation_id, last_text, claimed) = {
+            let (conversation_id, last_text, claimed, child_turn_key, agent_type) = {
                 let mut snap = state_arc.write().await;
                 // Re-entrant for this worker: a retry of this same envelope
                 // claims again and goes on. Only a CLI run's fallback that
@@ -433,6 +456,12 @@ pub(crate) async fn handle_event(
                     snap.conversation_id,
                     snap.last_assistant_text.clone(),
                     claimed,
+                    format!(
+                        "{}:turn:{}",
+                        envelope.connection_id,
+                        snap.turns_completed.saturating_sub(1)
+                    ),
+                    snap.agent_type,
                 )
             };
             // No conversation row bound (defensive — should never happen in
@@ -441,37 +470,47 @@ pub(crate) async fn handle_event(
             let Some(cid) = conversation_id else {
                 return Ok(());
             };
-            let status_result = if !live {
-                if claimed {
-                    write_dropped_turn_status(db_conn, &state_arc, &emitter, cid, stop_reason)
-                        .await
-                } else {
-                    Ok(())
+            // Settle the broker result and persist the child's conversation status.
+            if delegation_completion.is_none() {
+                if let Some(b) = broker {
+                    *delegation_completion = forward_turn_complete_to_broker(
+                        db_conn,
+                        b.as_ref(),
+                        cid,
+                        &envelope.connection_id,
+                        (child_turn_key, agent_type),
+                        stop_reason.as_str(),
+                        last_text,
+                    )
+                    .await?;
                 }
-            } else if claimed {
-                write_turn_status(db_conn, &state_arc, &emitter, cid, stop_reason).await
-            } else {
-                Ok(())
-            };
-            status_result?;
-            if !live {
+            }
+            if !claimed {
                 return Ok(());
             }
-
-            // If this conversation was spawned by a delegation, resolve the
-            // pending broker call. The broker maps the outcome onto the
-            // parent's `tool_use_id` via the registered `call_id`.
-            if let Some(b) = broker {
-                forward_turn_complete_to_broker(
+            let status = match *delegation_completion {
+                Some(TaskStatus::Unknown) => return Ok(()),
+                Some(TaskStatus::Canceled | TaskStatus::Failed) => {
+                    Some(ConversationStatus::Cancelled)
+                }
+                _ => turn_complete_status(stop_reason),
+            };
+            let Some(status) = status else {
+                return Ok(());
+            };
+            if live {
+                write_turn_status(db_conn, &state_arc, &emitter, cid, status).await
+            } else {
+                write_dropped_turn_status(
                     db_conn,
-                    b.as_ref(),
+                    &state_arc,
+                    &emitter,
                     cid,
-                    stop_reason.as_str(),
-                    last_text,
+                    status,
+                    delegation_completion.is_some(),
                 )
-                .await;
+                .await
             }
-            Ok(())
         }
         AcpEvent::NativeSessionTitle { title } => {
             // Live ACP session title: write it onto the bound row the moment
@@ -576,38 +615,49 @@ pub(crate) async fn handle_event(
 /// paths (`timeout` / `cancel_by_child_connection` / `cancel_by_parent`)
 /// also surface the event — see
 /// `.docs/issues/2026-05-24-delegation-termination-cascade.md`.
+/// A rejected attempt cannot write the reused child conversation.
 async fn forward_turn_complete_to_broker(
     db_conn: &DatabaseConnection,
     broker: &DelegationBroker,
     conversation_id: i32,
+    connection_id: &str,
+    child: (String, crate::models::AgentType),
     stop_reason: &str,
-    last_text: Option<String>,
-) {
-    let row = match conversation_service::get_by_id(db_conn, conversation_id).await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!(
-                "[delegation][lifecycle] couldn't fetch child conversation \
-                 {conversation_id} for outcome routing: {e}"
-            );
-            return;
+    mut last_text: Option<String>,
+) -> Result<Option<TaskStatus>, DbError> {
+    let (child_turn_key, live_agent_type) = child;
+    let (call_id, epoch, agent_type) = match broker.child_attempt(conversation_id, connection_id) {
+        Some((task_id, epoch)) => (task_id, Some(epoch), live_agent_type),
+        None => {
+            // The legacy audit link still applies to a soft-deleted child.
+            // Propagate lookup errors to the lifecycle worker's retry path.
+            use crate::db::entities::conversation::{ConversationKind, Entity};
+            let Some(row) = Entity::find_by_id(conversation_id)
+                .one(db_conn)
+                .await?
+                .filter(|row| row.kind == ConversationKind::Delegate)
+            else {
+                return Ok(None);
+            };
+            let (Some(call_id), Some(agent_type)) = (
+                row.delegation_call_id,
+                crate::models::AgentType::from_wire(&row.agent_type),
+            ) else {
+                return Ok(None);
+            };
+            if row.parent_tool_use_id.is_none() {
+                tracing::info!(
+                    conversation_id,
+                    "Delegation conversation has no parent tool-use ID"
+                );
+                return Ok(None);
+            }
+            (call_id, None, agent_type)
         }
     };
-    let call_id = match row.delegation_call_id.clone() {
-        Some(id) => id,
-        None => return, // not a delegation child; nothing to do.
-    };
-    if row.parent_tool_use_id.is_none() {
-        tracing::info!(
-            "[delegation][lifecycle] conversation {conversation_id} has \
-             delegation_call_id but no parent_tool_use_id; dropping"
-        );
-        return;
-    }
-    let agent_type = row.agent_type;
     let outcome = match stop_reason {
         "end_turn" => DelegationOutcome::Ok(DelegationSuccess {
-            text: last_text.unwrap_or_default(),
+            text: last_text.take().unwrap_or_default(),
             child_conversation_id: conversation_id,
             child_agent_type: agent_type,
             turn_count: 1,
@@ -646,7 +696,17 @@ async fn forward_turn_complete_to_broker(
             Some(conversation_id),
         ),
     };
-    broker.complete_call(&call_id, outcome).await;
+    let status = broker
+        .complete_child_turn(
+            &call_id,
+            (connection_id, epoch),
+            stop_reason.to_owned(),
+            child_turn_key,
+            last_text,
+            outcome,
+        )
+        .await;
+    Ok(Some(status))
 }
 
 /// Snapshot the connection's `(state, emitter)` into the lifecycle cache when
@@ -3649,6 +3709,7 @@ mod tests {
             workbuddy_no_auto_launch: None,
             workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            child_identity: Default::default(),
         }
     }
 
@@ -5056,6 +5117,131 @@ mod tests {
             read_row_status(&db, child.id).await,
             ConversationStatus::InProgress
         );
+    }
+
+    #[tokio::test]
+    async fn delegated_turn_complete_writes_child_status_before_disconnected() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+
+        for live in [true, false] {
+            let db = test_helpers::fresh_in_memory_db().await;
+            let folder_id = test_helpers::seed_folder(&db, "/tmp/finished-child").await;
+            let parent =
+                conversation_service::create(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+                    .await
+                    .unwrap();
+            let child = conversation_service::create_with_delegation(
+                &db.conn,
+                folder_id,
+                AgentType::Codex,
+                None,
+                None,
+                Some(crate::acp::delegation::spawner::DelegationLink {
+                    parent_conversation_id: parent.id,
+                    parent_tool_use_id: "tool".into(),
+                    delegation_call_id: "pending".into(),
+                    assistant: None,
+                }),
+            )
+            .await
+            .unwrap();
+            let id = child.id;
+            let connection_id = "delegated-child";
+            let (broker, driver) = stage_pending_delegation(connection_id, id).await;
+            let mut child: crate::db::entities::conversation::ActiveModel = child.into();
+            child.delegation_call_id = Set(broker.peek_first_pending_call_id().await);
+            child.update(&db.conn).await.unwrap();
+
+            let mgr = ConnectionManager::new();
+            let stale_id = "previous-delegation-connection";
+            let stale = (
+                fake_connection_with_state(stale_id, Some(id)).state,
+                EventEmitter::Noop,
+            );
+            let terminal = AcpEvent::TurnComplete {
+                session_id: "finished-child".into(),
+                stop_reason: "end_turn".into(),
+                agent_type: "codex".into(),
+            };
+            handle_event(
+                &db.conn,
+                &mgr,
+                &EventEnvelope {
+                    seq: 1,
+                    connection_id: stale_id.into(),
+                    payload: terminal.clone(),
+                },
+                Some(&broker),
+                Some(&stale),
+            )
+            .await
+            .unwrap();
+            assert_eq!(read_row_status(&db, id).await, ConversationStatus::InProgress);
+
+            let connection = fake_connection_with_state(connection_id, Some(id));
+            let known = (connection.state.clone(), EventEmitter::Noop);
+            mgr.connections
+                .lock()
+                .await
+                .insert(connection_id.into(), connection);
+            let mut cache = HashMap::new();
+            try_cache_link(&mut cache, &mgr, connection_id, id).await;
+            let event = EventEnvelope {
+                seq: 1,
+                connection_id: connection_id.into(),
+                payload: terminal,
+            };
+            let mut completion = None;
+            if !live {
+                mgr.connections.lock().await.remove(connection_id);
+                db.conn
+                    .execute_unprepared(
+                        "CREATE TRIGGER fail_status BEFORE UPDATE OF status ON conversation
+                         BEGIN SELECT RAISE(ABORT, 'temporary status write failure'); END",
+                    )
+                    .await
+                    .unwrap();
+                assert!(handle_event_inner(
+                    &db.conn,
+                    &mgr,
+                    &event,
+                    Some(&broker),
+                    Some(&known),
+                    &mut completion,
+                )
+                .await
+                .is_err());
+                assert_eq!(completion, Some(TaskStatus::Completed));
+                db.conn
+                    .execute_unprepared("DROP TRIGGER fail_status")
+                    .await
+                    .unwrap();
+            }
+
+            handle_event_inner(
+                &db.conn,
+                &mgr,
+                &event,
+                Some(&broker),
+                Some(&known),
+                &mut completion,
+            )
+            .await
+            .unwrap();
+            let after_turn = read_row_status(&db, id).await;
+            handle_terminal_event(&db.conn, &mut cache, connection_id)
+                .await
+                .unwrap();
+            assert_eq!(after_turn, ConversationStatus::PendingReview);
+            assert_eq!(read_row_status(&db, id).await, after_turn);
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(2), driver)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                DelegationOutcome::Ok(_)
+            ));
+        }
     }
 
     /// A dropped connection's turn writes only over a row still `InProgress`:

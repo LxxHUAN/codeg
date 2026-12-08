@@ -45,6 +45,8 @@ pub mod depth;
 #[cfg(feature = "runtime-core")]
 pub mod event_emitter;
 #[cfg(feature = "runtime-core")]
+pub(crate) mod ledger;
+#[cfg(feature = "runtime-core")]
 pub mod listener;
 #[cfg(feature = "runtime-core")]
 pub mod live_reply;

@@ -7,7 +7,6 @@ import type {
 import type { AgentType, GroupChatRoom, GroupMemberSpec } from "@/lib/types"
 import * as toolNames from "@/lib/tool-call-normalization"
 import {
-  buildConvergeNowFeedback,
   buildGroupChatInternalContext,
   createDefaultMemberSpec,
   createRoundProjectionCache,
@@ -282,16 +281,6 @@ describe("group chat orchestration prompts", () => {
     expect(custom).toContain("delegate_to_agent")
     expect(custom).toContain("get_delegation_status")
     expect(custom).not.toContain("盲评隔离")
-  })
-
-  it("builds high-priority feedback that uses only results already returned", () => {
-    const feedback = buildConvergeNowFeedback(room)
-    expect(feedback).toContain("立即收束 · 最高优先级")
-    expect(feedback).toContain(room.title)
-    expect(feedback).toContain("停止新派发和新角色阶段")
-    expect(feedback).toContain("停止等待仍在运行的成员")
-    expect(feedback).toContain(`${room.collabDir}\\index.md`)
-    expect(feedback).toContain("仍未完成的事项")
   })
 })
 

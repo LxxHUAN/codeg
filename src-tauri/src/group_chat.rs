@@ -42,10 +42,17 @@ mod admission;
 mod binding;
 mod deletion;
 mod project;
+pub(crate) mod room_run;
 mod send;
 pub(crate) use admission::{acp_connect_target, owned_acp_target, RoomAcpTarget};
 pub(crate) use binding::{rebind_folder, resume_pending_rebindings};
-pub(crate) use deletion::{delete_room_with_cleanup, resume_pending_deletions};
+#[cfg(test)]
+pub(crate) use deletion::delete_room_with_cleanup;
+pub(crate) use deletion::resume_pending_deletions;
+pub(crate) use room_run::{
+    group_chat_collect_core, group_chat_delete_room_core, group_chat_get_room_run_core,
+    group_chat_stop_round_core,
+};
 pub(crate) use send::{group_chat_send_receipt, GroupChatPrompt, GroupChatPromptSource};
 
 const PREVIEW_LIMIT: u64 = 256 * 1024;
@@ -1018,6 +1025,22 @@ async fn read_room(dir: &Path, id: &str) -> Result<GroupChatRoom, AppCommandErro
             .ok_or_else(|| room_not_found(&id))
     })
     .await
+}
+
+pub(crate) async fn lock_delegation_room(
+    data_dir: &Path,
+    room_id: &str,
+) -> Result<File, AppCommandError> {
+    let gone = |error: AppCommandError| {
+        if matches!(error.code, AppErrorCode::NotFound) {
+            command_error(DbError::RoomDeleting)
+        } else {
+            error
+        }
+    };
+    let (dir, lock) = lock_registered_room(data_dir, room_id).await.map_err(gone)?;
+    require_active(&read_room(&dir, room_id).await.map_err(gone)?)?;
+    Ok(lock)
 }
 
 fn require_active(room: &GroupChatRoom) -> Result<(), DbError> {
@@ -2320,7 +2343,7 @@ mod tests {
             Err(DbError::NotFound(_))
         ));
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
-        delete_room_with_cleanup(
+        let error = delete_room_with_cleanup(
             db.conn,
             EventEmitter::Noop,
             crate::acp::manager::ConnectionManager::new(),
@@ -2328,7 +2351,8 @@ mod tests {
             id.into(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
+        assert!(matches!(error.code, AppErrorCode::NotFound));
         assert!(matches!(
             sync_task(
                 data,

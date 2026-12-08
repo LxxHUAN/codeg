@@ -25,6 +25,7 @@ import type {
   DbConversationDetail,
   EventEnvelope,
   GroupChatRoom,
+  GroupChatRunSnapshot,
   GroupChatSendReceipt,
   MessageTurn,
 } from "@/lib/types"
@@ -54,6 +55,12 @@ const mock = vi.hoisted(() => ({
   delegation: vi.fn(),
   update: vi.fn(),
   rebind: vi.fn(),
+  getRoomRun: vi.fn(),
+  collect: vi.fn(),
+  stopRound: vi.fn(),
+  runListeners: new Set<(event: { roomId: string }) => void>(),
+  roomsChanged: new Set<() => void>(),
+  transportReady: new Set<() => void>(),
   searchFiles: vi.fn<typeof import("@/lib/api").searchWorkspaceFiles>(),
   fetchFolders: vi.fn(),
   create: vi.fn(),
@@ -93,6 +100,9 @@ vi.mock("@/lib/api", () => ({
   groupChatSyncTask: mock.sync,
   groupChatUpdateRoom: mock.update,
   groupChatRebindFolder: mock.rebind,
+  groupChatGetRoomRun: mock.getRoomRun,
+  groupChatCollect: mock.collect,
+  groupChatStopRound: mock.stopRound,
   searchWorkspaceFiles: mock.searchFiles,
   ensureGroupChatBinding: mock.bind,
   getExistingGroupChatBinding: mock.existingBinding,
@@ -106,6 +116,25 @@ vi.mock("@/lib/api", () => ({
   getFolderConversationTurns: vi.fn(),
   submitSessionFeedback: mock.feedback,
   openSettingsWindow: mock.settings,
+}))
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  subscribe: async (
+    event: string,
+    handler: (event: { roomId: string } | null) => void
+  ) => {
+    if (event === "group-chat://run-changed") {
+      mock.runListeners.add(handler)
+      return () => mock.runListeners.delete(handler)
+    }
+    const listener = () => handler(null)
+    if (event === "group-chat://rooms-changed") mock.roomsChanged.add(listener)
+    return () => mock.roomsChanged.delete(listener)
+  },
+  onTransportReady: (handler: () => void) => {
+    mock.transportReady.add(handler)
+    return () => mock.transportReady.delete(handler)
+  },
 }))
 vi.mock("@/contexts/acp-connections-context", () => ({
   useAcpActions: () => mock.actions,
@@ -171,10 +200,7 @@ vi.mock("@/lib/group-chat-prompt", async (importOriginal) => {
     buildGroupChatInternalContext: vi.fn(actual.buildGroupChatInternalContext),
   }
 })
-import {
-  buildGroupChatInternalContext,
-  buildConvergeNowFeedback,
-} from "@/lib/group-chat-prompt"
+import { buildGroupChatInternalContext } from "@/lib/group-chat-prompt"
 
 const room: GroupChatRoom = {
   id: "engineering",
@@ -211,6 +237,25 @@ const room: GroupChatRoom = {
 }
 const otherRoom = { ...room, id: "other", title: "Design" }
 const roomKey = "group-chat:engineering"
+const activeRun: GroupChatRunSnapshot = {
+  runId: "engineering-first",
+  generation: "9007199254740992",
+  stateRev: "9007199254740992",
+  state: "active",
+  remainingCount: 2,
+}
+
+function deferredRun() {
+  let resolve!: (run: GroupChatRunSnapshot) => void
+  const promise = new Promise<GroupChatRunSnapshot>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+function emitRunChange(roomId: string) {
+  for (const listener of mock.runListeners) listener({ roomId })
+}
 
 const connectionStoreMethods = {
   getConnection: (key: string) => mock.connections.get(key),
@@ -463,6 +508,9 @@ beforeEach(() => {
   })
   mock.update.mockResolvedValue({ ...room, conversationId: 17 })
   mock.rebind.mockReset()
+  mock.getRoomRun.mockReset().mockResolvedValue(null)
+  mock.collect.mockReset()
+  mock.stopRound.mockReset()
   mock.searchFiles.mockReset().mockResolvedValue([])
   mock.history.mockImplementation(async (id: number) => history(id))
 })
@@ -475,6 +523,9 @@ afterEach(() => {
   mock.listeners.clear()
   mock.sinks.clear()
   mock.eventHandlers.clear()
+  mock.runListeners.clear()
+  mock.roomsChanged.clear()
+  mock.transportReady.clear()
 })
 describe("group chat workbench", () => {
   it.each(["stale", "projected"])("syncs room binding (%s)", async (state) => {
@@ -1171,6 +1222,142 @@ describe("group chat workbench", () => {
       await screen.findByRole("heading", { name: "Design" })
     ).toBeInTheDocument()
     expect(mock.deleteRoom).toHaveBeenCalledWith(room.id)
+  })
+
+  it("reconciles a 409 deletion when the backend invalidates the room list", async () => {
+    const other = { ...room, id: "other", title: "Design" }
+    mock.list.mockResolvedValue([room, other])
+    mock.deleteRoom.mockRejectedValueOnce({
+      code: "room_deleting",
+      message: "Group chat deletion in progress",
+    })
+    const view = mount()
+    fireEvent.click(
+      await screen.findByRole("button", { name: "删除 Engineering" })
+    )
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "删除" })
+    )
+    expect(await screen.findByText("正在删除群聊…")).toBeVisible()
+    expect(mock.actions.disconnect).not.toHaveBeenCalled()
+
+    mock.list.mockResolvedValue([other])
+    await act(async () => {
+      for (const listener of mock.roomsChanged) listener()
+    })
+    expect(
+      await screen.findByRole("heading", { name: "Design" })
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: "删除 Engineering" })
+    ).toBeNull()
+    expect(screen.queryByText("正在删除群聊…")).toBeNull()
+    expect(mock.actions.disconnect).toHaveBeenCalledWith(roomKey)
+    expect(mock.actions.disconnect).toHaveBeenCalledTimes(1)
+    expect(mock.deleteRoom).toHaveBeenCalledTimes(1)
+    view.unmount()
+    expect(mock.roomsChanged.size).toBe(0)
+  })
+
+  it("retries a failed room list invalidation while a deletion is pending", async () => {
+    mock.deleteRoom.mockRejectedValueOnce({
+      code: "room_deleting",
+      message: "Group chat deletion in progress",
+    })
+    mount()
+    fireEvent.click(
+      await screen.findByRole("button", { name: "删除 Engineering" })
+    )
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole("dialog")).getByRole("button", { name: "删除" })
+      )
+    })
+    expect(screen.getByText("正在删除群聊…")).toBeVisible()
+
+    vi.useFakeTimers()
+    try {
+      const invalidate = async () => {
+        mock.list.mockRejectedValueOnce(new Error("temporary list failure"))
+        await act(async () => {
+          for (const listener of mock.roomsChanged) listener()
+        })
+      }
+      const backoff = () => act(() => vi.advanceTimersByTimeAsync(2000))
+      mock.list.mockResolvedValue([])
+      await invalidate()
+      expect(screen.getByText("正在删除群聊…")).toBeVisible()
+      await backoff()
+
+      expect(
+        screen.queryByRole("button", { name: "删除 Engineering" })
+      ).toBeNull()
+      expect(mock.actions.disconnect).toHaveBeenCalledExactlyOnceWith(roomKey)
+      const queries = mock.list.mock.calls.length
+
+      // The next invalidation still fetches, but the failed fetch has no pending deletion.
+      await invalidate()
+      await backoff()
+      expect(mock.list).toHaveBeenCalledTimes(queries + 1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("handles a deletion event that arrives before the 409 reply", async () => {
+    const other = { ...room, id: "other", title: "Design" }
+    let rejectDelete!: (reason: unknown) => void
+    mock.list.mockResolvedValue([room, other])
+    mock.deleteRoom.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectDelete = reject
+        })
+    )
+    mount()
+    fireEvent.click(
+      await screen.findByRole("button", { name: "删除 Engineering" })
+    )
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "删除" })
+    )
+
+    mock.list.mockResolvedValue([other])
+    await act(async () => {
+      for (const listener of mock.roomsChanged) listener()
+    })
+    expect(mock.actions.disconnect).toHaveBeenCalledWith(roomKey)
+    await act(async () => {
+      rejectDelete({ code: "room_deleting", message: "Deleting" })
+    })
+    expect(await screen.findByRole("heading", { name: "Design" })).toBeVisible()
+    expect(screen.queryByText("正在删除群聊…")).toBeNull()
+    expect(mock.actions.disconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("reconciles a pending deletion that finished while the page was unmounted", async () => {
+    const other = { ...room, id: "other", title: "Design" }
+    mock.list.mockResolvedValue([room, other])
+    mock.deleteRoom.mockRejectedValueOnce({
+      code: "room_deleting",
+      message: "Deleting",
+    })
+    const view = mount()
+    fireEvent.click(
+      await screen.findByRole("button", { name: "删除 Engineering" })
+    )
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "删除" })
+    )
+    expect(await screen.findByText("正在删除群聊…")).toBeVisible()
+    view.unmount()
+    expect(mock.roomsChanged.size).toBe(0)
+
+    mock.list.mockResolvedValue([other])
+    mount()
+    expect(await screen.findByRole("heading", { name: "Design" })).toBeVisible()
+    expect(mock.actions.disconnect).toHaveBeenCalledTimes(1)
+    expect(mock.actions.disconnect).toHaveBeenCalledWith(roomKey)
   })
 
   it("keeps a deleting room blocked until the receipt, then disconnects and clears its runtime", async () => {
@@ -1917,44 +2104,165 @@ describe("group chat workbench", () => {
     expect(mock.create).not.toHaveBeenCalled()
     expect(mock.bind).toHaveBeenCalledTimes(2)
   })
-  it("resumes the stored session and keeps feedback pending until consumed and the turn completes", async () => {
+  it("collects the durable round without a frontend feedback channel and restores progress on reopen", async () => {
     mock.list.mockResolvedValue([{ ...room, conversationId: 17 }])
-    mock.actions.connect.mockImplementation(async (key) => {
-      setConnection({ status: "prompting" }, key)
+    mock.getRoomRun.mockResolvedValue(activeRun)
+    const collecting: GroupChatRunSnapshot = {
+      ...activeRun,
+      stateRev: "9007199254740993",
+      state: "collecting",
+    }
+    mock.collect.mockImplementation(async () => {
+      mock.getRoomRun.mockResolvedValue(collecting)
+      return collecting
     })
-    mock.feedback.mockResolvedValue({ id: "note", status: "pending" })
-    mount()
+    const page = mount()
     fireEvent.click(await screen.findByRole("button", { name: "立即收束" }))
-    expect(mock.actions.connect).toHaveBeenCalledWith(
-      "group-chat:engineering",
-      "codex",
-      room.workspacePath,
-      "existing",
-      17
-    )
-    expect(mock.feedback).toHaveBeenCalledWith(
-      "acp-7",
-      buildConvergeNowFeedback(room),
-      undefined
-    )
-    expect(await screen.findByText(/待主 Agent 读取/)).toBeInTheDocument()
-    expect(screen.queryByText("已收束")).toBeNull()
-    act(() =>
-      emit({
-        type: "feedback_consumed",
-        ids: ["note"],
-        seq: 1,
-        connection_id: "acp-7",
-        delivered_at: "now",
+    expect(mock.collect).toHaveBeenCalledWith({
+      roomId: room.id,
+      runId: "engineering-first",
+      generation: "9007199254740992",
+      requestId: expect.any(String),
+    })
+    expect(await screen.findByText(/正在收束.*剩余在途.*2/)).toBeInTheDocument()
+    expect(mock.feedback).not.toHaveBeenCalled()
+    expect(screen.getByRole("button", { name: "立即收束" })).toBeDisabled()
+
+    page.unmount()
+    mount()
+    expect(await screen.findByText(/正在收束.*剩余在途.*2/)).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "停止本轮" })).toBeEnabled()
+  })
+
+  it("refreshes the run after a send even if it missed the change event", async () => {
+    mount()
+    await screen.findByRole("textbox")
+    await waitFor(() => expect(mock.getRoomRun).toHaveBeenCalledWith(room.id))
+    mock.actions.sendPrompt.mockImplementationOnce(async () => {
+      mock.getRoomRun.mockResolvedValue(activeRun)
+      return true
+    })
+    submit("Start a round")
+    expect(
+      await screen.findByRole("button", { name: "停止本轮" })
+    ).toBeEnabled()
+  })
+
+  it.each(["room_collecting", "room_stopping"])(
+    "restores the composer draft after a %s send rejection",
+    async (code) => {
+      mock.actions.sendPrompt.mockRejectedValueOnce({
+        code,
+        message: "The room is finishing its previous round",
       })
+      mount()
+      await screen.findByRole("textbox")
+      const input = submit("Keep this while the round finishes")
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "The room is finishing its previous round"
+      )
+      expect(input).toHaveValue("Keep this while the round finishes")
+      expect(input).toBeEnabled()
+      expect(mock.receipt).not.toHaveBeenCalled()
+    }
+  )
+
+  it("keeps a late response for the previous room out of the selected room", async () => {
+    const { promise, resolve } = deferredRun()
+    mock.list.mockResolvedValue([room, otherRoom])
+    mock.getRoomRun.mockImplementation((id: string) =>
+      id === room.id
+        ? promise
+        : Promise.resolve({ ...activeRun, runId: "design-first" })
     )
-    expect(screen.getByRole("status")).toHaveTextContent(
-      messages.LiveFeedback.delivered
+    mount()
+    await waitFor(() => expect(mock.getRoomRun).toHaveBeenCalledWith(room.id))
+    fireEvent.click(screen.getByRole("button", { name: /^Design/ }))
+    const stop = await screen.findByRole("button", { name: "停止本轮" })
+    mock.stopRound.mockResolvedValue({
+      ...activeRun,
+      runId: "design-first",
+      state: "stopped",
+      stateRev: "9007199254740993",
+      remainingCount: 0,
+    })
+    await act(async () => resolve({ ...activeRun, state: "collecting" }))
+    expect(screen.queryByText(/正在收束/)).not.toBeInTheDocument()
+    fireEvent.click(stop)
+    expect(mock.stopRound).toHaveBeenCalledWith(
+      expect.objectContaining({ roomId: otherRoom.id, runId: "design-first" })
     )
-    const before = mock.wiki.mock.calls.length
-    await endTurn()
-    expect(screen.getByRole("status")).toHaveTextContent("已收束")
-    expect(mock.wiki.mock.calls.length).toBe(before + 1)
+    expect(await screen.findByText("本轮已停止")).toBeInTheDocument()
+  })
+
+  it("coalesces a burst of run changes into a single follow-up read for the visible room", async () => {
+    mock.getRoomRun.mockResolvedValue(activeRun)
+    mount()
+    await screen.findByRole("button", { name: "停止本轮" })
+    const { promise, resolve } = deferredRun()
+    mock.getRoomRun.mockReturnValueOnce(promise)
+    const before = mock.getRoomRun.mock.calls.length
+    act(() => emitRunChange(otherRoom.id))
+    expect(mock.getRoomRun).toHaveBeenCalledTimes(before)
+    act(() => {
+      emitRunChange(room.id)
+      emitRunChange(room.id)
+      emitRunChange(room.id)
+    })
+    expect(mock.getRoomRun).toHaveBeenCalledTimes(before + 1)
+    await act(async () => resolve(activeRun))
+    expect(mock.getRoomRun).toHaveBeenCalledTimes(before + 2)
+  })
+
+  it("refreshes a visible open round at a low frequency until the round stops", async () => {
+    mock.getRoomRun.mockResolvedValue(activeRun)
+    const hidden = vi.spyOn(document, "hidden", "get")
+    vi.useFakeTimers()
+    try {
+      await act(async () => {
+        mount()
+      })
+      expect(screen.getByRole("button", { name: "停止本轮" })).toBeEnabled()
+      const before = mock.getRoomRun.mock.calls.length
+      const stopping: GroupChatRunSnapshot = {
+        ...activeRun,
+        state: "stopping",
+        stateRev: "9007199254740993",
+      }
+      mock.getRoomRun.mockResolvedValue(stopping)
+      await act(async () => vi.advanceTimersByTimeAsync(3999))
+      expect(mock.getRoomRun).toHaveBeenCalledTimes(before)
+      await act(async () => vi.advanceTimersByTimeAsync(1))
+      expect(screen.getByText(/正在停止.*剩余在途.*2/)).toBeInTheDocument()
+
+      mock.getRoomRun.mockResolvedValue({ ...stopping, remainingCount: 1 })
+      await act(async () => vi.advanceTimersByTimeAsync(4000))
+      expect(screen.getByText(/正在停止.*剩余在途.*1/)).toBeInTheDocument()
+
+      hidden.mockReturnValue(true)
+      act(() => document.dispatchEvent(new Event("visibilitychange")))
+      const whileHidden = mock.getRoomRun.mock.calls.length
+      await act(async () => vi.advanceTimersByTimeAsync(8000))
+      expect(mock.getRoomRun).toHaveBeenCalledTimes(whileHidden)
+
+      hidden.mockReturnValue(false)
+      mock.getRoomRun.mockResolvedValue({
+        ...stopping,
+        state: "stopped",
+        stateRev: "9007199254740994",
+        remainingCount: 0,
+      })
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"))
+      })
+      expect(screen.getByText("本轮已停止")).toBeInTheDocument()
+      await act(async () => vi.advanceTimersByTimeAsync(8000))
+      expect(mock.getRoomRun).toHaveBeenCalledTimes(whileHidden + 1)
+    } finally {
+      cleanup()
+      hidden.mockRestore()
+      vi.useRealTimers()
+    }
   })
 
   it("submits plain Enter once and recognizes a member before a newline", async () => {
@@ -2421,56 +2729,67 @@ describe("group chat workbench", () => {
     )
   })
 
-  it("gates wrap-up on the current connection and a live feedback channel while leaving Stop available", async () => {
-    mock.snapshot.mockResolvedValue({
-      feedback: [],
-      feedback_tool_available: false,
-      native_steering_available: true,
+  it("stops while collect is pending and follows the authoritative remaining count", async () => {
+    const { promise, resolve } = deferredRun()
+    mock.getRoomRun.mockResolvedValue(activeRun)
+    mock.collect.mockReturnValue(promise)
+    const stopping: GroupChatRunSnapshot = {
+      ...activeRun,
+      stateRev: "9007199254740994",
+      state: "stopping",
+    }
+    mock.stopRound.mockImplementation(async () => {
+      mock.getRoomRun.mockResolvedValue(stopping)
+      return stopping
     })
     mount()
-    await screen.findByRole("textbox")
-    act(() => setConnection({ status: "prompting" }))
-    expect(
-      await screen.findByRole("button", { name: "立即收束" })
-    ).toBeEnabled()
-    mock.snapshot.mockResolvedValue({
-      feedback: [],
-      feedback_tool_available: false,
-      native_steering_available: false,
+    const collect = await screen.findByRole("button", { name: "立即收束" })
+    const stop = screen.getByRole("button", { name: "停止本轮" })
+    fireEvent.click(collect)
+    fireEvent.click(collect)
+    expect(mock.collect).toHaveBeenCalledTimes(1)
+    expect(collect).toBeDisabled()
+    expect(stop).toBeEnabled()
+    fireEvent.click(stop)
+    expect(mock.stopRound).toHaveBeenCalledWith({
+      roomId: room.id,
+      runId: "engineering-first",
+      generation: "9007199254740992",
+      requestId: expect.any(String),
     })
+    expect(mock.actions.cancel).not.toHaveBeenCalled()
+    expect(mock.stopRound.mock.lastCall?.[0].requestId).not.toBe(
+      mock.collect.mock.lastCall?.[0].requestId
+    )
+    expect(await screen.findByText(/正在停止.*剩余在途.*2/)).toBeInTheDocument()
     await act(async () =>
-      emit({
-        type: "feedback_consumed",
-        connection_id: "acp-7",
-        delivered_at: "",
-        ids: ["other-view"],
-        seq: 2,
+      resolve({
+        ...activeRun,
+        stateRev: "9007199254740993",
+        state: "collecting",
       })
     )
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", { name: "立即收束" })
-      ).not.toBeInTheDocument()
-    )
-    const stop = messages.Folder.chat.asyncTasks.stop
-    expect(screen.getByRole("button", { name: stop })).toBeEnabled()
+    expect(stop).toBeDisabled()
+    expect(screen.queryByText(/正在收束/)).not.toBeInTheDocument()
 
-    mock.snapshot.mockResolvedValue({
-      feedback: [],
-      feedback_tool_available: true,
-      native_steering_available: false,
+    mock.getRoomRun.mockResolvedValue({
+      ...stopping,
+      stateRev: "9007199254740995",
+      remainingCount: 1,
     })
-    act(() =>
-      setConnection({ connectionId: "replacement", status: "prompting" })
-    )
-    expect(
-      await screen.findByRole("button", { name: "立即收束" })
-    ).toBeEnabled()
-    act(() => setConnection({ isViewer: true }))
-    expect(
-      screen.queryByRole("button", { name: "立即收束" })
-    ).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: stop })).toBeEnabled()
+    act(() => emitRunChange(room.id))
+    expect(await screen.findByText(/正在停止.*剩余在途.*1/)).toBeInTheDocument()
+    mock.getRoomRun.mockResolvedValue({
+      ...stopping,
+      stateRev: "9007199254740996",
+      state: "stopped",
+      remainingCount: 0,
+    })
+    act(() => {
+      for (const ready of mock.transportReady) ready()
+    })
+    expect(await screen.findByText("本轮已停止")).toBeInTheDocument()
+    expect(stop).not.toBeInTheDocument()
   })
 
   it("joins a connection attempt while the old connection still shows an error", async () => {
@@ -3235,33 +3554,84 @@ describe("group chat workbench", () => {
     expectSettled()
   })
 
-  it("keeps a late feedback response from marking the next turn as converged", async () => {
-    let feedbackDelivered: () => void = () => {}
-    mock.feedback.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          feedbackDelivered = () =>
-            resolve({ id: "first-note", status: "delivered" })
-        })
-    )
+  it("keeps an old control response from replacing a newer round", async () => {
+    const { promise, resolve } = deferredRun()
+    mock.getRoomRun.mockResolvedValue(activeRun)
+    mock.collect.mockReturnValue(promise)
     mount()
-    await screen.findByRole("textbox")
-    submit("first turn")
-    await waitFor(() =>
-      expect(runtimeSession()?.syncState).toBe("awaiting_persist")
+    const collect = await screen.findByRole("button", { name: "立即收束" })
+    fireEvent.click(collect)
+    mock.getRoomRun.mockResolvedValue({
+      ...activeRun,
+      runId: "engineering-second",
+      generation: "9007199254740993",
+      stateRev: "9007199254740994",
+    })
+    act(() => emitRunChange(room.id))
+    await waitFor(() => expect(collect).toBeEnabled())
+    await act(async () =>
+      resolve({
+        ...activeRun,
+        state: "collecting",
+        stateRev: "9007199254740993",
+      })
     )
-    act(() => setConnection({ status: "prompting" }))
-    fireEvent.click(screen.getByRole("button", { name: "立即收束" }))
-    await endTurn("cancelled")
-    submit("second turn")
-    await waitFor(() =>
-      expect(mock.actions.sendPrompt).toHaveBeenCalledTimes(2)
+    expect(collect).toBeEnabled()
+    expect(screen.queryByText(/正在收束/)).not.toBeInTheDocument()
+    mock.collect.mockResolvedValue({
+      ...activeRun,
+      runId: "engineering-second",
+      generation: "9007199254740993",
+      stateRev: "9007199254740995",
+      state: "collecting",
+    })
+    fireEvent.click(collect)
+    expect(mock.collect).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        runId: "engineering-second",
+        generation: "9007199254740993",
+      })
     )
-    act(() => setConnection({ status: "prompting" }))
-    await act(async () => feedbackDelivered())
-    expect(screen.getByRole("button", { name: "立即收束" })).toBeEnabled()
-    await endTurn("end_turn", 3)
-    expect(screen.queryByText("已收束")).not.toBeInTheDocument()
+    expect(await screen.findByText(/正在收束/)).toBeInTheDocument()
+  })
+
+  it("does not retarget a click from the previous round to an undisplayed round", async () => {
+    mock.getRoomRun.mockResolvedValue(activeRun)
+    mount()
+    const collect = await screen.findByRole("button", { name: "立即收束" })
+    const { promise, resolve } = deferredRun()
+    mock.getRoomRun.mockReturnValueOnce(promise)
+    await act(async () => {
+      emitRunChange(room.id)
+      resolve({
+        ...activeRun,
+        runId: "engineering-second",
+        generation: "9007199254740993",
+        stateRev: "9007199254740994",
+      })
+      await promise
+      // The state update is queued, so this handler still belongs to the first round.
+      fireEvent.click(collect)
+    })
+    expect(mock.collect).not.toHaveBeenCalled()
+  })
+
+  it("reuses the operation ID when retrying a collect whose response was lost", async () => {
+    mock.getRoomRun.mockResolvedValue(activeRun)
+    mock.collect.mockRejectedValueOnce(new Error("Connection lost"))
+    mock.collect.mockResolvedValue({
+      ...activeRun,
+      stateRev: "9007199254740993",
+      state: "collecting",
+    })
+    mount()
+    const collect = await screen.findByRole("button", { name: "立即收束" })
+    fireEvent.click(collect)
+    expect(await screen.findByText("Connection lost")).toBeInTheDocument()
+    fireEvent.click(collect)
+    expect(mock.collect.mock.calls[1]).toEqual(mock.collect.mock.calls[0])
+    expect(await screen.findByText(/正在收束/)).toBeInTheDocument()
+    expect(screen.queryByText("Connection lost")).not.toBeInTheDocument()
   })
 
   it("does not reopen a completed partial reply if another chunk arrives after the error", async () => {
@@ -3299,7 +3669,6 @@ describe("group chat workbench", () => {
   })
 
   it("rolls back auth_required, reconnects, and resends the restored first turn into the runtime timeline", async () => {
-    mock.feedback.mockResolvedValue({ id: "note", status: "delivered" })
     mount()
     await screen.findByRole("textbox")
     submit("@Reviewer\ncheck access")
@@ -3313,10 +3682,6 @@ describe("group chat workbench", () => {
       content: [],
     }
     act(() => setConnection({ status: "prompting", liveMessage: emptyReply }))
-    fireEvent.click(await screen.findByRole("button", { name: "立即收束" }))
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      messages.LiveFeedback.delivered
-    )
     act(() =>
       setConnection({
         liveMessage: {
@@ -3335,10 +3700,6 @@ describe("group chat workbench", () => {
     expect(runtimeSession()?.liveMessage).toBeNull()
     expect(getTimelineTurns(17)).toEqual([])
     expect(getInput()).toHaveValue("@Reviewer\ncheck access")
-    expect(screen.getByRole("status")).toHaveTextContent(
-      messages.LiveFeedback.turnEnded
-    )
-    expect(screen.queryByText("已收束")).not.toBeInTheDocument()
     const handler = latestFailureHandler()
     expect(handler).toBeDefined()
     act(() => handler?.("login"))

@@ -4,10 +4,14 @@ use tauri::{AppHandle, Manager};
 
 use crate::{
     app_error::AppCommandError,
-    group_chat::{self, run_blocking},
+    group_chat::{
+        self,
+        room_run::{parse_control_request, GroupChatRuntime},
+        run_blocking,
+    },
     models::group_chat::{
         CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatBinding,
-        GroupChatRoom, GroupChatSendReceipt, RebindGroupChatFolderRequest,
+        GroupChatRoom, GroupChatRunStatus, GroupChatSendReceipt, RebindGroupChatFolderRequest,
         RebindGroupChatFolderResponse, SyncGroupTaskRequest, SyncGroupTaskResponse,
         UpdateGroupChatRoomRequest, WorkBuddyExpertTeamTemplate,
     },
@@ -98,15 +102,53 @@ pub async fn group_chat_delete_room(
     db: tauri::State<'_, crate::db::AppDatabase>,
     manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
 ) -> Result<(), AppCommandError> {
-    let dir = data_dir(&app)?;
-    group_chat::delete_room_with_cleanup(
-        db.conn.clone(),
-        crate::web::event_bridge::EventEmitter::from_app(&app),
-        manager.clone_ref(),
-        dir,
-        id,
-    )
-    .await
+    group_chat::group_chat_delete_room_core(room_runtime(&app, &db, &manager)?, id).await
+}
+
+fn room_runtime(
+    app: &AppHandle,
+    db: &crate::db::AppDatabase,
+    manager: &crate::acp::manager::ConnectionManager,
+) -> Result<GroupChatRuntime, AppCommandError> {
+    Ok(GroupChatRuntime {
+        conn: db.conn.clone(),
+        emitter: crate::web::event_bridge::EventEmitter::from_app(app),
+        manager: manager.clone_ref(),
+        data_dir: data_dir(app)?,
+        web: false,
+    })
+}
+
+#[tauri::command]
+pub async fn group_chat_get_room_run(
+    app: AppHandle,
+    room_id: String,
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
+) -> Result<Option<GroupChatRunStatus>, AppCommandError> {
+    group_chat::group_chat_get_room_run_core(room_runtime(&app, &db, &manager)?, room_id).await
+}
+
+#[tauri::command]
+pub async fn group_chat_collect(
+    app: AppHandle,
+    request: Option<serde_json::Value>,
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
+) -> Result<GroupChatRunStatus, AppCommandError> {
+    let request = parse_control_request(request)?;
+    group_chat::group_chat_collect_core(room_runtime(&app, &db, &manager)?, request).await
+}
+
+#[tauri::command]
+pub async fn group_chat_stop_round(
+    app: AppHandle,
+    request: Option<serde_json::Value>,
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
+) -> Result<GroupChatRunStatus, AppCommandError> {
+    let request = parse_control_request(request)?;
+    group_chat::group_chat_stop_round_core(room_runtime(&app, &db, &manager)?, request).await
 }
 
 #[tauri::command]

@@ -11,9 +11,11 @@
 //! the manager's surface area contiguous.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use super::ledger::DelegationAttempt;
 use crate::models::agent::AgentType;
 
 /// Identifies a delegation call across the broker, the ACP layer, and the DB.
@@ -54,6 +56,8 @@ pub enum SpawnerError {
     Disconnect(String),
     #[error("cancel failed: {0}")]
     Cancel(String),
+    #[error(transparent)]
+    Admission(#[from] crate::app_error::AppCommandError),
 }
 
 /// Result of [`ConnectionSpawner::spawn_for_resume`]: the connection now
@@ -123,6 +127,7 @@ pub trait ConnectionSpawner: Send + Sync {
         working_dir: Option<String>,
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
+        attempt: Option<Arc<DelegationAttempt>>,
     ) -> Result<String, SpawnerError>;
 
     /// Send the delegation task as the child's first prompt. The
@@ -140,6 +145,7 @@ pub trait ConnectionSpawner: Send + Sync {
         task: String,
         link: DelegationLink,
         brief: Option<String>,
+        attempt: Option<Arc<DelegationAttempt>>,
     ) -> Result<i32, SpawnerError>;
 
     /// Re-spawn a connection for an INTERRUPTED delegation child, resuming the
@@ -150,6 +156,7 @@ pub trait ConnectionSpawner: Send + Sync {
     /// The returned [`ResumedSpawn::reused`] records whether the manager
     /// dedup-reused an already-live connection instead of spawning — the
     /// broker's failure teardown must not disconnect a reused one.
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_for_resume(
         &self,
         parent_connection_id: &str,
@@ -158,6 +165,7 @@ pub trait ConnectionSpawner: Send + Sync {
         external_session_id: &str,
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
+        attempt: Option<Arc<DelegationAttempt>>,
     ) -> Result<ResumedSpawn, SpawnerError>;
 
     /// Send the resume continuation prompt into the child's EXISTING
@@ -176,6 +184,7 @@ pub trait ConnectionSpawner: Send + Sync {
         folder_id: i32,
         child_conversation_id: i32,
         brief: Option<String>,
+        attempt: Option<Arc<DelegationAttempt>>,
     ) -> Result<(), SpawnerError>;
 
     /// Whether any live connection is currently bound to `conversation_id`.
@@ -192,6 +201,10 @@ pub trait ConnectionSpawner: Send + Sync {
     /// resolved (or failed) the pending call, to enforce v1's one-shot
     /// semantics.
     async fn disconnect(&self, conn_id: &str) -> Result<(), SpawnerError>;
+
+    async fn disconnect_and_wait(&self, conn_id: &str) -> Result<(), SpawnerError> {
+        self.disconnect(conn_id).await
+    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -334,6 +347,7 @@ pub mod mock {
             working_dir: Option<String>,
             preferred_mode_id: Option<String>,
             preferred_config_values: BTreeMap<String, String>,
+            _attempt: Option<Arc<DelegationAttempt>>,
         ) -> Result<String, SpawnerError> {
             self.spawn_args.lock().await.push(SpawnCallArgs {
                 parent_connection_id: parent_connection_id.to_string(),
@@ -362,6 +376,7 @@ pub mod mock {
             task: String,
             link: DelegationLink,
             brief: Option<String>,
+            _attempt: Option<Arc<DelegationAttempt>>,
         ) -> Result<i32, SpawnerError> {
             self.send_args.lock().await.push(SendCallArgs {
                 conn_id: conn_id.to_string(),
@@ -391,22 +406,24 @@ pub mod mock {
             external_session_id: &str,
             preferred_mode_id: Option<String>,
             preferred_config_values: BTreeMap<String, String>,
+            _attempt: Option<Arc<DelegationAttempt>>,
         ) -> Result<ResumedSpawn, SpawnerError> {
-            self.resume_spawn_args.lock().await.push(ResumeSpawnCallArgs {
-                parent_connection_id: parent_connection_id.to_string(),
-                agent_type,
-                working_dir,
-                external_session_id: external_session_id.to_string(),
-                preferred_mode_id,
-                preferred_config_values,
-            });
+            self.resume_spawn_args
+                .lock()
+                .await
+                .push(ResumeSpawnCallArgs {
+                    parent_connection_id: parent_connection_id.to_string(),
+                    agent_type,
+                    working_dir,
+                    external_session_id: external_session_id.to_string(),
+                    preferred_mode_id,
+                    preferred_config_values,
+                });
             self.resume_spawn_results
                 .lock()
                 .await
                 .pop_front()
-                .unwrap_or_else(|| {
-                    Err(SpawnerError::Spawn("no queued resume spawn result".into()))
-                })
+                .unwrap_or_else(|| Err(SpawnerError::Spawn("no queued resume spawn result".into())))
         }
 
         async fn send_resume_prompt(
@@ -416,6 +433,7 @@ pub mod mock {
             folder_id: i32,
             child_conversation_id: i32,
             brief: Option<String>,
+            _attempt: Option<Arc<DelegationAttempt>>,
         ) -> Result<(), SpawnerError> {
             self.resume_send_args.lock().await.push(ResumeSendCallArgs {
                 conn_id: conn_id.to_string(),
@@ -475,12 +493,20 @@ pub mod mock {
                     Some("/tmp".into()),
                     None,
                     BTreeMap::new(),
+                    None,
                 )
                 .await
                 .unwrap();
             assert_eq!(r1, "child-1");
             let r2 = m
-                .spawn("parent-1", AgentType::Codex, None, None, BTreeMap::new())
+                .spawn(
+                    "parent-1",
+                    AgentType::Codex,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    None,
+                )
                 .await
                 .unwrap_err();
             assert!(matches!(r2, SpawnerError::Spawn(_)));
@@ -496,6 +522,7 @@ pub mod mock {
                     None,
                     None,
                     BTreeMap::new(),
+                    None,
                 )
                 .await
                 .unwrap_err();
@@ -517,6 +544,7 @@ pub mod mock {
                 Some("/work".into()),
                 Some("auto".into()),
                 cfg.clone(),
+                None,
             )
             .await
             .unwrap();

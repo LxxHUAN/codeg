@@ -13614,6 +13614,7 @@
     "sendDeliveryUnknown": "La remise est non confirmée. Vérifiez la conversation avant de renvoyer la demande.",
     "checkSendReceipt": "Vérifier l’état de l’envoi",
     "convergeNow": "Conclure maintenant",
+    "stopRound": "Arrêter le tour",
     "rooms": "Salons",
     "roomTitle": "Nom du salon",
     "lead": "Responsable",
@@ -13636,8 +13637,11 @@
     "maxRounds": "Nombre maximal de tours",
     "executionPolicy": "Mode d’exécution",
     "inSessionOnly": "Cet agent ne peut pas déléguer à des sous-agents. L’équipe d’experts travaille dans la même session.",
-    "feedbackQueued": "Demande de clôture en attente",
-    "converged": "Terminé",
+    "collectingRound": "Clôture en cours",
+    "stoppingRound": "Arrêt du tour en cours",
+    "stoppedRound": "Tour arrêté",
+    "roundRemaining": "Tâches restantes : {count, number}",
+    "roundControlFailed": "Impossible de mettre à jour le tour.",
     "placeholder": "L’espace de discussion de groupe est en cours de développement."
   },
   "SrnAccount": {

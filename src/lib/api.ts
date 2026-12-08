@@ -147,6 +147,8 @@ import type {
   GroupChatRebindFolderRequest,
   GroupChatRebindFolderResponse,
   GroupChatRoom,
+  GroupChatRunControlRequest,
+  GroupChatRunSnapshot,
   GroupChatSendReceipt,
   SyncGroupTaskRequest,
   SyncGroupTaskResponse,
@@ -8035,6 +8037,21 @@ export const groupChatRebindFolder = (
   request: GroupChatRebindFolderRequest
 ): Promise<GroupChatRebindFolderResponse> =>
   getTransport().call("group_chat_rebind_folder", { request })
+
+export const groupChatGetRoomRun = (
+  roomId: string
+): Promise<GroupChatRunSnapshot | null> =>
+  getTransport().call("group_chat_get_room_run", { roomId })
+
+export const groupChatCollect = (
+  request: GroupChatRunControlRequest
+): Promise<GroupChatRunSnapshot> =>
+  getTransport().call("group_chat_collect", { request })
+
+export const groupChatStopRound = (
+  request: GroupChatRunControlRequest
+): Promise<GroupChatRunSnapshot> =>
+  getTransport().call("group_chat_stop_round", { request })
 
 export const ensureGroupChatBinding = (
   roomId: string

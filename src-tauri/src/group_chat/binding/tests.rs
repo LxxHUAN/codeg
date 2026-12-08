@@ -115,6 +115,36 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn group_chat_rebind_heals_an_open_run_whose_foreground_and_children_are_released() {
+    let f = Fixture::new().await;
+    let room = f.create(Some(&f.a)).await;
+    let source = crate::group_chat::room_run::RoomRunSource {
+        conn: f.db.conn.clone(),
+        room_id: room.id.clone(),
+        data_dir: f.data.clone(),
+    };
+    let run = source.begin(EventEmitter::Noop, None, None).await.unwrap();
+    run.finish("end_turn").await;
+    f.db.conn
+        .execute(sql(
+            "UPDATE room_run SET state = 'collecting', finished_at = NULL
+         WHERE room_id = ? AND run_id = ?",
+            [room.id.clone().into(), run.run_id.clone().into()],
+        ))
+        .await
+        .unwrap();
+    let rebound = f
+        .run(f.request(&room, "move-drained-room", &f.b))
+        .await
+        .unwrap();
+    assert_eq!(rebound.room.binding_rev, room.binding_rev + 1);
+    assert!(crate::group_chat::room_run::open_run(&f.db.conn, &room.id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn group_chat_rebind_rejects_app_managed_project_directories() {
     let f = Fixture::new().await;
     let room = f.create(None).await;
@@ -202,18 +232,26 @@ async fn group_chat_channel_prompt_holds_a_send_lease_and_rejects_the_old_bindin
     let send = || {
         channel_manager.send_prompt(
             id,
-            vec![PromptInputBlock::Text { text: "Follow-up".into() }],
+            vec![PromptInputBlock::Text {
+                text: "Follow-up".into(),
+            }],
         )
     };
     let switch = f.request(&binding.room, "switch", &f.b);
     send().await.unwrap();
-    assert!(matches!(
-        commands.try_recv().unwrap(),
-        ConnectionCommand::Prompt { .. }
-    ));
+    let ConnectionCommand::Prompt {
+        receipt: Some(receipt),
+        ..
+    } = commands.try_recv().unwrap()
+    else {
+        panic!("room prompt must carry its durable round receipt");
+    };
     let busy = f.run(switch.clone()).await.unwrap_err();
     assert!(matches!(busy.code, AppErrorCode::SessionBusy));
 
+    // The fake connection bypasses the driver that settles the round.
+    receipt.finish_room_run("end_turn").await;
+    drop(receipt);
     state.write().await.apply_event(&AcpEvent::TurnComplete {
         session_id: "session".into(),
         stop_reason: "end_turn".into(),
@@ -460,6 +498,8 @@ async fn group_chat_rebind_refuses_tasks_live_senders_and_busy_connections() {
 
 #[tokio::test]
 async fn group_chat_rebind_fences_background_delegation_across_managers() {
+    use crate::acp::connection::ConnectionCommand;
+
     let f = Fixture::new().await;
     let room = f.create(Some(&f.a)).await;
     let binding = f.bind(&room).await;
@@ -497,6 +537,14 @@ async fn group_chat_rebind_fences_background_delegation_across_managers() {
         )
         .await
         .unwrap();
+    let ConnectionCommand::Prompt {
+        receipt: Some(receipt),
+        ..
+    } = commands.try_recv().unwrap()
+    else {
+        panic!("room prompt must carry its durable round receipt");
+    };
+    receipt.finish_room_run("end_turn").await;
     {
         let mut state = state.write().await;
         state.apply_event(&AcpEvent::TurnComplete {
@@ -505,7 +553,7 @@ async fn group_chat_rebind_fences_background_delegation_across_managers() {
             agent_type: "codex".into(),
         });
     }
-    drop(commands.try_recv().unwrap()); // The parent transport released its turn receipt.
+    drop(receipt); // The parent transport released its turn receipt.
 
     let peer = ConnectionManager::new();
     let switch = || {

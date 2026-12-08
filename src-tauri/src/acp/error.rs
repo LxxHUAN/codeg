@@ -176,6 +176,9 @@ impl AcpError {
             Self::GroupChatSessionChanged => Some("group_chat_session_changed"),
             Self::GroupChatCommand(error) => match error.code {
                 crate::app_error::AppErrorCode::RoomDeleting => Some("room_deleting"),
+                crate::app_error::AppErrorCode::RoomCollecting => Some("room_collecting"),
+                crate::app_error::AppErrorCode::RoomStopping => Some("room_stopping"),
+                crate::app_error::AppErrorCode::IdempotencyConflict => Some("idempotency_conflict"),
                 crate::app_error::AppErrorCode::RoomLockTimeout => Some("room_lock_timeout"),
                 crate::app_error::AppErrorCode::GroupChatSessionChanged => {
                     Some("group_chat_session_changed")

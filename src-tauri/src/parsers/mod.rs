@@ -754,7 +754,13 @@ pub(crate) fn split_legacy_group_chat_prompt(text: &str) -> Option<(&str, &str)>
     None
 }
 
+pub(crate) const GROUP_CHAT_COLLECT_STEERING: &str =
+    "【立即收束 · 最高优先级】请立即收束房间「当前群聊」的当前任务。\n停止新派发和新角色阶段。已接单成员可继续回报。请基于已获得的结果更新协作 Wiki，输出结论、产物路径和未完成事项。";
+
 pub(crate) fn is_legacy_group_convergence(text: &str) -> bool {
+    if text.trim() == GROUP_CHAT_COLLECT_STEERING {
+        return true;
+    }
     let mut lines = text.trim().lines();
     lines.next().is_some_and(|line| {
         line.starts_with("【立即收束 · 最高优先级】请立即收束房间「")

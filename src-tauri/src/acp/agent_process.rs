@@ -23,12 +23,16 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{EnvVariable, McpServer, McpServerStdio};
 use agent_client_protocol::{Client, Conductor, ConnectTo, Lines, Role};
 use tokio::process::Child;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::sync::CancellationToken;
+
+use super::prompt_receipt::DelegationHandoffGuard;
 
 /// Which of the agent's stdio streams a line crossed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,14 @@ pub enum LineDirection {
 
 /// Observer for every line crossing the agent's stdio, and which way it went.
 type DebugCallback = Arc<dyn Fn(&str, LineDirection) + Send + Sync + 'static>;
+type SpawnFuture<T> = Pin<Box<dyn Future<Output = Result<T, agent_client_protocol::Error>> + Send>>;
+type SpawnCallback = Box<dyn FnOnce(u32) -> SpawnFuture<()> + Send>;
+
+struct SpawnAdmission {
+    room_and_task: Option<SpawnFuture<DelegationHandoffGuard>>,
+    handshake: CancellationToken,
+    setup_canceled: Option<Arc<Mutex<bool>>>,
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -246,7 +258,8 @@ pub struct AcpAgent {
     server: McpServer,
     debug_callback: Option<DebugCallback>,
     current_dir: Option<PathBuf>,
-    spawn_callback: Option<Arc<dyn Fn(u32) + Send + Sync + 'static>>,
+    spawn_admission: Option<SpawnAdmission>,
+    spawn_callback: Option<SpawnCallback>,
     exit_callback: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 }
 
@@ -275,6 +288,7 @@ impl AcpAgent {
             server,
             debug_callback: None,
             current_dir: None,
+            spawn_admission: None,
             spawn_callback: None,
             exit_callback: None,
         }
@@ -313,22 +327,33 @@ impl AcpAgent {
         self
     }
 
-    /// Register a callback invoked once with the OS process id (pid) of the
-    /// spawned agent process, right after it launches.
+    /// Acquire the durable launch fence on the driver and recheck local
+    /// cancellation at the OS spawn.
     ///
-    /// The child is otherwise owned entirely by
-    /// [`ConnectTo::connect_to`]'s internal `ChildGuard`, which kills the
-    /// whole process tree on drop. But that drop
-    /// only runs when the driving future completes — during a host-process
-    /// shutdown the driver may be torn down before it can, leaking the agent
-    /// (and its own child processes) as orphans. Exposing the pid lets the host
-    /// record it and force a synchronous `kill_tree` on exit as a backstop.
-    ///
-    pub fn on_spawn<F>(mut self, callback: F) -> Self
+    pub(super) fn before_spawn(
+        mut self,
+        handshake: CancellationToken,
+        setup_canceled: Option<Arc<Mutex<bool>>>,
+        admission: impl Future<Output = Result<DelegationHandoffGuard, agent_client_protocol::Error>>
+            + Send
+            + 'static,
+    ) -> Self {
+        self.spawn_admission = Some(SpawnAdmission {
+            room_and_task: Some(Box::pin(admission)),
+            handshake,
+            setup_canceled,
+        });
+        self
+    }
+
+    /// Publish the PID and await startup bookkeeping before ACP traffic.
+    /// ChildGuard owns the process throughout the callback.
+    pub fn on_spawn<F, Fut>(mut self, callback: F) -> Self
     where
-        F: Fn(u32) + Send + Sync + 'static,
+        F: FnOnce(u32) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), agent_client_protocol::Error>> + Send + 'static,
     {
-        self.spawn_callback = Some(Arc::new(callback));
+        self.spawn_callback = Some(Box::new(move |pid| Box::pin(callback(pid))));
         self
     }
 
@@ -442,20 +467,39 @@ impl AcpAgent {
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
 
-                let mut child = cmd.spawn().map_err(agent_client_protocol::Error::into_internal_error)?;
+                let mut child = {
+                    let setup_canceled = self
+                        .spawn_admission
+                        .as_ref()
+                        .and_then(|admission| admission.setup_canceled.as_ref())
+                        .map(|canceled| canceled.lock().expect("delegation spawn gate"));
+                    if setup_canceled.as_deref() == Some(&true) {
+                        return Err(agent_client_protocol::util::internal_error(
+                            "The delegation was canceled before process start",
+                        ));
+                    }
+                    if self
+                        .spawn_admission
+                        .as_ref()
+                        .is_some_and(|gate| gate.handshake.is_cancelled())
+                    {
+                        return Err(agent_client_protocol::util::internal_error(
+                            super::connection::HANDSHAKE_CANCELLED_SENTINEL,
+                        ));
+                    }
+                    cmd.spawn()
+                        .map_err(agent_client_protocol::Error::into_internal_error)?
+                };
 
-                let child_stdin = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| agent_client_protocol::util::internal_error("Failed to open stdin"))?;
-                let child_stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| agent_client_protocol::util::internal_error("Failed to open stdout"))?;
-                let child_stderr = child
-                    .stderr
-                    .take()
-                    .ok_or_else(|| agent_client_protocol::util::internal_error("Failed to open stderr"))?;
+                let child_stdin = child.stdin.take().ok_or_else(|| {
+                    agent_client_protocol::util::internal_error("Failed to open stdin")
+                })?;
+                let child_stdout = child.stdout.take().ok_or_else(|| {
+                    agent_client_protocol::util::internal_error("Failed to open stdout")
+                })?;
+                let child_stderr = child.stderr.take().ok_or_else(|| {
+                    agent_client_protocol::util::internal_error("Failed to open stderr")
+                })?;
 
                 Ok((child_stdin, child_stdout, child_stderr, child))
             }
@@ -718,28 +762,41 @@ impl AcpAgentCounterpartRole for Conductor {}
 
 impl<Counterpart: AcpAgentCounterpartRole> ConnectTo<Counterpart> for AcpAgent {
     async fn connect_to(
-        self,
+        mut self,
         client: impl ConnectTo<Counterpart::Counterpart>,
     ) -> Result<(), agent_client_protocol::Error> {
+        use futures::io::BufReader;
         use futures::AsyncBufReadExt;
         use futures::AsyncWriteExt;
         use futures::StreamExt;
-        use futures::io::BufReader;
 
+        // This runs on the driver, after connection registration. Keep the
+        // durable room/task fence through the OS spawn and the PID write.
+        let admission = match self
+            .spawn_admission
+            .as_mut()
+            .and_then(|gate| gate.room_and_task.take())
+        {
+            Some(gate) => Some(gate.await?),
+            None => None,
+        };
         let (child_stdin, child_stdout, child_stderr, child) = self.spawn_process()?;
+        let pid = child.id();
+        let (stderr_tx, stderr_rx) = tokio::sync::oneshot::channel::<String>();
+        // Arm teardown before awaiting the callback, including on a DB failure.
+        let child_monitor = monitor_child(child, stderr_rx, self.exit_callback.clone());
 
         // Publish the OS pid to the spawn callback so the host can kill the
         // process tree deterministically at shutdown rather than relying solely
         // on `ChildGuard::drop` (which never runs if the driving thread is torn
         // down by process exit before the connect future unwinds).
-        if let Some(callback) = self.spawn_callback.as_ref() {
-            if let Some(pid) = child.id() {
-                callback(pid);
-            }
+        if let Some(callback) = self.spawn_callback.take() {
+            let pid = pid.ok_or_else(|| {
+                agent_client_protocol::util::internal_error("Missing ACP process ID")
+            })?;
+            callback(pid).await?;
         }
-
-        // Create a channel to collect stderr for error reporting
-        let (stderr_tx, stderr_rx) = tokio::sync::oneshot::channel::<String>();
+        drop(admission);
 
         // Spawn a task to read stderr, optionally calling the debug callback
         let debug_callback = self.debug_callback.clone();
@@ -775,9 +832,6 @@ impl<Counterpart: AcpAgentCounterpartRole> ConnectTo<Counterpart> for AcpAgent {
             }
             let _ = stderr_tx.send(collected);
         });
-
-        // Create a future that monitors the child process for early exit
-        let child_monitor = monitor_child(child, stderr_rx, self.exit_callback.clone());
 
         // Convert stdio to line streams with optional debug inspection
         let incoming_lines = if let Some(callback) = self.debug_callback.clone() {
@@ -889,6 +943,7 @@ impl AcpAgent {
             ),
             debug_callback: None,
             current_dir: None,
+            spawn_admission: None,
             spawn_callback: None,
             exit_callback: None,
         })
@@ -1348,6 +1403,29 @@ mod tests {
         });
         // The child ran `pwd -P` from `dir`, so it must print exactly `dir`.
         assert_eq!(out.trim(), dir.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn canceled_delegation_does_not_attempt_the_os_spawn() {
+        let canceled = Arc::new(Mutex::new(false));
+        let temp = tempfile::tempdir().unwrap();
+        let missing_command = temp.path().join("agent-that-would-fail-to-launch");
+        let agent = AcpAgent::new(McpServer::Stdio(McpServerStdio::new(
+            "test",
+            missing_command,
+        )))
+        .before_spawn(
+            CancellationToken::new(),
+            Some(canceled.clone()),
+            async move {
+                // The broker cancels as the driver's admission future returns.
+                *canceled.lock().unwrap() = true;
+                Ok(DelegationHandoffGuard::default())
+            },
+        );
+        let result = Client.builder().connect_with(agent, async |_| Ok(())).await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("canceled before process start"), "{error}");
     }
 
     #[test]

@@ -119,6 +119,7 @@ pub const CONFIG_SYNC_I18N_KEY_NOT_ENCRYPTED: &str = "configSync.error.notEncryp
 #[serde(rename_all = "snake_case")]
 pub enum AppErrorCode {
     InvalidInput,
+    AmbiguousMember,
     ConfigurationMissing,
     ConfigurationInvalid,
     NotFound,
@@ -142,12 +143,24 @@ pub enum AppErrorCode {
     /// The room's conversation is already using a different ACP session.
     GroupChatSessionChanged,
     BindingRevConflict,
+    MentionPolicyRevConflict,
     IdempotencyConflict,
     RoomRebinding,
     RoomTaskOwned,
     SessionBusy,
+    RoomCollecting,
+    RoomStopping,
     RoomDeleting,
+    WorkspaceLeaseConflict,
+    UndoConflict,
     RoomLockTimeout,
+    MentionDisabled,
+    NotSupportedInTeamMode,
+    RoomBudgetExhausted,
+    ParentBudgetExhausted,
+    BlindIsolationUnavailable,
+    RateLimited,
+    ParentAtCapacity,
     TodoVersionConflict,
     #[serde(rename = "workbuddy_desktop_required")]
     WorkBuddyDesktopRequired,

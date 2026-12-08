@@ -70,6 +70,7 @@ pub(crate) struct GroupChatPrompt {
     operation: Operation,
     conversation_id: i32,
     db: DatabaseConnection,
+    data_dir: PathBuf,
     web: bool,
     binding_rev: i64,
     working_dir: Option<PathBuf>,
@@ -411,6 +412,7 @@ impl GroupChatPrompt {
                 operation: op,
                 conversation_id,
                 db,
+                data_dir,
                 web,
                 binding_rev: room.binding_rev,
                 working_dir,
@@ -426,6 +428,12 @@ impl GroupChatPrompt {
         PromptReceipt {
             op_id: self.operation.token.clone(),
             sink: self.clone(),
+            room_source: Some(super::room_run::RoomRunSource {
+                conn: self.db.clone(),
+                data_dir: self.data_dir.clone(),
+                room_id: self.operation.room_id.clone(),
+            }),
+            room_run: None,
         }
     }
 

@@ -16,6 +16,19 @@
 
 use std::sync::Arc;
 
+/// File locks held across one synchronous prompt publication.
+#[derive(Default)]
+pub struct DelegationHandoffGuard {
+    pub(crate) _room: Option<std::fs::File>,
+    pub(crate) _task: Option<std::fs::File>,
+}
+
+impl DelegationHandoffGuard {
+    pub(crate) fn room(file: std::fs::File) -> Self {
+        Self { _room: Some(file), _task: None }
+    }
+}
+
 /// How the agent's side confirmed a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptVia {
@@ -42,6 +55,14 @@ impl ReceiptVia {
 /// Where a connection reports on a prompt carrying a receipt.
 #[async_trait::async_trait]
 pub trait PromptReceiptSink: Send + Sync {
+    /// A delegation holds its admission lock for a synchronous local handoff.
+    async fn delegation_handoff(
+        &self,
+        _child_turn: Option<(i32, String)>,
+    ) -> Result<DelegationHandoffGuard, crate::app_error::AppCommandError> {
+        Ok(DelegationHandoffGuard::default())
+    }
+
     /// A room receipt also keeps the on-disk send lease alive for reported
     /// background work that outlasts its prompt.
     fn holds_room_send_lease(&self) -> bool {
@@ -65,6 +86,8 @@ pub struct PromptReceipt {
     /// carries (`agent_mentions::render_operation_frame`).
     pub op_id: String,
     pub sink: Arc<dyn PromptReceiptSink>,
+    pub(crate) room_source: Option<crate::group_chat::room_run::RoomRunSource>,
+    pub(crate) room_run: Option<Arc<crate::group_chat::room_run::RoomRunHandle>>,
 }
 
 impl std::fmt::Debug for PromptReceipt {
@@ -83,6 +106,12 @@ impl PromptReceipt {
 
     pub async fn not_sent(&self, reason: &str) {
         self.sink.not_sent(&self.op_id, reason).await
+    }
+
+    pub(crate) async fn finish_room_run(&self, reason: &str) {
+        if let Some(run) = &self.room_run {
+            run.finish(reason).await;
+        }
     }
 
     pub async fn received(&self, via: ReceiptVia) {

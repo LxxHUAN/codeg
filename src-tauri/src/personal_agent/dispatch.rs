@@ -3805,6 +3805,8 @@ impl PersonalAgentEngine {
         let receipt = crate::acp::prompt_receipt::PromptReceipt {
             op_id: op_id.to_string(),
             sink: self.clone(),
+            room_source: None,
+            room_run: None,
         };
         let sent = self
             .manager

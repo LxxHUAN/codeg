@@ -2223,6 +2223,18 @@ pub fn build_router_with_srn(
             post(handlers::group_chat::group_chat_delete_room),
         )
         .route(
+            "/group_chat_get_room_run",
+            post(handlers::group_chat::group_chat_get_room_run),
+        )
+        .route(
+            "/group_chat_collect",
+            post(handlers::group_chat::group_chat_collect),
+        )
+        .route(
+            "/group_chat_stop_round",
+            post(handlers::group_chat::group_chat_stop_round),
+        )
+        .route(
             "/group_chat_list_workbuddy_teams",
             post(handlers::group_chat::group_chat_list_workbuddy_teams),
         )

@@ -79,6 +79,17 @@ pub type BoundSocket = tokio::net::windows::named_pipe::NamedPipeServer;
 #[async_trait]
 pub trait ParentSessionLookup: Send + Sync {
     async fn current_conversation_id(&self, parent_connection_id: &str) -> Option<i32>;
+
+    async fn current_delegation_turn(
+        &self,
+        parent_connection_id: &str,
+    ) -> Option<super::ledger::ParentTurn> {
+        Some(super::ledger::ParentTurn {
+            conversation_id: self.current_conversation_id(parent_connection_id).await?,
+            key: None,
+            room: None,
+        })
+    }
 }
 
 /// Per-launch token entry. Bound at MCP injection time and revoked on parent
@@ -1319,12 +1330,12 @@ impl DelegationListener {
 
         // 2. Resolve the parent's current conversation. Without one the
         //    broker can't link the child row to the parent.
-        let parent_conversation_id = match self
+        let parent_turn = match self
             .parent_lookup
-            .current_conversation_id(&req.parent_connection_id)
+            .current_delegation_turn(&req.parent_connection_id)
             .await
         {
-            Some(id) => id,
+            Some(turn) => turn,
             None => return cancel("parent has no active conversation"),
         };
 
@@ -1383,7 +1394,7 @@ impl DelegationListener {
 
         let delegation_req = DelegationRequest {
             parent_connection_id: req.parent_connection_id,
-            parent_conversation_id,
+            parent_conversation_id: parent_turn.conversation_id,
             parent_tool_use_id: req.parent_tool_use_id,
             agent_type,
             task,
@@ -1393,7 +1404,7 @@ impl DelegationListener {
             assistant,
             asked: Some(asked),
         };
-        self.broker.start_delegation(delegation_req).await
+        self.broker.start_delegation_from_turn(delegation_req, Some(parent_turn)).await
     }
 
     async fn assistant_not_found(&self, asked: &str) -> DelegationTaskReport {

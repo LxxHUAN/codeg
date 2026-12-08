@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
 use sea_orm::{
@@ -380,10 +381,12 @@ async fn wait_for_session_started(
 
 /// A connection that has left the map while its process may still be running.
 struct DrainingChild {
+    connection_id: String,
     agent: AgentType,
     /// The connection's live pid cell. `on_spawn` publishes the pid and
     /// `on_exit` zeroes it on a real reap.
     pid: Arc<std::sync::atomic::AtomicU32>,
+    commands: mpsc::Sender<ConnectionCommand>,
     parked_at: std::time::Instant,
 }
 
@@ -403,8 +406,25 @@ const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 fn prune_reaped(draining: &mut DrainingChildren) {
     draining.retain(|c| {
         c.pid.load(std::sync::atomic::Ordering::SeqCst) != 0
+            || !c.commands.is_closed()
             || c.parked_at.elapsed() < DRAIN_GRACE
     });
+}
+
+pub(crate) async fn wait_for_connection_release(
+    commands: &mpsc::Sender<ConnectionCommand>,
+    pid: &std::sync::atomic::AtomicU32,
+) -> Result<(), AcpError> {
+    // The command receiver can still spawn an agent while its pid is zero.
+    // Once the receiver closed, wait for the tracked process to be reaped.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        commands.closed().await;
+        while pid.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| AcpError::protocol("The ACP execution has not released"))
 }
 
 /// What waits on the owner in a live session.
@@ -543,6 +563,13 @@ pub struct ConnectionManager {
     /// the one-writer-per-row authority map (see `acp::selection`).
     pub(crate) selection: Arc<crate::acp::selection::SelectionPersister>,
     todo_turns: Arc<TodoTurnQueue>,
+}
+
+fn is_group_chat_foreground(state: &super::SessionState, run_id: &str) -> bool {
+    state.turn_in_flight
+        && state.group_chat_activity.as_ref()
+            .and_then(|receipt| receipt.room_run.as_ref())
+            .is_some_and(|run| run.run_id == run_id)
 }
 
 /// How many settled questions and plan approvals the manager remembers.
@@ -832,6 +859,89 @@ impl ConnectionManager {
         self.delegation_injection.get().cloned()
     }
 
+    pub(crate) fn delegation_broker(&self) -> Option<Arc<crate::acp::delegation::broker::DelegationBroker>> {
+        self.delegation_injection.get().map(|injection| injection.broker.clone())
+    }
+
+    pub(crate) async fn collect_group_chat_foreground(
+        &self,
+        conn_id: &str,
+        run_id: &str,
+    ) -> Result<bool, AcpError> {
+        let text = crate::parsers::GROUP_CHAT_COLLECT_STEERING;
+        let state = self
+            .get_state(conn_id)
+            .await
+            .ok_or(AcpError::NoActiveTurn)?;
+        let turns_completed = {
+            let state = state.read().await;
+            if !is_group_chat_foreground(&state, run_id) {
+                return Err(AcpError::NoActiveTurn);
+            }
+            // A pull note stays queued until check_user_feedback acknowledges it.
+            if let Some(item) = state
+                .feedback
+                .iter()
+                .find(|item| item.delivery_text() == text)
+            {
+                return Ok(item.status == FeedbackStatus::Delivered);
+            }
+            state.turns_completed
+        };
+        self.submit_feedback_for_turn(conn_id, text.into(), None, Some(turns_completed))
+            .await
+            .map(|item| item.status == FeedbackStatus::Delivered)
+    }
+
+    pub(crate) async fn cancel_group_chat_foreground(&self, conn_id: &str, run_id: &str) -> bool {
+        let (state, tx) = {
+            let connections = self.connections.lock().await;
+            let Some(conn) = connections.get(conn_id) else { return false };
+            (conn.state.clone(), conn.cmd_tx.clone())
+        };
+        let Ok(permit) = tx.try_reserve() else { return false };
+        let state = state.read().await;
+        if !is_group_chat_foreground(&state, run_id) {
+            return false;
+        }
+        permit.send(ConnectionCommand::Cancel);
+        true
+    }
+
+    pub(crate) async fn group_chat_connection_open(&self, conn_id: &str) -> bool {
+        self.connections.lock().await.get(conn_id)
+            .is_some_and(|conn| !conn.cmd_tx.is_closed())
+    }
+
+    pub(crate) async fn disconnect_group_chat_foreground(
+        &self,
+        conn_id: &str,
+        run: &crate::group_chat::room_run::RoomRunHandle,
+    ) -> Result<bool, AcpError> {
+        let _prompt_guard = match self.clone_prompt_lock(conn_id).await {
+            Ok(lock) => Some(lock.lock_owned().await),
+            Err(AcpError::ConnectionNotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        if !run.needs_release() {
+            return Ok(false);
+        }
+        // A Cancel projects TurnComplete before its actual response. The
+        // old receipt can already have left SessionState, but the prompt
+        // lock still prevents a newer round from queuing through teardown.
+        if let Some(state) = self.get_state(conn_id).await {
+            let state = state.read().await;
+            if state.group_chat_activity.as_ref()
+                .and_then(|receipt| receipt.room_run.as_ref())
+                .is_some_and(|current| current.run_id != run.run_id)
+            {
+                return Ok(false);
+            }
+        }
+        self.disconnect_and_wait(conn_id).await?;
+        Ok(true)
+    }
+
     /// [`Self::cancel`] for an explicit stop of the work a connection does:
     /// stops its turn AND every delegated child it runs, the connection itself
     /// staying up. A plain turn cancel leaves the children running (they are
@@ -934,6 +1044,7 @@ impl ConnectionManager {
             workbuddy_no_auto_launch: None,
             workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            child_identity: Default::default(),
         };
         let mut map = self.connections.lock().await;
         map.insert(id.to_string(), conn);
@@ -979,6 +1090,7 @@ impl ConnectionManager {
             workbuddy_no_auto_launch: None,
             workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            child_identity: Default::default(),
         };
         self.connections.lock().await.insert(id.to_string(), conn);
         rx
@@ -1547,7 +1659,7 @@ impl ConnectionManager {
         user_message: Option<(String, Vec<crate::acp::UserMessageBlock>)>,
         internal_suffix: Vec<PromptInputBlock>,
         reply_token: Option<String>,
-        receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
+        mut receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
         pending_todo_turn: Option<PendingTodoCompletion>,
         group_prompt: bool,
         // The token of a `RewindHold` this prompt is the edited message for.
@@ -1569,12 +1681,18 @@ impl ConnectionManager {
                 "[ACP][{conn_id}] removed the reserved routing separator from an outgoing prompt"
             );
         }
-        let (cmd_tx, state_arc) = {
+        let (cmd_tx, state_arc, emitter, child_identity, child_pid) = {
             let connections = self.connections.lock().await;
             let conn = connections
                 .get(conn_id)
                 .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
-            (conn.cmd_tx.clone(), conn.state.clone())
+            (
+                conn.cmd_tx.clone(),
+                conn.state.clone(),
+                conn.emitter.clone(),
+                conn.child_identity.clone(),
+                conn.child_pid.clone(),
+            )
         };
         // Concurrency gate: reject a second prompt while a turn is already in
         // flight on this connection. Reserve channel capacity FIRST — that
@@ -1593,6 +1711,33 @@ impl ConnectionManager {
             .reserve()
             .await
             .map_err(|_| AcpError::ProcessExited)?;
+        if let Some(receipt) = &mut receipt {
+            if let Some(source) = receipt.room_source.take() {
+                // All callers hold the connection's prompt lock. Recheck
+                // before registering a durable round for a queued prompt.
+                {
+                    let state = state_arc.read().await;
+                    let message_id = hold_token.or_else(|| user_message.as_ref().map(|(id, _)| id.as_str()));
+                    if state.turn_in_flight || crate::acp::rewind::hold_blocks(state.rewind_hold.as_ref(), message_id) {
+                        return Err(AcpError::TurnInProgress);
+                    }
+                }
+                let execution = child_identity.get().cloned().transpose()?.flatten();
+                receipt.room_run = Some(source.begin(emitter, execution, Some(child_pid)).await?);
+            }
+        }
+        let delegation_guard = match &receipt {
+            Some(receipt) => {
+                let child_turn = {
+                    let state = state_arc.read().await;
+                    state.conversation_id.map(|id| {
+                        (id, format!("{conn_id}:turn:{}", state.turns_completed))
+                    })
+                };
+                Some(receipt.sink.delegation_handoff(child_turn).await?)
+            }
+            None => None,
+        };
         {
             let mut s = state_arc.write().await;
             if s.turn_in_flight {
@@ -1627,6 +1772,7 @@ impl ConnectionManager {
                 s.group_chat_activity = Some(receipt.clone());
             }
         }
+        let room_run = receipt.as_ref().and_then(|receipt| receipt.room_run.clone());
         permit.send(ConnectionCommand::Prompt {
             blocks,
             user_message,
@@ -1635,6 +1781,10 @@ impl ConnectionManager {
             receipt,
             group_prompt,
         });
+        drop(delegation_guard);
+        if let Some(run) = room_run {
+            run.watch(self.clone_ref(), conn_id.to_owned());
+        }
         Ok(())
     }
 
@@ -1964,6 +2114,9 @@ impl ConnectionManager {
                 error.code(),
                 Some(
                     "room_deleting"
+                        | "room_collecting"
+                        | "room_stopping"
+                        | "session_busy"
                         | "group_chat_session_changed"
                         | "room_lock_timeout"
                         | "binding_rev_conflict"
@@ -3842,6 +3995,28 @@ impl ConnectionManager {
         self.remove_connection(conn_id, None).await.map(|_| ())
     }
 
+    /// Keep the release handle across the live-to-draining map handoff.
+    pub(crate) async fn disconnect_and_wait(&self, conn_id: &str) -> Result<(), AcpError> {
+        let handle = {
+            let connections = self.connections.lock().await;
+            if let Some(connection) = connections.get(conn_id) {
+                Some((connection.cmd_tx.clone(), connection.child_pid.clone()))
+            } else {
+                self.draining.lock().await.iter()
+                    .find(|child| child.connection_id == conn_id)
+                    .map(|child| (child.commands.clone(), child.pid.clone()))
+            }
+        };
+        let Some((commands, pid)) = handle else {
+            return Ok(());
+        };
+        match self.disconnect(conn_id).await {
+            Ok(()) | Err(AcpError::ConnectionNotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        wait_for_connection_release(&commands, &pid).await
+    }
+
     /// Passive releases recheck the authoritative state while removing the
     /// entry. A client can be one background frame behind, and a selected
     /// sweep victim can have received a prompt in the meantime.
@@ -3908,8 +4083,10 @@ impl ConnectionManager {
         let mut draining = self.draining.lock().await;
         prune_reaped(&mut draining);
         draining.push(DrainingChild {
+            connection_id: conn.id.clone(),
             agent: conn.agent_type,
             pid: conn.child_pid.clone(),
+            commands: conn.cmd_tx.clone(),
             parked_at: std::time::Instant::now(),
         });
     }
@@ -4797,8 +4974,7 @@ impl ConnectionManager {
     /// turn ran. Should another turn be running by the time the note goes
     /// out — the one aimed at ended and the next began — it is answered
     /// [`AcpError::NoActiveTurn`], the caller's reroute, at admission and
-    /// again where the connection takes the steer. Native channel only: the
-    /// pull path's note waits for whatever turn pulls it.
+    /// again where the connection takes the steer on the native channel.
     pub async fn submit_feedback_for_turn(
         &self,
         conn_id: &str,
@@ -4885,7 +5061,7 @@ impl ConnectionManager {
             &state,
             &emitter,
             AcpEvent::FeedbackSubmitted { item: item.clone() },
-            |s| s.turn_in_flight,
+            |s| s.turn_in_flight && expect_turns_completed.is_none_or(|turn| s.turns_completed == turn),
         )
         .await;
         if !applied {
@@ -6193,6 +6369,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         working_dir: Option<String>,
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
+        attempt: Option<Arc<crate::acp::delegation::ledger::DelegationAttempt>>,
     ) -> Result<String, crate::acp::delegation::spawner::SpawnerError> {
         use crate::acp::delegation::spawner::SpawnerError;
         // Resolve the parent connection so we can inherit its emitter and
@@ -6235,7 +6412,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
 
         let connection_id = self
             .manager
-            .spawn_agent(
+            .spawn_agent_seeded(
                 agent_type,
                 effective_working_dir,
                 None,
@@ -6244,9 +6421,14 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 emitter,
                 preferred_mode_id,
                 preferred_config_values,
+                crate::acp::connection::SpawnSeed {
+                    delegation: attempt,
+                    ..Default::default()
+                },
             )
             .await
-            .map_err(|e| SpawnerError::Spawn(e.to_string()))?;
+            .map_err(|e| delegation_spawner_error(e, SpawnerError::Spawn))?
+            .connection_id;
         // A fresh session is always a new connection. The broker sends the
         // child's prompt only after this returns, so the tag is in place first.
         self.manager
@@ -6261,6 +6443,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         task: String,
         link: crate::acp::delegation::spawner::DelegationLink,
         brief: Option<String>,
+        attempt: Option<Arc<crate::acp::delegation::ledger::DelegationAttempt>>,
     ) -> Result<i32, crate::acp::delegation::spawner::SpawnerError> {
         use crate::acp::delegation::spawner::SpawnerError;
         // The child has no caller-supplied conversation_id (it's brand new).
@@ -6296,17 +6479,23 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
 
         let result = self
             .manager
-            .send_prompt_linked_with_suffix(
+            .send_prompt_linked_full(
                 &self.db,
                 conn_id,
                 vec![PromptInputBlock::Text { text: task }],
                 Some(folder.id),
                 None,
                 Some(link),
+                None,
                 brief_suffix(brief),
+                None,
+                attempt.as_ref().map(|attempt| attempt.receipt()),
+                None,
+                Some(false),
+                false,
             )
             .await
-            .map_err(|e| SpawnerError::Send(e.to_string()))?;
+            .map_err(|e| delegation_spawner_error(e, SpawnerError::Send))?;
         result.ok_or_else(|| {
             SpawnerError::Send(
                 "send_prompt_linked succeeded but no conversation_id was bound".into(),
@@ -6322,6 +6511,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         external_session_id: &str,
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
+        attempt: Option<Arc<crate::acp::delegation::ledger::DelegationAttempt>>,
     ) -> Result<crate::acp::delegation::spawner::ResumedSpawn, crate::acp::delegation::spawner::SpawnerError>
     {
         use crate::acp::delegation::spawner::{ResumedSpawn, SpawnerError};
@@ -6370,7 +6560,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         // past it.
         let outcome = self
             .manager
-            .spawn_agent_with_outcome(
+            .spawn_agent_seeded(
                 agent_type,
                 effective_working_dir,
                 Some(external_session_id.to_string()),
@@ -6379,9 +6569,13 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 emitter,
                 preferred_mode_id,
                 preferred_config_values,
+                crate::acp::connection::SpawnSeed {
+                    delegation: attempt,
+                    ..Default::default()
+                },
             )
             .await
-            .map_err(|e| SpawnerError::Spawn(e.to_string()))?;
+            .map_err(|e| delegation_spawner_error(e, SpawnerError::Spawn))?;
         if !outcome.reused {
             self.manager
                 .inherit_cli_run_tag(parent_connection_id, &outcome.connection_id)
@@ -6400,6 +6594,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         folder_id: i32,
         child_conversation_id: i32,
         brief: Option<String>,
+        attempt: Option<Arc<crate::acp::delegation::ledger::DelegationAttempt>>,
     ) -> Result<(), crate::acp::delegation::spawner::SpawnerError> {
         use crate::acp::delegation::spawner::SpawnerError;
         // Adopt the child's EXISTING row (caller-supplied path) — no delegation
@@ -6408,18 +6603,24 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         // `send_prompt_linked` rejects a link combined with an explicit
         // conversation_id precisely because adopted rows own their linkage.
         self.manager
-            .send_prompt_linked_with_suffix(
+            .send_prompt_linked_full(
                 &self.db,
                 conn_id,
                 vec![PromptInputBlock::Text { text: prompt }],
                 Some(folder_id),
                 Some(child_conversation_id),
                 None,
+                None,
                 brief_suffix(brief),
+                None,
+                attempt.as_ref().map(|attempt| attempt.receipt()),
+                None,
+                Some(false),
+                false,
             )
             .await
             .map(|_| ())
-            .map_err(|e| SpawnerError::Send(e.to_string()))
+            .map_err(|e| delegation_spawner_error(e, SpawnerError::Send))
     }
 
     async fn has_live_connection_for_conversation(&self, conversation_id: i32) -> bool {
@@ -6448,6 +6649,27 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
             .await
             .map_err(|e| crate::acp::delegation::spawner::SpawnerError::Disconnect(e.to_string()))
     }
+
+    async fn disconnect_and_wait(
+        &self,
+        conn_id: &str,
+    ) -> Result<(), crate::acp::delegation::spawner::SpawnerError> {
+        self.manager
+            .disconnect_and_wait(conn_id)
+            .await
+            .map_err(|e| crate::acp::delegation::spawner::SpawnerError::Disconnect(e.to_string()))
+    }
+}
+
+fn delegation_spawner_error(
+    error: AcpError,
+    fallback: fn(String) -> crate::acp::delegation::spawner::SpawnerError,
+) -> crate::acp::delegation::spawner::SpawnerError {
+    if let AcpError::GroupChatCommand(error) = error {
+        crate::acp::delegation::spawner::SpawnerError::Admission(error)
+    } else {
+        fallback(error.to_string())
+    }
 }
 
 /// Production impl of `ParentSessionLookup` for the delegation listener.
@@ -6465,6 +6687,29 @@ impl crate::acp::delegation::listener::ParentSessionLookup for ConnectionManager
         let state = self.manager.get_state(parent_connection_id).await?;
         let snapshot = state.read().await;
         snapshot.conversation_id
+    }
+
+    async fn current_delegation_turn(
+        &self,
+        parent_connection_id: &str,
+    ) -> Option<crate::acp::delegation::ledger::ParentTurn> {
+        use crate::acp::delegation::ledger::{DelegationRoom, ParentTurn};
+        let state = self.manager.get_state(parent_connection_id).await?;
+        let snapshot = state.read().await;
+        let key = (snapshot.turn_in_flight || snapshot.agent_initiated_turn)
+            .then(|| format!("{parent_connection_id}:turn:{}", snapshot.turns_completed));
+        let room = snapshot.group_chat_activity.as_ref()
+            .and_then(|receipt| receipt.room_run.as_ref())
+            .map(|run| DelegationRoom {
+                room_id: run.room_id.clone(),
+                run_id: run.run_id.clone(),
+                generation: run.generation,
+            });
+        Some(ParentTurn {
+            conversation_id: snapshot.conversation_id?,
+            key,
+            room,
+        })
     }
 }
 
@@ -7228,6 +7473,7 @@ mod tests {
             workbuddy_no_auto_launch: None,
             workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            child_identity: Default::default(),
         }
     }
 
@@ -7817,6 +8063,7 @@ mod tests {
             workbuddy_no_auto_launch: None,
             workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            child_identity: Default::default(),
         };
         mgr.connections
             .lock()
@@ -7915,6 +8162,7 @@ mod tests {
                 "child-session",
                 None,
                 BTreeMap::new(),
+                None,
             )
             .await
             .expect("the live connection is reused");
@@ -8660,6 +8908,8 @@ mod tests {
                 session_id: "session".into(), stop_reason: "end_turn".into(), agent_type: "codex".into(),
             },
         };
+        receipt.finish_room_run("end_turn").await;
+        drop(receipt);
         let event = {
             let mut s = state.write().await;
             s.group_prompt_in_flight = group_prompt;
@@ -8692,13 +8942,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            commands.try_recv().unwrap(),
-            ConnectionCommand::Prompt {
-                group_prompt: false,
-                ..
-            }
-        ));
+        let ConnectionCommand::Prompt { receipt: Some(receipt), group_prompt: false, .. } =
+            commands.try_recv().unwrap()
+        else {
+            panic!("ordinary prompt for this room must still carry its round receipt");
+        };
+        receipt.finish_room_run("end_turn").await;
         let event = {
             let mut s = state.write().await;
             s.apply_event(&AcpEvent::StatusChanged { status: ConnectionStatus::Prompting });
@@ -9615,6 +9864,7 @@ mod tests {
             workbuddy_no_auto_launch: None,
             workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            child_identity: Default::default(),
         };
         let mgr = ConnectionManager::new();
         mgr.connections
@@ -11677,6 +11927,7 @@ mod tests {
             workbuddy_no_auto_launch: None,
             workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            child_identity: Default::default(),
         };
         let mgr = Arc::new(ConnectionManager::new());
         {
@@ -12472,6 +12723,7 @@ mod tests {
             workbuddy_no_auto_launch: None,
             workbuddy_resume_session_id: None,
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            child_identity: Default::default(),
         };
         let mgr = ConnectionManager::new();
         {
@@ -12788,6 +13040,24 @@ mod tests {
         let s = state.read().await;
         assert_eq!(s.feedback.len(), 1);
         assert_eq!(s.feedback[0].text, "use UserService");
+    }
+
+    #[tokio::test]
+    async fn group_chat_pull_steering_rejects_a_finished_turn() {
+        let mgr = ConnectionManager::new();
+        mgr.insert_test_connection("c1", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+        mark_feedback_ready(&mgr, "c1").await;
+        let state = mgr.get_state("c1").await.unwrap();
+        state.write().await.turns_completed = 2;
+        let text = crate::parsers::GROUP_CHAT_COLLECT_STEERING.to_owned();
+        let stale = mgr.submit_feedback_for_turn("c1", text.clone(), None, Some(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(stale, AcpError::NoActiveTurn));
+        assert!(state.read().await.feedback.is_empty());
+        mgr.submit_feedback_for_turn("c1", text, None, Some(2)).await.unwrap();
+        assert_eq!(state.read().await.feedback.len(), 1);
     }
 
     #[tokio::test]

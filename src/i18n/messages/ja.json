@@ -13614,6 +13614,7 @@
     "sendDeliveryUnknown": "配信を確認できません。再送する前に会話を確認してください。",
     "checkSendReceipt": "送信状況を確認",
     "convergeNow": "今すぐまとめる",
+    "stopRound": "ラウンドを停止",
     "rooms": "ルーム",
     "roomTitle": "ルーム名",
     "lead": "進行役",
@@ -13636,8 +13637,11 @@
     "maxRounds": "最大ラウンド数",
     "executionPolicy": "実行方式",
     "inSessionOnly": "このエージェントはサブエージェントに委任できません。専門家チームは同じセッションで動作します。",
-    "feedbackQueued": "まとめのリクエストを受け付けました",
-    "converged": "まとめ完了",
+    "collectingRound": "まとめ中",
+    "stoppingRound": "ラウンドを停止中",
+    "stoppedRound": "ラウンドを停止しました",
+    "roundRemaining": "残りのタスク：{count, number}件",
+    "roundControlFailed": "ラウンドを更新できませんでした。",
     "placeholder": "グループチャットのワークスペースは開発中です。"
   },
   "SrnAccount": {

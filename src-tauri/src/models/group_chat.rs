@@ -98,6 +98,35 @@ pub struct GroupChatBinding {
     pub first_turn: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatRunControlRequest {
+    pub room_id: String,
+    pub run_id: String,
+    pub generation: String,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatRunStatus {
+    pub run_id: String,
+    pub generation: String,
+    pub state_rev: String,
+    pub state: GroupChatRunState,
+    pub remaining_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupChatRunState {
+    Active,
+    Collecting,
+    Stopping,
+    Completed,
+    Stopped,
+}
+
 pub(crate) const MENTION_MEMBERS_REMOVED_KEY: &str = "GroupChat.mentionMembersRemoved";
 
 #[derive(Debug, Serialize, Deserialize)]

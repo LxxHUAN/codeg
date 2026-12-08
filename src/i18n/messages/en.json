@@ -13614,6 +13614,7 @@
     "sendDeliveryUnknown": "Delivery is unconfirmed. Check the conversation before sending this request again.",
     "checkSendReceipt": "Check send receipt",
     "convergeNow": "Wrap up now",
+    "stopRound": "Stop round",
     "rooms": "Rooms",
     "roomTitle": "Room name",
     "lead": "Lead",
@@ -13636,8 +13637,11 @@
     "maxRounds": "Maximum rounds",
     "executionPolicy": "Execution policy",
     "inSessionOnly": "This agent cannot delegate to sub-agents. The expert team runs in the same session.",
-    "feedbackQueued": "Wrap-up request queued",
-    "converged": "Wrapped up",
+    "collectingRound": "Wrapping up",
+    "stoppingRound": "Stopping round",
+    "stoppedRound": "Round stopped",
+    "roundRemaining": "{count, plural, one {# remaining task} other {# remaining tasks}}",
+    "roundControlFailed": "Could not update the round.",
     "placeholder": "The group chat workspace is under development."
   },
   "SrnAccount": {

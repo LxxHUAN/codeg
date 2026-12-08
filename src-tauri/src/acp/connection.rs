@@ -1308,7 +1308,7 @@ const INIT_TIMEOUT_SENTINEL: &str = "__codeg_init_timeout__";
 /// it ([`AgentConnection::handshake`]), so the outer match in `run_connection`
 /// can end the connection quietly: the connection was let go, it did not fail.
 /// Same trick as [`INIT_TIMEOUT_SENTINEL`].
-const HANDSHAKE_CANCELLED_SENTINEL: &str = "__codeg_handshake_cancelled__";
+pub(super) const HANDSHAKE_CANCELLED_SENTINEL: &str = "__codeg_handshake_cancelled__";
 
 /// Wait on the agent for `step` of the session's establishment, unless the
 /// handshake is cancelled first. Then the step is dropped and this fails with
@@ -1643,6 +1643,9 @@ pub struct AgentConnection {
     /// the tree without waiting, so the agent may still be alive and still
     /// needs the backstop.
     pub child_pid: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) child_identity: Arc<std::sync::OnceLock<
+        Result<Option<crate::acp::execution_identity::ExecutionIdentity>, crate::app_error::AppCommandError>,
+    >>,
 }
 
 /// Build an AcpAgent from registry metadata.
@@ -2745,6 +2748,7 @@ pub struct SpawnSeed {
     /// Admission is checked at registration, where room deletion can see
     /// and cancel the connection before its handshake finishes.
     pub(crate) group_chat: Option<crate::group_chat::RoomAcpTarget>,
+    pub(crate) delegation: Option<Arc<crate::acp::delegation::ledger::DelegationAttempt>>,
 }
 
 /// Spawn an ACP agent process and run the connection loop in a background task.
@@ -2909,6 +2913,7 @@ pub async fn spawn_agent_connection(
     // backstop when the connection driver thread is torn down by process exit
     // before `ChildGuard::drop` can run. 0 = not spawned yet / unknown.
     let child_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let child_identity = Arc::new(std::sync::OnceLock::new());
     // Connection-scoped ring buffer of the agent's stderr, populated by the
     // `with_debug` callback `build_agent` installs and read at turn end when a
     // turn is diagnosed as silently empty. Created here so both the spawn side
@@ -2962,11 +2967,29 @@ pub async fn spawn_agent_connection(
     let agent = agent
         .on_spawn({
             let child_pid = Arc::clone(&child_pid);
-            move |pid| {
+            let child_identity = Arc::clone(&child_identity);
+            let delegation = seed.delegation.clone();
+            move |pid| async move {
+                let identity = crate::acp::execution_identity::ExecutionIdentity::capture(pid);
+                let _ = child_identity.set(identity.clone());
                 child_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
                 if let Some(guard) = &workbuddy_spawn_guard {
                     drop(guard.lock().unwrap().take());
                 }
+                if let Some(attempt) = &delegation {
+                    let identity = identity
+                        .map_err(agent_client_protocol::Error::into_internal_error)?
+                        .ok_or_else(|| {
+                            agent_client_protocol::util::internal_error(
+                                "The ACP execution identity is unavailable",
+                            )
+                        })?;
+                    attempt
+                        .persist_captured_execution(identity)
+                        .await
+                        .map_err(agent_client_protocol::Error::into_internal_error)?;
+                }
+                Ok(())
             }
         })
         // Paired with `on_spawn`: publish 0 again once the process has been
@@ -3055,6 +3078,35 @@ pub async fn spawn_agent_connection(
         Some(target) => Some(target.lock_for_working_dir(Some(&launch_cwd)).await?),
         None => None,
     };
+    let spawn_canceled = seed
+        .delegation
+        .as_ref()
+        .and_then(|attempt| attempt.spawn_canceled());
+    if let Some(attempt) = &seed.delegation {
+        attempt.register_execution(connection_id.clone(), cmd_tx.clone(), child_pid.clone());
+    }
+    let agent = agent.before_spawn(handshake.clone(), spawn_canceled, {
+        let attempt = seed.delegation;
+        let target = seed.group_chat;
+        async move {
+            if let Some(attempt) = attempt {
+                return attempt
+                    .lock_for_handoff(None)
+                    .await
+                    .map_err(agent_client_protocol::Error::into_internal_error);
+            }
+            if let Some(target) = target {
+                let lock = target
+                    .lock_for_working_dir(Some(&launch_cwd))
+                    .await
+                    .map_err(agent_client_protocol::Error::into_internal_error)?;
+                return Ok(crate::acp::prompt_receipt::DelegationHandoffGuard::room(
+                    lock,
+                ));
+            }
+            Ok(crate::acp::prompt_receipt::DelegationHandoffGuard::default())
+        }
+    });
     connections.lock().await.insert(
         connection_id.clone(),
         AgentConnection {
@@ -3075,6 +3127,7 @@ pub async fn spawn_agent_connection(
                 None
             },
             child_pid,
+            child_identity,
         },
     );
     drop(room_lock);
@@ -16233,6 +16286,7 @@ async fn run_conversation_loop(
                         receipt.attempted().await
                     };
                     if let Err(why) = attempted {
+                        receipt.finish_room_run("not_sent").await;
                         tracing::warn!(
                             "[ACP][{conn_id}] a prompt was not written: its sender withdrew it ({why})"
                         );
@@ -16262,6 +16316,66 @@ async fn run_conversation_loop(
                         continue;
                     }
                 }
+
+                // Drain a native reply that finished between the last poll and
+                // this user prompt before handing the foreground to the wire.
+                if let Some(watch) = &agy_watch {
+                    watch.refresh(state, emitter, false).await;
+                }
+                // Hold the final admission fence through the local projection and
+                // synchronous ACP handoff. A rejected turn never reaches either.
+                let handoff = match &receipt {
+                    Some(receipt) => match &receipt.room_run {
+                        Some(run) => run
+                            .lock_handoff()
+                            .await
+                            .map(crate::acp::prompt_receipt::DelegationHandoffGuard::room),
+                        None => receipt.sink.delegation_handoff(None).await,
+                    },
+                    None => Ok(crate::acp::prompt_receipt::DelegationHandoffGuard::default()),
+                };
+                let guard = match handoff {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        let error = AcpError::from(error);
+                        if let Some(receipt) = &receipt {
+                            receipt.not_sent(&error.to_string()).await;
+                            receipt.finish_room_run("not_sent").await;
+                        }
+                        emit_with_state(
+                            state,
+                            emitter,
+                            AcpEvent::Error {
+                                message: error.to_string(),
+                                agent_type: agent_type.to_string(),
+                                code: error.code().map(str::to_owned),
+                                details: None,
+                                terminal: false,
+                            },
+                        )
+                        .await;
+                        drain_permissions_then_emit(
+                            perms,
+                            state,
+                            emitter,
+                            AcpEvent::TurnComplete {
+                                session_id: sid.0.to_string(),
+                                stop_reason: "rejected".into(),
+                                agent_type: agent_type.to_string(),
+                            },
+                        )
+                        .await;
+                        emit_with_state(
+                            state,
+                            emitter,
+                            AcpEvent::StatusChanged {
+                                status: ConnectionStatus::Connected,
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                };
 
                 // Broadcast the user's prompt to cross-client viewers BEFORE
                 // issuing the agent request. Emitting here (rather than at the
@@ -16296,11 +16410,6 @@ async fn run_conversation_loop(
                 // instantly — and awaited, so the replay gate can never see
                 // this conversation as transcript-less (see `record_prompt`).
                 record_prompt(agent_type, &sid.0, &prompt_blocks).await;
-                // Drain a native reply that finished between the last poll and
-                // this user prompt before handing the foreground to the wire.
-                if let Some(watch) = &agy_watch {
-                    watch.refresh(state, emitter, false).await;
-                }
                 prompted = true;
                 // claude-agent-acp answers a `/remote-control` prompt itself;
                 // its reply says whether Remote Control is on.
@@ -16316,11 +16425,15 @@ async fn run_conversation_loop(
                 let stderr_mark = stderr_tail.mark();
                 // Use Box::pin (heap) instead of tokio::pin! (stack) so the
                 // future can be moved into a background task on cancel.
-                let mut prompt_response = Box::pin(
-                    cx.clone()
-                        .send_request_to(Agent, prompt_request)
-                        .block_task(),
-                );
+                let prepared = cx.prepare_request_to(Agent, prompt_request);
+                let mut prompt_response = Box::pin(prepared.block_task());
+                if let Some(run) = receipt
+                    .as_ref()
+                    .and_then(|receipt| receipt.room_run.as_ref())
+                {
+                    run.handed_off();
+                }
+                drop(guard);
                 let mut tracked_terminal_tool_calls: HashMap<String, TrackedTerminalToolCall> =
                     HashMap::new();
                 let mut terminal_poll_interval = tokio::time::interval(
@@ -16742,6 +16855,9 @@ async fn run_conversation_loop(
                                     // Same wedge guard as the normal turn exit
                                     // below — see there for why the drain and the
                                     // event must share one critical section.
+                                    if let Some(receipt) = &receipt {
+                                        receipt.finish_room_run(reason_str).await;
+                                    }
                                     drain_permissions_then_emit(
                                         perms,
                                         state,
@@ -16895,6 +17011,9 @@ async fn run_conversation_loop(
                             // tab cleanup and the unattended engines release us.
                             if let Some(watch) = &agy_watch {
                                 watch.before_turn_complete(state, emitter).await;
+                            }
+                            if let Some(receipt) = &receipt {
+                                receipt.finish_room_run(reason_str).await;
                             }
                             // The turn is over, so any card still parked here
                             // is moot — `TurnComplete` clears
@@ -17331,6 +17450,12 @@ async fn run_conversation_loop(
                                                 report_prompt_receipt_response(
                                                     &receipt, &answer, group_prompt,
                                                 ).await;
+                                            }
+                                            // TurnComplete is projected eagerly on
+                                            // Cancel. Only a reply or confirmed
+                                            // teardown releases the durable round.
+                                            if answer.is_ok() {
+                                                receipt.finish_room_run("cancelled").await;
                                             }
                                         }
                                     });
@@ -40177,6 +40302,8 @@ mod tests {
         let receipt = crate::acp::prompt_receipt::PromptReceipt {
             op_id: "pa-op-1".into(),
             sink: sink.clone(),
+            room_source: None,
+            room_run: None,
         };
         (sink, receipt)
     }
@@ -54237,6 +54364,66 @@ mod tests {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.client).await;
             self.agent.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_final_handoff_leaves_no_user_event_or_transcript_prompt() {
+        use crate::acp::prompt_receipt::{
+            DelegationHandoffGuard, PromptReceipt, PromptReceiptSink, ReceiptVia,
+        };
+        use crate::app_error::{AppCommandError, AppErrorCode};
+
+        struct StoppedRoom;
+        #[async_trait::async_trait]
+        impl PromptReceiptSink for StoppedRoom {
+            async fn attempted(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn received(&self, _: &str, _: ReceiptVia) {
+                panic!("prompt was refused");
+            }
+            async fn delegation_handoff(
+                &self,
+                _: Option<(i32, String)>,
+            ) -> Result<DelegationHandoffGuard, AppCommandError> {
+                Err(AppCommandError::new(
+                    AppErrorCode::RoomStopping,
+                    "Round is stopping",
+                ))
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        temp_env::async_with_vars([("CODEG_HOME", Some(home.path().as_os_str()))], async {
+            let agent_type = AgentType::custom("handoff-fixture").unwrap();
+            let mut driver = CustomLoop::start_with_usages(agent_type, vec![], vec![]).await;
+            let blocks = vec![PromptInputBlock::Text { text: "refused-handoff-message".into() }];
+            driver.state.write().await.turn_in_flight = true;
+            driver.cmd_tx.send(ConnectionCommand::Prompt {
+                user_message: Some(("refused".into(), crate::acp::user_blocks_from_prompt(&blocks))),
+                blocks,
+                internal_suffix: Vec::new(),
+                reply_token: None,
+                receipt: Some(PromptReceipt {
+                    op_id: "refused".into(),
+                    sink: Arc::new(StoppedRoom),
+                    room_source: None,
+                    room_run: None,
+                }),
+                group_prompt: true,
+            }).await.unwrap();
+            driver.until("rejected turn", |event| {
+                matches!(event, AcpEvent::TurnComplete { stop_reason, .. } if stop_reason == "rejected")
+            }).await;
+            assert!(!driver.seen.iter().any(|event| matches!(event, AcpEvent::UserMessage { .. })));
+            let path = crate::acp_transcript::transcript_path_in(
+                &crate::paths::codeg_acp_transcripts_root(),
+                transcript_dir_for(agent_type).unwrap(),
+                "s1",
+            ).unwrap();
+            assert!(!path.exists(), "the rejected prompt created {}", path.display());
+            driver.shutdown().await;
+        }).await;
     }
 
     #[tokio::test]

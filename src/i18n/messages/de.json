@@ -13614,6 +13614,7 @@
     "sendDeliveryUnknown": "Die Zustellung ist unbestätigt. Prüfe die Unterhaltung vor dem erneuten Senden.",
     "checkSendReceipt": "Sendestatus prüfen",
     "convergeNow": "Jetzt abschließen",
+    "stopRound": "Runde stoppen",
     "rooms": "Räume",
     "roomTitle": "Raumname",
     "lead": "Leitung",
@@ -13636,8 +13637,11 @@
     "maxRounds": "Maximale Rundenzahl",
     "executionPolicy": "Ausführungsmodus",
     "inSessionOnly": "Dieser Agent kann keine Aufgaben an Subagenten delegieren. Das Expertenteam arbeitet in derselben Sitzung.",
-    "feedbackQueued": "Abschluss angefordert",
-    "converged": "Abgeschlossen",
+    "collectingRound": "Wird abgeschlossen",
+    "stoppingRound": "Runde wird gestoppt",
+    "stoppedRound": "Runde gestoppt",
+    "roundRemaining": "Verbleibende Aufgaben: {count, number}",
+    "roundControlFailed": "Die Runde konnte nicht aktualisiert werden.",
     "placeholder": "Der Arbeitsbereich für Gruppenchats ist in Entwicklung."
   },
   "SrnAccount": {

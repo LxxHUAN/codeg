@@ -366,6 +366,14 @@ async fn rebind_folder_inner(
     }
 
     let ids: Vec<_> = owned.iter().map(|row| row.id).collect();
+    super::room_run::reconcile_drained_run(&conn, &emitter, &room.id, None).await?;
+    if super::room_run::open_run(&conn, &room.id)
+        .await
+        .map_err(DbError::from)?
+        .is_some()
+    {
+        return Err(blocking_error(AppErrorCode::SessionBusy, &ids, &[]));
+    }
     let send_dir = dir.clone();
     let room_id = room.id.clone();
     if run_blocking(move || send::has_live_sender(&send_dir, &room_id)).await? {
@@ -407,6 +415,30 @@ async fn rebind_folder_inner(
         emit_conversation_upsert(&emitter, &conn, id).await;
     }
     Ok(result)
+}
+
+pub(super) async fn authorize_web_room(
+    conn: &DatabaseConnection,
+    data_dir: &Path,
+    room: &GroupChatRoom,
+) -> Result<(), AppCommandError> {
+    let paths = web_room_project_paths(conn, room).await?;
+    let roots = registered_workspace_paths(conn).await?;
+    authorize_web_projects(&roots, paths, Some(data_dir))
+        .await
+        .map_err(|_| command_error(room_not_found(&room.id)))
+}
+
+pub(super) async fn web_room_project_paths(
+    conn: &DatabaseConnection,
+    room: &GroupChatRoom,
+) -> Result<Vec<PathBuf>, AppCommandError> {
+    let owned = owned_group_conversations(conn, &room.id).await?;
+    let mut paths = source_projects(conn, room, &owned).await?;
+    if let Some(pending) = recovery(conn, &room.id, None).await? {
+        paths.push(PathBuf::from(pending.target_workspace_path));
+    }
+    Ok(paths)
 }
 
 async fn source_projects(

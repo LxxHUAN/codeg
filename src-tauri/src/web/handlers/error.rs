@@ -8,7 +8,7 @@ use crate::app_error::{AppCommandError, AppErrorCode};
 
 fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
     match code {
-        AppErrorCode::InvalidInput => StatusCode::BAD_REQUEST,
+        AppErrorCode::InvalidInput | AppErrorCode::AmbiguousMember => StatusCode::BAD_REQUEST,
         AppErrorCode::NotFound => StatusCode::NOT_FOUND,
         AppErrorCode::AlreadyExists
         | AppErrorCode::TurnInProgress
@@ -16,10 +16,15 @@ fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
         | AppErrorCode::TodoVersionConflict
         | AppErrorCode::GroupChatSessionChanged
         | AppErrorCode::BindingRevConflict
+        | AppErrorCode::MentionPolicyRevConflict
         | AppErrorCode::IdempotencyConflict
         | AppErrorCode::RoomRebinding
         | AppErrorCode::RoomTaskOwned
         | AppErrorCode::SessionBusy
+        | AppErrorCode::RoomCollecting
+        | AppErrorCode::RoomStopping
+        | AppErrorCode::WorkspaceLeaseConflict
+        | AppErrorCode::UndoConflict
         | AppErrorCode::RoomDeleting => StatusCode::CONFLICT,
         AppErrorCode::RoomLockTimeout => StatusCode::SERVICE_UNAVAILABLE,
         AppErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
@@ -28,7 +33,13 @@ fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
         | AppErrorCode::DependencyMissing
         | AppErrorCode::NotAGitRepository
         | AppErrorCode::AuthenticationFailed
+        | AppErrorCode::MentionDisabled
+        | AppErrorCode::NotSupportedInTeamMode
+        | AppErrorCode::RoomBudgetExhausted
+        | AppErrorCode::ParentBudgetExhausted
+        | AppErrorCode::BlindIsolationUnavailable
         | AppErrorCode::WorkBuddyDesktopRequired => StatusCode::UNPROCESSABLE_ENTITY,
+        AppErrorCode::RateLimited | AppErrorCode::ParentAtCapacity => StatusCode::TOO_MANY_REQUESTS,
         AppErrorCode::NetworkError
         | AppErrorCode::DatabaseError
         | AppErrorCode::IoError

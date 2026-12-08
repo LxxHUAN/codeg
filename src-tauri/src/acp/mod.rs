@@ -51,6 +51,8 @@ pub mod delegation;
 #[cfg(feature = "runtime-core")]
 pub mod error;
 #[cfg(feature = "runtime-core")]
+pub(crate) mod execution_identity;
+#[cfg(feature = "runtime-core")]
 pub mod event_stream;
 #[cfg(feature = "runtime-core")]
 pub mod feedback;

@@ -96,8 +96,27 @@ async fn resume_group_chat_changes(
     manager: acp::manager::ConnectionManager,
     data_dir: std::path::PathBuf,
 ) {
+    if let Some(broker) = manager.delegation_broker() {
+        if let Err(error) = broker.reconcile_orphaned_tasks(&emitter).await {
+            tracing::warn!(%error, "Could not reconcile interrupted delegations");
+        }
+    }
     group_chat::resume_pending_rebindings(&conn, &data_dir).await;
-    group_chat::resume_pending_deletions(conn, emitter, manager, data_dir).await;
+    group_chat::resume_pending_deletions(
+        conn.clone(),
+        emitter.clone(),
+        manager.clone_ref(),
+        data_dir.clone(),
+    )
+    .await;
+    group_chat::room_run::resume_open_runs(group_chat::room_run::GroupChatRuntime {
+        conn,
+        emitter,
+        manager,
+        data_dir,
+        web: false,
+    })
+    .await;
 }
 
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
@@ -1083,13 +1102,6 @@ mod tauri_app {
                     tauri::async_runtime::spawn(crate::skills::startup::run(emitter));
                 }
 
-                tauri::async_runtime::spawn(crate::resume_group_chat_changes(
-                    db.conn.clone(),
-                    web::event_bridge::EventEmitter::from_app(app.handle()),
-                    app.state::<ConnectionManager>().clone_ref(),
-                    effective_data_dir.clone(),
-                ));
-
                 // Reclaim orphaned chat scratch dirs (pre-send drafts that never
                 // bound to a conversation, plus dirs left behind by deleted chat
                 // conversations). Background, non-blocking; failures are logged
@@ -1342,6 +1354,14 @@ mod tauri_app {
                             effective_data_dir.clone(),
                         )
                     };
+                    let room_emitter = web::event_bridge::EventEmitter::from_app(app.handle());
+                    broker.install_room_event_emitter(room_emitter.clone());
+                    tauri::async_runtime::spawn(crate::resume_group_chat_changes(
+                        db_conn.clone(),
+                        room_emitter,
+                        cm_state.clone_ref(),
+                        effective_data_dir.clone(),
+                    ));
                     app.manage(broker.clone());
                     app.manage(tokens.clone());
                     app.manage(feedback_config.clone());
@@ -2550,6 +2570,9 @@ mod tauri_app {
                 group_chat_commands::ensure_group_chat_binding,
                 group_chat_commands::group_chat_send_receipt,
                 group_chat_commands::group_chat_delete_room,
+                group_chat_commands::group_chat_get_room_run,
+                group_chat_commands::group_chat_collect,
+                group_chat_commands::group_chat_stop_round,
                 group_chat_commands::group_chat_list_workbuddy_teams,
                 group_chat_commands::group_chat_sync_task,
                 group_chat_commands::group_chat_list_wiki,

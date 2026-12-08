@@ -4,13 +4,16 @@ import {
   ensureGroupChatBinding,
   getExistingGroupChatBinding,
   getGroupChatSendReceipt,
+  groupChatCollect,
   groupChatCreateRoom,
   groupChatDeleteRoom,
+  groupChatGetRoomRun,
   groupChatListRooms,
   groupChatListWiki,
   groupChatListWorkbuddyTeams,
   groupChatReadWikiFile,
   groupChatRebindFolder,
+  groupChatStopRound,
   groupChatSyncTask,
   groupChatUpdateRoom,
 } from "./api"
@@ -131,6 +134,66 @@ it("sends internal ACP context as a separate field through both transports", asy
     vi.unstubAllGlobals()
   }
 })
+
+it.each(["desktop", "web"] as const)(
+  "reads and controls a durable round through the %s transport",
+  async (mode) => {
+    const request = {
+      roomId: "release",
+      runId: "run-23",
+      generation: "9007199254740993",
+      requestId: "control-1",
+    }
+    const stopping = {
+      runId: request.runId,
+      generation: request.generation,
+      stateRev: "9007199254740994",
+      state: "stopping",
+      remainingCount: 3,
+    }
+    const fetch = vi.fn(() =>
+      Promise.resolve(new Response(JSON.stringify(stopping)))
+    )
+    vi.stubGlobal("fetch", fetch)
+    const target =
+      mode === "desktop"
+        ? new TauriTransport()
+        : new WebTransport("https://codeg.example")
+    const assertCommand = (command: string, payload: object) => {
+      if (mode === "desktop") {
+        expect(invoke.mock.lastCall).toEqual([command, payload])
+      } else {
+        const [url, options] = fetch.mock.lastCall as unknown as [
+          string,
+          RequestInit,
+        ]
+        expect(url).toBe(`https://codeg.example/api/${command}`)
+        expect(options.method).toBe("POST")
+        expect(JSON.parse(String(options.body))).toEqual(payload)
+      }
+    }
+    try {
+      transport.mockReturnValueOnce(target)
+      if (mode === "desktop") invoke.mockResolvedValueOnce(stopping)
+      await expect(groupChatGetRoomRun(request.roomId)).resolves.toEqual(
+        stopping
+      )
+      assertCommand("group_chat_get_room_run", { roomId: request.roomId })
+
+      transport.mockReturnValueOnce(target)
+      if (mode === "desktop") invoke.mockResolvedValueOnce(stopping)
+      await groupChatCollect(request)
+      assertCommand("group_chat_collect", { request })
+
+      transport.mockReturnValueOnce(target)
+      if (mode === "desktop") invoke.mockResolvedValueOnce(stopping)
+      await expect(groupChatStopRound(request)).resolves.toEqual(stopping)
+      assertCommand("group_chat_stop_round", { request })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
 
 it.each(["desktop", "web"] as const)(
   "binds, sends and queries the token with the same %s wire contract",

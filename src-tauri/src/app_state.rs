@@ -154,6 +154,7 @@ pub fn build_delegation_stack(
         ConnectionManagerEventEmitter, DelegationEventEmitter,
     };
     use crate::acp::delegation::listener::default_socket_path;
+    use crate::acp::delegation::ledger::DelegationLedger;
     use crate::acp::delegation::live_reply::{
         ChildLiveReplyLookup, ConnectionManagerLiveReplyLookup,
     };
@@ -167,6 +168,7 @@ pub fn build_delegation_stack(
         conn: db_conn.clone(),
     });
     let assistants_dir = data_dir.clone();
+    let ledger = DelegationLedger::new(db_conn.clone(), data_dir.clone());
     let spawner = Arc::new(ConnectionManagerSpawner {
         manager: cm_arc.clone(),
         db: db_arc.clone(),
@@ -193,6 +195,7 @@ pub fn build_delegation_stack(
         as Arc<dyn DelegationEventEmitter>;
     let broker = Arc::new(
         DelegationBroker::with_writers(spawner, depth_lookup, meta_writer, event_emitter)
+            .with_ledger(ledger)
             .with_status_lookup(status_lookup)
             .with_live_reply_lookup(live_reply_lookup)
             .with_assistants(assistants),
@@ -274,6 +277,7 @@ impl AppState {
             browser_tools_config,
             computer_tools_config,
         ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone());
+        delegation_broker.install_room_event_emitter(emitter.clone());
 
         Self {
             db,

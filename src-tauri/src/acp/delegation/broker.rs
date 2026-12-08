@@ -44,11 +44,9 @@
 //! `task_id` by reloading the child's recorded agent session — a continuation
 //! of the original task, never a new iteration on it.
 //!
-//! Result durability: child output is NOT stored in codeg's DB, so the broker
-//! caches the completed text in `completed` (parent-scoped, FIFO-capped). Once
-//! evicted, [`DelegationBroker::get_task_status`] falls back to the DB for the
-//! task's terminal STATUS (via [`ChildStatusLookup`]); the full output is always
-//! viewable in the child's own session.
+//! The ledger owns task status and the bounded result body. Production status
+//! and resume read it by parent conversation even after reconnect or restart.
+//! Live state supplies setup ordering, progress, and blocking prompts.
 //!
 //! Cancellation cascade: when a parent connection goes away (disconnect,
 //! session deleted), the lifecycle calls [`DelegationBroker::cancel_by_parent`]
@@ -61,7 +59,7 @@
 //! ([`DelegationBroker::detach_parent_turn`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -72,7 +70,7 @@ use crate::acp::delegation::live_reply::{ChildLiveReplyLookup, NoopChildLiveRepl
 use crate::acp::delegation::meta_writer::{
     build_delegation_meta, is_synthetic_parent_tool_use_id, DelegationMetaWriter, NoopMetaWriter,
 };
-use crate::acp::delegation::spawner::{ConnectionSpawner, DelegationLink};
+use crate::acp::delegation::spawner::{ConnectionSpawner, DelegationLink, SpawnerError};
 use crate::acp::agent_mentions::render_assistant_brief;
 use crate::acp::delegation::assistants::{AssistantLookup, AssistantRosterEntry, NoAssistants};
 use crate::acp::delegation::types::{
@@ -81,7 +79,15 @@ use crate::acp::delegation::types::{
     DelegationTaskReport, ResumeDelegationRequest, TaskStatus,
 };
 use crate::acp::types::DelegationResultSummary;
+use crate::app_error::AppCommandError;
+use crate::db::entities::delegation_task;
 use crate::models::AgentType;
+use crate::web::event_bridge::EventEmitter;
+
+use super::ledger::{
+    self, DelegationAttempt, DelegationLedger, DelegationRoom, ParentExecution, ParentTurn,
+    Reservation, Terminal,
+};
 
 /// Default per-parent byte budget for cached completed-task result text. The
 /// completed-cache lets `get_delegation_status` / `cancel_delegation` return a
@@ -99,7 +105,9 @@ const DEFAULT_COMPLETED_CACHE_CAP_BYTES: usize = 512 * 1024 * 1024;
 /// Because it is far below the per-parent byte budget
 /// (`DEFAULT_COMPLETED_CACHE_CAP_BYTES`), the newest result always fits and is
 /// never the eviction victim in `insert_completed`.
-const COMPLETED_TEXT_CAP: usize = 256 * 1024;
+pub(super) const COMPLETED_TEXT_CAP: usize = 256 * 1024;
+const LEDGER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const ROOM_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cap on the `task_preview` carried by the `DelegationStarted` event and the
 /// parent-card meta writes. The full task text lives in the MCP call (and, on
@@ -318,6 +326,46 @@ struct RunningTask {
     /// stall this fixes. So the same unanswered prompt becomes reportable again
     /// after [`BLOCK_RESURFACE_INTERVAL`].
     last_surfaced_block: Option<SurfacedBlock>,
+    attempt: Option<Arc<DelegationAttempt>>,
+}
+
+#[derive(Clone)]
+struct ChildTerminal {
+    outcome: DelegationOutcome,
+    stop_reason: Option<String>,
+    turn_key: Option<String>,
+    body: Option<String>,
+}
+
+impl ChildTerminal {
+    fn new(outcome: DelegationOutcome) -> Self {
+        Self {
+            outcome,
+            stop_reason: None,
+            turn_key: None,
+            body: None,
+        }
+    }
+
+    fn canceled(child_id: i32, reason: &str) -> Self {
+        Self {
+            stop_reason: Some(reason.to_string()),
+            ..Self::new(canceled_outcome(child_id, reason))
+        }
+    }
+
+    fn into_terminal(self, progress: Option<DelegationProgress>) -> Terminal {
+        let mut terminal = Terminal::new(&self.outcome);
+        if let Some(reason) = self.stop_reason {
+            terminal.stop_reason = reason;
+        }
+        terminal.child_turn_key = self.turn_key;
+        if self.body.is_some() {
+            terminal.body = self.body;
+        }
+        terminal.progress = progress;
+        terminal
+    }
 }
 
 /// See [`RunningTask::last_surfaced_block`].
@@ -423,12 +471,12 @@ struct PendingInner {
     /// buffer) from the normal post-resolution teardown that fires on every
     /// completion (no longer reserved → ignore). Removed at park / on the
     /// send-failure path.
-    setups: HashMap<String, String>,
+    setups: HashMap<String, SetupBinding>,
     /// Completion outcomes captured by a `TurnComplete` that beat registration
     /// (gated by `setups`), keyed by `call_id`. Each carries the `seq` arrival
     /// stamp taken when it buffered, so the park can order it against a racing
     /// parent cancel (first-terminal-wins). Drained at park.
-    early_completes: HashMap<String, (u64, DelegationOutcome)>,
+    early_completes: HashMap<String, (u64, ChildTerminal)>,
     /// Cancel reasons captured by a child failure that beat registration (gated
     /// by `setups`), keyed by `child_connection_id`. The value pairs the `seq`
     /// arrival stamp (for the park's first-terminal-wins ordering against a
@@ -473,6 +521,12 @@ struct InflightSetup {
     /// so a cancel can't be lost between `handle_request`'s checkpoints, and its
     /// stamp lets the park order it against a racing child terminal.
     canceled_at: Option<u64>,
+    spawn_canceled: Arc<SyncMutex<bool>>,
+}
+
+struct SetupBinding {
+    connection_id: String,
+    epoch: Option<i64>,
 }
 
 impl PendingInner {
@@ -486,9 +540,19 @@ impl PendingInner {
     /// A cap here would be actively unsafe: every reservation is live, so
     /// evicting one to make room would drop a real in-flight delegation's race
     /// guard and reopen the very hang this machinery exists to prevent.
-    fn reserve(&mut self, call_id: &str, child_connection_id: &str) {
-        self.setups
-            .insert(call_id.to_string(), child_connection_id.to_string());
+    fn reserve(
+        &mut self,
+        call_id: &str,
+        child_connection_id: &str,
+        attempt: Option<&DelegationAttempt>,
+    ) {
+        self.setups.insert(
+            call_id.to_string(),
+            SetupBinding {
+                connection_id: child_connection_id.to_string(),
+                epoch: attempt.map(|attempt| attempt.epoch),
+            },
+        );
     }
 
     /// Release a delegation's reservation and discard any un-drained buffered
@@ -507,7 +571,31 @@ impl PendingInner {
     fn is_child_reserved(&self, child_connection_id: &str) -> bool {
         self.setups
             .values()
-            .any(|child| child == child_connection_id)
+            .any(|setup| setup.connection_id == child_connection_id)
+    }
+
+    fn parent_execution(&self, connection_id: &str) -> Option<ParentExecution> {
+        let running = self
+            .running
+            .values()
+            .find(|task| task.child_connection_id == connection_id)
+            .and_then(|task| task.attempt.as_ref())
+            .map(|attempt| ParentExecution {
+                id: attempt.id.clone(),
+                epoch: attempt.epoch,
+            });
+        running.or_else(|| {
+            self.setups.iter().find_map(|(id, setup)| {
+                (setup.connection_id == connection_id)
+                    .then(|| {
+                        setup.epoch.map(|epoch| ParentExecution {
+                            id: id.clone(),
+                            epoch,
+                        })
+                    })
+                    .flatten()
+            })
+        })
     }
 
     /// Buffer a completion for a still-reserved delegation, stamped with the
@@ -515,8 +603,8 @@ impl PendingInner {
     /// cancel. No-op when the `call_id` isn't reserved (already resolved by
     /// another terminal path), so the buffer only ever holds genuine
     /// pre-registration races.
-    fn buffer_early_complete(&mut self, call_id: &str, outcome: DelegationOutcome) {
-        if self.setups.contains_key(call_id) {
+    fn buffer_early_complete(&mut self, call_id: &str, outcome: ChildTerminal) {
+        if self.setups.contains_key(call_id) && !self.early_completes.contains_key(call_id) {
             let stamp = self.tick();
             self.early_completes
                 .insert(call_id.to_string(), (stamp, outcome));
@@ -529,7 +617,9 @@ impl PendingInner {
     /// teardown). Stores the pre-computed cancel reason so the park rebuilds the
     /// same wording the parked `cancel_by_child_connection` path produces.
     fn buffer_child_failure(&mut self, child_connection_id: &str, detail: Option<String>) {
-        if self.is_child_reserved(child_connection_id) {
+        if self.is_child_reserved(child_connection_id)
+            && !self.early_cancels.contains_key(child_connection_id)
+        {
             let stamp = self.tick();
             self.early_cancels.insert(
                 child_connection_id.to_string(),
@@ -540,7 +630,7 @@ impl PendingInner {
 
     /// Drain a buffered completion with its arrival stamp (by `call_id`) — used
     /// by `handle_request` at park.
-    fn take_early_complete(&mut self, call_id: &str) -> Option<(u64, DelegationOutcome)> {
+    fn take_early_complete(&mut self, call_id: &str) -> Option<(u64, ChildTerminal)> {
         self.early_completes.remove(call_id)
     }
 
@@ -575,6 +665,7 @@ impl PendingInner {
             InflightSetup {
                 parent_connection_id: parent_connection_id.to_string(),
                 canceled_at: None,
+                spawn_canceled: Arc::new(SyncMutex::new(false)),
             },
         );
         id
@@ -614,6 +705,7 @@ impl PendingInner {
         let stamp = self.tick();
         for setup in self.inflight.values_mut() {
             if setup.parent_connection_id == parent_connection_id && setup.canceled_at.is_none() {
+                *setup.spawn_canceled.lock().expect("delegation spawn gate") = true;
                 setup.canceled_at = Some(stamp);
             }
         }
@@ -720,7 +812,7 @@ impl PendingInner {
 
 /// Cap result text retained in the completed-cache. The full output always
 /// lives in the child session; this only bounds the broker's copy.
-fn cap_completed_text(text: &str) -> String {
+pub(super) fn cap_completed_text(text: &str) -> String {
     truncate_on_char_boundary(text, COMPLETED_TEXT_CAP)
 }
 
@@ -826,23 +918,37 @@ fn drain_and_record_canceled(
 ) -> Vec<(RunningTask, u64)> {
     let mut out = Vec::with_capacity(keys.len());
     for k in keys {
-        let task = inner.running.remove(&k).expect("key just observed");
+        let Some(task) = inner.running.remove(&k) else {
+            continue;
+        };
         let outcome = canceled_outcome(task.child_conversation_id, reason);
         let duration_ms = task.started_at.elapsed().as_millis() as u64;
-        inner.insert_completed(
-            &k,
-            build_completed(
-                &task.parent_connection_id,
-                task.child_conversation_id,
-                task.agent_type,
-                task.assistant.as_ref(),
-                duration_ms,
-                &outcome,
-            ),
-        );
+        cache_terminal(inner, &task, &outcome, duration_ms, None);
         out.push((task, duration_ms));
     }
     out
+}
+
+fn cache_terminal(
+    inner: &mut PendingInner,
+    task: &RunningTask,
+    outcome: &DelegationOutcome,
+    duration: u64,
+    progress: Option<DelegationProgress>,
+) {
+    if task.attempt.is_some() {
+        return;
+    }
+    let mut completed = build_completed(
+        &task.parent_connection_id,
+        task.child_conversation_id,
+        task.agent_type,
+        task.assistant.as_ref(),
+        duration,
+        outcome,
+    );
+    completed.progress = progress;
+    inner.insert_completed(&task.task_id, completed);
 }
 
 /// Project a `DelegationOutcome` + broker-measured `duration_ms` onto the
@@ -903,6 +1009,44 @@ fn report_err(
 ) -> DelegationTaskReport {
     let outcome = DelegationOutcome::from_err(err, child_conversation_id);
     report_from_outcome(None, Some(agent_type), &outcome, None)
+}
+
+fn canceled_setup(reason: &str, child_id: Option<i32>) -> DelegationOutcome {
+    DelegationOutcome::from_err(
+        DelegationError::Canceled {
+            reason: reason.into(),
+        },
+        child_id,
+    )
+}
+
+fn command_outcome(error: AppCommandError, child_id: Option<i32>) -> DelegationOutcome {
+    let code = serde_json::to_value(error.code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "delegation_error".into());
+    DelegationOutcome::Err {
+        code,
+        message: error.message,
+        child_conversation_id: child_id,
+    }
+}
+
+fn command_report(
+    task_id: Option<String>,
+    agent: Option<AgentType>,
+    error: AppCommandError,
+) -> DelegationTaskReport {
+    report_from_outcome(task_id, agent, &command_outcome(error, None), None)
+}
+
+fn spawn_outcome(error: SpawnerError, child_id: Option<i32>) -> DelegationOutcome {
+    match error {
+        SpawnerError::Admission(error) => command_outcome(error, child_id),
+        other => {
+            DelegationOutcome::from_err(DelegationError::SpawnFailed(other.to_string()), child_id)
+        }
+    }
 }
 
 /// The `Running` ack returned by `start_delegation` for a backgrounded task.
@@ -1244,6 +1388,8 @@ enum StatusClass {
         report: DelegationTaskReport,
         child_connection_id: String,
     },
+    /// Reserved locally or running in another runtime; no local ACP state.
+    LedgerRunning(DelegationTaskReport),
     /// Neither running nor completed in memory — resolve via the DB fallback in
     /// `assemble_reports`. A not-in-memory id is, for wait purposes, already
     /// settled: it can never transition back to running, so a batch wait need
@@ -1272,10 +1418,7 @@ fn classify_locked(inner: &PendingInner, parent_connection_id: &str, task_id: &s
     }
 }
 
-/// Map a terminal [`DelegationTaskReport`] back to a [`DelegationOutcome`] for
-/// the test-only `handle_request` shim (so pre-async tests keep asserting on
-/// the old outcome shape).
-#[cfg(any(test, feature = "test-utils"))]
+/// Project a stored terminal payload to the existing event/result shape.
 fn report_to_outcome(report: &DelegationTaskReport) -> DelegationOutcome {
     use crate::acp::delegation::types::DelegationSuccess;
     match report.status {
@@ -1542,6 +1685,8 @@ pub struct DelegationBroker {
     /// no-op ("unknown"); production wires `DbChildStatusLookup` via
     /// `with_status_lookup`.
     status_lookup: Arc<dyn ChildStatusLookup>,
+    ledger: Option<Arc<DelegationLedger>>,
+    room_emitter: Arc<OnceLock<EventEmitter>>,
     /// Peeks a still-running child's live session for a one-line progress hint,
     /// used to enrich `get_delegation_status`'s running report. Defaults to a
     /// no-op ("no hint"); production wires `ConnectionManagerLiveReplyLookup` via
@@ -1611,6 +1756,8 @@ impl DelegationBroker {
             meta_writer,
             event_emitter,
             status_lookup: Arc::new(NoopChildStatusLookup),
+            ledger: None,
+            room_emitter: Arc::new(OnceLock::new()),
             live_reply_lookup: Arc::new(NoopChildLiveReplyLookup),
             assistants: Arc::new(NoAssistants),
             pending: Arc::new(PendingCalls::default()),
@@ -1629,6 +1776,220 @@ impl DelegationBroker {
     pub fn with_status_lookup(mut self, status_lookup: Arc<dyn ChildStatusLookup>) -> Self {
         self.status_lookup = status_lookup;
         self
+    }
+
+    pub(crate) fn with_ledger(mut self, ledger: DelegationLedger) -> Self {
+        self.ledger = Some(Arc::new(ledger));
+        self
+    }
+
+    pub fn install_room_event_emitter(&self, emitter: EventEmitter) {
+        let _ = self.room_emitter.set(emitter);
+    }
+
+    async fn notify_room(&self, room: Option<&DelegationRoom>) {
+        let (Some(ledger), Some(emitter), Some(room)) =
+            (&self.ledger, self.room_emitter.get(), room)
+        else {
+            return;
+        };
+        if let Err(error) = crate::group_chat::room_run::delegation_changed(
+            &ledger.conn,
+            emitter,
+            &room.room_id,
+            &room.run_id,
+        )
+        .await
+        {
+            tracing::warn!(%error, room_id = %room.room_id, "Delegation room status update failed");
+        }
+    }
+
+    pub async fn reconcile_orphaned_tasks(
+        &self,
+        emitter: &EventEmitter,
+    ) -> Result<(), AppCommandError> {
+        self.install_room_event_emitter(emitter.clone());
+        self.reconcile_tasks(None, None).await
+    }
+
+    pub async fn reconcile_room_tasks(
+        &self,
+        room_id: &str,
+        run_id: &str,
+    ) -> Result<(), AppCommandError> {
+        self.reconcile_tasks(Some(room_id), Some(run_id)).await
+    }
+
+    async fn reconcile_tasks(
+        &self,
+        room_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> Result<(), AppCommandError> {
+        if let Some(ledger) = &self.ledger {
+            for row in ledger
+                .unreleased_tasks(room_id, run_id)
+                .await
+                .map_err(ledger::db_error)?
+            {
+                self.recover_orphan(ledger, &row).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn recover_orphan(
+        &self,
+        ledger: &DelegationLedger,
+        row: &delegation_task::Model,
+    ) -> Result<Option<delegation_task::Model>, AppCommandError> {
+        if !ledger::is_active(row) && (row.released_at.is_some() || row.owner_instance.is_none()) {
+            return Ok(None);
+        }
+        let Some(owner_lease) = ledger.try_owner_lock(row.owner_instance.as_deref())? else {
+            return Ok(None);
+        };
+        // The owner may have published its child identity and prompt between
+        // our first read and acquiring its released OS lock.
+        let Some(current) = ledger.get(&row.task_id).await.map_err(ledger::db_error)? else {
+            return Ok(None);
+        };
+        if current.owner_instance != row.owner_instance
+            || current.attempt_epoch != row.attempt_epoch
+            || current.released_at.is_some()
+        {
+            return Ok(Some(current));
+        }
+        let row = &current;
+        if let Some(identity) = row.execution_identity_json.as_deref() {
+            let identity: crate::acp::execution_identity::ExecutionIdentity =
+                serde_json::from_str(identity)
+                    .map_err(|error| AppCommandError::io_error(error.to_string()))?;
+            if !identity.reconcile_release().await? {
+                return Ok(None);
+            }
+        }
+        let finished = if ledger::is_active(row) {
+            let outcome = Terminal::canceled("runtime_interrupted", row.child_conversation_id);
+            ledger
+                .finish(&row.task_id, row.attempt_epoch, &outcome)
+                .await
+                .map_err(ledger::db_error)?
+        } else {
+            None
+        };
+        let released = ledger
+            .release(&row.task_id, row.attempt_epoch)
+            .await
+            .map_err(ledger::db_error)?;
+        drop(owner_lease);
+        if finished.is_some() || released {
+            self.result_notify.notify_waiters();
+            self.notify_room(DelegationRoom::from_row(row).as_ref())
+                .await;
+            return ledger.get(&row.task_id).await.map_err(ledger::db_error);
+        }
+        Ok(None)
+    }
+
+    /// The caller has closed the room/run gate and released the room lock.
+    /// A row stays active until its local driver releases, or until the
+    /// owner's OS lease proves that its runtime is gone.
+    pub async fn cancel_room_tasks(
+        &self,
+        room_id: &str,
+        run_id: Option<&str>,
+        reason: &str,
+    ) -> Result<(), AppCommandError> {
+        let Some(ledger) = &self.ledger else {
+            return Ok(());
+        };
+        ledger
+            .request_room_cancel(room_id, run_id, reason)
+            .await
+            .map_err(ledger::db_error)?;
+        let deadline = Instant::now() + ROOM_DRAIN_TIMEOUT;
+        loop {
+            let rows = ledger
+                .unreleased_tasks(Some(room_id), run_id)
+                .await
+                .map_err(ledger::db_error)?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in rows {
+                if row.owner_instance.as_deref() == Some(&ledger.owner_id) {
+                    self.schedule_persisted_cancel(&row).await;
+                } else {
+                    self.recover_orphan(ledger, &row).await?;
+                }
+            }
+            if Instant::now() >= deadline {
+                let mut error = AppCommandError::new(
+                    crate::app_error::AppErrorCode::RoomStopping,
+                    "Delegated executions are still releasing",
+                );
+                error.retryable = Some(true);
+                return Err(error);
+            }
+            tokio::time::sleep(LEDGER_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn schedule_persisted_cancel(&self, row: &delegation_task::Model) {
+        let Some(reason) = row.stop_reason.clone() else {
+            return;
+        };
+        if !ledger::is_active(row) {
+            return;
+        }
+        let task = {
+            let mut inner = self.pending.inner.lock().await;
+            if inner
+                .running
+                .get(&row.task_id)
+                .and_then(|task| task.attempt.as_ref())
+                .is_some_and(|attempt| attempt.epoch == row.attempt_epoch)
+            {
+                inner.running.remove(&row.task_id)
+            } else {
+                None
+            }
+        };
+        if let Some(task) = task {
+            let broker = self.clone();
+            let duration = task.started_at.elapsed().as_millis() as u64;
+            let terminal = ChildTerminal::canceled(task.child_conversation_id, &reason);
+            tokio::spawn(async move {
+                broker
+                    .finish_running(task, terminal, duration, None, true)
+                    .await;
+            });
+        }
+    }
+
+    fn watch_attempt(&self, id: String, epoch: i64) {
+        let Some(ledger) = self.ledger.clone() else {
+            return;
+        };
+        let broker = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match ledger.get(&id).await {
+                    Ok(Some(row)) if row.attempt_epoch == epoch && ledger::is_active(&row) => {
+                        if row.stop_reason.is_some() {
+                            broker.schedule_persisted_cancel(&row).await;
+                            return;
+                        }
+                    }
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::warn!(%error, task_id = %id, "Delegation cancellation check failed")
+                    }
+                }
+                tokio::time::sleep(LEDGER_POLL_INTERVAL).await;
+            }
+        });
     }
 
     /// Replace the live-reply lookup used to enrich `get_delegation_status`'s
@@ -2467,6 +2828,21 @@ impl DelegationBroker {
         }
     }
 
+    async fn arm_spawn(&self, inflight_id: u64, attempt: Option<&DelegationAttempt>) -> bool {
+        let mut inner = self.pending.inner.lock().await;
+        let Some(setup) = inner.inflight.get(&inflight_id) else {
+            return false;
+        };
+        if setup.canceled_at.is_some() {
+            inner.deregister_inflight(inflight_id);
+            return false;
+        }
+        if let Some(attempt) = attempt {
+            attempt.bind_setup_cancel(setup.spawn_canceled.clone());
+        }
+        true
+    }
+
     /// Drop this setup's in-flight record. Called on each `handle_request`
     /// early-return that isn't a park hand-off (the park region deregisters
     /// inline, atomically with `calls.insert`).
@@ -2507,15 +2883,25 @@ impl DelegationBroker {
         )
     )]
     pub async fn start_delegation(&self, req: DelegationRequest) -> DelegationTaskReport {
-        // Every report this call returns — the ack, a setup failure, a
-        // setup-window terminal — names the assistant the task runs as.
+        self.start_delegation_from_turn(req, None).await
+    }
+
+    pub(crate) async fn start_delegation_from_turn(
+        &self,
+        req: DelegationRequest,
+        turn: Option<ParentTurn>,
+    ) -> DelegationTaskReport {
         let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
-        self.start_delegation_inner(req)
+        self.start_delegation_inner(req, turn.as_ref())
             .await
             .with_assistant(identity.as_ref())
     }
 
-    async fn start_delegation_inner(&self, mut req: DelegationRequest) -> DelegationTaskReport {
+    async fn start_delegation_inner(
+        &self,
+        mut req: DelegationRequest,
+        turn: Option<&ParentTurn>,
+    ) -> DelegationTaskReport {
         let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
         // Register this setup as the VERY FIRST thing — before the pre-cancel
         // check's `.await` and the (possibly multi-second) claim poll — so a
@@ -2707,76 +3093,96 @@ impl DelegationBroker {
             );
         }
 
-        // --- Spawn child connection --------------------------------------------
-        // An assistant runs on ITS OWN selection, whole: the per-agent
-        // `agent_defaults` are not consulted at all, not even for an option the
-        // assistant's agent added after it was saved (that one keeps the
-        // agent's own value). Otherwise pull the per-agent overrides from the
-        // broker config (defaults to empty). Cloning is cheap — at most one
-        // Option<String> and a small BTreeMap, consumed by value.
-        let (preferred_mode_id, preferred_config_values) = launch_preferences(
+        let call_id = uuid::Uuid::new_v4().to_string();
+        let attempt = match &self.ledger {
+            Some(ledger) => match ledger
+                .reserve(
+                    call_id.clone(),
+                    &req,
+                    turn,
+                    self.parent_execution(&req.parent_connection_id).await,
+                )
+                .await
+            {
+                Ok(Reservation::New(attempt)) => {
+                    self.notify_room(attempt.room.as_ref()).await;
+                    Some(attempt)
+                }
+                Ok(Reservation::Existing(row)) => {
+                    self.drop_inflight(inflight_id).await;
+                    return ledger::report(&row);
+                }
+                Err(error) => {
+                    self.drop_inflight(inflight_id).await;
+                    return command_report(None, Some(req.agent_type), error);
+                }
+            },
+            None => None,
+        };
+        let (mode, config) = launch_preferences(
             req.assistant.as_ref(),
             cfg.agent_defaults.get(&req.agent_type),
         );
-        // Checkpoint #1 (opportunistic): if a parent cancel already landed
-        // during the claim/depth phase, bail before spawning a child the parent
-        // has abandoned. No child exists yet, so there's nothing to tear down.
-        if self.take_inflight_cancel(inflight_id).await {
-            return report_err(
-                req.agent_type,
-                DelegationError::Canceled {
-                    reason: "parent canceled".into(),
-                },
-                None,
-            );
+        if !self.arm_spawn(inflight_id, attempt.as_deref()).await {
+            return self
+                .finish_setup(
+                    attempt.as_ref(),
+                    None,
+                    req.agent_type,
+                    canceled_setup("parent canceled", None),
+                )
+                .await;
+        }
+        if let Some(attempt) = &attempt {
+            if let Err(error) = attempt.lock_for_handoff(None).await {
+                self.drop_inflight(inflight_id).await;
+                return self
+                    .finish_setup(
+                        Some(attempt),
+                        None,
+                        req.agent_type,
+                        command_outcome(error, None),
+                    )
+                    .await;
+            }
         }
         let child_connection_id = match self
             .spawner
             .spawn(
                 &req.parent_connection_id,
                 req.agent_type,
-                req.working_dir.clone(),
-                preferred_mode_id,
-                preferred_config_values,
+                req.working_dir,
+                mode,
+                config,
+                attempt.clone(),
             )
             .await
         {
             Ok(id) => id,
-            Err(e) => {
+            Err(error) => {
                 self.drop_inflight(inflight_id).await;
-                return report_err(
-                    req.agent_type,
-                    DelegationError::SpawnFailed(e.to_string()),
-                    None,
-                );
+                return self
+                    .finish_setup(
+                        attempt.as_ref(),
+                        None,
+                        req.agent_type,
+                        spawn_outcome(error, None),
+                    )
+                    .await;
             }
         };
-
-        // Checkpoint #2: a parent cancel that landed during spawn() — the child
-        // now exists but no prompt has been sent, so disconnect it (mirroring
-        // the send-failure path's disconnect-only teardown) and bail. This is
-        // the primary guard for the spawn window, which can block while the
-        // agent process starts up.
         if self.take_inflight_cancel(inflight_id).await {
-            let _ = self.spawner.disconnect(&child_connection_id).await;
-            return report_err(
-                req.agent_type,
-                DelegationError::Canceled {
-                    reason: "parent canceled".into(),
-                },
-                None,
-            );
+            return self
+                .finish_setup(
+                    attempt.as_ref(),
+                    Some(&child_connection_id),
+                    req.agent_type,
+                    canceled_setup("parent canceled", None),
+                )
+                .await;
         }
 
-        // --- Send linked prompt ------------------------------------------------
-        let call_id = uuid::Uuid::new_v4().to_string();
-        // Bounded task label used by the started event and every meta write —
-        // the frontend card's fallback when the parent tool call's `raw_input`
-        // never carried the arguments (Cursor's identity-less announcements).
         let task_preview = truncate_on_char_boundary(&req.task, TASK_PREVIEW_CAP);
-        // Now that the child connection and task id exist, fill the span's empty
-        // fields so every subsequent log line in this delegation carries the
-        // parent→child linkage (see the `delegation_task` span on this fn).
         tracing::Span::current().record("child_connection_id", child_connection_id.as_str());
         tracing::Span::current().record("task_id", call_id.as_str());
         let link = DelegationLink {
@@ -2786,537 +3192,520 @@ impl DelegationBroker {
             assistant: req
                 .assistant
                 .as_ref()
-                .map(|a| crate::acp::delegation::spawner::AssistantLink {
-                    // One of the owner's assistants is named by its uid;
-                    // `assistant_id` stays for children from before them.
-                    id: if a.bot_uid.is_some() { None } else { Some(a.id) },
+                .map(|a| super::spawner::AssistantLink {
+                    id: if a.bot_uid.is_some() {
+                        None
+                    } else {
+                        Some(a.id)
+                    },
                     bot_uid: a.bot_uid.clone(),
                     snapshot: a.run_snapshot(),
                 }),
         };
-        // The assistant's standing instructions ride the child's first prompt
-        // as a trailing internal frame (see `render_assistant_brief`).
         let brief = req
             .assistant
             .as_ref()
             .and_then(|a| render_assistant_brief(&a.name, &a.instructions));
-
-        // Reserve this delegation (both ids) BEFORE sending its first prompt.
-        // `send_prompt_linked_for_delegation` persists the delegation link onto
-        // the child row (arming the lifecycle resolver) AND dispatches the
-        // prompt — after which a fast/empty turn's `TurnComplete` OR an
-        // immediate child-connection failure can fire before we park the pending
-        // entry below. The reservation lets those terminal events buffer their
-        // outcome (see `PendingInner`) for the park to drain, rather than
-        // no-oping and stranding `rx.await`. There is no `.await` between this
-        // reservation and `send_prompt` (so nothing the child does can be
-        // observed before the reservation is in place); it's cleared at park or
-        // on the send-failure path. Reserving by `call_id` AND
-        // `child_connection_id` lets each resolver gate on the id it holds —
-        // `complete_call` the `call_id`, `cancel_by_child_connection` the
-        // `child_connection_id`.
+        // Arm the early-terminal buffer before the prompt can reach ACP.
         self.pending
             .inner
             .lock()
             .await
-            .reserve(&call_id, &child_connection_id);
-
+            .reserve(&call_id, &child_connection_id, attempt.as_deref());
         let child_conversation_id = match self
             .spawner
-            .send_prompt_linked_for_delegation(&child_connection_id, req.task.clone(), link, brief)
+            .send_prompt_linked_for_delegation(
+                &child_connection_id,
+                req.task,
+                link,
+                brief,
+                attempt.clone(),
+            )
             .await
         {
-            Ok(cid) => cid,
-            Err(e) => {
-                // Setup failed before parking — release the reservation (and
-                // discard any terminal that buffered against this delegation in
-                // the window) so nothing lingers or mis-binds a future id, and
-                // drop the in-flight record in the same lock acquisition.
-                {
-                    let mut inner = self.pending.inner.lock().await;
-                    inner.unreserve(&call_id, &child_connection_id);
-                    inner.deregister_inflight(inflight_id);
-                }
-                let _ = self.spawner.disconnect(&child_connection_id).await;
-                return report_err(
-                    req.agent_type,
-                    DelegationError::SpawnFailed(e.to_string()),
-                    None,
-                );
+            Ok(id) => id,
+            Err(error) => {
+                self.unreserve_setup(inflight_id, &call_id, &child_connection_id)
+                    .await;
+                return self
+                    .finish_setup(
+                        attempt.as_ref(),
+                        Some(&child_connection_id),
+                        req.agent_type,
+                        spawn_outcome(error, None),
+                    )
+                    .await;
             }
         };
+        self.park_delegation(
+            inflight_id,
+            RunningTask {
+                child_connection_id,
+                child_conversation_id,
+                parent_connection_id: req.parent_connection_id,
+                parent_tool_use_id: req.parent_tool_use_id,
+                agent_type: req.agent_type,
+                assistant: identity,
+                task_preview,
+                task_id: call_id,
+                external_handle: req.external_handle,
+                started_at: Instant::now(),
+                last_surfaced_block: None,
+                attempt,
+            },
+            false,
+        )
+        .await
+    }
 
-        // The child is now running. Stamp the start so terminal paths can
-        // report a real `duration_ms`.
-        let started_at = Instant::now();
+    async fn unreserve_setup(&self, inflight_id: u64, call_id: &str, connection_id: &str) {
+        let mut inner = self.pending.inner.lock().await;
+        inner.unreserve(call_id, connection_id);
+        inner.deregister_inflight(inflight_id);
+    }
 
-        // --- Mark the parent's tool call as in-flight -------------------------
-        // The frontend's DelegationContext seeds its `parent_tool_use_id`-keyed
-        // binding map from this meta on snapshot replay, so a page refresh
-        // mid-delegation can reconstruct the child connection / conversation
-        // ids without depending on the live `delegation_started` event having
-        // been received.
+    async fn parent_execution(&self, connection_id: &str) -> Option<ParentExecution> {
+        self.pending
+            .inner
+            .lock()
+            .await
+            .parent_execution(connection_id)
+    }
+
+    async fn release_attempt(
+        &self,
+        attempt: &DelegationAttempt,
+        child: Option<&str>,
+        cancel_turn: bool,
+    ) {
+        let child = attempt.child_connection().or(child);
+        if let Some(child) = child {
+            if cancel_turn {
+                let _ = self.spawner.cancel(child).await;
+            }
+            loop {
+                let result = self.spawner.disconnect_and_wait(child).await;
+                if result.is_ok() && attempt.wait_for_release().await.is_ok() {
+                    break;
+                }
+                tracing::warn!(task_id = %attempt.id, "Waiting for delegated execution to release");
+                tokio::time::sleep(LEDGER_POLL_INTERVAL).await;
+            }
+        }
+    }
+
+    async fn finish(
+        &self,
+        attempt: &DelegationAttempt,
+        terminal: &Terminal,
+    ) -> Option<delegation_task::Model> {
+        let ledger = self.ledger.as_ref()?;
+        let finished = loop {
+            let guard = match attempt.lock_for_finish().await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    tracing::error!(%error, task_id = %attempt.id, "Delegation terminal handoff fence unavailable, retrying");
+                    tokio::time::sleep(LEDGER_POLL_INTERVAL).await;
+                    continue;
+                }
+            };
+            let result = ledger.finish(&attempt.id, attempt.epoch, terminal).await;
+            drop(guard);
+            match result {
+                Ok(row) => break row,
+                Err(error) => {
+                    tracing::error!(%error, task_id = %attempt.id, "Delegation terminal commit failed, retrying");
+                    tokio::time::sleep(LEDGER_POLL_INTERVAL).await;
+                }
+            }
+        };
+        if finished.is_some() {
+            self.result_notify.notify_waiters();
+            self.notify_room(attempt.room.as_ref()).await;
+        }
+        finished
+    }
+
+    async fn confirm_release(&self, attempt: &DelegationAttempt) {
+        let Some(ledger) = &self.ledger else {
+            return;
+        };
+        loop {
+            match ledger.release(&attempt.id, attempt.epoch).await {
+                Ok(changed) => {
+                    if changed {
+                        self.result_notify.notify_waiters();
+                        self.notify_room(attempt.room.as_ref()).await;
+                    }
+                    return;
+                }
+                Err(error) => {
+                    tracing::error!(%error, task_id = %attempt.id, "Delegation release commit failed, retrying");
+                    tokio::time::sleep(LEDGER_POLL_INTERVAL).await;
+                }
+            }
+        }
+    }
+
+    async fn finish_setup(
+        &self,
+        attempt: Option<&Arc<DelegationAttempt>>,
+        child_connection_id: Option<&str>,
+        agent: AgentType,
+        outcome: DelegationOutcome,
+    ) -> DelegationTaskReport {
+        if let Some(attempt) = attempt {
+            let terminal = Terminal::new(&outcome);
+            let row = self.finish(attempt, &terminal).await;
+            self.release_attempt(attempt, child_connection_id, false)
+                .await;
+            self.confirm_release(attempt).await;
+            if let Some(row) = row {
+                return ledger::report(&row);
+            }
+            return command_report(
+                Some(attempt.id.clone()),
+                Some(agent),
+                AppCommandError::database_error("The delegation attempt has already been replaced"),
+            );
+        }
+        if let Some(child) = child_connection_id {
+            let _ = self.spawner.disconnect(child).await;
+        }
+        report_from_outcome(None, Some(agent), &outcome, None)
+    }
+
+    async fn finish_resume_setup(
+        &self,
+        attempt: Option<&Arc<DelegationAttempt>>,
+        previous: Option<&delegation_task::Model>,
+        child_connection_id: Option<&str>,
+        call_id: String,
+        agent: AgentType,
+        failure: DelegationOutcome,
+    ) -> DelegationTaskReport {
+        if let (Some(attempt), Some(previous)) = (attempt, previous) {
+            self.release_attempt(attempt, child_connection_id, false)
+                .await;
+            // A failed handshake or rejected enqueue did not deliver new
+            // work. The operation reports its error but the previous
+            // interruption remains resumable under the fenced new epoch.
+            self.finish(attempt, &Terminal::interrupted(previous)).await;
+            self.confirm_release(attempt).await;
+        } else if let Some(child) = child_connection_id {
+            let _ = self.spawner.disconnect(child).await;
+        }
+        report_from_outcome(Some(call_id), Some(agent), &failure, None)
+    }
+
+    async fn park_delegation(
+        &self,
+        inflight_id: u64,
+        task: RunningTask,
+        resuming: bool,
+    ) -> DelegationTaskReport {
+        if let Some(attempt) = &task.attempt {
+            if let Err(error) = attempt.mark_running(task.child_conversation_id, None).await {
+                self.unreserve_setup(inflight_id, &task.task_id, &task.child_connection_id)
+                    .await;
+                return self
+                    .finish_setup(
+                        Some(attempt),
+                        Some(&task.child_connection_id),
+                        task.agent_type,
+                        command_outcome(ledger::db_error(error), Some(task.child_conversation_id)),
+                    )
+                    .await;
+            }
+        }
         self.write_meta_if_real(
-            &req.parent_connection_id,
-            &req.parent_tool_use_id,
+            &task.parent_connection_id,
+            &task.parent_tool_use_id,
             build_delegation_meta(
                 "running",
-                Some(&child_connection_id),
-                Some(child_conversation_id),
+                Some(&task.child_connection_id),
+                Some(task.child_conversation_id),
                 None,
                 None,
-                // No meaningful elapsed yet — the child just started.
                 None,
-                Some(&task_preview),
-                Some(&call_id),
-                identity.as_ref(),
+                Some(&task.task_preview),
+                Some(&task.task_id),
+                task.assistant.as_ref(),
             ),
         )
         .await;
-
-        // Announce the live delegation on the PARENT's event stream so the
-        // frontend `DelegationContext` binds the child inline and attaches its
-        // live sub-thread. Symmetric with the terminal `emit_completed_if_real`,
-        // and — unlike the removed child-stream emit in `send_prompt_linked` —
-        // delivered on a stream the parent is already attached to in web/server
-        // mode, carrying the real `parent_connection_id`.
         self.emit_started_if_real(
-            &req.parent_connection_id,
-            &req.parent_tool_use_id,
-            &child_connection_id,
-            child_conversation_id,
-            req.agent_type,
-            identity.as_ref(),
-            &task_preview,
-            &call_id,
+            &task.parent_connection_id,
+            &task.parent_tool_use_id,
+            &task.child_connection_id,
+            task.child_conversation_id,
+            task.agent_type,
+            task.assistant.as_ref(),
+            &task.task_preview,
+            &task.task_id,
         )
         .await;
 
-        // --- Register pending, or resolve a terminal that beat us -------------
-        // Under a single lock, decide this delegation's fate atomically against
-        // everything a concurrent resolver may have recorded while we were
-        // setting up:
-        //   * a child terminal buffered against the reservation — a
-        //     `TurnComplete` via `complete_call` (keyed by `call_id`) OR a child
-        //     failure via `cancel_by_child_connection` (keyed by
-        //     `child_connection_id`); either can race ahead of this park; or
-        //   * a parent cancel that flagged this in-flight setup
-        //     (`mark_inflight_canceled_for_parent`, which runs in the SAME lock
-        //     acquisition that drains the parked `calls`).
-        // Precedence: strict first-terminal-wins by arrival stamp. Both a child
-        // terminal and a parent cancel carry the `seq` clock value they were
-        // recorded at, so whichever landed FIRST wins — a child that completed
-        // before the cancel keeps its result; a cancel that beat the completion
-        // discards it (the parent had already abandoned the turn). Ties are
-        // impossible: every event draws a distinct stamp under this one lock.
-        // Only when NOTHING beat us do we park for a future resolver,
-        // deregistering the in-flight record adjacent to `calls.insert` with no
-        // `.await` between — so a parent cancel serialized AFTER us finds the
-        // entry in `calls` and drains it, while one serialized BEFORE us is seen
-        // here via its stamp. When a terminal/cancel DID beat us we deliberately
-        // DON'T park: resolving inline (never leaving an entry for a second
-        // resolver to grab) rules out a double-finalize.
-        enum Disposition {
-            ChildTerminal(DelegationOutcome),
-            ParentCanceled,
-            Running,
-        }
-        // Near-zero elapsed for these setup-window races, but measured for
-        // consistency with the normal terminal paths.
-        let setup_duration_ms = started_at.elapsed().as_millis() as u64;
-        let disposition = {
+        let task_id = task.task_id.clone();
+        let agent = task.agent_type;
+        let child_id = task.child_conversation_id;
+        let epoch = task.attempt.as_ref().map(|attempt| attempt.epoch);
+        let handle = task.external_handle.clone();
+        let duration = task.started_at.elapsed().as_millis() as u64;
+        let task_and_outcome = {
             let mut inner = self.pending.inner.lock().await;
-            // Each buffered child terminal carries (arrival_stamp, outcome).
-            let child_terminal: Option<(u64, DelegationOutcome)> =
-                if let Some((stamp, outcome)) = inner.take_early_complete(&call_id) {
-                    Some((stamp, outcome))
-                } else {
-                    inner
-                        .take_early_cancel(&child_connection_id)
-                        .map(|(stamp, reason)| {
-                            (
-                                stamp,
-                                DelegationOutcome::from_err(
-                                    DelegationError::Canceled { reason },
-                                    Some(child_conversation_id),
-                                ),
-                            )
-                        })
-                };
-            let parent_canceled_at = inner.inflight_canceled_at(inflight_id);
-            inner.unreserve(&call_id, &child_connection_id);
-            // For both terminal dispositions we record the completed result
-            // INSIDE this lock (atomically with unreserve/deregister) so a
-            // concurrent `get_delegation_status` can never observe the task as
-            // neither running nor completed. The `Running` arm inserts the live
-            // task instead of parking a `oneshot` — the caller returns the ack.
-            let record = |inner: &mut PendingInner, outcome: &DelegationOutcome| {
-                inner.insert_completed(
-                    &call_id,
-                    build_completed(
-                        &req.parent_connection_id,
-                        child_conversation_id,
-                        req.agent_type,
-                        identity.as_ref(),
-                        setup_duration_ms,
-                        outcome,
-                    ),
-                );
-            };
-            match (child_terminal, parent_canceled_at) {
-                // Both raced in the setup window: the earlier arrival stamp wins.
-                (Some((child_stamp, outcome)), Some(cancel_stamp)) => {
-                    inner.deregister_inflight(inflight_id);
-                    if child_stamp < cancel_stamp {
-                        record(&mut inner, &outcome);
-                        Disposition::ChildTerminal(outcome)
-                    } else {
-                        record(
-                            &mut inner,
-                            &canceled_outcome(child_conversation_id, "parent canceled"),
-                        );
-                        Disposition::ParentCanceled
-                    }
-                }
-                // Only a child terminal fired.
-                (Some((_, outcome)), None) => {
-                    inner.deregister_inflight(inflight_id);
-                    record(&mut inner, &outcome);
-                    Disposition::ChildTerminal(outcome)
-                }
-                // Only a parent cancel fired.
-                (None, Some(_)) => {
-                    inner.deregister_inflight(inflight_id);
-                    record(
-                        &mut inner,
-                        &canceled_outcome(child_conversation_id, "parent canceled"),
-                    );
-                    Disposition::ParentCanceled
-                }
-                // Nothing beat us — register the running task for a future
-                // resolver, deregistering the in-flight record adjacent to the
-                // insert with no `.await` between (so a parent cancel serialized
-                // AFTER us finds it in `running` and drains it).
-                (None, None) => {
-                    inner.running.insert(
-                        call_id.clone(),
-                        RunningTask {
-                            child_connection_id: child_connection_id.clone(),
-                            child_conversation_id,
-                            parent_connection_id: req.parent_connection_id.clone(),
-                            parent_tool_use_id: req.parent_tool_use_id.clone(),
-                            agent_type: req.agent_type,
-                            assistant: identity.clone(),
-                            task_preview: task_preview.clone(),
-                            task_id: call_id.clone(),
-                            external_handle: req.external_handle.clone(),
-                            started_at,
-                            last_surfaced_block: None,
-                        },
-                    );
-                    inner.deregister_inflight(inflight_id);
-                    Disposition::Running
-                }
+            if resuming {
+                inner.remove_completed(&task_id);
+            }
+            // All three contenders carry a clock stamp from the same lock.
+            let completion = inner
+                .take_early_complete(&task_id)
+                .map(|(stamp, completed)| (stamp, completed, false));
+            let disconnected = inner
+                .take_early_cancel(&task.child_connection_id)
+                .map(|(stamp, reason)| (stamp, ChildTerminal::canceled(child_id, &reason), false));
+            let parent_cancel = inner.inflight_canceled_at(inflight_id).map(|stamp| {
+                (
+                    stamp,
+                    ChildTerminal::canceled(child_id, "parent canceled"),
+                    true,
+                )
+            });
+            inner.unreserve(&task_id, &task.child_connection_id);
+            inner.deregister_inflight(inflight_id);
+            let terminal = completion
+                .into_iter()
+                .chain(disconnected)
+                .chain(parent_cancel)
+                .min_by_key(|(stamp, _, _)| *stamp);
+            if let Some((_, terminal, cancel_turn)) = terminal {
+                cache_terminal(&mut inner, &task, &terminal.outcome, duration, None);
+                Some((task, terminal, cancel_turn))
+            } else {
+                inner.running.insert(task_id.clone(), task);
+                None
             }
         };
-
-        match disposition {
-            // A child terminal beat registration. Finalize (terminal meta +
-            // DelegationCompleted event + child teardown) and return the
-            // terminal report directly. The completed entry was recorded under
-            // the disposition lock above; wake any long-poll waiter.
-            Disposition::ChildTerminal(outcome) => {
-                self.finalize_delegation(
-                    &req.parent_connection_id,
-                    &req.parent_tool_use_id,
-                    &child_connection_id,
-                    child_conversation_id,
-                    req.agent_type,
-                    identity.as_ref(),
-                    setup_duration_ms,
-                    &outcome,
-                    &task_preview,
-                    &call_id,
-                )
+        if let Some((task, terminal, cancel_turn)) = task_and_outcome {
+            return self
+                .finish_running(task, terminal, duration, None, cancel_turn)
                 .await;
-                self.result_notify.notify_waiters();
-                return report_from_outcome(
-                    Some(call_id),
-                    Some(req.agent_type),
-                    &outcome,
-                    Some(setup_duration_ms),
-                );
-            }
-            // A parent cancel reached this delegation mid-setup — after the
-            // prompt was sent, before we registered. Tear the child down
-            // ourselves (cancel + disconnect, since a turn is in flight) and
-            // return a canceled report. The canceled result was recorded above.
-            Disposition::ParentCanceled => {
-                self.write_meta_if_real(
-                    &req.parent_connection_id,
-                    &req.parent_tool_use_id,
-                    build_delegation_meta(
-                        "failed",
-                        Some(&child_connection_id),
-                        Some(child_conversation_id),
-                        Some("canceled"),
-                        None,
-                        Some(setup_duration_ms),
-                        Some(&task_preview),
-                        Some(&call_id),
-                        identity.as_ref(),
-                    ),
-                )
-                .await;
-                self.emit_completed_if_real(
-                    &req.parent_connection_id,
-                    &req.parent_tool_use_id,
-                    &child_connection_id,
-                    child_conversation_id,
-                    req.agent_type,
-                    identity.as_ref(),
-                    DelegationResultSummary::Err {
-                        error_code: "canceled".to_string(),
-                    },
-                )
-                .await;
-                let _ = self.spawner.cancel(&child_connection_id).await;
-                let _ = self.spawner.disconnect(&child_connection_id).await;
-                self.result_notify.notify_waiters();
-                return report_from_outcome(
-                    Some(call_id),
-                    Some(req.agent_type),
-                    &canceled_outcome(child_conversation_id, "parent canceled"),
-                    Some(setup_duration_ms),
-                );
-            }
-            // Registered in `running` — fall through to the second pre-cancel
-            // check, then return the ack.
-            Disposition::Running => {}
         }
-
-        // Second pre-cancel check: a `notifications/cancelled` may have landed
-        // between the entry-side check and the `running` registration above. If
-        // so, drain the task ourselves (so a racing `cancel_by_external_handle`
-        // doesn't double-finalize), record the canceled result, and return a
-        // canceled report instead of the Running ack.
-        if let Some(handle) = req.external_handle.as_deref() {
+        if let Some(handle) = handle.as_deref() {
             if self.take_pre_canceled_handle(handle).await {
-                // Capture the elapsed ONCE at terminalization (under the lock,
-                // when the running task is removed) so the completed-cache, the
-                // parent-card meta, and the returned report all report the same
-                // duration. `None` when nothing was drained.
-                let canceled_duration_ms = {
+                let drained = {
                     let mut inner = self.pending.inner.lock().await;
-                    if inner.running.remove(&call_id).is_some() {
-                        let outcome =
-                            canceled_outcome(child_conversation_id, "canceled before await");
-                        let duration_ms = started_at.elapsed().as_millis() as u64;
-                        inner.insert_completed(
-                            &call_id,
-                            build_completed(
-                                &req.parent_connection_id,
-                                child_conversation_id,
-                                req.agent_type,
-                                identity.as_ref(),
-                                duration_ms,
-                                &outcome,
-                            ),
-                        );
-                        Some(duration_ms)
-                    } else {
-                        None
-                    }
+                    drain_and_record_canceled(
+                        &mut inner,
+                        vec![task_id.clone()],
+                        "canceled before await",
+                    )
+                    .pop()
                 };
-                if let Some(duration_ms) = canceled_duration_ms {
-                    self.write_meta_if_real(
-                        &req.parent_connection_id,
-                        &req.parent_tool_use_id,
-                        build_delegation_meta(
-                            "failed",
-                            Some(&child_connection_id),
-                            Some(child_conversation_id),
-                            Some("canceled"),
-                            None,
-                            Some(duration_ms),
-                            Some(&task_preview),
-                            Some(&call_id),
-                            identity.as_ref(),
-                        ),
-                    )
-                    .await;
-                    self.emit_completed_if_real(
-                        &req.parent_connection_id,
-                        &req.parent_tool_use_id,
-                        &child_connection_id,
-                        child_conversation_id,
-                        req.agent_type,
-                        identity.as_ref(),
-                        DelegationResultSummary::Err {
-                            error_code: "canceled".to_string(),
-                        },
-                    )
-                    .await;
-                    let _ = self.spawner.cancel(&child_connection_id).await;
-                    let _ = self.spawner.disconnect(&child_connection_id).await;
-                    self.result_notify.notify_waiters();
-                    return report_from_outcome(
-                        Some(call_id),
-                        Some(req.agent_type),
-                        &canceled_outcome(child_conversation_id, "canceled before await"),
-                        Some(duration_ms),
-                    );
+                if let Some((task, duration)) = drained {
+                    let terminal = ChildTerminal::canceled(child_id, "canceled before await");
+                    return self
+                        .finish_running(task, terminal, duration, None, true)
+                        .await;
                 }
             }
         }
-
-        // Registered and running in the background — return the ack. The child
-        // resolves later via the lifecycle → `complete_call` (or a cancel path).
-        running_ack(call_id, child_conversation_id, req.agent_type)
+        if let Some(epoch) = epoch {
+            self.watch_attempt(task_id.clone(), epoch);
+        }
+        if resuming {
+            resume_ack(task_id, child_id, agent)
+        } else {
+            running_ack(task_id, child_id, agent)
+        }
     }
 
-    /// Called by the child-session lifecycle subscriber on `TurnComplete`
-    /// (success path) or by error mappers (failure path).
-    ///
-    /// Migrates the task from `running` into `completed` (atomically, under one
-    /// lock) and then finalizes (terminal meta + `DelegationCompleted` event +
-    /// child teardown) and wakes any `get_delegation_status` long-poll.
-    ///
-    /// If no entry is in `running` under `call_id`, the outcome is buffered for
-    /// a racing `start_delegation` to drain at registration — but ONLY while the
-    /// delegation is still reserved (mid-setup). This closes the window where a
-    /// fast/empty turn's `TurnComplete` propagates through the lifecycle while
-    /// `start_delegation` is still between `send_prompt` and the `running`
-    /// insert: the prompt is only *enqueued* by `send_prompt`, and the child
-    /// loop emits `TurnComplete` independently, so a completion CAN beat it. When
-    /// the `call_id` is no longer reserved the call was already resolved by
-    /// another terminal path, so the buffer is skipped (silent no-op).
-    pub async fn complete_call(&self, call_id: &str, outcome: DelegationOutcome) {
-        // What the child got through, for the finished report. Read with the
-        // pending lock released — the child's `SessionState` lock never nests
-        // inside it (see the live-reply lock-ordering note) — and before the
-        // teardown below takes the child down. Its turn's tool calls are
-        // already cleared by now, so this is the tally its `TurnComplete` kept.
-        let child_connection_id = {
+    /// Complete a delegation from the ACP lifecycle. The connection identity
+    /// fences delayed events from a prior attempt, including setup buffers.
+    pub(crate) fn child_attempt(&self, child: i32, connection_id: &str) -> Option<(String, i64)> {
+        self.ledger.as_ref()?.child_attempt(child, connection_id)
+    }
+
+    pub async fn complete_child_turn(
+        &self,
+        task_id: &str,
+        child: (&str, Option<i64>),
+        stop_reason: String,
+        turn_key: String,
+        body: Option<String>,
+        outcome: DelegationOutcome,
+    ) -> TaskStatus {
+        self.complete_child(
+            task_id,
+            Some(child),
+            ChildTerminal {
+                outcome,
+                stop_reason: Some(stop_reason),
+                turn_key: Some(turn_key),
+                body,
+            },
+        )
+        .await
+    }
+
+    pub async fn complete_call(&self, task_id: &str, outcome: DelegationOutcome) {
+        self.complete_child(task_id, None, ChildTerminal::new(outcome))
+            .await;
+    }
+
+    async fn complete_child(
+        &self,
+        task_id: &str,
+        child: Option<(&str, Option<i64>)>,
+        terminal: ChildTerminal,
+    ) -> TaskStatus {
+        let current_child = {
             let inner = self.pending.inner.lock().await;
-            inner
-                .running
-                .get(call_id)
-                .map(|task| task.child_connection_id.clone())
+            inner.running.get(task_id).map(|task| task.child_connection_id.clone())
         };
-        let progress = match &child_connection_id {
-            Some(child) => self.live_reply_lookup.progress(child).await,
-            None => None,
+        let progress = match current_child.as_deref() {
+            Some(connection_id) if child.is_none_or(|(expected, _)| expected == connection_id) => {
+                self.live_reply_lookup.progress(connection_id).await
+            }
+            _ => None,
         };
         let task = {
             let mut inner = self.pending.inner.lock().await;
-            match inner.running.remove(call_id) {
-                Some(task) => {
-                    // Atomic running → completed so a concurrent status query
-                    // never sees the task as neither running nor completed.
-                    let duration_ms = task.started_at.elapsed().as_millis() as u64;
-                    let mut completed = build_completed(
-                        &task.parent_connection_id,
-                        task.child_conversation_id,
-                        task.agent_type,
-                        task.assistant.as_ref(),
-                        duration_ms,
-                        &outcome,
-                    );
-                    completed.progress = progress;
-                    inner.insert_completed(call_id, completed);
-                    Some((task, duration_ms))
+            if let Some(task) = inner.running.get(task_id) {
+                if child.is_some_and(|(id, epoch)| {
+                    id != task.child_connection_id
+                        || epoch.is_some_and(|epoch| {
+                            task.attempt.as_ref().map(|attempt| attempt.epoch) != Some(epoch)
+                        })
+                }) {
+                    return TaskStatus::Unknown;
                 }
-                None => {
-                    // Buffer for the racing `start_delegation` to drain iff still
-                    // reserved (mid-setup); a no-op otherwise, so the clone only
-                    // materializes on the genuine pre-registration race.
-                    inner.buffer_early_complete(call_id, outcome.clone());
-                    None
+                inner.running.remove(task_id).map(|task| {
+                    let duration = task.started_at.elapsed().as_millis() as u64;
+                    cache_terminal(&mut inner, &task, &terminal.outcome, duration, progress.clone());
+                    (task, duration)
+                })
+            } else {
+                let Some(setup) = inner.setups.get(task_id).filter(|setup| {
+                    child.is_none_or(|(id, epoch)| {
+                        setup.connection_id == id
+                            && epoch.is_none_or(|epoch| setup.epoch == Some(epoch))
+                    })
+                }) else {
+                    return TaskStatus::Unknown;
+                };
+                let epoch = setup.epoch;
+                inner.buffer_early_complete(task_id, terminal);
+                drop(inner);
+                let Some((ledger, epoch)) = self.ledger.as_ref().zip(epoch) else {
+                    return TaskStatus::Running;
+                };
+                // A buffered result can lose to a cancellation when setup parks the task.
+                while let Ok(Some(row)) = ledger.get(task_id).await {
+                    if row.attempt_epoch != epoch {
+                        break;
+                    }
+                    if !ledger::is_active(&row) {
+                        return ledger::status(&row);
+                    }
+                    tokio::time::sleep(LEDGER_POLL_INTERVAL).await;
                 }
+                return TaskStatus::Unknown;
             }
         };
-        if let Some((task, duration_ms)) = task {
-            self.finalize_delegation(
-                &task.parent_connection_id,
-                &task.parent_tool_use_id,
-                &task.child_connection_id,
-                task.child_conversation_id,
-                task.agent_type,
-                task.assistant.as_ref(),
-                duration_ms,
-                &outcome,
-                &task.task_preview,
-                &task.task_id,
+        let Some((task, duration)) = task else {
+            return TaskStatus::Unknown;
+        };
+        self.finish_running(task, terminal, duration, progress, false)
+            .await
+            .status
+    }
+
+    async fn finish_running(
+        &self,
+        task: RunningTask,
+        mut terminal: ChildTerminal,
+        duration: u64,
+        progress: Option<DelegationProgress>,
+        cancel_turn: bool,
+    ) -> DelegationTaskReport {
+        if let Some(attempt) = &task.attempt {
+            if terminal.stop_reason.as_deref() == Some("rejected") {
+                if let Some(error) = attempt.handoff_failure() {
+                    terminal.outcome = command_outcome(error.clone(), Some(task.child_conversation_id));
+                }
+            }
+            let Some(row) = self
+                .finish(attempt, &terminal.into_terminal(progress))
+                .await
+            else {
+                return unknown_report(&task.task_id);
+            };
+            let report = ledger::report(&row);
+            self.publish_terminal(
+                &task,
+                report.duration_ms.unwrap_or(duration),
+                &report_to_outcome(&report),
             )
             .await;
+            self.release_attempt(attempt, Some(&task.child_connection_id), cancel_turn)
+                .await;
+            self.confirm_release(attempt).await;
+            report
+        } else {
+            self.publish_terminal(&task, duration, &terminal.outcome)
+                .await;
+            if cancel_turn {
+                let _ = self.spawner.cancel(&task.child_connection_id).await;
+            }
+            let _ = self.spawner.disconnect(&task.child_connection_id).await;
             self.result_notify.notify_waiters();
+            report_from_outcome(
+                Some(task.task_id.clone()),
+                Some(task.agent_type),
+                &terminal.outcome,
+                Some(duration),
+            )
+            .with_assistant(task.assistant.as_ref())
         }
     }
 
-    /// Write the terminal meta, emit `DelegationCompleted`, and tear down the
-    /// child for a resolved delegation. Shared by `complete_call` and
-    /// `start_delegation`'s early-terminal pickup. Mirrors the resolution onto
-    /// the parent's `delegate_to_agent` ToolCallState meta (including a bounded
-    /// `text_preview` on the completed path so a post-refresh snapshot renders
-    /// the result inline) so snapshot recovery shows the final state without the
-    /// live `delegation_completed` event. Does not touch the pending maps — the
-    /// caller owns the `running` → `completed` migration.
-    ///
-    /// `duration_ms` is the broker-measured elapsed time (from `started_at`),
-    /// carried onto the event summary so the parent UI shows a real duration.
-    #[allow(clippy::too_many_arguments)]
-    async fn finalize_delegation(
+    async fn publish_terminal(
         &self,
-        parent_connection_id: &str,
-        parent_tool_use_id: &str,
-        child_connection_id: &str,
-        child_conversation_id: i32,
-        agent_type: AgentType,
-        assistant: Option<&AssistantRef>,
-        duration_ms: u64,
+        task: &RunningTask,
+        duration: u64,
         outcome: &DelegationOutcome,
-        task_preview: &str,
-        task_id: &str,
     ) {
-        let meta = match outcome {
-            DelegationOutcome::Ok(ok) => build_delegation_meta(
-                "completed",
-                Some(child_connection_id),
-                Some(child_conversation_id),
-                None,
-                build_text_preview(&ok.text).as_deref(),
-                Some(duration_ms),
-                Some(task_preview),
-                Some(task_id),
-                assistant,
-            ),
-            DelegationOutcome::Err { code, .. } => build_delegation_meta(
-                "failed",
-                Some(child_connection_id),
-                Some(child_conversation_id),
-                Some(code),
-                None,
-                Some(duration_ms),
-                Some(task_preview),
-                Some(task_id),
-                assistant,
-            ),
+        let (status, code, preview) = match outcome {
+            DelegationOutcome::Ok(ok) => ("completed", None, build_text_preview(&ok.text)),
+            DelegationOutcome::Err { code, .. } => ("failed", Some(code.as_str()), None),
         };
-        self.write_meta_if_real(parent_connection_id, parent_tool_use_id, meta)
-            .await;
-        self.emit_completed_if_real(
-            parent_connection_id,
-            parent_tool_use_id,
-            child_connection_id,
-            child_conversation_id,
-            agent_type,
-            assistant,
-            outcome_to_summary(outcome, duration_ms),
+        self.write_meta_if_real(
+            &task.parent_connection_id,
+            &task.parent_tool_use_id,
+            build_delegation_meta(
+                status,
+                Some(&task.child_connection_id),
+                Some(task.child_conversation_id),
+                code,
+                preview.as_deref(),
+                Some(duration),
+                Some(&task.task_preview),
+                Some(&task.task_id),
+                task.assistant.as_ref(),
+            ),
         )
         .await;
-        // v1 one-shot: always tear down the child.
-        let _ = self.spawner.disconnect(child_connection_id).await;
+        self.emit_completed_if_real(
+            &task.parent_connection_id,
+            &task.parent_tool_use_id,
+            &task.child_connection_id,
+            task.child_conversation_id,
+            task.agent_type,
+            task.assistant.as_ref(),
+            outcome_to_summary(outcome, duration),
+        )
+        .await;
     }
 
     /// Internal helper — apply the meta write iff the parent's
@@ -3455,7 +3844,8 @@ impl DelegationBroker {
         }
         for (task, duration_ms) in drained {
             // A turn is in flight, so cancel + disconnect.
-            self.teardown_canceled_child(&task, duration_ms, true).await;
+            self.teardown_canceled_child(task, duration_ms, &reason, true)
+                .await;
         }
         self.result_notify.notify_waiters();
     }
@@ -3506,7 +3896,8 @@ impl DelegationBroker {
         for (task, duration_ms) in drained {
             // The child already disconnected/errored — disconnect-only teardown
             // (no spawner `cancel`, there's no live turn to interrupt).
-            self.teardown_canceled_child(&task, duration_ms, false).await;
+            self.teardown_canceled_child(task, duration_ms, &reason, false)
+                .await;
         }
         self.result_notify.notify_waiters();
     }
@@ -3664,7 +4055,8 @@ impl DelegationBroker {
     async fn finalize_parent_cancel(&self, drained: Vec<(RunningTask, u64)>) {
         for (task, duration_ms) in drained {
             // A turn was in flight → cancel + disconnect.
-            self.teardown_canceled_child(&task, duration_ms, true).await;
+            self.teardown_canceled_child(task, duration_ms, "parent canceled", true)
+                .await;
         }
     }
 
@@ -3682,42 +4074,14 @@ impl DelegationBroker {
     /// this teardown is backgrounded.
     async fn teardown_canceled_child(
         &self,
-        task: &RunningTask,
+        task: RunningTask,
         duration_ms: u64,
+        reason: &str,
         cancel_turn: bool,
-    ) {
-        self.write_meta_if_real(
-            &task.parent_connection_id,
-            &task.parent_tool_use_id,
-            build_delegation_meta(
-                "failed",
-                Some(&task.child_connection_id),
-                Some(task.child_conversation_id),
-                Some("canceled"),
-                None,
-                Some(duration_ms),
-                Some(&task.task_preview),
-                Some(&task.task_id),
-                task.assistant.as_ref(),
-            ),
-        )
-        .await;
-        self.emit_completed_if_real(
-            &task.parent_connection_id,
-            &task.parent_tool_use_id,
-            &task.child_connection_id,
-            task.child_conversation_id,
-            task.agent_type,
-            task.assistant.as_ref(),
-            DelegationResultSummary::Err {
-                error_code: "canceled".to_string(),
-            },
-        )
-        .await;
-        if cancel_turn {
-            let _ = self.spawner.cancel(&task.child_connection_id).await;
-        }
-        let _ = self.spawner.disconnect(&task.child_connection_id).await;
+    ) -> DelegationTaskReport {
+        let terminal = ChildTerminal::canceled(task.child_conversation_id, reason);
+        self.finish_running(task, terminal, duration_ms, None, cancel_turn)
+            .await
     }
 
     /// Backs the `get_delegation_status` tool for a single task id — a thin
@@ -3801,16 +4165,38 @@ impl DelegationBroker {
             // One lock acquisition classifies every requested id. The async
             // resolution of running (live reply) / not-in-memory (DB) ids is
             // deferred to `assemble_reports`, OUTSIDE this lock.
-            let classes: Vec<StatusClass> = {
+            let mut classes: Vec<StatusClass> = {
                 let inner = self.pending.inner.lock().await;
                 task_ids
                     .iter()
                     .map(|id| classify_locked(&inner, parent_connection_id, id))
                     .collect()
             };
+            if self.ledger.is_some() {
+                for (id, class) in task_ids.iter().zip(&mut classes) {
+                    let stored = self.status_from_db(parent_conversation_id, id).await;
+                    if stored.status == TaskStatus::Running {
+                        match class {
+                            StatusClass::Running { report, .. } => {
+                                if report.child_conversation_id != stored.child_conversation_id {
+                                    *class = StatusClass::LedgerRunning(stored);
+                                }
+                            }
+                            _ => *class = StatusClass::LedgerRunning(stored),
+                        }
+                    } else {
+                        *class = StatusClass::Settled(stored);
+                    }
+                }
+            }
             let running_count = classes
                 .iter()
-                .filter(|c| matches!(c, StatusClass::Running { .. }))
+                .filter(|c| {
+                    matches!(
+                        c,
+                        StatusClass::Running { .. } | StatusClass::LedgerRunning(_)
+                    )
+                })
                 .count();
 
             // Probe each running child for a blocking prompt. Done HERE, after
@@ -3866,10 +4252,15 @@ impl DelegationBroker {
             // nothing further by itself, so the resurface valve would never get
             // a chance to run and a report lost in transit would strand the
             // caller for good.
-            let wake_at = match (deadline, claimed.retry_at) {
-                (Some(d), Some(r)) => Some(d.min(r)),
-                (d, r) => d.or(r),
-            };
+            let ledger_poll = classes
+                .iter()
+                .any(|class| matches!(class, StatusClass::LedgerRunning(_)))
+                .then_some(now + LEDGER_POLL_INTERVAL);
+            let wake_at = deadline
+                .into_iter()
+                .chain(claimed.retry_at)
+                .chain(ledger_poll)
+                .min();
             match wake_at {
                 Some(t) => {
                     let remaining = t.saturating_duration_since(now);
@@ -3979,7 +4370,7 @@ impl DelegationBroker {
         for (id, class) in task_ids.iter().zip(classes) {
             let blocked = blocked.next().flatten();
             let report = match class {
-                StatusClass::Settled(report) => report,
+                StatusClass::Settled(report) | StatusClass::LedgerRunning(report) => report,
                 StatusClass::Running {
                     mut report,
                     child_connection_id,
@@ -4045,6 +4436,11 @@ impl DelegationBroker {
         parent_conversation_id: Option<i32>,
         task_id: &str,
     ) -> DelegationTaskReport {
+        if let Some(ledger) = &self.ledger {
+            return self
+                .cancel_ledger_task(ledger, parent_conversation_id, task_id)
+                .await;
+        }
         let drained = {
             let mut inner = self.pending.inner.lock().await;
             if let Some(c) = inner.completed.get(task_id) {
@@ -4071,15 +4467,8 @@ impl DelegationBroker {
                 // A turn is in flight → cancel + disconnect. Reuse the duration
                 // captured at drain time for both the teardown meta and the
                 // report, so all three (completed-cache, meta, report) agree.
-                self.teardown_canceled_child(&task, duration_ms, true).await;
-                self.result_notify.notify_waiters();
-                report_from_outcome(
-                    Some(task_id.to_string()),
-                    Some(task.agent_type),
-                    &canceled_outcome(task.child_conversation_id, "canceled by request"),
-                    Some(duration_ms),
-                )
-                .with_assistant(task.assistant.as_ref())
+                self.teardown_canceled_child(task, duration_ms, "canceled by request", true)
+                    .await
             }
             None => self.status_from_db(parent_conversation_id, task_id).await,
         }
@@ -4093,6 +4482,16 @@ impl DelegationBroker {
         parent_conversation_id: Option<i32>,
         task_id: &str,
     ) -> DelegationTaskReport {
+        if let Some(ledger) = &self.ledger {
+            match self
+                .owned_ledger_row(ledger, parent_conversation_id, task_id)
+                .await
+            {
+                Ok(Some(row)) => return ledger::report(&row),
+                Err(error) => return command_report(Some(task_id.to_string()), None, error),
+                Ok(None) => return self.legacy_report(parent_conversation_id, task_id).await,
+            }
+        }
         match self.status_lookup.find_by_call_id(task_id).await {
             Some(rec)
                 if parent_conversation_id.is_some() && rec.parent_id == parent_conversation_id =>
@@ -4100,6 +4499,89 @@ impl DelegationBroker {
                 db_report(task_id, &rec)
             }
             _ => unknown_report(task_id),
+        }
+    }
+
+    async fn owned_ledger_row(
+        &self,
+        ledger: &DelegationLedger,
+        parent_id: Option<i32>,
+        task_id: &str,
+    ) -> Result<Option<delegation_task::Model>, AppCommandError> {
+        let Some(row) = ledger.get(task_id).await.map_err(ledger::db_error)? else {
+            return Ok(None);
+        };
+        if Some(row.parent_conversation_id) != parent_id {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.recover_orphan(ledger, &row).await?.unwrap_or(row),
+        ))
+    }
+
+    async fn legacy_report(&self, parent_id: Option<i32>, task_id: &str) -> DelegationTaskReport {
+        let mut report = unknown_report(task_id);
+        if let Some(ledger) = &self.ledger {
+            if !matches!(ledger.get(task_id).await, Ok(None)) {
+                return report;
+            }
+        }
+        if let Some(rec) = self.status_lookup.find_by_call_id(task_id).await {
+            if parent_id.is_some() && parent_id == rec.parent_id {
+                report.child_conversation_id = Some(rec.child_conversation_id);
+                report.agent_type = Some(rec.agent_type);
+                report.error_code = Some("legacy_missing".into());
+                report.message = Some(
+                    "Historical outcome unknown. This task predates the delegation ledger.".into(),
+                );
+            }
+        }
+        report
+    }
+
+    async fn cancel_ledger_task(
+        &self,
+        ledger: &DelegationLedger,
+        parent_id: Option<i32>,
+        task_id: &str,
+    ) -> DelegationTaskReport {
+        let row = match self.owned_ledger_row(ledger, parent_id, task_id).await {
+            Ok(Some(row)) if ledger::is_active(&row) => row,
+            Ok(Some(row)) if row.released_at.is_none() && row.owner_instance.is_some() => row,
+            Ok(Some(row)) => return ledger::report(&row),
+            Ok(None) => return self.legacy_report(parent_id, task_id).await,
+            Err(error) => return command_report(Some(task_id.to_string()), None, error),
+        };
+        if ledger::is_active(&row) {
+            if let Err(error) = ledger
+                .request_cancel(task_id, row.attempt_epoch, "canceled by request")
+                .await
+            {
+                return command_report(
+                    Some(task_id.to_string()),
+                    AgentType::from_wire(&row.agent_type),
+                    error,
+                );
+            }
+        }
+        let deadline = Instant::now() + ROOM_DRAIN_TIMEOUT;
+        let canceled_epoch = row.attempt_epoch;
+        loop {
+            let row = match self.owned_ledger_row(ledger, parent_id, task_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return unknown_report(task_id),
+                Err(error) => return command_report(Some(task_id.to_string()), None, error),
+            };
+            if row.attempt_epoch != canceled_epoch
+                || row.released_at.is_some()
+                || Instant::now() >= deadline
+            {
+                return ledger::report(&row);
+            }
+            if row.owner_instance.as_deref() == Some(&ledger.owner_id) {
+                self.schedule_persisted_cancel(&row).await;
+            }
+            tokio::time::sleep(LEDGER_POLL_INTERVAL).await;
         }
     }
 
@@ -4191,6 +4673,10 @@ impl DelegationBroker {
                 None,
             )
             .with_assistant(assistant.as_ref());
+        }
+
+        if self.ledger.is_some() {
+            return self.resume_from_ledger(req, inflight_id, cfg).await;
         }
 
         // --- In-memory gate ---------------------------------------------------
@@ -4304,6 +4790,76 @@ impl DelegationBroker {
         report
     }
 
+    async fn resume_from_ledger(
+        &self,
+        req: ResumeDelegationRequest,
+        inflight_id: u64,
+        cfg: DelegationConfig,
+    ) -> DelegationTaskReport {
+        let ledger = self
+            .ledger
+            .as_ref()
+            .expect("durable resume requires ledger");
+        let row = match self
+            .owned_ledger_row(ledger, Some(req.parent_conversation_id), &req.task_id)
+            .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                self.drop_inflight(inflight_id).await;
+                return self
+                    .legacy_report(Some(req.parent_conversation_id), &req.task_id)
+                    .await;
+            }
+            Err(error) => {
+                self.drop_inflight(inflight_id).await;
+                return command_report(Some(req.task_id), None, error);
+            }
+        };
+        let mut stored = ledger::report(&row);
+        if row.result_state == "legacy_missing" {
+            self.drop_inflight(inflight_id).await;
+            stored.error_code = Some("legacy_missing".into());
+            stored.message =
+                Some("Historical outcome unknown. This task cannot be resumed.".into());
+            return stored;
+        }
+        if row.owner_instance.is_some()
+            && row.released_at.is_none()
+            && stored.status == TaskStatus::Canceled
+        {
+            self.drop_inflight(inflight_id).await;
+            stored.error_code = Some(NOT_RESUMABLE_CODE.into());
+            stored.message = Some("The previous execution is still releasing.".into());
+            return stored;
+        }
+        if stored.status != TaskStatus::Canceled || row.error_code.as_deref() != Some("canceled") {
+            self.drop_inflight(inflight_id).await;
+            stored.error_code = Some(NOT_RESUMABLE_CODE.into());
+            stored.message = Some("Only an interrupted delegation can be resumed.".into());
+            return stored;
+        }
+        let context = self
+            .status_lookup
+            .find_resume_context_by_call_id(&req.task_id)
+            .await;
+        let Some(mut context) = context
+            .filter(|context| row.child_conversation_id == Some(context.child_conversation_id))
+        else {
+            self.drop_inflight(inflight_id).await;
+            stored.error_code = Some(NOT_RESUMABLE_CODE.into());
+            stored.message = Some("The recorded child session is unavailable.".into());
+            return stored;
+        };
+        // The conversation contributes its external id and selections. Only
+        // the ledger's outcome decides whether the task is resumable.
+        context.status = stored.status;
+        let identity = context.assistant.identity();
+        self.resume_with_context(req, inflight_id, cfg, true, context, Some(row))
+            .await
+            .with_assistant(identity.as_ref())
+    }
+
     /// Whose task a resume refused before reaching its gates names: its agent
     /// and assistant — but only when the caller owns it, in memory or on the
     /// child's row. Nothing for anyone else's task, or an unknown one.
@@ -4362,7 +4918,7 @@ impl DelegationBroker {
         // Every report from here on names the assistant the child ran as (an
         // `Unknown` one excepted — see `with_assistant`).
         let identity = ctx.assistant.identity();
-        self.resume_with_context(req, inflight_id, cfg, claimed, ctx)
+        self.resume_with_context(req, inflight_id, cfg, claimed, ctx, None)
             .await
             .with_assistant(identity.as_ref())
     }
@@ -4377,6 +4933,7 @@ impl DelegationBroker {
         cfg: DelegationConfig,
         claimed: bool,
         ctx: ChildResumeContext,
+        ledger_row: Option<delegation_task::Model>,
     ) -> DelegationTaskReport {
         let identity = ctx.assistant.identity();
         if ctx.parent_id != Some(req.parent_conversation_id) {
@@ -4486,21 +5043,58 @@ impl DelegationBroker {
             }
         };
 
-        // --- Re-spawn the child, resuming its agent session --------------------
-        // Same launch preferences as a fresh spawn — an assistant child's come
-        // from its row's snapshot, never from the assistant's current row nor
-        // the per-agent defaults; no depth re-check — the child row already
-        // exists at its chain position, resume adds no node.
-        let (preferred_mode_id, preferred_config_values) =
-            launch_preferences(assistant, cfg.agent_defaults.get(&ctx.agent_type));
-        // Checkpoint #1: a parent cancel during the gates — nothing spawned yet.
-        if self.take_inflight_cancel(inflight_id).await {
-            return report_from_outcome(
-                Some(req.task_id.clone()),
-                Some(ctx.agent_type),
-                &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
-                None,
-            );
+        let call_id = req.task_id.clone();
+        let attempt = match (&self.ledger, ledger_row.as_ref()) {
+            (Some(ledger), Some(row)) => {
+                if self
+                    .spawner
+                    .has_live_connection_for_conversation(ctx.child_conversation_id)
+                    .await
+                {
+                    self.drop_inflight(inflight_id).await;
+                    return not_resumable_report(
+                        &call_id,
+                        ctx.status,
+                        Some(ctx.child_conversation_id),
+                        Some(ctx.agent_type),
+                        "the child session is already active.",
+                    );
+                }
+                match ledger
+                    .resume(row, self.parent_execution(&req.parent_connection_id).await)
+                    .await
+                {
+                    Ok(Some(attempt)) => {
+                        self.notify_room(attempt.room.as_ref()).await;
+                        Some(attempt)
+                    }
+                    Ok(None) => {
+                        self.drop_inflight(inflight_id).await;
+                        return self
+                            .status_from_db(Some(req.parent_conversation_id), &call_id)
+                            .await;
+                    }
+                    Err(error) => {
+                        self.drop_inflight(inflight_id).await;
+                        return command_report(Some(call_id), Some(ctx.agent_type), error);
+                    }
+                }
+            }
+            _ => None,
+        };
+        let (mode, config) = launch_preferences(assistant, cfg.agent_defaults.get(&ctx.agent_type));
+        if !self.arm_spawn(inflight_id, attempt.as_deref()).await {
+            let canceled = canceled_setup("parent canceled", Some(ctx.child_conversation_id));
+            return self
+                .finish_resume_setup(
+                    attempt.as_ref(),
+                    ledger_row.as_ref(),
+                    None,
+                    call_id,
+                    ctx.agent_type,
+                    canceled,
+                )
+                .await;
         }
         let spawned = match self
             .spawner
@@ -4509,385 +5103,121 @@ impl DelegationBroker {
                 ctx.agent_type,
                 Some(working_dir),
                 &external_id,
-                preferred_mode_id,
-                preferred_config_values,
+                mode,
+                config,
+                attempt.clone(),
             )
             .await
         {
-            Ok(s) => s,
-            Err(e) => {
+            Ok(spawned) => spawned,
+            Err(error) => {
                 self.drop_inflight(inflight_id).await;
-                return report_from_outcome(
-                    Some(req.task_id.clone()),
-                    Some(ctx.agent_type),
-                    &DelegationOutcome::from_err(
-                        DelegationError::SpawnFailed(format!("resume: {e}")),
-                        Some(ctx.child_conversation_id),
-                    ),
-                    None,
-                );
+                let outcome = spawn_outcome(error, Some(ctx.child_conversation_id));
+                return self
+                    .finish_resume_setup(
+                        attempt.as_ref(),
+                        ledger_row.as_ref(),
+                        None,
+                        call_id,
+                        ctx.agent_type,
+                        outcome,
+                    )
+                    .await;
             }
         };
-        let child_connection_id = spawned.connection_id.clone();
-        // Checkpoint #2: a parent cancel during spawn — the connection exists
-        // but no prompt went out; disconnect-only teardown. A DEDUP-REUSED
-        // connection (the user has the child session open — see
-        // `ResumedSpawn::reused`) is not ours to tear down: nothing was sent
-        // on it, so abandoning the resume leaves it exactly as found.
+        let child_connection_id = spawned.connection_id;
+        if spawned.reused && attempt.is_some() {
+            // An independent live connection won the dedup race. It cannot
+            // own this attempt's completion token or be disconnected here.
+            self.drop_inflight(inflight_id).await;
+            return self
+                .finish_resume_setup(
+                    attempt.as_ref(),
+                    ledger_row.as_ref(),
+                    None,
+                    call_id,
+                    ctx.agent_type,
+                    canceled_setup(
+                        "child session already active",
+                        Some(ctx.child_conversation_id),
+                    ),
+                )
+                .await;
+        }
         if self.take_inflight_cancel(inflight_id).await {
-            if !spawned.reused {
-                let _ = self.spawner.disconnect(&child_connection_id).await;
-            }
-            return report_from_outcome(
-                Some(req.task_id.clone()),
-                Some(ctx.agent_type),
-                &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
-                None,
-            );
+            let outcome = canceled_setup("parent canceled", Some(ctx.child_conversation_id));
+            let child = (!spawned.reused).then_some(child_connection_id.as_str());
+            return self
+                .finish_resume_setup(
+                    attempt.as_ref(),
+                    ledger_row.as_ref(),
+                    child,
+                    call_id,
+                    ctx.agent_type,
+                    outcome,
+                )
+                .await;
         }
 
-        let call_id = req.task_id.clone();
         tracing::Span::current().record("child_connection_id", child_connection_id.as_str());
-        // Label for meta writes / the started event: the child row's title was
-        // seeded from the original task text, so it is the closest thing to the
-        // original `task_preview` the broker no longer holds.
         let task_preview = ctx
             .title
             .as_deref()
-            .map(|t| truncate_on_char_boundary(t, TASK_PREVIEW_CAP))
-            .unwrap_or_else(|| "(resumed delegation)".to_string());
-        // The resumed run reuses the ORIGINAL parent-side tool_use_id persisted
-        // on the row so the parent's original delegation card re-binds; a row
-        // without one gets a synthetic id, which `write_meta_if_real` /
-        // `emit_*_if_real` skip.
+            .map(|title| truncate_on_char_boundary(title, TASK_PREVIEW_CAP))
+            .unwrap_or_else(|| "(resumed delegation)".into());
         let parent_tool_use_id = ctx
             .parent_tool_use_id
-            .clone()
             .unwrap_or_else(|| format!("delegation-{}", uuid::Uuid::new_v4()));
-
-        // Reserve BEFORE sending — identical race contract to
-        // `start_delegation`: once the continuation prompt is dispatched, a
-        // fast TurnComplete (`complete_call`, keyed by `call_id` — live again
-        // because the row's `delegation_call_id` never changed) or an immediate
-        // child failure (`cancel_by_child_connection`, keyed by connection) can
-        // fire before the entry is parked; the reservation buffers either for
-        // the disposition block to drain.
         self.pending
             .inner
             .lock()
             .await
-            .reserve(&call_id, &child_connection_id);
-
-        if let Err(e) = self
+            .reserve(&call_id, &child_connection_id, attempt.as_deref());
+        if let Err(error) = self
             .spawner
             .send_resume_prompt(
                 &child_connection_id,
                 build_resume_prompt(req.reason.as_deref()),
                 ctx.folder_id,
                 ctx.child_conversation_id,
-                // The brief rides every resume prompt too: a second copy of the
-                // instructions costs nothing, and an agent that lost the
-                // session's history would otherwise lose them with it.
                 assistant.and_then(|a| render_assistant_brief(&a.name, &a.instructions)),
+                attempt.clone(),
             )
             .await
         {
-            {
-                let mut inner = self.pending.inner.lock().await;
-                inner.unreserve(&call_id, &child_connection_id);
-                inner.deregister_inflight(inflight_id);
-            }
-            // Tear the connection down iff WE spawned it. A fresh connection is
-            // ours to disconnect even when the failed send got far enough to
-            // bind it to the conversation (a post-link status-write / enqueue
-            // failure) — skipping it there would leak a live, bound connection
-            // that blocks every future resume behind the "currently active"
-            // gate. A DEDUP-REUSED connection is the opposite: it belonged to
-            // whoever was already driving it (the user's open tab, having
-            // raced past the live-connection gate), so it is left alone. The
-            // spawn-time `reused` fact is the only reliable discriminator — a
-            // post-hoc liveness probe can't tell our own just-bound connection
-            // from a foreign one.
-            if !spawned.reused {
-                let _ = self.spawner.disconnect(&child_connection_id).await;
-            }
-            return report_from_outcome(
-                Some(call_id),
-                Some(ctx.agent_type),
-                &DelegationOutcome::from_err(
-                    DelegationError::SpawnFailed(format!("resume send: {e}")),
-                    Some(ctx.child_conversation_id),
-                ),
-                None,
-            );
-        }
-
-        let started_at = Instant::now();
-
-        // Re-mark the parent's original card in-flight and re-announce the live
-        // delegation so the frontend re-binds the child sub-thread.
-        self.write_meta_if_real(
-            &req.parent_connection_id,
-            &parent_tool_use_id,
-            build_delegation_meta(
-                "running",
-                Some(&child_connection_id),
-                Some(ctx.child_conversation_id),
-                None,
-                None,
-                None,
-                Some(&task_preview),
-                Some(&call_id),
-                identity.as_ref(),
-            ),
-        )
-        .await;
-        self.emit_started_if_real(
-            &req.parent_connection_id,
-            &parent_tool_use_id,
-            &child_connection_id,
-            ctx.child_conversation_id,
-            ctx.agent_type,
-            identity.as_ref(),
-            &task_preview,
-            &call_id,
-        )
-        .await;
-
-        // --- Register running, or resolve a terminal that beat us --------------
-        // Same atomic disposition as `start_delegation` (see the long comment
-        // there), with one resume-specific addition: the STALE canceled cache
-        // entry (if any) is removed inside this same lock — after this point the
-        // task is either running again or freshly terminal, and either way the
-        // old record must not shadow it (`classify_locked` consults `completed`
-        // first) nor double-count the byte valve on re-insert.
-        enum Disposition {
-            ChildTerminal(DelegationOutcome),
-            ParentCanceled,
-            Running,
-        }
-        let setup_duration_ms = started_at.elapsed().as_millis() as u64;
-        let disposition = {
-            let mut inner = self.pending.inner.lock().await;
-            inner.remove_completed(&call_id);
-            let child_terminal: Option<(u64, DelegationOutcome)> =
-                if let Some((stamp, outcome)) = inner.take_early_complete(&call_id) {
-                    Some((stamp, outcome))
-                } else {
-                    inner
-                        .take_early_cancel(&child_connection_id)
-                        .map(|(stamp, reason)| {
-                            (
-                                stamp,
-                                DelegationOutcome::from_err(
-                                    DelegationError::Canceled { reason },
-                                    Some(ctx.child_conversation_id),
-                                ),
-                            )
-                        })
-                };
-            let parent_canceled_at = inner.inflight_canceled_at(inflight_id);
-            inner.unreserve(&call_id, &child_connection_id);
-            let record = |inner: &mut PendingInner, outcome: &DelegationOutcome| {
-                inner.insert_completed(
-                    &call_id,
-                    build_completed(
-                        &req.parent_connection_id,
-                        ctx.child_conversation_id,
-                        ctx.agent_type,
-                        identity.as_ref(),
-                        setup_duration_ms,
-                        outcome,
-                    ),
-                );
-            };
-            match (child_terminal, parent_canceled_at) {
-                (Some((child_stamp, outcome)), Some(cancel_stamp)) => {
-                    inner.deregister_inflight(inflight_id);
-                    if child_stamp < cancel_stamp {
-                        record(&mut inner, &outcome);
-                        Disposition::ChildTerminal(outcome)
-                    } else {
-                        record(
-                            &mut inner,
-                            &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
-                        );
-                        Disposition::ParentCanceled
-                    }
-                }
-                (Some((_, outcome)), None) => {
-                    inner.deregister_inflight(inflight_id);
-                    record(&mut inner, &outcome);
-                    Disposition::ChildTerminal(outcome)
-                }
-                (None, Some(_)) => {
-                    inner.deregister_inflight(inflight_id);
-                    record(
-                        &mut inner,
-                        &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
-                    );
-                    Disposition::ParentCanceled
-                }
-                (None, None) => {
-                    inner.running.insert(
-                        call_id.clone(),
-                        RunningTask {
-                            child_connection_id: child_connection_id.clone(),
-                            child_conversation_id: ctx.child_conversation_id,
-                            parent_connection_id: req.parent_connection_id.clone(),
-                            parent_tool_use_id: parent_tool_use_id.clone(),
-                            agent_type: ctx.agent_type,
-                            assistant: identity.clone(),
-                            task_preview: task_preview.clone(),
-                            task_id: call_id.clone(),
-                            external_handle: req.external_handle.clone(),
-                            started_at,
-                            last_surfaced_block: None,
-                        },
-                    );
-                    inner.deregister_inflight(inflight_id);
-                    Disposition::Running
-                }
-            }
-        };
-
-        match disposition {
-            Disposition::ChildTerminal(outcome) => {
-                self.finalize_delegation(
-                    &req.parent_connection_id,
-                    &parent_tool_use_id,
-                    &child_connection_id,
-                    ctx.child_conversation_id,
+            self.unreserve_setup(inflight_id, &call_id, &child_connection_id)
+                .await;
+            let child = (!spawned.reused).then_some(child_connection_id.as_str());
+            return self
+                .finish_resume_setup(
+                    attempt.as_ref(),
+                    ledger_row.as_ref(),
+                    child,
+                    call_id,
                     ctx.agent_type,
-                    identity.as_ref(),
-                    setup_duration_ms,
-                    &outcome,
-                    &task_preview,
-                    &call_id,
+                    spawn_outcome(error, Some(ctx.child_conversation_id)),
                 )
                 .await;
-                self.result_notify.notify_waiters();
-                return report_from_outcome(
-                    Some(call_id),
-                    Some(ctx.agent_type),
-                    &outcome,
-                    Some(setup_duration_ms),
-                );
-            }
-            Disposition::ParentCanceled => {
-                self.write_meta_if_real(
-                    &req.parent_connection_id,
-                    &parent_tool_use_id,
-                    build_delegation_meta(
-                        "failed",
-                        Some(&child_connection_id),
-                        Some(ctx.child_conversation_id),
-                        Some("canceled"),
-                        None,
-                        Some(setup_duration_ms),
-                        Some(&task_preview),
-                        Some(&call_id),
-                        identity.as_ref(),
-                    ),
-                )
-                .await;
-                self.emit_completed_if_real(
-                    &req.parent_connection_id,
-                    &parent_tool_use_id,
-                    &child_connection_id,
-                    ctx.child_conversation_id,
-                    ctx.agent_type,
-                    identity.as_ref(),
-                    DelegationResultSummary::Err {
-                        error_code: "canceled".to_string(),
-                    },
-                )
-                .await;
-                let _ = self.spawner.cancel(&child_connection_id).await;
-                let _ = self.spawner.disconnect(&child_connection_id).await;
-                self.result_notify.notify_waiters();
-                return report_from_outcome(
-                    Some(call_id),
-                    Some(ctx.agent_type),
-                    &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
-                    Some(setup_duration_ms),
-                );
-            }
-            Disposition::Running => {}
         }
-
-        // Second pre-cancel check — a `notifications/cancelled` that landed
-        // between the entry-side check and the registration above. Mirror of
-        // `start_delegation`'s second check.
-        if let Some(handle) = req.external_handle.as_deref() {
-            if self.take_pre_canceled_handle(handle).await {
-                let canceled_duration_ms = {
-                    let mut inner = self.pending.inner.lock().await;
-                    if inner.running.remove(&call_id).is_some() {
-                        let outcome = canceled_outcome(
-                            ctx.child_conversation_id,
-                            "canceled before await",
-                        );
-                        let duration_ms = started_at.elapsed().as_millis() as u64;
-                        inner.insert_completed(
-                            &call_id,
-                            build_completed(
-                                &req.parent_connection_id,
-                                ctx.child_conversation_id,
-                                ctx.agent_type,
-                                identity.as_ref(),
-                                duration_ms,
-                                &outcome,
-                            ),
-                        );
-                        Some(duration_ms)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(duration_ms) = canceled_duration_ms {
-                    self.write_meta_if_real(
-                        &req.parent_connection_id,
-                        &parent_tool_use_id,
-                        build_delegation_meta(
-                            "failed",
-                            Some(&child_connection_id),
-                            Some(ctx.child_conversation_id),
-                            Some("canceled"),
-                            None,
-                            Some(duration_ms),
-                            Some(&task_preview),
-                            Some(&call_id),
-                            identity.as_ref(),
-                        ),
-                    )
-                    .await;
-                    self.emit_completed_if_real(
-                        &req.parent_connection_id,
-                        &parent_tool_use_id,
-                        &child_connection_id,
-                        ctx.child_conversation_id,
-                        ctx.agent_type,
-                        identity.as_ref(),
-                        DelegationResultSummary::Err {
-                            error_code: "canceled".to_string(),
-                        },
-                    )
-                    .await;
-                    let _ = self.spawner.cancel(&child_connection_id).await;
-                    let _ = self.spawner.disconnect(&child_connection_id).await;
-                    self.result_notify.notify_waiters();
-                    return report_from_outcome(
-                        Some(call_id),
-                        Some(ctx.agent_type),
-                        &canceled_outcome(ctx.child_conversation_id, "canceled before await"),
-                        Some(duration_ms),
-                    );
-                }
-            }
-        }
-
-        resume_ack(call_id, ctx.child_conversation_id, ctx.agent_type)
+        self.park_delegation(
+            inflight_id,
+            RunningTask {
+                child_connection_id,
+                child_conversation_id: ctx.child_conversation_id,
+                parent_connection_id: req.parent_connection_id,
+                parent_tool_use_id,
+                agent_type: ctx.agent_type,
+                assistant: identity,
+                task_preview,
+                task_id: call_id,
+                external_handle: req.external_handle,
+                started_at: Instant::now(),
+                last_surfaced_block: None,
+                attempt,
+            },
+            true,
+        )
+        .await
     }
 
     /// Test-only shim preserving the old blocking `handle_request` contract over
@@ -10270,6 +10600,447 @@ mod tests {
         .with_status_lookup(lookup.clone() as Arc<dyn ChildStatusLookup>);
         enable_delegation(&broker).await;
         (mock, lookup, broker)
+    }
+
+    #[tokio::test]
+    async fn turn_complete_routes_by_live_attempt_when_conversation_lookup_fails() {
+        use crate::acp::{lifecycle, manager::ConnectionManager, types::EventEnvelope};
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+
+        let db = fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = seed_folder(&db, &dir.path().to_string_lossy()).await;
+        let parent = seed_conversation(&db, folder, AgentType::ClaudeCode).await;
+        let spawner = Arc::new(MockSpawner::new());
+        spawner.queue_spawn(Ok("child-connection".into())).await;
+        spawner.queue_send(Ok(42)).await;
+        let broker = Arc::new(
+            DelegationBroker::new(spawner, shallow_lookup()).with_ledger(DelegationLedger::new(
+                db.conn.clone(),
+                dir.path().to_owned(),
+            )),
+        );
+        enable_delegation(&broker).await;
+        let ack = broker
+            .start_delegation_from_turn(
+                request(parent, "tool-1"),
+                Some(ParentTurn {
+                    conversation_id: parent,
+                    key: Some("turn-1".into()),
+                    room: None,
+                }),
+            )
+            .await;
+        let id = ack.task_id.unwrap();
+        let attempt = broker.pending.inner.lock().await.running[&id]
+            .attempt
+            .clone()
+            .unwrap();
+        let (commands, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        attempt.register_execution(
+            "child-connection".into(),
+            commands,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        );
+        attempt
+            .mark_running(42, Some("child-turn".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            broker.child_attempt(42, "child-connection"),
+            Some((id.clone(), attempt.epoch))
+        );
+        assert!(broker.child_attempt(42, "stale-connection").is_none());
+        drop(attempt);
+
+        let manager = ConnectionManager::new();
+        let _receiver = manager
+            .insert_test_connection_live(
+                "child-connection",
+                AgentType::Codex,
+                None,
+                EventEmitter::Noop,
+            )
+            .await;
+        let state = manager.get_state("child-connection").await.unwrap();
+        {
+            let mut state = state.write().await;
+            state.conversation_id = Some(42);
+            state.last_assistant_text = Some("resolved from memory".into());
+        }
+        let broken_conversation_db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let event = EventEnvelope {
+            seq: 1,
+            connection_id: "child-connection".into(),
+            payload: crate::acp::types::AcpEvent::TurnComplete {
+                session_id: "session".into(),
+                stop_reason: "end_turn".into(),
+                agent_type: "codex".into(),
+            },
+        };
+        assert!(
+            lifecycle::handle_event(
+                &broken_conversation_db,
+                &manager,
+                &event,
+                Some(&broker),
+                None,
+            )
+            .await
+            .is_err(),
+            "the lifecycle retries a failed child status write"
+        );
+        let row = broker
+            .ledger
+            .as_ref()
+            .unwrap()
+            .get(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, "completed");
+        assert_eq!(row.result_text.as_deref(), Some("resolved from memory"));
+        assert!(row.released_at.is_some());
+        assert!(broker.child_attempt(42, "child-connection").is_none());
+        assert!(
+            lifecycle::handle_event(
+                &broken_conversation_db,
+                &manager,
+                &event,
+                Some(&broker),
+                None
+            )
+            .await
+            .is_err(),
+            "fallback DB failures reach the lifecycle retry path"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_turn_complete_keeps_canceled_delegation_child_cancelled() {
+        use crate::acp::{
+            lifecycle,
+            manager::ConnectionManager,
+            types::{AcpEvent, EventEnvelope},
+        };
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+        use crate::db::{entities::conversation, service::conversation_service};
+        use sea_orm::EntityTrait;
+
+        let db = fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = seed_folder(&db, &dir.path().to_string_lossy()).await;
+        let parent = seed_conversation(&db, folder, AgentType::ClaudeCode).await;
+        let broker = Arc::new(
+            DelegationBroker::new(Arc::new(MockSpawner::new()), shallow_lookup())
+                .with_ledger(DelegationLedger::new(db.conn.clone(), dir.path().to_owned())),
+        );
+        let ledger = broker.ledger.as_ref().unwrap();
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let connection_id = "child-connection";
+        let req = request(parent, "tool-1");
+        let turn = ParentTurn {
+            conversation_id: parent,
+            key: Some("turn-1".into()),
+            room: None,
+        };
+        let Reservation::New(attempt) = ledger
+            .reserve(task_id.clone(), &req, Some(&turn), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a new attempt");
+        };
+        let child = conversation_service::create_with_delegation(
+            &db.conn,
+            folder,
+            AgentType::Codex,
+            None,
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: parent,
+                parent_tool_use_id: req.parent_tool_use_id.clone(),
+                delegation_call_id: task_id.clone(),
+                assistant: None,
+            }),
+        )
+        .await
+        .unwrap();
+        attempt.mark_running(child.id, None).await.unwrap();
+        // Leave settlement to TurnComplete so the watcher cannot win the race.
+        broker.pending.inner.lock().await.running.insert(
+            task_id.clone(),
+            RunningTask {
+                child_connection_id: connection_id.into(),
+                child_conversation_id: child.id,
+                parent_connection_id: req.parent_connection_id,
+                parent_tool_use_id: req.parent_tool_use_id,
+                agent_type: AgentType::Codex,
+                assistant: None,
+                task_preview: req.task,
+                task_id: task_id.clone(),
+                external_handle: None,
+                started_at: Instant::now(),
+                last_surfaced_block: None,
+                attempt: Some(attempt.clone()),
+            },
+        );
+        let manager = ConnectionManager::new();
+        let _receiver = manager
+            .insert_test_connection_live(connection_id, AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        let state = manager.get_state(connection_id).await.unwrap();
+        state.write().await.conversation_id = Some(child.id);
+
+        ledger
+            .request_cancel(&task_id, attempt.epoch, "canceled by request")
+            .await
+            .unwrap();
+        // Check the completion that observes the cancellation and another one after it is terminal.
+        for seq in [1, 2] {
+            let event = EventEnvelope {
+                seq,
+                connection_id: connection_id.into(),
+                payload: AcpEvent::TurnComplete {
+                    session_id: "session".into(),
+                    stop_reason: "end_turn".into(),
+                    agent_type: "codex".into(),
+                },
+            };
+            lifecycle::handle_event(&db.conn, &manager, &event, Some(&broker), None)
+                .await
+                .unwrap();
+            assert_eq!(ledger.get(&task_id).await.unwrap().unwrap().status, "canceled");
+            assert_eq!(
+                conversation::Entity::find_by_id(child.id)
+                    .one(&db.conn)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                conversation::ConversationStatus::Cancelled
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_result_survives_parent_disconnect_and_a_new_broker() {
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+        let db = fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = seed_folder(&db, dir.path().to_str().unwrap()).await;
+        let parent = seed_conversation(&db, folder, AgentType::ClaudeCode).await;
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("first-child".into())).await;
+        mock.queue_send(Ok(42)).await;
+        let broker = DelegationBroker::new(mock, shallow_lookup()).with_ledger(
+            DelegationLedger::new(db.conn.clone(), dir.path().to_owned()),
+        );
+        enable_delegation(&broker).await;
+        let ack = broker
+            .start_delegation_from_turn(
+                request(parent, "tool-1"),
+                Some(ParentTurn {
+                    conversation_id: parent,
+                    key: Some("parent-turn".into()),
+                    room: None,
+                }),
+            )
+            .await;
+        assert_eq!(ack.status, TaskStatus::Running);
+        let task_id = ack.task_id.unwrap();
+        let result = DelegationOutcome::Ok(DelegationSuccess {
+            text: "durable body".into(),
+            child_conversation_id: 42,
+            child_agent_type: AgentType::ClaudeCode,
+            turn_count: 1,
+            duration_ms: 0,
+            token_usage: None,
+        });
+        broker
+            .complete_child_turn(
+                &task_id,
+                ("first-child", None),
+                "end_turn".into(),
+                "finished-child-turn".into(),
+                None,
+                result,
+            )
+            .await;
+        broker
+            .cancel_by_child_connection("first-child", Some("late transport close"))
+            .await;
+        broker.cancel_by_parent("parent-conn").await;
+        let reader = DelegationBroker::new(Arc::new(MockSpawner::new()), shallow_lookup())
+            .with_ledger(DelegationLedger::new(db.conn, dir.path().to_owned()));
+        let report = reader
+            .get_task_status(
+                "reconnected-parent",
+                Some(parent),
+                &task_id,
+                StatusWait::Immediate,
+            )
+            .await;
+        assert_eq!(report.status, TaskStatus::Completed);
+        assert_eq!(report.text.as_deref(), Some("durable body"));
+        let row = reader
+            .ledger
+            .as_ref()
+            .unwrap()
+            .get(&task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.parent_turn_key, "parent-turn");
+        assert_eq!(row.child_turn_key.as_deref(), Some("finished-child-turn"));
+        assert_eq!(row.stop_reason.as_deref(), Some("end_turn"));
+        let forbidden = reader
+            .get_task_status(
+                "unrelated",
+                Some(parent + 1),
+                &task_id,
+                StatusWait::Immediate,
+            )
+            .await;
+        assert_eq!(forbidden.status, TaskStatus::Unknown);
+        assert!(forbidden.text.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_durable_resume_preserves_interruption_and_fences_old_child() {
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+        let db = fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = seed_folder(&db, dir.path().to_str().unwrap()).await;
+        let parent = seed_conversation(&db, folder, AgentType::ClaudeCode).await;
+        let mut context = resume_ctx(TaskStatus::Completed);
+        context.parent_id = Some(parent);
+        let (mock, _, broker) = resume_harness(Some(context)).await;
+        let broker = broker.with_ledger(DelegationLedger::new(db.conn, dir.path().to_owned()));
+        mock.queue_spawn(Ok("first-child".into())).await;
+        mock.queue_send(Ok(42)).await;
+        let ack = broker
+            .start_delegation_from_turn(
+                request(parent, "tool-1"),
+                Some(ParentTurn {
+                    conversation_id: parent,
+                    key: Some("parent-turn".into()),
+                    room: None,
+                }),
+            )
+            .await;
+        assert_eq!(ack.status, TaskStatus::Running);
+        let task_id = ack.task_id.unwrap();
+        broker
+            .complete_child_turn(
+                &task_id,
+                ("first-child", None),
+                "cancelled".into(),
+                "child-turn-1".into(),
+                Some("partial result".into()),
+                canceled_outcome(42, "interrupted"),
+            )
+            .await;
+        mock.queue_resume_spawn(Err(SpawnerError::Spawn("offline".into())))
+            .await;
+        let mut resume = resume_request(&task_id);
+        resume.parent_conversation_id = parent;
+        let failure = broker.resume_delegation(resume.clone()).await;
+        assert_eq!(failure.error_code.as_deref(), Some("spawn_failed"));
+        let row = broker
+            .ledger
+            .as_ref()
+            .unwrap()
+            .get(&task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, "canceled");
+        assert_eq!(row.attempt_epoch, 2);
+        assert_eq!(row.stop_reason.as_deref(), Some("cancelled"));
+        assert_eq!(row.result_text.as_deref(), Some("partial result"));
+        assert_eq!(row.result_bytes, Some(14));
+
+        mock.queue_resume_spawn(Ok(ResumedSpawn::fresh("next-child")))
+            .await;
+        mock.queue_resume_send(Ok(())).await;
+        assert_eq!(
+            broker.resume_delegation(resume).await.status,
+            TaskStatus::Running
+        );
+        broker
+            .complete_child_turn(
+                &task_id,
+                ("first-child", None),
+                "cancelled".into(),
+                "late-turn".into(),
+                None,
+                canceled_outcome(42, "stale"),
+            )
+            .await;
+        let row = broker
+            .ledger
+            .as_ref()
+            .unwrap()
+            .get(&task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, "running");
+        assert_eq!(row.attempt_epoch, 3);
+        assert!(row.finished_at.is_none());
+        broker.cancel_by_child_connection("next-child", None).await;
+    }
+
+    #[tokio::test]
+    async fn foreign_room_stop_waits_for_terminal_owners_release_receipt() {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let writer = DelegationLedger::new(db.conn.clone(), dir.path().to_owned());
+        let owner = dir.path().join("delegation-owners").join(&writer.owner_id);
+        std::fs::create_dir_all(owner.parent().unwrap()).unwrap();
+        let lease = std::fs::OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(owner)
+            .unwrap();
+        lease.try_lock().unwrap();
+        let reader = DelegationBroker::new(Arc::new(MockSpawner::new()), shallow_lookup())
+            .with_ledger(DelegationLedger::new(db.conn, dir.path().to_owned()));
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        delegation_task::ActiveModel {
+            task_id: Set(id.clone()),
+            parent_conversation_id: Set(8),
+            parent_turn_key: Set("turn".into()),
+            agent_type: Set("codex".into()),
+            room_id: Set(Some("room".into())),
+            run_id: Set(Some("round".into())),
+            generation: Set(Some(1)),
+            root_task_id: Set(id.clone()),
+            status: Set("running".into()),
+            owner_instance: Set(Some(writer.owner_id.clone())),
+            created_at: Set(now.clone()),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&writer.conn)
+        .await
+        .unwrap();
+        let stop = reader.cancel_room_tasks("room", Some("round"), "room_stopped");
+        tokio::pin!(stop);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut stop).await.is_err());
+        let row = writer.get(&id).await.unwrap().unwrap();
+        assert_eq!(row.status, "running");
+        assert_eq!(row.stop_reason.as_deref(), Some("room_stopped"));
+        writer.finish(&id, 1, &Terminal::canceled("room_stopped", None)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut stop).await.is_err());
+        writer.release(&id, 1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stop).await.unwrap().unwrap();
     }
 
     #[test]

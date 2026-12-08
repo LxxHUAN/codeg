@@ -9562,6 +9562,21 @@ export interface GroupChatRebindFolderResponse {
   room: GroupChatRoom
 }
 
+export interface GroupChatRunControlRequest {
+  roomId: string
+  runId: string
+  generation: string
+  requestId: string
+}
+
+export interface GroupChatRunSnapshot {
+  runId: string
+  generation: string
+  stateRev: string
+  state: "active" | "collecting" | "stopping" | "completed" | "stopped"
+  remainingCount: number
+}
+
 export interface GroupChatSendReceipt {
   conversationId: number
   connectionId: string

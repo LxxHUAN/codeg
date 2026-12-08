@@ -40,7 +40,6 @@ import {
   type LiveMessage,
 } from "@/contexts/acp-connections-context"
 import { useConversationDetail } from "@/hooks/use-conversation-detail"
-import { useSessionFeedback } from "@/hooks/use-session-feedback"
 import {
   useConversationRuntimeStore,
   useConversationRuntimeActions,
@@ -53,6 +52,7 @@ import {
 import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
+import { onTransportReady, subscribe } from "@/lib/platform"
 import { blockingPrompts } from "@/lib/blocking-prompts"
 import { normalizeSlashPath } from "@/lib/file-path-display"
 import {
@@ -69,7 +69,6 @@ import {
 } from "@/lib/api"
 import { getAgentLabel } from "@/lib/custom-agents"
 import {
-  buildConvergeNowFeedback,
   buildGroupChatInternalContext,
   resolveEffectiveSinglePolicy,
   resolveGroupChatMentions,
@@ -98,6 +97,7 @@ import { RoundChainStrip } from "./round-chain-strip"
 import { CollabWikiPanel } from "./collab-wiki-panel"
 import { GroupChatComposer } from "./group-chat-composer"
 import { createGroupChatRoundCache } from "./group-chat-round-cache"
+import { GroupChatRunControls } from "./group-chat-run-controls"
 import { CreateGroupDialog } from "./create-group-dialog"
 import { localizeGroupChatBindingError } from "./group-chat-binding-errors"
 import { RebindFolderDialog } from "./rebind-folder-dialog"
@@ -130,7 +130,7 @@ export function GroupChatPage() {
   const t = useTranslations()
   const actions = useAcpActions()
   const store = useConnectionStore()
-  const { roomSessions, pendingTurns } = getGroupChatState(store)
+  const { roomSessions, pendingTurns, deletingRooms } = getGroupChatState(store)
   const [rooms, setRooms] = useState<GroupChatRoom[]>([])
   const [selected, setSelected] = useState("")
   const [deleting, setDeleting] = useState<GroupChatRoom | null>(null)
@@ -141,10 +141,9 @@ export function GroupChatPage() {
   const [attempt, setAttempt] = useState(0)
   const [roomViews, setRoomViews] = useState<Record<string, RoomView>>({})
   const savingRooms = useRef(new Set<string>())
-  const deletingRooms = useRef(new Set<string>())
   const isDeleting = useCallback(
-    (id: string) => deletingRooms.current.has(id),
-    []
+    (id: string) => deletingRooms.has(id),
+    [deletingRooms]
   )
   const updateRoomView = useCallback((roomId: string, patch: RoomView) => {
     setRoomViews((current) => ({
@@ -152,6 +151,34 @@ export function GroupChatPage() {
       [roomId]: { ...current[roomId], ...patch },
     }))
   }, [])
+  async function cleanupDeletedRoom(
+    id: string,
+    conversationId?: number | null
+  ) {
+    const session = roomSessions.get(id)
+    const bindingId =
+      session?.binding?.id ??
+      pendingTurns.get(id)?.conversationId ??
+      conversationId
+    if (session) {
+      session.generation += 1
+      session.invalidatePreparation?.(false)
+    }
+    await actions.disconnect(roomKey(id)).catch(() => false)
+    pendingTurns.delete(id)
+    if (bindingId)
+      useConversationRuntimeStore
+        .getState()
+        .actions.removeConversation(bindingId)
+    roomSessions.delete(id)
+    clearMessageInputDraft(roomKey(id))
+    setRoomViews((current) => {
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
+  }
+
   const finishProjectedRebind = useEffectEvent((room: GroupChatRoom) => {
     const local = rooms.find((item) => item.id === room.id)
     if (!local || !roomViews[room.id]?.rebindCommitted) return
@@ -161,11 +188,40 @@ export function GroupChatPage() {
       updateRoomView(room.id, { rebindCommitted: false })
     }
   })
+  const reconcileDeletedRooms = useEffectEvent((list: GroupChatRoom[]) => {
+    for (const [id, conversationId] of deletingRooms) {
+      if (!list.some((room) => room.id === id)) {
+        deletingRooms.delete(id)
+        void cleanupDeletedRoom(id, conversationId)
+      }
+    }
+  })
+  useEffect(() => {
+    let disposed = false
+    let unsubscribe: (() => void) | undefined
+    const refresh = () => setAttempt((value) => value + 1)
+    void subscribe<null>("group-chat://rooms-changed", refresh)
+      .then((stop) => {
+        if (disposed) stop()
+        else unsubscribe = stop
+      })
+      .catch(() => {})
+    const stopReady = onTransportReady(() => {
+      if (deletingRooms.size) refresh()
+    })
+    return () => {
+      disposed = true
+      unsubscribe?.()
+      stopReady?.()
+    }
+  }, [deletingRooms])
   useEffect(() => {
     let current = true
+    let retry: ReturnType<typeof setTimeout> | undefined
     groupChatListRooms()
       .then((list) => {
         if (!current) return
+        reconcileDeletedRooms(list)
         for (const room of list) finishProjectedRebind(room)
         setRooms((previous) =>
           list.map((room) => {
@@ -173,17 +229,28 @@ export function GroupChatPage() {
             // A committed binding may be newer than the room registry.
             return local &&
               BigInt(local.bindingRev ?? "0") > BigInt(room.bindingRev ?? "0")
-              ? local
+              ? { ...local, deleting: room.deleting }
               : room
           })
         )
       })
-      .catch((e) => current && setError(String(e)))
+      .catch((e) => {
+        if (!current) return
+        if (
+          deletingRooms.size &&
+          extractAppCommandError(e)?.retryable !== false
+        ) {
+          retry = setTimeout(() => {
+            if (deletingRooms.size) setAttempt((value) => value + 1)
+          }, 2000)
+        } else setError(String(e))
+      })
       .finally(() => current && setLoading(false))
     return () => {
       current = false
+      clearTimeout(retry)
     }
-  }, [attempt])
+  }, [attempt, deletingRooms])
   const room = rooms.find((r) => r.id === selected) ?? rooms[0]
   async function refreshRoomMembers(roomId: string, snapshot?: GroupChatRoom) {
     const latest =
@@ -285,44 +352,34 @@ export function GroupChatPage() {
   }
   async function remove(id: string) {
     if (savingRooms.current.has(id) || isDeleting(id)) return
-    deletingRooms.current.add(id)
+    const conversationId = rooms.find((room) => room.id === id)?.conversationId
+    deletingRooms.set(id, conversationId)
     updateRoomView(id, { deleting: true })
     setLocked(true)
+    let pending = false
     try {
       await groupChatDeleteRoom(id)
-      const session = roomSessions.get(id)
-      const bindingId =
-        session?.binding?.id ??
-        pendingTurns.get(id)?.conversationId ??
-        rooms.find((r) => r.id === id)?.conversationId
-      if (session) {
-        session.generation += 1
-        session.invalidatePreparation?.(false)
-      }
-      await actions.disconnect(roomKey(id)).catch(() => false)
-      pendingTurns.delete(id)
-      if (bindingId)
-        useConversationRuntimeStore
-          .getState()
-          .actions.removeConversation(bindingId)
-      roomSessions.delete(id)
-      clearMessageInputDraft(roomKey(id))
+      if (deletingRooms.delete(id)) await cleanupDeletedRoom(id, conversationId)
       setDeleting(null)
       setRooms((list) => list.filter((r) => r.id !== id))
     } catch (e) {
       setDeleting(null)
-      setError(toErrorMessage(e))
-      const deleting =
-        extractAppCommandError(e)?.code === "room_deleting" ||
-        (await groupChatListRooms().catch(() => [])).find((r) => r.id === id)
-          ?.deleting
-      if (deleting)
-        setRooms((list) =>
-          list.map((r) => (r.id === id ? { ...r, deleting } : r))
+      pending = extractAppCommandError(e)?.code === "room_deleting"
+      if (!pending) {
+        setError(toErrorMessage(e))
+        const latest = (await groupChatListRooms().catch(() => [])).find(
+          (r) => r.id === id
         )
+        pending = latest?.deleting === true
+      }
+      if (!pending) {
+        updateRoomView(id, { deleting: false })
+      } else if (deletingRooms.has(id)) {
+        // The completion event may have arrived before the delete response.
+        setAttempt((value) => value + 1)
+      }
     } finally {
-      deletingRooms.current.delete(id)
-      updateRoomView(id, { deleting: false })
+      if (!pending) deletingRooms.delete(id)
       setLocked(false)
     }
   }
@@ -393,7 +450,9 @@ export function GroupChatPage() {
               </span>
             </button>
             <button
-              disabled={locked || roomViews[r.id]?.saving}
+              disabled={
+                locked || roomViews[r.id]?.saving || roomViews[r.id]?.deleting
+              }
               aria-label={t("Folder.common.delete") + " " + r.title}
               onClick={() => setDeleting(r)}
               className="absolute right-2 top-2 text-muted-foreground hover:text-destructive"
@@ -590,13 +649,18 @@ const groupChatState = new WeakMap<
   {
     roomSessions: Map<string, RoomSession>
     pendingTurns: Map<string, PendingTurn>
+    deletingRooms: Map<string, number | null | undefined>
   }
 >()
 
 function getGroupChatState(store: ConnectionStoreApi) {
   let state = groupChatState.get(store)
   if (!state) {
-    state = { roomSessions: new Map(), pendingTurns: new Map() }
+    state = {
+      roomSessions: new Map(),
+      pendingTurns: new Map(),
+      deletingRooms: new Map(),
+    }
     groupChatState.set(store, state)
   }
   return state
@@ -740,15 +804,6 @@ function RoomWorkspace({
   const conn = useConnectionStateById(active ? key : null)
   const workBuddyDesktopRequired = useWorkBuddyDesktopRequired(store, key)
   const running = conn?.status === "prompting" && !connectionFailure(conn)
-  const sessionFeedback = useSessionFeedback({
-    connectionId:
-      conn?.selectorsReady && !conn.isViewer && !connectionFailure(conn)
-        ? conn.connectionId
-        : null,
-    connStatus: conn?.status ?? null,
-    enabled: true,
-    watchCapabilityChanges: true,
-  })
   const id = room.conversationId ?? 0
   const { loading, error: detailError } = useConversationDetail(id, {
     enabled: false,
@@ -800,13 +855,9 @@ function RoomWorkspace({
   const [blockingReconnect, setBlockingReconnect] = useState(false)
   const reconnecting = useRef<AbortController | null>(null)
   const stalledConnect = useRef(false)
-  const [feedback, setFeedback] = useState("")
-  const note = useRef<{ id: string; read: boolean } | null>(null)
-  const turnGeneration = useRef(0)
-  const submittingFeedback = useRef<number | null>(null)
+  const refreshRoomRun = useRef<(() => void) | null>(null)
   const promptingConnectionId = useRef<string | null>(null)
   const turnEnd = useRef<string | null>(null)
-  const consumed = useRef(new Set<string>())
   const agentType = room.lead.agentType
   const agentLabel = getAgentLabel(agentType)
   const connectionError = t("Folder.chat.acpConnections.connectFailedTitle", {
@@ -1131,32 +1182,10 @@ function RoomWorkspace({
     [actions, key]
   )
 
-  function resetTurnFeedback() {
-    turnGeneration.current += 1
-    turnEnd.current = null
-    note.current = null
-    consumed.current.clear()
-    setFeedback("")
-  }
-
-  function updateFeedback(read: boolean) {
-    if (!turnEnd.current) {
-      setFeedback(
-        t(read ? "LiveFeedback.delivered" : "GroupChat.feedbackQueued")
-      )
-    } else if (read && turnEnd.current === "end_turn") {
-      setFeedback(t("GroupChat.converged"))
-    } else {
-      setFeedback(
-        t(read ? "LiveFeedback.turnEnded" : "LiveFeedback.turnEndedUnread")
-      )
-    }
-  }
-
   function reportTurnEnd(stopReason: string) {
     turnEnd.current = stopReason
     setRevision((n) => n + 1)
-    if (note.current) updateFeedback(note.current.read)
+    refreshRoomRun.current?.()
   }
 
   function completeTurn(
@@ -1414,7 +1443,7 @@ function RoomWorkspace({
     const prompting =
       current?.status === "prompting" ? current.connectionId : null
     if (!turn && prompting && prompting !== promptingConnectionId.current) {
-      resetTurnFeedback()
+      turnEnd.current = null
     }
     promptingConnectionId.current = prompting
     if (!turn) {
@@ -1502,13 +1531,6 @@ function RoomWorkspace({
       event.message_id === turn.token
     )
       turn.acknowledged = true
-    if (event.type === "feedback_consumed") {
-      for (const item of event.ids) consumed.current.add(item)
-      if (note.current && consumed.current.has(note.current.id)) {
-        note.current = { ...note.current, read: true }
-        updateFeedback(true)
-      }
-    }
     if (event.type === "turn_complete" && !turnEnd.current) {
       const stopReason =
         event.stop_reason === "end_turn" &&
@@ -1563,30 +1585,6 @@ function RoomWorkspace({
     if (event.type === "error" && event.code === "agent_auth_required")
       reportError(current?.error || event.message, true)
   })
-  async function converge() {
-    const generation = turnGeneration.current
-    if (
-      !conn ||
-      !sessionFeedback.canSubmit ||
-      store.getConnection(key)?.connectionId !== conn.connectionId ||
-      submittingFeedback.current === generation ||
-      note.current
-    )
-      return
-    submittingFeedback.current = generation
-    try {
-      const item = await sessionFeedback.steer(buildConvergeNowFeedback(room))
-      if (turnGeneration.current !== generation) return
-      const read = item.status === "delivered" || consumed.current.has(item.id)
-      note.current = { id: item.id, read }
-      updateFeedback(read)
-    } catch (e) {
-      if (turnGeneration.current === generation) reportError(e)
-    } finally {
-      if (submittingFeedback.current === generation)
-        submittingFeedback.current = null
-    }
-  }
   async function send(draft: GroupChatDraft) {
     const query = draft.text.trim()
     const current = store.getConnection(key)
@@ -1788,7 +1786,7 @@ function RoomWorkspace({
       updateRoomView(room.id, { pending: true })
       saved.first = false
       saved.sessionId = latest.sessionId ?? saved.sessionId
-      resetTurnFeedback()
+      turnEnd.current = null
       // The runtime store notifies useSyncExternalStore synchronously. Flush the
       // local removal and that store update as one render before dispatching.
       flushSync(() => {
@@ -1842,6 +1840,8 @@ function RoomWorkspace({
             bindingError ||
             code === "group_chat_not_sent" ||
             code === "group_chat_session_changed" ||
+            code === "room_collecting" ||
+            code === "room_stopping" ||
             code === "room_deleting" ||
             code === "room_lock_timeout") &&
           !wasPromptAccepted(turn)
@@ -1873,6 +1873,7 @@ function RoomWorkspace({
       }
     } finally {
       clearTimeout(bindingTimer)
+      if (attempt.turn) refreshRoomRun.current?.()
       releaseSend()
     }
   }
@@ -1936,25 +1937,12 @@ function RoomWorkspace({
               <FolderOpen />
               {t("GroupChat.workspace")}
             </Button>
-            {running && sessionFeedback.canSubmit && (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={Boolean(feedback)}
-                onClick={converge}
-              >
-                {t("GroupChat.convergeNow")}
-              </Button>
-            )}
-            {running && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void actions.cancel(key).catch(reportError)}
-              >
-                {t("Folder.chat.asyncTasks.stop")}
-              </Button>
-            )}
+            <GroupChatRunControls
+              key={room.bindingRev}
+              roomId={room.id}
+              disabled={Boolean(deleting) || rebinding}
+              refreshRef={refreshRoomRun}
+            />
             <Button
               size="sm"
               variant="ghost"
@@ -1969,12 +1957,6 @@ function RoomWorkspace({
         {view?.rebindCommitted && (
           <p role="status" className="px-4 py-1 text-xs text-muted-foreground">
             {t("GroupChat.rebindCommitted")}
-          </p>
-        )}
-        {feedback && (
-          <p role="status" className="px-4 py-1 text-xs">
-            {feedback}
-            {feedback === t("GroupChat.feedbackQueued") && " · 待主 Agent 读取"}
           </p>
         )}
         <RoundChainStrip

@@ -127,6 +127,12 @@ impl RoomAcpTarget {
     fn prompt_receipt(&self, cwd: PathBuf, lease: send::RoomSendLease) -> PromptReceipt {
         PromptReceipt {
             op_id: self.conversation_id.to_string(),
+            room_source: Some(super::room_run::RoomRunSource {
+                conn: self.conn.clone(),
+                data_dir: self.data_dir.clone(),
+                room_id: self.room_id.clone(),
+            }),
+            room_run: None,
             sink: Arc::new(OrdinaryRoomPrompt {
                 target: self.clone(),
                 cwd,

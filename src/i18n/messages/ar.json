@@ -13614,6 +13614,7 @@
     "sendDeliveryUnknown": "لم يتأكد تسليم الرسالة. راجع المحادثة قبل إعادة إرسال الطلب.",
     "checkSendReceipt": "التحقق من حالة الإرسال",
     "convergeNow": "اختتم الآن",
+    "stopRound": "أوقف الجولة",
     "rooms": "الغرف",
     "roomTitle": "اسم الغرفة",
     "lead": "المنسّق",
@@ -13636,8 +13637,11 @@
     "maxRounds": "الحد الأقصى للجولات",
     "executionPolicy": "سياسة التنفيذ",
     "inSessionOnly": "لا يستطيع هذا الوكيل تفويض المهام إلى وكلاء فرعيين. يعمل فريق الخبراء في الجلسة نفسها.",
-    "feedbackQueued": "طلب الاختتام في قائمة الانتظار",
-    "converged": "تم الاختتام",
+    "collectingRound": "جارٍ الاختتام",
+    "stoppingRound": "جارٍ إيقاف الجولة",
+    "stoppedRound": "توقفت الجولة",
+    "roundRemaining": "المهام المتبقية: {count, number}",
+    "roundControlFailed": "تعذر تحديث الجولة.",
     "placeholder": "مساحة الدردشة الجماعية قيد التطوير."
   },
   "SrnAccount": {

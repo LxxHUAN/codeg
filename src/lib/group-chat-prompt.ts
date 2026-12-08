@@ -300,14 +300,6 @@ export function buildGroupChatInternalContext(
   ].join("\n")
 }
 
-export function buildConvergeNowFeedback(room: GroupChatRoom): string {
-  return [
-    `【立即收束 · 最高优先级】请立即收束房间「${room.title}」的当前任务。`,
-    "停止新派发和新角色阶段。使用当前已经完成的结果，停止等待仍在运行的成员。",
-    `更新 ${joinFsPath(room.collabDir, "index.md")}，输出最终结论、已获得的产物路径和仍未完成的事项。`,
-  ].join("\n")
-}
-
 interface RoundRoleHeader {
   round: number
   roleId: string | null

@@ -153,7 +153,7 @@ fn validate_folder(folder: &folder::Model) -> Result<(), DbError> {
     }
 }
 
-fn is_internal_project_dir(data_dir: &Path, path: &Path) -> Result<bool, DbError> {
+pub(super) fn is_internal_project_dir(data_dir: &Path, path: &Path) -> Result<bool, DbError> {
     for name in ["group-chats", "chat-sessions"] {
         if path.starts_with(normalized_existing_prefix(&data_dir.join(name))?) {
             return Ok(true);

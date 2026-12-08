@@ -13614,6 +13614,7 @@
     "sendDeliveryUnknown": "A entrega não foi confirmada. Consulte a conversa antes de reenviar o pedido.",
     "checkSendReceipt": "Consultar o estado do envio",
     "convergeNow": "Concluir agora",
+    "stopRound": "Parar rodada",
     "rooms": "Salas",
     "roomTitle": "Nome da sala",
     "lead": "Coordenador",
@@ -13636,8 +13637,11 @@
     "maxRounds": "Máximo de rodadas",
     "executionPolicy": "Política de execução",
     "inSessionOnly": "Este agente não pode delegar a subagentes. A equipe de especialistas trabalha na mesma sessão.",
-    "feedbackQueued": "Solicitação de conclusão em fila",
-    "converged": "Concluído",
+    "collectingRound": "Concluindo",
+    "stoppingRound": "Parando a rodada",
+    "stoppedRound": "Rodada interrompida",
+    "roundRemaining": "Tarefas restantes: {count, number}",
+    "roundControlFailed": "Não foi possível atualizar a rodada.",
     "placeholder": "O espaço de chat em grupo está em desenvolvimento."
   },
   "SrnAccount": {

@@ -376,6 +376,7 @@ async fn async_main(
             data_dir.clone(),
         )
     };
+    delegation_broker.install_room_event_emitter(emitter.clone());
     let state = Arc::new(AppState {
         db,
         connection_manager,

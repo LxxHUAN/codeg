@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
-use axum::{extract::Extension, Json};
+use axum::{
+    extract::{rejection::JsonRejection, Extension},
+    Json,
+};
 use serde::Deserialize;
 
 use crate::{
     app_error::AppCommandError,
     app_state::AppState,
-    group_chat::{self, registered_workspace_paths, run_blocking},
+    group_chat::{self, registered_workspace_paths, room_run::GroupChatRuntime, run_blocking},
     models::group_chat::{
         CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatBinding,
-        GroupChatRoom, GroupChatSendReceipt, RebindGroupChatFolderRequest,
+        GroupChatRoom, GroupChatRunStatus, GroupChatSendReceipt, RebindGroupChatFolderRequest,
         RebindGroupChatFolderResponse, SyncGroupTaskRequest, SyncGroupTaskResponse,
         UpdateGroupChatRoomRequest, WorkBuddyExpertTeamTemplate,
     },
@@ -152,15 +155,39 @@ pub async fn group_chat_delete_room(
     Extension(state): Extension<Arc<AppState>>,
     Json(IdParams { id }): Json<IdParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    group_chat::delete_room_with_cleanup(
-        state.db.conn.clone(),
-        state.emitter.clone(),
-        state.connection_manager.clone_ref(),
-        state.data_dir.clone(),
-        id,
-    )
-    .await?;
+    group_chat::group_chat_delete_room_core(GroupChatRuntime::for_web(&state), id).await?;
     Ok(Json(()))
+}
+
+pub async fn group_chat_get_room_run(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(RoomParams { room_id }): Json<RoomParams>,
+) -> Result<Json<Option<GroupChatRunStatus>>, AppCommandError> {
+    group_chat::group_chat_get_room_run_core(GroupChatRuntime::for_web(&state), room_id)
+        .await
+        .map(Json)
+}
+
+pub async fn group_chat_collect(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<RequestParams<serde_json::Value>>, JsonRejection>,
+) -> Result<Json<GroupChatRunStatus>, AppCommandError> {
+    let request =
+        group_chat::room_run::parse_control_request(body.ok().map(|body| body.0.request))?;
+    group_chat::group_chat_collect_core(GroupChatRuntime::for_web(&state), request)
+        .await
+        .map(Json)
+}
+
+pub async fn group_chat_stop_round(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<RequestParams<serde_json::Value>>, JsonRejection>,
+) -> Result<Json<GroupChatRunStatus>, AppCommandError> {
+    let request =
+        group_chat::room_run::parse_control_request(body.ok().map(|body| body.0.request))?;
+    group_chat::group_chat_stop_round_core(GroupChatRuntime::for_web(&state), request)
+        .await
+        .map(Json)
 }
 
 pub async fn group_chat_list_workbuddy_teams(
@@ -387,16 +414,22 @@ mod tests {
             update.json::<serde_json::Value>().await.unwrap()["code"],
             "invalid_input"
         );
-        for _ in 0..2 {
-            let deleted = post("group_chat_delete_room", json!({"id": room.id}))
-                .await
-                .unwrap();
-            assert!(deleted.status().is_success());
-            assert_eq!(
-                deleted.json::<serde_json::Value>().await.unwrap(),
-                serde_json::Value::Null
-            );
-        }
+        let deleted = post("group_chat_delete_room", json!({"id": room.id}))
+            .await
+            .unwrap();
+        assert!(deleted.status().is_success());
+        assert_eq!(
+            deleted.json::<serde_json::Value>().await.unwrap(),
+            serde_json::Value::Null
+        );
+        let gone = post("group_chat_delete_room", json!({"id": room.id}))
+            .await
+            .unwrap();
+        assert_eq!(gone.status().as_u16(), 404);
+        assert_eq!(
+            gone.json::<serde_json::Value>().await.unwrap()["code"],
+            "not_found"
+        );
         for (path, body) in [
             (
                 "acp/prompt",
