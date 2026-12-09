@@ -1,6 +1,7 @@
 use super::*;
 use crate::acp::{
     error::AcpError,
+    execution_identity::ExecutionIdentity,
     prompt_receipt::{PromptReceipt, PromptReceiptSink, ReceiptVia},
 };
 use std::sync::Arc;
@@ -37,11 +38,11 @@ impl RoomAcpTarget {
         })
     }
 
-    pub(crate) async fn lock(&self) -> Result<File, AppCommandError> {
-        self.lock_binding().await.map(|(_, lock, _)| lock)
+    pub(crate) async fn lock(&self) -> Result<(), AppCommandError> {
+        self.check_binding().await.map(drop)
     }
 
-    async fn lock_binding(&self) -> Result<(PathBuf, File, GroupChatRoom), AppCommandError> {
+    async fn check_binding(&self) -> Result<GroupChatRoom, AppCommandError> {
         let gone = |error: AppCommandError| {
             if matches!(error.code, AppErrorCode::NotFound) {
                 command_error(DbError::RoomDeleting)
@@ -49,19 +50,19 @@ impl RoomAcpTarget {
                 error
             }
         };
-        let (dir, lock) = lock_registered_room(&self.data_dir, &self.room_id)
+        authority::ensure(&self.conn, &self.data_dir).await?;
+        let room = authority::active_room(&self.conn, &self.room_id)
             .await
             .map_err(gone)?;
-        let room = binding::recover_under_lock(
-            &self.conn,
-            &dir,
-            read_room(&dir, &self.room_id).await.map_err(gone)?,
-        )
-        .await?;
         if let Some(rev) = self.binding_rev {
             binding::check_binding_rev(&room, rev)?;
         }
-        if room.conversation_id != Some(self.conversation_id) {
+        let member =
+            authority::live_binding(&self.conn, &self.room_id, self.conversation_id).await?;
+        if !std::iter::once(&room.lead)
+            .chain(&room.members)
+            .any(|roster| roster.id == member.member_id && roster.agent_type == self.agent_type)
+        {
             return Err(command_error(DbError::GroupChatSessionChanged));
         }
         let binding =
@@ -69,14 +70,14 @@ impl RoomAcpTarget {
         if binding.folder_id != self.folder_id {
             return Err(command_error(DbError::GroupChatSessionChanged));
         }
-        Ok((dir, lock, room))
+        Ok(room)
     }
 
     pub(crate) async fn lock_for_working_dir(
         &self,
         working_dir: Option<&Path>,
-    ) -> Result<File, AcpError> {
-        let (_, lock, room) = self.lock_binding().await?;
+    ) -> Result<(), AcpError> {
+        let room = self.check_binding().await?;
         let working_dir = working_dir.ok_or(AcpError::GroupChatSessionChanged)?;
         let canonical = check_working_dir(&self.conn, &room, self.folder_id, working_dir).await?;
         if self
@@ -86,29 +87,28 @@ impl RoomAcpTarget {
         {
             return Err(AcpError::GroupChatSessionChanged);
         }
-        Ok(lock)
+        Ok(())
     }
 
-    async fn pin_for_connection(&mut self, cwd: Option<&Path>) -> Result<File, AcpError> {
-        let (_, lock, room) = self.lock_binding().await?;
+    async fn pin_for_connection(&mut self, cwd: Option<&Path>) -> Result<(), AcpError> {
+        let room = self.check_binding().await?;
         let cwd = cwd.ok_or(AcpError::GroupChatSessionChanged)?;
         let canonical = check_working_dir(&self.conn, &room, self.folder_id, cwd).await?;
         self.pinned_working_dir = Some(canonical);
         self.binding_rev = Some(room.binding_rev);
-        Ok(lock)
+        Ok(())
     }
 
-    /// Check and reserve with the same .room lock. Without the lease a
-    /// second process could move the room after the final check but before
-    /// an ordinary ACP prompt was sent.
+    /// Pin the selected workspace before the room run reserves its SQL handoff.
     pub(crate) async fn lock_for_prompt(
         &mut self,
         cwd: Option<&Path>,
         connection_rev: i64,
         ordinary: bool,
-    ) -> Result<(File, Option<PromptReceipt>), AcpError> {
+    ) -> Result<((), Option<PromptReceipt>), AcpError> {
         self.binding_rev = Some(connection_rev);
-        let (dir, lock, room) = self.lock_binding().await?;
+        let room = self.check_binding().await?;
+        require_compatibility_mode(&room)?;
         let cwd = cwd.ok_or(AcpError::GroupChatSessionChanged)?;
         let canonical = check_working_dir(&self.conn, &room, self.folder_id, cwd).await?;
         if simplify_verbatim_path(cwd) != canonical {
@@ -116,15 +116,26 @@ impl RoomAcpTarget {
         }
         self.pinned_working_dir = Some(canonical);
         let receipt = if ordinary {
-            let lease = send::RoomSendLease::acquire(dir, self.room_id.clone()).await?;
-            Some(self.prompt_receipt(cwd.to_owned(), lease))
+            let owner = ExecutionIdentity::capture(std::process::id())?
+                .ok_or_else(|| AppCommandError::io_error("Could not identify the host process"))?;
+            let tx = authority::writer(&self.conn).await?;
+            let current = authority::active_room(&tx, &self.room_id).await?;
+            binding::check_binding_rev(&current, connection_rev)?;
+            authority::live_binding(&tx, &self.room_id, self.conversation_id).await?;
+            let activity = authority::reserve_activity(&self.conn, &tx, &current, owner)
+                .await
+                .map_err(command_error)?;
+            tx.commit()
+                .await
+                .map_err(|error| command_error(error.into()))?;
+            Some(self.prompt_receipt(cwd.to_owned(), activity))
         } else {
             None
         };
-        Ok((lock, receipt))
+        Ok(((), receipt))
     }
 
-    fn prompt_receipt(&self, cwd: PathBuf, lease: send::RoomSendLease) -> PromptReceipt {
+    fn prompt_receipt(&self, cwd: PathBuf, activity: authority::RoomReservation) -> PromptReceipt {
         PromptReceipt {
             op_id: self.conversation_id.to_string(),
             room_source: Some(super::room_run::RoomRunSource {
@@ -136,10 +147,19 @@ impl RoomAcpTarget {
             sink: Arc::new(OrdinaryRoomPrompt {
                 target: self.clone(),
                 cwd,
-                _lease: lease,
+                _activity: activity,
             }),
         }
     }
+}
+
+pub(super) fn require_compatibility_mode(room: &GroupChatRoom) -> Result<(), AppCommandError> {
+    if room.mode == crate::models::group_chat::GroupChatMode::Group {
+        return Err(AppCommandError::invalid_input(
+            "Send this group chat message through the room timeline",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn check_working_dir(
@@ -175,7 +195,9 @@ pub(super) async fn check_working_dir(
 struct OrdinaryRoomPrompt {
     target: RoomAcpTarget,
     cwd: PathBuf,
-    _lease: send::RoomSendLease,
+    // SessionState retains this receipt until the native background scan and
+    // any discovered work finish. A peer can observe the same fence in SQLite.
+    _activity: authority::RoomReservation,
 }
 
 #[async_trait::async_trait]
@@ -188,7 +210,6 @@ impl PromptReceiptSink for OrdinaryRoomPrompt {
         self.target
             .lock_for_working_dir(Some(&self.cwd))
             .await
-            .map(drop)
             .map_err(|error| error.to_string())
     }
 
@@ -265,6 +286,49 @@ pub(crate) async fn acp_connect_target(
 mod tests {
     use super::*;
     use crate::db::test_helpers::fresh_in_memory_db;
+
+    #[tokio::test]
+    async fn group_room_binding_cannot_bypass_timeline_admission() {
+        let data = tempfile::tempdir().unwrap();
+        let db = fresh_in_memory_db().await;
+        let mut request = super::super::tests::room_request("Room", None);
+        request.mode = crate::models::group_chat::GroupChatMode::Group;
+        request.lead.agent_type = AgentType::Codex.as_wire().into_owned();
+        let room = create_group_chat_room(&db.conn, data.path().to_owned(), request, false)
+            .await
+            .unwrap();
+        let binding = ensure_group_chat_binding(
+            db.conn.clone(),
+            EventEmitter::Noop,
+            data.path().to_owned(),
+            room.id,
+        )
+        .await
+        .unwrap();
+        let mut target = acp_connect_target(
+            &db.conn,
+            data.path(),
+            Some(binding.conversation_id),
+            AgentType::Codex,
+            None,
+            Some(&binding.working_dir),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let error = target
+            .lock_for_prompt(
+                Some(Path::new(&binding.working_dir)),
+                binding.room.binding_rev,
+                true,
+            )
+            .await
+            .err()
+            .unwrap()
+            .command_error()
+            .unwrap();
+        assert!(matches!(error.code, AppErrorCode::InvalidInput));
+    }
 
     #[tokio::test]
     async fn group_chat_acp_requires_the_session_id_after_first_bind() {

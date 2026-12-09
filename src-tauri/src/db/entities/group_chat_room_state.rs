@@ -8,6 +8,16 @@ pub struct Model {
     pub state_rev: i64,
     pub updated_at: String,
     pub delete_projects_json: Option<String>,
+    pub lifecycle: String,
+    pub binding_rev: i64,
+    pub folder_id: Option<i32>,
+    pub workspace_path: Option<String>,
+    pub wiki_workspace_path: Option<String>,
+    pub config_json: String,
+    pub legacy_history_ref_json: Option<String>,
+    pub last_public_seq: i64,
+    pub pending_cleanup_json: String,
+    pub deleted_at: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -13566,6 +13566,37 @@
     "collapse": "Show less"
   },
   "GroupChat": {
+    "timeline": "Room timeline",
+    "legacyHistory": "History before the upgrade",
+    "sessionUnavailable": "This session is unavailable.",
+    "viewSession": "View session",
+    "continueRound": "Continue round",
+    "retrySend": "Retry send",
+    "liveResponseHint": "The host assigns work when you send without selecting members.",
+    "mentionDirectHint": "@mentions go directly to members’ sessions.",
+    "blindMode": "Blind review",
+    "blindModeDefault": "Enable blind review by default",
+    "blindDeadline": "Publishes after {seconds} s",
+    "blindProgress": "Collecting blind reviews {count}/{total} · Responses publish together",
+    "blindPublishTime": "Scheduled for {time}",
+    "publishBlind": "Publish now",
+    "blindUnavailable": "The selected agents cannot keep replies private during blind review.",
+    "progressCount": "+{count} progress updates",
+    "memberDeliveryFailed": "Delivery to {member} failed.",
+    "memberDeliveryUnknown": "Delivery to {member} is unconfirmed.",
+    "memberDeliveryWorkspaceBusy": "{member} is waiting for the workspace.",
+    "memberStatus": {
+      "queued": "Queued",
+      "idle": "Idle",
+      "running": "Running",
+      "completed": "Completed",
+      "error": "Error"
+    },
+    "messageKind": {
+      "progress": "Progress",
+      "handoff": "Handoff",
+      "summary": "Host summary"
+    },
     "title": "Group Chat",
     "host": "Room host",
     "member": "Member",

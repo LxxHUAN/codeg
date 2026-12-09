@@ -133,6 +133,10 @@ impl AdmissionPolicy {
     }
 }
 
+pub(crate) async fn timeline_capacity(tx: &DatabaseTransaction) -> Result<u32, AppCommandError> {
+    Ok(AdmissionPolicy::load(tx).await?.max_parallel)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct DispatchReceipt {
     pub task_id: String,
@@ -497,6 +501,10 @@ impl ForegroundLease {
 
     pub(crate) fn group_id(&self) -> Option<&str> {
         self.group_id.as_deref()
+    }
+
+    pub(crate) fn set_pid(&mut self, pid: Arc<AtomicU32>) {
+        self.pid = pid;
     }
 
     fn active_rows(&self, group: &str) -> sea_orm::UpdateMany<lease::Entity> {

@@ -1,4 +1,4 @@
-//! Room-run arbitration. The registry owns deletion; SQLite owns the round.
+//! SQLite arbitration for group chat rounds and controls.
 
 use std::{
     sync::{
@@ -74,27 +74,15 @@ impl GroupChatRuntime {
     }
 }
 
-pub(super) async fn lock_control_room(
-    conn: &DatabaseConnection,
-    data_dir: &Path,
+async fn control_room(
+    runtime: &GroupChatRuntime,
     room_id: &str,
-    web: bool,
-) -> Result<(PathBuf, File, GroupChatRoom), AppCommandError> {
-    if web {
-        // An invisible room's mutation lock must not reveal its existence.
-        let data_dir_copy = data_dir.to_owned();
-        let id = room_id.to_owned();
-        let dir = run_blocking(move || existing_rooms_dir(&data_dir_copy, &id)).await?;
-        let room = read_room(&dir, room_id).await?;
-        binding::authorize_web_room(conn, data_dir, &room).await?;
-    }
-    let (dir, lock) = lock_registered_room(data_dir, room_id).await?;
-    let room = read_room(&dir, room_id).await?;
-    if web {
-        // A rebind may have committed while we were acquiring the lock.
-        binding::authorize_web_room(conn, data_dir, &room).await?;
-    }
-    Ok((dir, lock, room))
+) -> Result<(PathBuf, GroupChatRoom), AppCommandError> {
+    let room = super::timeline::authorized_room(runtime, room_id).await?;
+    let root = runtime.data_dir.clone();
+    let id = room_id.to_owned();
+    let dir = run_blocking(move || existing_rooms_dir(&root, &id)).await?;
+    Ok((dir, room))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +135,7 @@ fn sql(query: &str, values: impl IntoIterator<Item = sea_orm::Value>) -> Stateme
 }
 
 fn notify(emitter: &EventEmitter, room_id: &str) {
+    super::timeline::notify(emitter, room_id);
     emit_event(
         emitter,
         "group-chat://run-changed",
@@ -165,7 +154,7 @@ pub(crate) async fn open_run<C: ConnectionTrait>(
         .await
 }
 
-async fn latest<C: ConnectionTrait>(conn: &C, room_id: &str) -> Result<Option<runs::Model>, DbErr> {
+pub(super) async fn latest<C: ConnectionTrait>(conn: &C, room_id: &str) -> Result<Option<runs::Model>, DbErr> {
     runs::Entity::find()
         .filter(runs::Column::RoomId.eq(room_id))
         .order_by_desc(runs::Column::Generation)
@@ -189,13 +178,18 @@ async fn remaining<C: ConnectionTrait>(
     room_id: &str,
     run_id: &str,
 ) -> Result<u64, AppCommandError> {
-    delegation_task::Entity::find()
+    let tasks = delegation_task::Entity::find()
         .filter(delegation_task::Column::RoomId.eq(room_id))
         .filter(delegation_task::Column::RunId.eq(run_id))
         .filter(in_flight())
         .count(conn)
         .await
-        .map_err(database)
+        .map_err(database)?;
+    Ok(tasks + super::timeline::remaining(conn, room_id, run_id).await?)
+}
+
+pub(super) async fn timeline_status(conn: &impl ConnectionTrait, run: &runs::Model, rev: i64) -> Result<GroupChatRunStatus, AppCommandError> {
+    status(run, rev, &decode(run)?, remaining(conn, &run.room_id, &run.run_id).await?)
 }
 
 fn in_flight() -> Condition {
@@ -233,7 +227,7 @@ pub(crate) async fn begin_write(
     Ok(tx)
 }
 
-async fn bump(tx: &DatabaseTransaction, room_id: &str) -> Result<i64, AppCommandError> {
+pub(super) async fn bump(tx: &DatabaseTransaction, room_id: &str) -> Result<i64, AppCommandError> {
     tx.execute(sql(
         "UPDATE group_chat_room_state SET state_rev = state_rev + 1, updated_at = ?
          WHERE room_id = ?",
@@ -277,7 +271,7 @@ fn status(
     })
 }
 
-fn closing_error(run: &runs::Model) -> AppCommandError {
+pub(super) fn closing_error(run: &runs::Model) -> AppCommandError {
     let (code, message) = match run.state.as_str() {
         "collecting" => (
             AppErrorCode::RoomCollecting,
@@ -368,7 +362,9 @@ pub(crate) async fn settle_if_drained(
     };
     let outbox = decode(&run)?;
     let count = remaining(tx, room_id, &run.run_id).await?;
-    if !complete_if_drained(&mut run, &outbox, count) {
+    if count == 0 && !foreground_pending(&outbox) && super::timeline::settle_direct(tx, &run).await? {
+        complete(&mut run, "completed", "deliveries_settled");
+    } else if !complete_if_drained(&mut run, &outbox, count) {
         return Ok(false);
     }
     update(tx, run, &outbox).await?;
@@ -427,11 +423,9 @@ pub(crate) async fn group_chat_get_room_run_core(
 ) -> Result<Option<GroupChatRunStatus>, AppCommandError> {
     check_room_id(&room_id)?;
     let runtime = runtime.into();
-    let (dir, lock, room) =
-        lock_control_room(&runtime.conn, &runtime.data_dir, &room_id, runtime.web).await?;
-    require_active(&room)?;
+    let (dir, _) = control_room(&runtime, &room_id).await?;
+    super::timeline::active(&runtime.conn, &room_id).await?;
     let open = open_run(&runtime.conn, &room_id).await.map_err(database)?;
-    drop(lock);
     if let Some(run) = open {
         recover_run_foreground(
             &RoomRunSource {
@@ -450,10 +444,11 @@ pub(crate) async fn group_chat_get_room_run_core(
             broker.reconcile_room_tasks(&room_id, &run.run_id).await?;
         }
     }
-    let (_, _lock, room) =
-        lock_control_room(&runtime.conn, &runtime.data_dir, &room_id, runtime.web).await?;
-    require_active(&room)?;
+    let (_, room) = control_room(&runtime, &room_id).await?;
     let tx = begin_write(&runtime.conn, &room_id).await?;
+    if super::timeline::active(&tx, &room_id).await?.binding_rev != room.binding_rev {
+        return Err(DbError::GroupChatSessionChanged.into());
+    }
     let changed = settle_if_drained(&tx, &room_id, None).await?;
     let Some(run) = latest(&tx, &room_id).await.map_err(database)? else {
         return Ok(None);
@@ -525,10 +520,11 @@ async fn change(
             AppCommandError::invalid_input("generation must be a positive decimal string")
         })?;
 
-    let (_, lock, room) =
-        lock_control_room(&runtime.conn, &runtime.data_dir, &room_id, runtime.web).await?;
-    require_active(&room)?;
+    let (_, room) = control_room(&runtime, &room_id).await?;
     let tx = begin_write(&runtime.conn, &room_id).await?;
+    if super::timeline::active(&tx, &room_id).await?.binding_rev != room.binding_rev {
+        return Err(DbError::GroupChatSessionChanged.into());
+    }
     // Request IDs are scoped to the room, including earlier generations.
     if let Some(prior) = runs::Entity::find()
         .from_raw_sql(sql(
@@ -568,13 +564,23 @@ async fn change(
         .filter(|run| run.generation == version)
         .ok_or_else(|| AppCommandError::not_found("Group chat round not found"))?;
     let mut outbox = decode(&run)?;
-    let count = remaining(&tx, &room_id, &run_id).await?;
+    let mut count = remaining(&tx, &room_id, &run_id).await?;
     let previous_state = run.state.clone();
     match (action, run.state.as_str()) {
         (Action::Collect, "stopping") => return Err(closing_error(&run)),
-        (Action::Collect, "active") => run.state = "collecting".into(),
+        (Action::Collect, "active") => {
+            run.state = "collecting".into();
+            tx.execute(sql(
+                "UPDATE room_delivery_receipt SET status='canceled', reason_code='room_collecting', updated_at=?
+                 WHERE room_id=? AND run_id=? AND status='queued'",
+                [timestamp(Utc::now()).into(), room_id.as_str().into(), run_id.as_str().into()],
+            )).await.map_err(database)?;
+            count = remaining(&tx, &room_id, &run_id).await?;
+        }
         (Action::Stop, "active" | "collecting" | "stopping") => {
             run.state = "stopping".into();
+            super::timeline::cancel(&tx, &room_id, &run_id).await?;
+            count = remaining(&tx, &room_id, &run_id).await?;
             complete_if_drained(&mut run, &outbox, count);
         }
         _ => {}
@@ -593,7 +599,6 @@ async fn change(
     });
     update(&tx, run, &outbox).await?;
     tx.commit().await.map_err(database)?;
-    drop(lock);
     if changed {
         notify(&runtime.emitter, &room_id);
     }
@@ -650,17 +655,10 @@ impl RoomRunSource {
         let data_dir = self.data_dir.clone();
         let room_id = self.room_id.clone();
         let dir = run_blocking(move || existing_rooms_dir(&data_dir, &room_id)).await?;
-        // A prior process may have exited since startup. Reconciliation can
-        // wait for an orphaned ACP driver, so do it before taking .room.
+        // Reconciliation and creating the legacy execution marker can touch
+        // the filesystem. Keep both outside SQLite's short writer.
         recover_foreground(self, &dir, &emitter).await?;
-        let (dir, lock) = lock_registered_room(&self.data_dir, &self.room_id).await?;
-        let room = read_room(&dir, &self.room_id).await?;
-        require_active(&room)?;
-        let tx = begin_write(&self.conn, &self.room_id).await?;
-        settle_if_drained(&tx, &self.room_id, None).await?;
-        if let Some(run) = open_run(&tx, &self.room_id).await.map_err(database)? {
-            return Err(closing_error(&run));
-        }
+        authority::ensure(&self.conn, &self.data_dir).await?;
         let run_id = Uuid::new_v4().to_string();
         let lease_path = lease_path(&dir, &self.room_id, &run_id);
         let path = lease_path.clone();
@@ -669,12 +667,15 @@ impl RoomRunSource {
             .ok_or_else(|| {
                 AppCommandError::task_execution_failed("Could not own group chat round")
             })?;
-        tx.execute(sql(
-            "INSERT OR IGNORE INTO group_chat_room_state(room_id, updated_at) VALUES (?, ?)",
-            [self.room_id.as_str().into(), timestamp(Utc::now()).into()],
-        ))
-        .await
-        .map_err(database)?;
+        let tx = begin_write(&self.conn, &self.room_id).await?;
+        let room = authority::active_room(&tx, &self.room_id).await?;
+        settle_if_drained(&tx, &self.room_id, None).await?;
+        if let Some(run) = open_run(&tx, &self.room_id).await.map_err(database)? {
+            drop(tx);
+            drop(lease);
+            let _ = fs::remove_file(&lease_path);
+            return Err(closing_error(&run));
+        }
         let generation = latest(&tx, &self.room_id)
             .await
             .map_err(database)?
@@ -704,7 +705,6 @@ impl RoomRunSource {
         .map_err(database)?;
         bump(&tx, &self.room_id).await?;
         tx.commit().await.map_err(database)?;
-        drop(lock);
         notify(&emitter, &self.room_id);
         Ok(Arc::new(RoomRunHandle {
             source: self.clone(),
@@ -722,15 +722,16 @@ impl RoomRunSource {
 }
 
 impl RoomRunHandle {
-    pub(crate) async fn lock_handoff(&self) -> Result<File, AppCommandError> {
-        let lock = lock_delegation_room(&self.source.data_dir, &self.room_id).await?;
-        let run = load(&self.source.conn, &self.room_id, &self.run_id)
+    pub(crate) async fn lock_handoff(&self) -> Result<DatabaseTransaction, AppCommandError> {
+        let tx = begin_write(&self.source.conn, &self.room_id).await?;
+        super::timeline::active(&tx, &self.room_id).await?;
+        let run = load(&tx, &self.room_id, &self.run_id)
             .await?
             .ok_or_else(|| AppCommandError::not_found("Group chat round not found"))?;
         if !matches!(run.state.as_str(), "active" | "collecting") {
             return Err(closing_error(&run));
         }
-        Ok(lock)
+        Ok(tx)
     }
 
     pub(crate) fn handed_off(&self) {
@@ -823,7 +824,7 @@ impl RoomRunHandle {
                             let handle = handle.clone();
                             steering = Some(tokio::spawn(async move {
                                 match manager
-                                    .collect_group_chat_foreground(&connection_id, &handle.run_id)
+                                    .collect_group_chat_foreground(&connection_id, &handle.run_id, None)
                                     .await
                                 {
                                     Ok(true) => handle.record_steering_delivery().await,
@@ -1119,11 +1120,11 @@ fn launch_stop(runtime: GroupChatRuntime, room_id: String, run_id: String) {
 pub(super) async fn drain_deleted_room(
     runtime: &GroupChatRuntime,
     room_id: &str,
-    lock: File,
 ) -> Result<(), AppCommandError> {
     let tx = begin_write(&runtime.conn, room_id).await?;
     let mut changed = false;
     if let Some(mut run) = open_run(&tx, room_id).await.map_err(database)? {
+        super::timeline::cancel(&tx, room_id, &run.run_id).await?;
         if run.state != "stopping" || run.close_reason.as_deref() != Some("room_deleted") {
             let outbox = decode(&run)?;
             run.state = "stopping".into();
@@ -1134,7 +1135,6 @@ pub(super) async fn drain_deleted_room(
         }
     }
     tx.commit().await.map_err(database)?;
-    drop(lock);
     if changed {
         notify(&runtime.emitter, room_id);
     }
@@ -1169,11 +1169,17 @@ async fn drain(
             else {
                 return Ok(());
             };
+            if super::timeline::remaining(&runtime.conn, room_id, &run.run_id).await? != 0 {
+                super::timeline::resume(runtime.clone()).await;
+                tokio::time::sleep(OBSERVE_INTERVAL).await;
+                continue;
+            }
             if !foreground_pending(&decode(&run)?) {
                 return Ok(());
             }
-            let (dir, _lock) = lock_registered_room(&runtime.data_dir, room_id).await?;
-            drop(_lock);
+            let root = runtime.data_dir.clone();
+            let id = room_id.to_owned();
+            let dir = run_blocking(move || existing_rooms_dir(&root, &id)).await?;
             recover_foreground(&source, &dir, &runtime.emitter).await?;
             tokio::time::sleep(OBSERVE_INTERVAL).await;
         }
@@ -1233,9 +1239,8 @@ pub(crate) async fn resume_open_runs(runtime: GroupChatRuntime) {
     };
     for run in open {
         let reconciled = async {
-            let (dir, lock) = lock_registered_room(&runtime.data_dir, &run.room_id).await?;
-            require_active(&read_room(&dir, &run.room_id).await?)?;
-            drop(lock);
+            let (dir, _) = control_room(&runtime, &run.room_id).await?;
+            super::timeline::active(&runtime.conn, &run.room_id).await?;
             recover_foreground(
                 &RoomRunSource {
                     conn: runtime.conn.clone(),

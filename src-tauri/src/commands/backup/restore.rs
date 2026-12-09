@@ -7,21 +7,31 @@
 //! 1. **Stage** (while running) — decrypt + extract + checksum-verify the
 //!    archive into `<data_dir>/.codeg-restore-staging/<op_id>/`, then write a
 //!    pending-restore marker. Live data is untouched until this fully succeeds.
-//! 2. **Swap** (next startup) — [`apply_pending_restore_on_startup`] runs as the
+//! 2. **Swap** (next startup) — [`prepare_database_startup`] runs as the
 //!    first step of `db::init_database`, before any connection is opened: it
 //!    takes a safety snapshot of the current data, moves the staged files into
 //!    place, then lets the normal `Migrator::up` bring a possibly-older
 //!    restored DB up to the current schema.
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::Utc;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    Statement, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::acp::delegation::ledger::{lock_new_owner, try_lock_owner_file, OWNER_DIR};
 use crate::app_error::{AppCommandError, BACKUP_I18N_KEY_ALREADY_PENDING};
+use crate::db::entities::group_chat_room_state;
+use crate::db::error::DbError;
+use crate::db::DatabaseOwner;
+use crate::models::group_chat::{GroupChatRoom, GroupChatWikiLocation};
 
 use super::archive;
 use super::core;
@@ -31,6 +41,9 @@ use crate::web::event_bridge::{emit_event, EventEmitter};
 
 /// Marker committing a staged restore; consumed on next startup.
 pub const PENDING_MARKER: &str = ".codeg-restore-pending.json";
+const RESTORE_LOCK: &str = ".codeg-restore.lock";
+/// Survives a restart between swapping the database and rebuilding its projection.
+const GROUP_CHAT_RESTORE_MARKER: &str = ".codeg-restore-group-chat-projection";
 /// Root for staged (extracted, verified, not-yet-applied) restore payloads.
 pub const STAGING_DIR: &str = ".codeg-restore-staging";
 /// Root for pre-restore safety snapshots of the previous live data.
@@ -194,6 +207,7 @@ pub(crate) async fn stage_restore_core(
     emitter: &EventEmitter,
     op_id: &str,
     cancel: &CancellationToken,
+    current_owner: Option<&str>,
 ) -> Result<StagedRestore, AppCommandError> {
     // 0. Only one restore may be staged at a time. Fail fast if one is already
     //    pending (the real guard is the atomic no-clobber marker write in step
@@ -201,6 +215,7 @@ pub(crate) async fn stage_restore_core(
     if data_dir.join(PENDING_MARKER).exists() {
         return Err(already_pending_error());
     }
+    check_stage_owners(data_dir, current_owner)?;
 
     // 1. The archive arrives already decrypted — `source::prepare_source_core`
     //    did that once for the whole restore flow.
@@ -274,7 +289,17 @@ pub(crate) async fn stage_restore_core(
 
     // 4. Commit core restore by writing the pending marker FIRST. The marker is
     //    the point of no return for the DB/uploads swap (applied next startup).
-    write_pending_marker(data_dir, &staging_root, &manifest)?;
+    let stage_data_dir = data_dir.to_owned();
+    let stage_owner = current_owner.map(str::to_owned);
+    let stage_root = staging_root.clone();
+    let stage_manifest = manifest.clone();
+    tokio::task::spawn_blocking(move || {
+        let _restore_lock = restore_lock(&stage_data_dir).map_err(AppCommandError::io)?;
+        check_stage_owners(&stage_data_dir, stage_owner.as_deref())?;
+        write_pending_marker(&stage_data_dir, &stage_root, &stage_manifest)
+    })
+    .await
+    .map_err(spawn_err)??;
 
     emit(emitter, op_id, BackupPhase::Done);
 
@@ -387,9 +412,9 @@ pub(crate) async fn active_agent_names(
 /// Remove transient backup/restore scratch dirs left behind by an interrupted
 /// process (export archives whose reaper never fired, uploads whose stage never
 /// completed, and orphaned staging with no pending marker). Best-effort; called
-/// at startup after [`apply_pending_restore_on_startup`]. No-op on desktop,
+/// at startup after the pending restore is applied. No-op on desktop,
 /// which uses neither transient dir.
-pub fn cleanup_transient_dirs(data_dir: &Path) {
+pub(super) fn cleanup_transient_dirs(data_dir: &Path) {
     let _ = std::fs::remove_dir_all(data_dir.join(EXPORT_TMP_DIR));
     let _ = std::fs::remove_dir_all(data_dir.join(UPLOAD_TMP_DIR));
     // Nothing is prepared across a process boundary, so any decrypted archive
@@ -524,6 +549,7 @@ fn dir_size(dir: &Path) -> u64 {
 pub fn rollback_to_snapshot_core(
     data_dir: &Path,
     snapshot_id: &str,
+    current_owner: Option<&str>,
 ) -> Result<String, AppCommandError> {
     if snapshot_id.is_empty()
         || snapshot_id.contains('/')
@@ -532,6 +558,8 @@ pub fn rollback_to_snapshot_core(
     {
         return Err(AppCommandError::invalid_input("Invalid snapshot id"));
     }
+    let _restore_lock = restore_lock(data_dir).map_err(AppCommandError::io)?;
+    check_stage_owners(data_dir, current_owner)?;
     let dir = data_dir.join(SAFETY_DIR).join(snapshot_id);
     if !dir.is_dir() {
         return Err(AppCommandError::not_found("Safety snapshot not found"));
@@ -563,6 +591,7 @@ pub fn rollback_to_snapshot_core(
 /// staging dir. Without this, a failed `relaunchApp()` leaves the user pinned
 /// on `alreadyPending` with no way out.
 pub fn discard_pending_restore_core(data_dir: &Path) -> Result<bool, AppCommandError> {
+    let _restore_lock = restore_lock(data_dir).map_err(AppCommandError::io)?;
     let marker = data_dir.join(PENDING_MARKER);
     if !marker.is_file() {
         return Ok(false);
@@ -591,23 +620,79 @@ pub fn discard_pending_restore_core(data_dir: &Path) -> Result<bool, AppCommandE
     Ok(true)
 }
 
-/// Apply a staged restore if a pending marker exists. MUST run before the DB
-/// connection is opened. Pure filesystem; crash-safe and idempotent.
-///
-/// Resolves the live uploads root + preferences path via the env-aware
-/// `paths::*` resolvers (production), then delegates to
-/// [`apply_pending_restore_with_paths`]. Tests call the inner fn with temp
-/// paths so they never touch the real `~/.codeg`.
-pub fn apply_pending_restore_on_startup(
-    data_dir: &Path,
-) -> Result<RestoreApplied, std::io::Error> {
-    apply_pending_restore_with_paths(data_dir, &LiveRoots::resolve(data_dir))
+fn restore_lock(data_dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join(RESTORE_LOCK))?;
+    file.lock()?;
+    Ok(file)
 }
 
+fn has_live_owner(data_dir: &Path, current_owner: Option<&str>) -> io::Result<bool> {
+    let owners = match std::fs::read_dir(data_dir.join(OWNER_DIR)) {
+        Ok(owners) => owners,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in owners {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|id| uuid::Uuid::parse_str(id).is_ok()) else {
+            continue;
+        };
+        if current_owner == Some(id) {
+            continue;
+        }
+        match try_lock_owner_file(&entry.path()) {
+            Ok(None) => return Ok(true),
+            Ok(Some(_)) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+fn check_stage_owners(data_dir: &Path, current_owner: Option<&str>) -> Result<(), AppCommandError> {
+    if has_live_owner(data_dir, current_owner).map_err(AppCommandError::io)? {
+        return Err(DbError::RestoreSessionBusy.into());
+    }
+    Ok(())
+}
+
+/// Apply pending work and claim this runtime's owner under one gate, before
+/// either the migration connection or the main pool opens SQLite.
+pub(crate) fn prepare_database_startup(data_dir: &Path) -> Result<DatabaseOwner, DbError> {
+    let _restore_lock = restore_lock(data_dir)?;
+    let result = apply_pending_restore_locked(data_dir, &LiveRoots::resolve(data_dir))?;
+    // A peer may be using the shared backup scratch dirs while we start.
+    if matches!(result, RestoreApplied::Applied { .. })
+        || matches!(has_live_owner(data_dir, None), Ok(false))
+    {
+        cleanup_transient_dirs(data_dir);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let lock = Arc::new(lock_new_owner(data_dir, &id)?);
+    Ok(DatabaseOwner { id, lock })
+}
+
+// Keep tests on isolated live roots while exercising the same restore gate.
+#[cfg(test)]
 pub(crate) fn apply_pending_restore_with_paths(
     data_dir: &Path,
     live_roots: &LiveRoots,
-) -> Result<RestoreApplied, std::io::Error> {
+) -> Result<RestoreApplied, DbError> {
+    let _restore_lock = restore_lock(data_dir)?;
+    apply_pending_restore_locked(data_dir, live_roots)
+}
+
+fn apply_pending_restore_locked(
+    data_dir: &Path,
+    live_roots: &LiveRoots,
+) -> Result<RestoreApplied, DbError> {
     let marker = data_dir.join(PENDING_MARKER);
     if !marker.is_file() {
         return Ok(RestoreApplied::None);
@@ -628,6 +713,9 @@ pub(crate) fn apply_pending_restore_with_paths(
         let _ = std::fs::remove_file(&marker);
         return Ok(RestoreApplied::None);
     }
+    if has_live_owner(data_dir, None)? {
+        return Err(DbError::RestoreSessionBusy);
+    }
 
     tracing::info!(
         "[RESTORE] applying staged restore (backup app_version={}, migration={})",
@@ -642,6 +730,13 @@ pub(crate) fn apply_pending_restore_with_paths(
     std::fs::create_dir_all(&backup_dir)?;
 
     let units = swap_units(&staging, data_dir, live_roots, &backup_dir, &pending);
+    let group_unit = units
+        .iter()
+        .find(|unit| unit.id == sections::GROUP_CHATS_SECTION);
+    if let Some(unit) = group_unit {
+        is_local_directory(&unit.staged)?;
+        is_local_directory(&unit.live)?;
+    }
     // Written once, before anything moves — on a retry the live tree is already
     // half-swapped and would misreport what was originally there.
     write_snapshot_manifest(&backup_dir, &pending.created_at, &units)?;
@@ -699,6 +794,15 @@ pub(crate) fn apply_pending_restore_with_paths(
     }
     drop(plugins_lock);
 
+    // Only the archive's own registry may seed a pre-cutover database. Older
+    // archives never declared group-chats and leave the destination's Wiki
+    // tree in place. Its existing registry may belong to newer DB state.
+    let has_restored_group_chats = match group_unit {
+        Some(unit) => is_local_directory(&unit.live)?,
+        None => false,
+    };
+    mark_group_chat_restore(data_dir, has_restored_group_chats)?;
+
     // Commit only after a fully successful swap. On a mid-swap crash we return
     // Err with marker + staging + safety snapshot all intact, so the next boot
     // resumes from the recorded per-unit state.
@@ -711,6 +815,126 @@ pub(crate) fn apply_pending_restore_with_paths(
     Ok(RestoreApplied::Applied {
         safety_snapshot: Some(backup_dir),
     })
+}
+
+fn mark_group_chat_restore(data_dir: &Path, has_restored_group_chats: bool) -> std::io::Result<()> {
+    let mut marker = tempfile::NamedTempFile::new_in(data_dir)?;
+    marker.write_all(if has_restored_group_chats {
+        b"restored"
+    } else {
+        b"absent"
+    })?;
+    marker.as_file().sync_all()?;
+    marker.persist(data_dir.join(GROUP_CHAT_RESTORE_MARKER))?;
+    #[cfg(unix)]
+    std::fs::File::open(data_dir)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) async fn finish_group_chat_restore(
+    conn: &DatabaseConnection,
+    data_dir: &Path,
+) -> Result<(), DbError> {
+    let marker = data_dir.join(GROUP_CHAT_RESTORE_MARKER);
+    let has_restored_group_chats = match std::fs::read(&marker) {
+        Ok(flag) if flag == b"restored" => true,
+        Ok(flag) if flag == b"absent" => false,
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid group chat projection restore marker",
+            )
+            .into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    crate::group_chat::authority::ensure_after_restore(conn, data_dir, has_restored_group_chats)
+        .await
+        .map_err(|error| {
+            std::io::Error::other(format!("Restoring group chat projection: {error}"))
+        })?;
+    std::fs::remove_file(marker)?;
+    Ok(())
+}
+
+fn is_local_directory(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !archive::is_link_or_reparse(&meta) => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Expected a local group chat directory at {}",
+                path.display()
+            ),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) async fn rebase_internal_room_wikis(
+    conn: &DatabaseConnection,
+    data_dir: &Path,
+) -> Result<(), DbError> {
+    let root = data_dir.canonicalize()?.join(sections::GROUP_CHATS_SECTION);
+    if !is_local_directory(&root)? {
+        return Ok(());
+    }
+    let states = group_chat_room_state::Entity::find()
+        .filter(group_chat_room_state::Column::ConfigJson.ne("{}"))
+        .all(conn)
+        .await?;
+    let mut rebased = Vec::new();
+    for state in states {
+        let room: GroupChatRoom =
+            serde_json::from_str(&state.config_json).map_err(std::io::Error::from)?;
+        if room.id != state.room_id || room.wiki_location != GroupChatWikiLocation::Legacy {
+            continue;
+        }
+        let id = Path::new(&room.id);
+        if room.id.contains(['/', '\\', ':'])
+            || !matches!(
+                id.components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+        {
+            continue;
+        }
+        let suffix = format!("/{}/{}/collab", sections::GROUP_CHATS_SECTION, room.id);
+        if !room.collab_dir.replace('\\', "/").ends_with(&suffix) {
+            continue;
+        }
+        let room_dir = root.join(id);
+        let wiki = room_dir.join("collab");
+        if !is_local_directory(&room_dir)? || !is_local_directory(&wiki)? {
+            continue;
+        }
+        let wiki = crate::paths::simplify_verbatim_path(&wiki.canonicalize()?)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| DbError::Validation("Group chat path is not valid UTF-8".into()))?;
+        if room.collab_dir != wiki {
+            rebased.push((state.room_id, state.config_json, wiki));
+        }
+    }
+    if rebased.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.begin().await?;
+    for (id, before, wiki) in rebased {
+        tx.execute(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE group_chat_room_state
+             SET config_json = json_set(config_json, '$.collabDir', ?), state_rev = state_rev + 1
+             WHERE room_id = ? AND config_json = ?",
+            [wiki.into(), id.into(), before.into()],
+        ))
+        .await?;
+    }
+    crate::group_chat::authority::bump_projection(&tx).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The sections that hold the plugins' state (see `sections.rs`).
@@ -1310,6 +1534,7 @@ mod tests {
                         &EventEmitter::Noop,
             "lg",
             &cancel,
+            None,
         )
         .await
         .unwrap();
@@ -1451,6 +1676,107 @@ mod tests {
             serde_json::to_vec(&marker).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn live_delegation_owner_blocks_restore_without_touching_db_or_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let owners = data_dir.join("delegation-owners");
+        std::fs::create_dir(&owners).unwrap();
+        let owner = std::fs::File::create(owners.join(uuid::Uuid::new_v4().to_string())).unwrap();
+        owner.try_lock().unwrap();
+
+        let live_db = data_dir.join(crate::db::database_file_name());
+        let live_wal = live_db.with_extension("db-wal");
+        let live_shm = live_db.with_extension("db-shm");
+        std::fs::write(&live_db, b"live DB").unwrap();
+        std::fs::write(&live_wal, b"live WAL").unwrap();
+        std::fs::write(&live_shm, b"live SHM").unwrap();
+        let staging = data_dir.join(STAGING_DIR).join("busy-restore");
+        std::fs::create_dir_all(staging.join(DB_STAGING_DIR)).unwrap();
+        let staged_db = staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME);
+        std::fs::write(&staged_db, b"staged DB").unwrap();
+        write_marker(data_dir, &staging, &[]);
+        let marker = data_dir.join(PENDING_MARKER);
+        let marker_before = std::fs::read(&marker).unwrap();
+
+        let roots = LiveRoots::rooted_at(data_dir);
+        assert!(matches!(
+            apply_pending_restore_with_paths(data_dir, &roots),
+            Err(DbError::RestoreSessionBusy)
+        ));
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"live DB");
+        assert_eq!(std::fs::read(&live_wal).unwrap(), b"live WAL");
+        assert_eq!(std::fs::read(&live_shm).unwrap(), b"live SHM");
+        assert_eq!(std::fs::read(&staged_db).unwrap(), b"staged DB");
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
+        assert!(!data_dir.join(SAFETY_DIR).exists());
+
+        drop(owner);
+        assert!(matches!(
+            apply_pending_restore_with_paths(data_dir, &roots).unwrap(),
+            RestoreApplied::Applied { .. }
+        ));
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"staged DB");
+    }
+
+    #[tokio::test]
+    async fn idle_open_database_blocks_restore_startup_and_other_runtime_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let (db, owner) = crate::db::init_database(data_dir, "test").await.unwrap();
+        let (peer_db, peer_owner) = crate::db::init_database(data_dir, "test").await.unwrap();
+        assert_ne!(owner.id, peer_owner.id);
+
+        let zip = data_dir.join("backup.zip");
+        write_archive(&zip, Some(Vec::new()), &[("db/codeg.db", b"staged DB")]);
+        let cancel = CancellationToken::new();
+        let error = stage_restore_core(
+            &zip,
+            data_dir,
+            &EventEmitter::Noop,
+            "shared-runtime",
+            &cancel,
+            Some(&owner.id),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, crate::app_error::AppErrorCode::SessionBusy);
+        assert!(error
+            .message
+            .contains("Close all other running Codeg instances"));
+        assert!(!data_dir.join(PENDING_MARKER).exists());
+        assert!(!data_dir.join(STAGING_DIR).exists());
+
+        peer_db.conn.close().await.unwrap();
+        drop(peer_owner);
+        let staged = stage_restore_core(
+            &zip,
+            data_dir,
+            &EventEmitter::Noop,
+            "shared-runtime",
+            &cancel,
+            Some(&owner.id),
+        )
+        .await
+        .unwrap();
+        let staged_db = Path::new(&staged.staging_dir)
+            .join(DB_STAGING_DIR)
+            .join(DB_STAGING_NAME);
+        let live_db = data_dir.join(crate::db::database_file_name());
+        let live_before = std::fs::read(&live_db).unwrap();
+
+        // Another runtime can start after staging. It must see the staged
+        // restore and the idle original runtime before touching the live DB.
+        assert!(matches!(
+            crate::db::init_database(data_dir, "test").await,
+            Err(DbError::RestoreSessionBusy)
+        ));
+        assert_eq!(std::fs::read(&live_db).unwrap(), live_before);
+        assert_eq!(std::fs::read(&staged_db).unwrap(), b"staged DB");
+        assert!(data_dir.join(PENDING_MARKER).exists());
+        db.conn.close().await.unwrap();
     }
 
     /// A restore interrupted part-way and retried must keep ONE snapshot.
@@ -1638,6 +1964,78 @@ mod tests {
         dir
     }
 
+    #[tokio::test]
+    async fn backup_stage_and_rollback_routes_report_session_busy() {
+        use crate::app_state::AppState;
+        use axum::http::StatusCode;
+        use axum_test::TestServer;
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, data_dir.to_owned()));
+        state
+            .delegation_broker
+            .ledger()
+            .unwrap()
+            .ensure_room_owner()
+            .unwrap();
+        let peer = lock_new_owner(data_dir, &uuid::Uuid::new_v4().to_string()).unwrap();
+
+        let zip = data_dir.join("backup.zip");
+        write_archive(&zip, Some(Vec::new()), &[("db/codeg.db", b"archive DB")]);
+        let prepared = super::super::source::prepare_source_core(&zip, data_dir, None, false)
+            .await
+            .unwrap();
+        let snapshot_id = "20260101-000000-http-busy";
+        let snapshot = write_snapshot(data_dir, snapshot_id, &["db"], &[]);
+        let snapshot_db = snapshot.join(DB_STAGING_DIR).join(DB_STAGING_NAME);
+        std::fs::create_dir(snapshot_db.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot_db, b"snapshot DB").unwrap();
+        let token = "backup-restore-token";
+        let server = TestServer::new(crate::web::router::build_router(
+            state.clone(),
+            token.into(),
+            data_dir.to_owned(),
+            state.web_server_state.shutdown_signal(),
+        ))
+        .unwrap();
+
+        let rollback = json!({"snapshotId": snapshot_id});
+        for (path, params) in [
+            (
+                "/api/backup_restore_stage",
+                json!({"sourceId": prepared.source_id.unwrap()}),
+            ),
+            ("/api/backup_rollback", rollback.clone()),
+        ] {
+            let response = server
+                .post(path)
+                .authorization_bearer(token)
+                .json(&params)
+                .await;
+            assert_eq!(response.status_code(), StatusCode::CONFLICT);
+            let body: Value = response.json();
+            assert_eq!(body["code"], "session_busy");
+            assert!(body["message"]
+                .as_str()
+                .unwrap()
+                .contains("Close all other running Codeg instances"));
+        }
+        assert!(!data_dir.join(PENDING_MARKER).exists());
+        assert_eq!(std::fs::read(snapshot_db).unwrap(), b"snapshot DB");
+
+        drop(peer);
+        server
+            .post("/api/backup_rollback")
+            .authorization_bearer(token)
+            .json(&rollback)
+            .await
+            .assert_status_ok();
+        assert!(data_dir.join(PENDING_MARKER).exists());
+    }
+
     /// A snapshot that only recorded what WAS there could never undo a restore
     /// that brought a file in — another machine's `tokens.json` would stay
     /// live forever.
@@ -1657,7 +2055,7 @@ mod tests {
         let live_tokens = live_base.join("tokens.json");
         std::fs::write(&live_tokens, b"THEIR-CREDENTIALS").unwrap();
 
-        rollback_to_snapshot_core(data_dir, "20260101-000000-op1").unwrap();
+        rollback_to_snapshot_core(data_dir, "20260101-000000-op1", None).unwrap();
         apply_pending_restore_with_paths(data_dir, &LiveRoots::rooted_at(&live_base)).unwrap();
 
         assert_eq!(std::fs::read(data_dir.join(db_name)).unwrap(), b"OLD-DB");
@@ -1695,7 +2093,7 @@ mod tests {
         .unwrap();
         std::fs::write(data_dir.join(db_name), b"RESTORED-DB").unwrap();
 
-        rollback_to_snapshot_core(data_dir, "20260101-000000-op1").unwrap();
+        rollback_to_snapshot_core(data_dir, "20260101-000000-op1", None).unwrap();
         let live_base = dir.path().join("live");
         apply_pending_restore_with_paths(data_dir, &LiveRoots::rooted_at(&live_base)).unwrap();
 
@@ -1710,8 +2108,8 @@ mod tests {
     fn rollback_refuses_a_legacy_layout_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(SAFETY_DIR).join("20260101-000000-old")).unwrap();
-        assert!(rollback_to_snapshot_core(dir.path(), "20260101-000000-old").is_err());
-        assert!(rollback_to_snapshot_core(dir.path(), "../escape").is_err());
+        assert!(rollback_to_snapshot_core(dir.path(), "20260101-000000-old", None).is_err());
+        assert!(rollback_to_snapshot_core(dir.path(), "../escape", None).is_err());
 
         let listed = list_safety_snapshots_core(dir.path());
         assert_eq!(listed.len(), 1);
@@ -1801,7 +2199,7 @@ mod tests {
         std::fs::create_dir_all(snap.join(DB_STAGING_DIR)).unwrap();
         std::fs::write(snap.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"OLD-DB").unwrap();
 
-        rollback_to_snapshot_core(data_dir, "20260101-000000-op1").unwrap();
+        rollback_to_snapshot_core(data_dir, "20260101-000000-op1", None).unwrap();
         assert!(discard_pending_restore_core(data_dir).unwrap());
 
         assert!(!data_dir.join(PENDING_MARKER).exists());
@@ -1898,7 +2296,7 @@ mod tests {
     fn apply_is_noop_without_marker() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
-            apply_pending_restore_on_startup(dir.path()).unwrap(),
+            apply_pending_restore_with_paths(dir.path(), &LiveRoots::rooted_at(dir.path())).unwrap(),
             RestoreApplied::None
         ));
     }
@@ -1908,7 +2306,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(PENDING_MARKER), b"{not json").unwrap();
         assert!(matches!(
-            apply_pending_restore_on_startup(dir.path()).unwrap(),
+            apply_pending_restore_with_paths(dir.path(), &LiveRoots::rooted_at(dir.path())).unwrap(),
             RestoreApplied::None
         ));
         assert!(!dir.path().join(PENDING_MARKER).exists());
@@ -2006,6 +2404,7 @@ mod tests {
             &EventEmitter::Noop,
             "pl",
             &CancellationToken::new(),
+            None,
         ))
         .unwrap();
         apply_pending_restore_with_paths(&data_dir, &LiveRoots::rooted_at(live)).unwrap();

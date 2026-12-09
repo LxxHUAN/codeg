@@ -4472,6 +4472,12 @@ impl DelegationBroker {
         let mut blocked = blocked.into_iter().chain(std::iter::repeat_with(|| None));
         for (id, class) in task_ids.iter().zip(classes) {
             let blocked = blocked.next().flatten();
+            if let Some(ledger) = &self.ledger {
+                if crate::group_chat::timeline::delegation_body_private(&ledger.conn, id).await.unwrap_or(true) {
+                    out.push(unknown_report(id));
+                    continue;
+                }
+            }
             let report = match class {
                 StatusClass::Settled(report) | StatusClass::LedgerRunning(report) => report,
                 StatusClass::Running {
@@ -5924,6 +5930,7 @@ mod tests {
             steps: 2,
             marks: vec![StepMark::Ok, StepMark::Failed],
             last_step: Some("pnpm test".into()),
+            room_post: None,
         };
         lookup.set_progress(Some(midway.clone()));
         let running = broker
@@ -5936,6 +5943,7 @@ mod tests {
             steps: 3,
             marks: vec![StepMark::Ok, StepMark::Failed, StepMark::Ok],
             last_step: Some("pnpm test".into()),
+            room_post: None,
         };
         lookup.set_progress(Some(done.clone()));
         broker

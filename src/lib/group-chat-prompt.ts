@@ -23,7 +23,6 @@ import {
 import { toFolderRelativePath } from "@/lib/file-path-display"
 import { parseLocalFileTarget } from "@/lib/link-classify"
 import { canStartMentionAt } from "@/lib/mention-prefix"
-import { joinFsPath } from "@/lib/path-utils"
 import { tokenizeReferenceLinks } from "@/lib/reference-link"
 import {
   isUnsettledToolCall,
@@ -158,24 +157,12 @@ export function getDefaultGroupChatCollabRules(
         ? "- 按 WorkBuddy SOP 在主会话内分阶段扮演各角色。依次拆解任务、执行或独立评审、回收结果并收束，使用角色卡规定的职责。同轮角色先分别形成判断，再集中比较。每轮结束更新协作 Wiki。"
         : "- 使用主理人的 Agent 分别派发专家子任务，附上每位专家的角色卡，回收后集中比较结论。"
   return [
-    "- 同轮并发成员默认盲评隔离。各成员独立工作，回收前禁止分享同轮其他成员的任务结果。",
     "- 跨轮接力仅传 task.md、index.md 和上游已完成的 outputs/ 或 artifacts/ 文件路径。下游按需读取，禁止拼接或重复复述全文。",
     execution,
     "- 每轮回收后，由主理人统一更新 index.md，并为每位有产出的成员落盘 artifacts/r{N}-{member_id}.md。",
     "- HTML、契约和报告等独立实体产物写入 outputs/。仓库源码在原处修改，仅在 index.md 登记路径指针，禁止拷贝源码。",
     roundBudget(maxRounds),
   ].join("\n")
-}
-
-function memberPrompt(
-  member: GroupMemberSpec,
-  includeRoleCard: boolean
-): string {
-  const strengths = member.strengths.join("、") || "未填写"
-  const persona = member.persona?.trim() || "未填写"
-  const profile = `- ${member.name}（${member.id}） · ${member.role} · ${member.agentType} · 专长 ${strengths} · 人设 ${persona}`
-  const roleCard = includeRoleCard && member.promptMd?.trim()
-  return roleCard ? `${profile}\n  角色卡\n${roleCard}` : profile
 }
 
 const BARE_MENTION_END =
@@ -228,76 +215,6 @@ export function resolveGroupChatMentions(
     offset += token.value.length
   }
   return { memberIds: [...memberIds], ambiguous }
-}
-
-export function buildGroupChatInternalContext(
-  room: GroupChatRoom,
-  options: { isFirstTurn?: boolean; mentionMemberIds?: readonly string[] } = {}
-): string {
-  const isTeam = room.mode === "team"
-  const effectivePolicy = resolveEffectiveSinglePolicy(room)
-  const inSession = isTeam && effectivePolicy === "in_session"
-  const roster = [room.lead, ...room.members]
-  const mentioned = [...new Set(options.mentionMemberIds)].map((id) => {
-    const member = roster.find((entry) => entry.id === id)
-    return member ? `@${member.name}（${id}）` : `@${id}（成员不可用）`
-  })
-  const mentionRule = mentioned.length
-    ? `【强制点名约束】用户本次明确 @ 了 ${mentioned.join("、")}。主理人必须向这些被点名成员派发任务并回收其结论，在最终答复中清晰呈现每位被点名成员的观点与依据；若某被点名成员不可用或执行失败，必须明确向用户说明原因。${inSession ? "每位被点名成员必须在主会话内有独立的角色执行阶段。" : ""}`
-    : "用户未点名时，由主理人根据任务和各成员的专长、人设按需决定分工与派发，只安排任务所需的成员参与。"
-  const wikiFile = (path: string) => joinFsPath(room.collabDir, path)
-  const protocol = inSession
-    ? [
-        "- 每个角色段落使用三级标题 ### [Round #N | Role: <member_id>]。标题下先用 1~2 句给出核心结论，再列证据、细节和产物路径。",
-        "- 在主会话内执行各角色阶段，按其专长、人设与角色卡开展工作。",
-      ]
-    : [
-        "- 根据角色职责调用 delegate_to_agent。把 [Round #N | Role: <member_id>] 固定放在 task 首行，以实际轮次和成员 ID 替换占位符。",
-        isTeam
-          ? `- 每次派发的 agent_type 使用 ${room.lead.agentType}，并在 task 中附上对应专家的角色卡。`
-          : "- 每次派发的 agent_type 使用该成员清单中的 agentType。",
-        "- 主理人派发子任务时，必须把该成员配置的专长与人设带入任务说明。",
-        "- 要求子 Agent 先用 1~2 句给出核心结论，再列证据、细节和产物路径。用 get_delegation_status 的 task_ids 回收派发结果。",
-      ]
-  const customRules = room.collabRules?.trim()
-
-  return [
-    `# ${isTeam ? "单 Agent 专家团" : "多 Agent 群聊"} · ${room.title}`,
-    "",
-    "## 你的身份",
-    "你是本房间的主理人，负责分工、回收结果、维护协作 Wiki 和汇总答复。",
-    memberPrompt(room.lead, isTeam),
-    "",
-    "## 成员清单",
-    ...room.members.map((member) => memberPrompt(member, isTeam)),
-    "",
-    "## 响应规则",
-    mentionRule,
-    "定向点名以此处列出的成员 ID 为准，正文中的其他 @ 字样按普通文本理解。",
-    "",
-    "## 协作 Wiki",
-    `绝对路径 ${room.collabDir}`,
-    `- task.md · ${wikiFile("task.md")}`,
-    `- index.md · ${wikiFile("index.md")}`,
-    `- artifacts/ · ${wikiFile("artifacts/")}`,
-    `- outputs/ · ${wikiFile("outputs/")}`,
-    options.isFirstTurn === false
-      ? "先读取 task.md 和 index.md，沿用已有交接记录，从下一个未使用的轮次编号继续。"
-      : "先读取 task.md 和 index.md，从第 1 轮开始。",
-    "",
-    "## 编排协议",
-    "点名约束、Wiki 路径及以下编排格式始终生效。",
-    ...protocol,
-    ...(customRules ? [roundBudget(room.maxRounds)] : []),
-    "",
-    "## 协作规则",
-    customRules ||
-      getDefaultGroupChatCollabRules(
-        room.mode,
-        effectivePolicy,
-        room.maxRounds
-      ),
-  ].join("\n")
 }
 
 interface RoundRoleHeader {
@@ -401,7 +318,7 @@ function* transcriptParts(
   }
 }
 
-function* roleSections(text: string) {
+export function* roleSections(text: string) {
   let section: {
     index: number
     header: RoundRoleHeader

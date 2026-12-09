@@ -573,8 +573,10 @@ pub struct ConnectionManager {
 fn is_group_chat_foreground(state: &super::SessionState, run_id: &str) -> bool {
     state.turn_in_flight
         && state.group_chat_activity.as_ref()
-            .and_then(|receipt| receipt.room_run.as_ref())
-            .is_some_and(|run| run.run_id == run_id)
+            .is_some_and(|receipt| {
+                receipt.room_run.as_ref().is_some_and(|run| run.run_id == run_id)
+                    || receipt.sink.timeline_hook().is_some_and(|delivery| delivery.run_id == run_id)
+            })
 }
 
 /// How many settled questions and plan approvals the manager remembers.
@@ -872,6 +874,7 @@ impl ConnectionManager {
         &self,
         conn_id: &str,
         run_id: &str,
+        delivery_attempt: Option<(&str, i64)>,
     ) -> Result<bool, AcpError> {
         let text = crate::parsers::GROUP_CHAT_COLLECT_STEERING;
         let state = self
@@ -880,7 +883,13 @@ impl ConnectionManager {
             .ok_or(AcpError::NoActiveTurn)?;
         let turns_completed = {
             let state = state.read().await;
-            if !is_group_chat_foreground(&state, run_id) {
+            if !is_group_chat_foreground(&state, run_id)
+                || delivery_attempt.is_some_and(|attempt| {
+                    !state.group_chat_activity.as_ref()
+                        .and_then(|receipt| receipt.sink.timeline_hook())
+                        .is_some_and(|delivery| delivery.matches_attempt(attempt))
+                })
+            {
                 return Err(AcpError::NoActiveTurn);
             }
             // A pull note stays queued until check_user_feedback acknowledges it.
@@ -1656,6 +1665,10 @@ impl ConnectionManager {
         conn_id: &str,
         receipt: Option<&crate::acp::prompt_receipt::PromptReceipt>,
     ) -> Result<Option<crate::acp::delegation::workspace_lease::ForegroundLease>, AcpError> {
+        if let Some(delivery) = receipt.and_then(|receipt| receipt.sink.timeline_hook()) {
+            return delivery.take_workspace_lease().map(Some)
+                .ok_or_else(|| AcpError::protocol("Group chat delivery does not own a workspace lease"));
+        }
         if receipt.is_some_and(|receipt| receipt.sink.holds_delegation_workspace_lease()) {
             return Ok(None);
         }
@@ -1845,7 +1858,7 @@ impl ConnectionManager {
                 s.turn_in_flight = true;
                 if let Some(receipt) = receipt
                     .as_ref()
-                    .filter(|receipt| receipt.sink.holds_room_send_lease())
+                    .filter(|receipt| receipt.sink.holds_room_send_lease() || receipt.sink.timeline_hook().is_some())
                 {
                     s.group_chat_activity = Some(receipt.clone());
                 }
@@ -2292,6 +2305,34 @@ impl ConnectionManager {
         .await
     }
 
+    pub(crate) async fn timeline_child_pid(
+        &self,
+        conn_id: &str,
+    ) -> Result<Arc<std::sync::atomic::AtomicU32>, AcpError> {
+        self.connections.lock().await.get(conn_id)
+            .map(|conn| conn.child_pid.clone())
+            .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_timeline_prompt(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        folder: i32,
+        conversation: i32,
+        text: String,
+        message_id: String,
+        suffix: Vec<PromptInputBlock>,
+        receipt: crate::acp::prompt_receipt::PromptReceipt,
+    ) -> Result<Option<i32>, AcpError> {
+        self.send_prompt_linked_full(
+            db, conn_id, vec![PromptInputBlock::Text { text }], Some(folder),
+            Some(conversation), None, Some(message_id), suffix, None, Some(receipt),
+            None, TodoPromptTracking::Omit, true,
+        ).await
+    }
+
     /// As [`send_prompt_linked`], plus `internal_suffix`: Codeg-authored
     /// blocks appended after `blocks` at the final agent boundary only (the
     /// assistant brief of a delegated child's first and resume prompts). They
@@ -2463,6 +2504,11 @@ impl ConnectionManager {
             return Err(AcpError::TurnInProgress);
         }
 
+        if let Some(delivery) = receipt.as_ref().and_then(|receipt| receipt.sink.timeline_hook()) {
+            if !delivery.matches_connection(&*state_arc.read().await) {
+                return Err(AcpError::GroupChatSessionChanged);
+            }
+        }
         let receipt = match receipt {
             Some(receipt) => Some(receipt),
             None => self
@@ -6816,11 +6862,13 @@ impl crate::acp::delegation::listener::ParentSessionLookup for ConnectionManager
         let key = (snapshot.turn_in_flight || snapshot.agent_initiated_turn)
             .then(|| format!("{parent_connection_id}:turn:{}", snapshot.turns_completed));
         let room = snapshot.group_chat_activity.as_ref()
-            .and_then(|receipt| receipt.room_run.as_ref())
-            .map(|run| DelegationRoom {
-                room_id: run.room_id.clone(),
-                run_id: run.run_id.clone(),
-                generation: run.generation,
+            .and_then(|receipt| {
+                receipt.sink.timeline_hook().map(|delivery| delivery.delegation_room())
+                    .or_else(|| receipt.room_run.as_ref().map(|run| DelegationRoom {
+                        room_id: run.room_id.clone(),
+                        run_id: run.run_id.clone(),
+                        generation: run.generation,
+                    }))
             });
         Some(ParentTurn {
             conversation_id: snapshot.conversation_id?,
@@ -8890,7 +8938,7 @@ mod tests {
             .await;
         assert!(wrong.is_err());
         assert!(commands.try_recv().is_err());
-        let mismatch = group_chat_send_receipt(path.clone(), room.id.clone(), "wrong-target".into())
+        let mismatch = group_chat_send_receipt(&db.conn, path.clone(), room.id.clone(), "wrong-target".into())
             .await.unwrap().unwrap();
         assert_eq!(mismatch.status, GroupChatSendStatus::NotSent);
         let task = || std::fs::read_to_string(PathBuf::from(&room.collab_dir).join("task.md")).unwrap();
@@ -8941,7 +8989,7 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(&rejected).unwrap()["code"], "invalid_input");
             assert!(commands.try_recv().is_err());
-            assert!(group_chat_send_receipt(path.clone(), room.id.clone(), token.into())
+            assert!(group_chat_send_receipt(&db.conn, path.clone(), room.id.clone(), token.into())
                 .await
                 .unwrap()
                 .is_none());
@@ -9025,7 +9073,7 @@ mod tests {
                 session_id: "session".into(), stop_reason: "end_turn".into(), agent_type: "codex".into(),
             },
         };
-        receipt.finish_room_run("end_turn").await;
+        receipt.finish_room_run("end_turn", None).await;
         drop(receipt);
         let event = {
             let mut s = state.write().await;
@@ -9064,7 +9112,7 @@ mod tests {
         else {
             panic!("ordinary prompt for this room must still carry its round receipt");
         };
-        receipt.finish_room_run("end_turn").await;
+        receipt.finish_room_run("end_turn", None).await;
         let event = {
             let mut s = state.write().await;
             s.apply_event(&AcpEvent::StatusChanged { status: ConnectionStatus::Prompting });
@@ -9713,7 +9761,7 @@ mod tests {
         let subdir = cwd.join("sub");
         std::fs::create_dir_all(&subdir).unwrap();
         let manager = ConnectionManager::new();
-        crate::app_state::build_delegation_stack(&manager, db.conn, root.path().to_owned());
+        crate::app_state::build_delegation_stack(&manager, db.conn, root.path().to_owned(), None);
         let mut first =
             insert_live_connection(&manager, "first", AgentType::Codex, Some(cwd)).await;
         let mut second =
@@ -9761,7 +9809,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let folder = crate::db::test_helpers::seed_folder(&db, &root.path().to_string_lossy()).await;
         let manager = ConnectionManager::new();
-        crate::app_state::build_delegation_stack(&manager, db.conn.clone(), root.path().to_owned());
+        crate::app_state::build_delegation_stack(
+            &manager,
+            db.conn.clone(),
+            root.path().to_owned(),
+            None,
+        );
         let mut commands = insert_live_connection(
             &manager, "new-parent", AgentType::Codex, Some(root.path().to_owned()),
         ).await;
@@ -9784,7 +9837,7 @@ mod tests {
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let root = tempfile::tempdir().unwrap();
         let manager = ConnectionManager::new();
-        crate::app_state::build_delegation_stack(&manager, db.conn, root.path().to_owned());
+        crate::app_state::build_delegation_stack(&manager, db.conn, root.path().to_owned(), None);
         let cwd = Some(root.path().to_owned());
         let closed = insert_live_connection(&manager, "closed", AgentType::Codex, cwd.clone()).await;
         let _retry = insert_live_connection(&manager, "retry", AgentType::Codex, cwd).await;

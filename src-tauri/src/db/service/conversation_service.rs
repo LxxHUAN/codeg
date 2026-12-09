@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, DatabaseConnection, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    sea_query::Expr, ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait,
+    DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 
 use crate::db::entities::conversation::ConversationKind;
@@ -59,7 +59,7 @@ pub async fn create_chat(
 }
 
 pub(crate) async fn create_group_owned(
-    conn: &DatabaseConnection,
+    conn: &impl ConnectionTrait,
     folder_id: i32,
     agent_type: AgentType,
     title: Option<String>,
@@ -270,7 +270,7 @@ pub async fn create_ask(
 
 #[allow(clippy::too_many_arguments)]
 async fn create_inner(
-    conn: &DatabaseConnection,
+    conn: &impl ConnectionTrait,
     folder_id: i32,
     agent_type: AgentType,
     title: Option<String>,
@@ -1606,12 +1606,14 @@ pub(crate) async fn owned_group_conversations<C: sea_orm::ConnectionTrait>(
     conn: &C,
     room_id: &str,
 ) -> Result<Vec<conversation::Model>, DbError> {
-    Ok(conversation::Entity::find()
+    let mut rows = conversation::Entity::find()
         .filter(conversation::Column::GroupRoomId.eq(room_id))
         .filter(conversation::Column::DeletedAt.is_null())
-        .order_by_asc(conversation::Column::Id)
-        .all(conn)
-        .await?)
+        .order_by_asc(conversation::Column::Id);
+    if crate::group_chat::authority::is_authoritative(conn).await? {
+        rows = rows.filter(crate::group_chat::authority::owned_conversation_binding());
+    }
+    Ok(rows.all(conn).await?)
 }
 
 /// `root` plus every live descendant (by `parent_id`) that sits in the root's
@@ -1663,14 +1665,20 @@ pub async fn list_live_origin_cwds(conn: &DatabaseConnection) -> Result<Vec<Stri
 }
 
 pub async fn soft_delete(conn: &DatabaseConnection, conversation_id: i32) -> Result<(), DbError> {
-    let conv = conversation::Entity::find_by_id(conversation_id)
+    let tx = conn.begin().await?;
+    let result = conversation::Entity::update_many()
+        .col_expr(conversation::Column::DeletedAt, Expr::value(Utc::now()))
+        .filter(conversation::Column::Id.eq(conversation_id))
         .filter(conversation::Column::DeletedAt.is_null())
-        .one(conn)
-        .await?
-        .ok_or_else(|| DbError::Migration(format!("Conversation not found: {conversation_id}")))?;
-    let mut active: conversation::ActiveModel = conv.into();
-    active.deleted_at = Set(Some(Utc::now()));
-    active.update(conn).await?;
+        .exec(&tx)
+        .await?;
+    if result.rows_affected == 0 {
+        return Err(DbError::Migration(format!(
+            "Conversation not found: {conversation_id}"
+        )));
+    }
+    crate::group_chat::authority::retire_deleted(&tx, conversation_id).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1685,7 +1693,7 @@ pub async fn soft_delete(conn: &DatabaseConnection, conversation_id: i32) -> Res
 /// bring it back is therefore still on both sides, which is what makes restore
 /// a single conditional UPDATE rather than a re-insert — the conversation keeps
 /// its id, so bound tabs, token-usage rows and delegation children all still
-/// point at it.
+/// point at it. A matching room session is retired in the same transaction.
 ///
 /// The restore also releases group-chat ownership in the same UPDATE.
 /// * `deleted_at → NULL` — the restore itself.
@@ -1713,7 +1721,7 @@ pub async fn restore_soft_deleted(
     conversation_id: i32,
     folder_id: i32,
 ) -> Result<bool, DbError> {
-    use sea_orm::sea_query::Expr;
+    let tx = conn.begin().await?;
     let res = conversation::Entity::update_many()
         .col_expr(
             conversation::Column::DeletedAt,
@@ -1731,36 +1739,48 @@ pub async fn restore_soft_deleted(
         .filter(conversation::Column::Id.eq(conversation_id))
         .filter(conversation::Column::DeletedAt.is_not_null())
         .filter(conversation::Column::ParentId.is_null())
-        .exec(conn)
+        .exec(&tx)
         .await?;
-    Ok(res.rows_affected > 0)
+    let restored = res.rows_affected > 0;
+    if restored {
+        crate::group_chat::authority::retire_deleted(&tx, conversation_id).await?;
+    }
+    tx.commit().await?;
+    Ok(restored)
 }
 
 /// Write first to let SQLite serialize ownership and deletion with imports.
 /// The returned ownership also covers a retry of an already soft-deleted row.
+#[cfg(test)]
 pub(crate) async fn soft_delete_group_owned(
     conn: &DatabaseConnection,
     conversation_id: i32,
     room_id: &str,
 ) -> Result<bool, DbError> {
-    use sea_orm::{sea_query::Expr, TransactionTrait};
-
     let tx = conn.begin().await?;
+    let still_owned = soft_delete_group_owned_in(&tx, conversation_id, room_id).await?;
+    tx.commit().await?;
+    Ok(still_owned)
+}
+
+pub(crate) async fn soft_delete_group_owned_in(
+    conn: &impl ConnectionTrait,
+    conversation_id: i32,
+    room_id: &str,
+) -> Result<bool, DbError> {
     let owned = conversation::Column::GroupRoomId.eq(room_id);
     conversation::Entity::update_many()
         .col_expr(conversation::Column::DeletedAt, Expr::value(Utc::now()))
         .filter(conversation::Column::Id.eq(conversation_id))
         .filter(owned.clone())
         .filter(conversation::Column::DeletedAt.is_null())
-        .exec(&tx)
+        .exec(conn)
         .await?;
-    let still_owned = conversation::Entity::find_by_id(conversation_id)
+    Ok(conversation::Entity::find_by_id(conversation_id)
         .filter(owned)
-        .one(&tx)
+        .one(conn)
         .await?
-        .is_some();
-    tx.commit().await?;
-    Ok(still_owned)
+        .is_some())
 }
 
 pub(crate) fn parse_agent_type(s: &str) -> AgentType {
@@ -1793,6 +1813,7 @@ fn conv_to_summary(r: conversation::Model) -> DbConversationSummary {
     DbConversationSummary {
         id: r.id,
         folder_id: r.folder_id,
+        sidebar_hidden: r.group_room_id.is_some(),
         title,
         title_locked: r.title_locked,
         agent_type: parse_agent_type(&r.agent_type),
@@ -1955,6 +1976,20 @@ pub async fn get_by_id(
     let mut summary = conv_to_summary(conv);
     fill_summary_extras(conn, std::slice::from_mut(&mut summary)).await?;
     Ok(summary)
+}
+
+pub(crate) async fn sidebar_hidden(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+) -> Result<bool, DbError> {
+    Ok(conversation::Entity::find_by_id(conversation_id)
+        .filter(conversation::Column::GroupRoomId.is_not_null())
+        .select_only()
+        .column(conversation::Column::Id)
+        .into_tuple::<i32>()
+        .one(conn)
+        .await?
+        .is_some())
 }
 
 /// Resolve a `codeg://session/<ref>` path to a live (non-deleted) conversation.
@@ -2127,7 +2162,9 @@ pub async fn list_all(
     status: Option<String>,
     include_children: bool,
 ) -> Result<Vec<DbConversationSummary>, DbError> {
-    let mut query = conversation::Entity::find().filter(conversation::Column::DeletedAt.is_null());
+    let mut query = conversation::Entity::find()
+        .filter(conversation::Column::DeletedAt.is_null())
+        .filter(conversation::Column::GroupRoomId.is_null());
 
     // Loop-engineering runs never surface in the workspace conversation list —
     // their entry point is the loops workbench — and neither do the personal
@@ -2713,6 +2750,38 @@ mod tests {
             "expected only the parent, got {} rows: {ids:?}",
             rows.len()
         );
+    }
+
+    #[tokio::test]
+    async fn list_all_hides_every_room_owned_conversation() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-list-room-owned").await;
+        let ordinary = create(&db.conn, folder, AgentType::Codex, None, None)
+            .await
+            .unwrap();
+        for title in ["Lead", "Member", "Retired member"] {
+            let owned = create_group_owned(
+                &db.conn,
+                folder,
+                AgentType::Codex,
+                Some(title.into()),
+                None,
+                ConversationKind::Regular,
+                "room",
+            )
+            .await
+            .unwrap();
+            let summary = get_by_id(&db.conn, owned.id).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(summary).unwrap()["sidebar_hidden"],
+                true
+            );
+        }
+
+        let rows = list_all(&db.conn, Some(vec![folder]), None, None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [ordinary.id]);
     }
 
     #[tokio::test]

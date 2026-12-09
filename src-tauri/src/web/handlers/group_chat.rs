@@ -12,9 +12,11 @@ use crate::{
     group_chat::{self, registered_workspace_paths, room_run::GroupChatRuntime, run_blocking},
     models::group_chat::{
         CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatBinding,
-        GroupChatRoom, GroupChatRunStatus, GroupChatSendReceipt, RebindGroupChatFolderRequest,
-        RebindGroupChatFolderResponse, SyncGroupTaskRequest, SyncGroupTaskResponse,
-        UpdateGroupChatRoomRequest, WorkBuddyExpertTeamTemplate,
+        GroupChatContinueRequest, GroupChatDelivery, GroupChatListMessagesRequest, GroupChatRoom,
+        GroupChatRunControlRequest, GroupChatRunStatus, GroupChatSendReceipt, GroupChatSendRequest,
+        GroupChatSendResult, GroupChatTimelineControl, GroupChatTimelinePage,
+        RebindGroupChatFolderRequest, RebindGroupChatFolderResponse, SyncGroupTaskRequest,
+        SyncGroupTaskResponse, UpdateGroupChatRoomRequest, WorkBuddyExpertTeamTemplate,
     },
 };
 
@@ -68,10 +70,17 @@ pub struct SendReceiptParams {
 pub async fn group_chat_list_rooms(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<Vec<GroupChatRoom>>, AppCommandError> {
-    let dir = state.data_dir.clone();
-    Ok(Json(
-        run_blocking(move || group_chat::list_rooms(&dir)).await?,
-    ))
+    let rooms = group_chat::list_rooms_authoritative(&state.db.conn, &state.data_dir).await?;
+    let mut visible = Vec::with_capacity(rooms.len());
+    for room in rooms {
+        if group_chat::timeline::authorized_room(&GroupChatRuntime::for_web(&state), &room.id)
+            .await
+            .is_ok()
+        {
+            visible.push(room);
+        }
+    }
+    Ok(Json(visible))
 }
 
 pub async fn group_chat_create_room(
@@ -88,8 +97,11 @@ pub async fn group_chat_update_room(
     Extension(state): Extension<Arc<AppState>>,
     Json(UpdateRoomParams { id, request }): Json<UpdateRoomParams>,
 ) -> Result<Json<GroupChatRoom>, AppCommandError> {
-    let dir = state.data_dir.clone();
-    Ok(Json(group_chat::update_room(&dir, &id, request).await?))
+    group_chat::timeline::authorized_room(&GroupChatRuntime::for_web(&state), &id).await?;
+    Ok(Json(
+        group_chat::update_room_authoritative(&state.db.conn, &state.data_dir, &id, request)
+            .await?,
+    ))
 }
 
 pub async fn group_chat_rebind_folder(
@@ -116,6 +128,7 @@ pub async fn ensure_group_chat_binding(
         existing_only,
     }): Json<BindingParams>,
 ) -> Result<Json<Option<GroupChatBinding>>, AppCommandError> {
+    group_chat::timeline::authorized_room(&GroupChatRuntime::for_web(&state), &room_id).await?;
     let binding = if existing_only {
         group_chat::get_group_chat_binding(
             state.db.conn.clone(),
@@ -145,9 +158,15 @@ pub async fn group_chat_send_receipt(
         client_message_id,
     }): Json<SendReceiptParams>,
 ) -> Result<Json<Option<GroupChatSendReceipt>>, AppCommandError> {
+    group_chat::timeline::authorized_room(&GroupChatRuntime::for_web(&state), &room_id).await?;
     Ok(Json(
-        group_chat::group_chat_send_receipt(state.data_dir.clone(), room_id, client_message_id)
-            .await?,
+        group_chat::group_chat_send_receipt(
+            &state.db.conn,
+            state.data_dir.clone(),
+            room_id,
+            client_message_id,
+        )
+        .await?,
     ))
 }
 
@@ -197,15 +216,125 @@ pub async fn group_chat_list_workbuddy_teams(
     ))
 }
 
+fn timeline_params<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, AppCommandError> {
+    body.map(|json| json.0)
+        .map_err(|_| AppCommandError::invalid_input("Invalid group chat request"))
+}
+
+pub async fn group_chat_send(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<RequestParams<GroupChatSendRequest>>, JsonRejection>,
+) -> Result<Json<GroupChatSendResult>, AppCommandError> {
+    group_chat::timeline::send(
+        GroupChatRuntime::for_web(&state),
+        timeline_params(body)?.request,
+        None,
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn group_chat_continue_round(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<RequestParams<GroupChatContinueRequest>>, JsonRejection>,
+) -> Result<Json<GroupChatSendResult>, AppCommandError> {
+    let request = timeline_params(body)?.request;
+    group_chat::timeline::send(
+        GroupChatRuntime::for_web(&state),
+        request.send,
+        Some((request.previous_run_id, request.expected_state_rev)),
+    )
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryParams {
+    room_id: String,
+    run_id: String,
+    client_message_id: Option<String>,
+}
+
+pub async fn group_chat_get_delivery_receipts(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<DeliveryParams>, JsonRejection>,
+) -> Result<Json<Vec<GroupChatDelivery>>, AppCommandError> {
+    let p = timeline_params(body)?;
+    group_chat::timeline::get_deliveries(
+        GroupChatRuntime::for_web(&state),
+        p.room_id,
+        p.run_id,
+        p.client_message_id,
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn group_chat_list_messages(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<GroupChatListMessagesRequest>, JsonRejection>,
+) -> Result<Json<GroupChatTimelinePage>, AppCommandError> {
+    group_chat::timeline::list(GroupChatRuntime::for_web(&state), timeline_params(body)?)
+        .await
+        .map(Json)
+}
+
+pub async fn group_chat_publish_blind(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<RequestParams<GroupChatRunControlRequest>>, JsonRejection>,
+) -> Result<Json<GroupChatTimelineControl>, AppCommandError> {
+    group_chat::timeline::publish_blind(
+        GroupChatRuntime::for_web(&state),
+        timeline_params(body)?.request,
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn group_chat_read_legacy_history(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<RoomParams>, JsonRejection>,
+) -> Result<Json<Option<crate::models::DbConversationDetail>>, AppCommandError> {
+    group_chat::timeline::read_legacy(
+        GroupChatRuntime::for_web(&state),
+        timeline_params(body)?.room_id,
+    )
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSessionParams {
+    room_id: String,
+    message_id: String,
+}
+
+pub async fn group_chat_read_message_session(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<MessageSessionParams>, JsonRejection>,
+) -> Result<Json<Option<crate::models::DbConversationDetail>>, AppCommandError> {
+    let p = timeline_params(body)?;
+    group_chat::timeline::read_message_session(
+        GroupChatRuntime::for_web(&state),
+        p.room_id,
+        p.message_id,
+    )
+    .await
+    .map(Json)
+}
+
 pub async fn group_chat_sync_task(
     Extension(state): Extension<Arc<AppState>>,
     Json(RequestParams { request }): Json<RequestParams<SyncGroupTaskRequest>>,
 ) -> Result<Json<SyncGroupTaskResponse>, AppCommandError> {
     let roots = registered_workspace_paths(&state.db.conn).await?;
-    let dir = state.data_dir.clone();
-    Ok(Json(
-        run_blocking(move || group_chat::sync_task_with_roots(&dir, request, Some(&roots))).await?,
-    ))
+    group_chat::timeline::authorized_room(&GroupChatRuntime::for_web(&state), &request.room_id)
+        .await?;
+    group_chat::sync_task_core(&state.db.conn, &state.data_dir, request, Some(roots))
+        .await
+        .map(Json)
 }
 
 pub async fn group_chat_list_wiki(
@@ -213,13 +342,10 @@ pub async fn group_chat_list_wiki(
     Json(RoomParams { room_id }): Json<RoomParams>,
 ) -> Result<Json<Vec<CollabWikiEntry>>, AppCommandError> {
     let roots = registered_workspace_paths(&state.db.conn).await?;
-    let dir = state.data_dir.clone();
-    Ok(Json(
-        run_blocking(move || {
-            group_chat::list_wiki_entries_with_roots(&dir, &room_id, Some(&roots))
-        })
-        .await?,
-    ))
+    group_chat::timeline::authorized_room(&GroupChatRuntime::for_web(&state), &room_id).await?;
+    group_chat::list_wiki_entries_core(&state.db.conn, &state.data_dir, &room_id, Some(roots))
+        .await
+        .map(Json)
 }
 
 pub async fn group_chat_read_wiki_file(
@@ -230,13 +356,16 @@ pub async fn group_chat_read_wiki_file(
     }): Json<ReadWikiFileParams>,
 ) -> Result<Json<CollabWikiFilePreview>, AppCommandError> {
     let roots = registered_workspace_paths(&state.db.conn).await?;
-    let dir = state.data_dir.clone();
-    Ok(Json(
-        run_blocking(move || {
-            group_chat::read_wiki_file_with_roots(&dir, &room_id, &relative_path, Some(&roots))
-        })
-        .await?,
-    ))
+    group_chat::timeline::authorized_room(&GroupChatRuntime::for_web(&state), &room_id).await?;
+    group_chat::read_wiki_file_core(
+        &state.db.conn,
+        &state.data_dir,
+        &room_id,
+        &relative_path,
+        Some(roots),
+    )
+    .await
+    .map(Json)
 }
 
 #[cfg(test)]
@@ -317,10 +446,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = db::test_helpers::fresh_in_memory_db().await;
         let state = Arc::new(AppState::new_for_test(db, temp.path().to_path_buf()));
-        let Json(room) =
-            group_chat_create_room(Extension(state.clone()), Json(room_params(json!({}))))
-                .await
-                .unwrap();
+        let Json(room) = group_chat_create_room(
+            Extension(state.clone()),
+            Json(room_params(json!({ "mode": "team" }))),
+        )
+        .await
+        .unwrap();
         let Json(Some(binding)) = ensure_group_chat_binding(
             Extension(state.clone()),
             Json(BindingParams {
@@ -425,10 +556,10 @@ mod tests {
         let gone = post("group_chat_delete_room", json!({"id": room.id}))
             .await
             .unwrap();
-        assert_eq!(gone.status().as_u16(), 404);
+        assert!(gone.status().is_success());
         assert_eq!(
-            gone.json::<serde_json::Value>().await.unwrap()["code"],
-            "not_found"
+            gone.json::<serde_json::Value>().await.unwrap(),
+            serde_json::Value::Null
         );
         for (path, body) in [
             (
@@ -447,10 +578,11 @@ mod tests {
             ),
         ] {
             let result = post(path, body).await.unwrap();
-            assert_eq!(result.status().as_u16(), 409);
+            assert_eq!(result.status(), axum::http::StatusCode::NOT_FOUND, "{path}");
             assert_eq!(
                 result.json::<serde_json::Value>().await.unwrap()["code"],
-                "room_deleting"
+                "not_found",
+                "{path}"
             );
         }
         server.abort();
@@ -575,10 +707,7 @@ mod tests {
             .unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/api/group_chat_rebind_folder",
-            listener.local_addr().unwrap()
-        );
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
         let token = "group-chat-binding-test";
         let shutdown = state.web_server_state.shutdown_signal();
         let router = crate::web::router::build_router(state.clone(), token.into(), data, shutdown);
@@ -586,7 +715,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let post = |room_id: &str, path: &Path| {
             client
-                .post(&url)
+                .post(format!("{base}/group_chat_rebind_folder"))
                 .bearer_auth(token)
                 .json(&json!({
                     "request": {
@@ -596,6 +725,22 @@ mod tests {
                 }))
                 .send()
         };
+        let read_state_rev = || async {
+            let page = client
+                .post(format!("{base}/group_chat_list_messages"))
+                .bearer_auth(token)
+                .json(&json!({ "roomId": room.id }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(page.status(), axum::http::StatusCode::OK);
+            page.json::<Value>().await.unwrap()["stateRev"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        };
+        let initial_state_rev = read_state_rev().await;
         let forbidden = temp.path().join("never-registered");
         fs::create_dir(&forbidden).unwrap();
         #[cfg(any(unix, windows))]
@@ -624,12 +769,17 @@ mod tests {
             .unwrap()
             .iter()
             .all(|folder| Path::new(&folder.path) == root));
+        assert_eq!(read_state_rev().await, initial_state_rev);
         let authorized = post(&room.id, &target).await.unwrap();
         assert_eq!(authorized.status(), axum::http::StatusCode::OK);
         let applied = authorized.json::<Value>().await.unwrap();
         assert_eq!(applied["status"], "projected");
         assert_eq!(applied["bindingRev"], "1");
-        assert_eq!(applied["stateRev"], "1");
+        assert_eq!(
+            applied["stateRev"],
+            json!((initial_state_rev + 1).to_string())
+        );
+        assert_eq!(read_state_rev().await, initial_state_rev + 1);
         let id = applied["room"]["folderId"].as_i64().unwrap() as i32;
         assert!(!folder_service::is_open(&state.db.conn, id).await.unwrap());
         let collision = post(&room.id, &forbidden).await.unwrap();
@@ -648,7 +798,7 @@ mod tests {
         let outside = temp.path().join("desktop-wiki");
         let db = db::test_helpers::fresh_in_memory_db().await;
         let state = Arc::new(AppState::new_for_test(db, data.clone()));
-        let request = room_params(json!({"customWikiDir": &outside})).request;
+        let request = room_params(json!({ "mode": "team", "customWikiDir": &outside })).request;
         let room = group_chat::create_group_chat_room(&state.db.conn, data.clone(), request, false)
             .await
             .unwrap();
@@ -666,6 +816,34 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(preview.content, "# 任务\n");
+        let Json(Some(binding)) = ensure_group_chat_binding(
+            Extension(state.clone()),
+            Json(BindingParams {
+                room_id: room_id.clone(),
+                existing_only: false,
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected an authorized binding")
+        };
+        let mut commands = state
+            .connection_manager
+            .insert_test_connection_live(
+                "desktop-wiki-room",
+                crate::models::AgentType::Codex,
+                Some(binding.working_dir.into()),
+                state.emitter.clone(),
+            )
+            .await;
+        state
+            .connection_manager
+            .get_state("desktop-wiki-room")
+            .await
+            .unwrap()
+            .write()
+            .await
+            .selection_conversation_id = Some(binding.conversation_id);
         folder_service::remove_folder(&state.db.conn, outside.to_str().unwrap())
             .await
             .unwrap();
@@ -678,7 +856,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err.code, AppErrorCode::InvalidInput));
+        assert!(matches!(err.code, AppErrorCode::NotFound));
         let err = group_chat_read_wiki_file(
             Extension(state.clone()),
             Json(ReadWikiFileParams {
@@ -688,9 +866,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err.code, AppErrorCode::InvalidInput));
+        assert!(matches!(err.code, AppErrorCode::NotFound));
         let err = group_chat_sync_task(
-            Extension(state),
+            Extension(state.clone()),
             Json(RequestParams {
                 request: SyncGroupTaskRequest {
                     room_id,
@@ -700,7 +878,19 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err.code, AppErrorCode::InvalidInput));
+        assert!(matches!(err.code, AppErrorCode::NotFound));
+        let prompt = json!({
+            "connectionId": "desktop-wiki-room",
+            "blocks": [{ "type": "text", "text": "Continue" }]
+        });
+        let err = super::super::acp::acp_prompt(
+            Extension(state),
+            Json(serde_json::from_value(prompt).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err.code, AppErrorCode::NotFound));
+        assert!(commands.try_recv().is_err());
         assert_eq!(
             fs::read_to_string(Path::new(&room.collab_dir).join("task.md")).unwrap(),
             "# 任务\n"

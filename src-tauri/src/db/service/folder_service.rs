@@ -312,7 +312,7 @@ async fn ensure_folder_inner<C: ConnectionTrait>(
 /// never collides on the `UNIQUE(path)` constraint. Returns the full
 /// [`FolderDetail`] so the caller can hand it straight to the frontend.
 pub async fn add_chat_folder(
-    conn: &DatabaseConnection,
+    conn: &impl ConnectionTrait,
     path: &str,
 ) -> Result<FolderDetail, DbError> {
     let now = Utc::now();
@@ -726,7 +726,7 @@ pub async fn list_open_folder_details(
 }
 
 pub async fn list_all_folder_details(
-    conn: &DatabaseConnection,
+    conn: &impl ConnectionTrait,
 ) -> Result<Vec<FolderDetail>, DbError> {
     let rows = folder::Entity::find()
         .filter(folder::Column::DeletedAt.is_null())

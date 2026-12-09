@@ -53,7 +53,7 @@ async fn helper_subprocess_emits_username_and_password_for_seeded_host() {
     // so the helper subprocess can open the file read-only without WAL
     // contention.
     {
-        let db = codeg_lib::db::init_database(&data_dir, "test")
+        let (db, _owner) = codeg_lib::db::init_database(&data_dir, "test")
             .await
             .expect("init db");
 
@@ -140,7 +140,7 @@ async fn helper_subprocess_outputs_nothing_for_unconfigured_host() {
 
     // Init an empty DB — no accounts seeded.
     {
-        let _db = codeg_lib::db::init_database(&data_dir, "test")
+        let (_db, _owner) = codeg_lib::db::init_database(&data_dir, "test")
             .await
             .expect("init db");
     }

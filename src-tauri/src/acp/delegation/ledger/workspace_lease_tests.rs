@@ -663,22 +663,18 @@ async fn workspace_lease_allows_the_room_leads_first_child_and_serializes_shared
 }
 
 #[tokio::test]
-async fn workspace_lease_waiting_for_a_room_leaves_other_workspaces_available() {
+async fn workspace_lease_uses_sqlite_even_while_an_old_room_lock_is_held() {
     let f = Fixture::new().await;
     let room = crate::group_chat::test_prompt_room(f.root.path(), None, None);
     let room_lock = lock_delegation_room(f.root.path(), &room.id).await.unwrap();
-    let blocked = f.ledger.reserve_foreground(
+    let first = f.ledger.reserve_foreground(
         f.dir("room-workspace"),
         Some(&room.id),
         "conn:room:turn:0".into(),
         Arc::new(AtomicU32::new(0)),
     );
-    tokio::pin!(blocked);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), &mut blocked)
-            .await
-            .is_err()
-    );
+    let mut first = tokio::time::timeout(Duration::from_secs(2), first)
+        .await.expect("the old room lock is not an admission gate").unwrap();
     let other = f.ledger.reserve_foreground(
         f.dir("independent"),
         None,
@@ -690,8 +686,8 @@ async fn workspace_lease_waiting_for_a_room_leaves_other_workspaces_available() 
         .expect("a busy room must not block other workspaces")
         .unwrap();
     other.finish().await;
+    first.finish().await;
     drop(room_lock);
-    blocked.await.unwrap().finish().await;
 }
 
 #[tokio::test]

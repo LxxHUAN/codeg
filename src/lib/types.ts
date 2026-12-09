@@ -597,6 +597,8 @@ export interface DbConversationSummary {
   status: string
   /** Mirrors `conversation.kind` — drives sidebar visibility and grouping. */
   kind: ConversationKind
+  /** Room-owned conversations are available in the room and omitted from the main sidebar. */
+  sidebar_hidden?: boolean
   model: string | null
   git_branch: string | null
   external_id: string | null
@@ -648,7 +650,7 @@ export interface DbConversationSummary {
 export type ConversationChange =
   | { kind: "upsert"; summary: DbConversationSummary }
   | { kind: "deleted"; id: number }
-  | { kind: "status"; id: number; status: string }
+  | { kind: "status"; id: number; status: string; sidebar_hidden?: boolean }
 
 export const CONVERSATION_CHANGED_EVENT = "conversation://changed"
 
@@ -9519,6 +9521,7 @@ export interface GroupChatRoom {
   collabRules?: string | null
   maxRounds: number
   singleExecPolicy: SingleExecPolicy
+  blindDefault?: boolean
   workbuddyTeamId?: string | null
   conversationId?: number | null
   deleting?: boolean
@@ -9577,6 +9580,128 @@ export interface GroupChatRunSnapshot {
   remainingCount: number
 }
 
+export interface GroupChatControlState extends GroupChatRunSnapshot {
+  blindState: "off" | "private" | "published" | "void"
+  blindDeadlineAt?: string | null
+  blindCompleted: number
+  blindTotal: number
+  deliveries?: GroupChatDeliveryReceipt[]
+}
+
+export interface GroupChatSendRequest {
+  roomId: string
+  clientMessageId: string
+  text: string
+  mentionMemberIds?: string[]
+  blind?: boolean
+  expectedBindingRev: string
+}
+
+export interface GroupChatContinueRoundRequest extends GroupChatSendRequest {
+  previousRunId: string
+  expectedStateRev: string
+}
+
+export interface GroupChatDeliveryReceipt {
+  receiptId: string
+  runId: string
+  targetMemberId: string
+  requestId: string
+  status:
+    | "queued"
+    | "reserved"
+    | "sending"
+    | "running"
+    | "completed"
+    | "not_sent"
+    | "rejected"
+    | "delivery_unknown"
+    | "canceled"
+    | "failed"
+    | "canceled_policy"
+    | "rejected_budget"
+  reasonCode?: string | null
+  turnKey?: string | null
+  bindingRev: string
+  sessionEpoch?: string | null
+  contextFromSeq?: string | null
+  contextThroughSeq?: string | null
+  triggerSeq?: string | null
+  connectionId?: string | null
+  blockingPrompts?: Partial<
+    Pick<
+      LiveSessionSnapshot,
+      "pending_permission" | "pending_question" | "pending_plan_approval"
+    >
+  > | null
+}
+
+export interface GroupChatSendResult {
+  messageId: string
+  seq: string
+  runId: string
+  generation: string
+  stateRev: string
+  deliveries: GroupChatDeliveryReceipt[]
+}
+
+export interface GroupChatMessage {
+  messageId: string
+  roomId: string
+  runId: string
+  roundNo: string
+  seq: string
+  visibility: "public" | "private" | "void"
+  senderKind: "user" | "member" | "system"
+  memberId?: string | null
+  senderSnapshot: { name?: string }
+  agentType?: AgentType | null
+  kind: "chat" | "progress" | "handoff" | "summary"
+  bodyMd: string
+  mentionMemberIds: string[]
+  sourceConversationId?: number | null
+  sourceTurnKey?: string | null
+  replyToSeq?: string | null
+  clientMessageId?: string | null
+  createdAt: string
+  publishedAt?: string | null
+}
+
+export interface GroupChatListMessagesRequest {
+  roomId: string
+  afterSeq?: string
+  limit?: number
+  knownStateRev?: string
+}
+
+export interface GroupChatLegacyHistoryRef {
+  conversationId: number
+  externalId?: string | null
+  messageCount: number | null
+}
+
+export interface GroupChatMessagePage {
+  items: GroupChatMessage[]
+  nextAfterSeq: string
+  hasMore: boolean
+  lastPublicSeq: string
+  stateRev: string
+  bindingRev: string
+  controlState: GroupChatControlState | null
+  legacyHistoryRef: GroupChatLegacyHistoryRef | null
+  sharedDirectory?: boolean
+  resetRequired?: boolean
+}
+
+export interface GroupChatPreview {
+  roomId: string
+  runId?: string
+  memberId: string
+  turnKey: string
+  chunkSeq: string
+  bodyMd: string
+}
+
 export interface GroupChatSendReceipt {
   conversationId: number
   connectionId: string
@@ -9600,6 +9725,7 @@ export interface CreateGroupChatRoomRequest {
   customWikiDir?: string | null
   collabRules?: string | null
   maxRounds?: number
+  blindDefault?: boolean
   singleExecPolicy?: SingleExecPolicy
   workbuddyTeamId?: string | null
 }
@@ -9607,6 +9733,7 @@ export interface CreateGroupChatRoomRequest {
 export interface UpdateGroupChatRoomRequest {
   title?: string
   maxRounds?: number
+  blindDefault?: boolean
   singleExecPolicy?: SingleExecPolicy
   lead?: GroupMemberSpec
   members?: GroupMemberSpec[]

@@ -26,7 +26,10 @@ use serde::{Deserialize, Serialize};
 /// fix. Bumping turns that into an up-front "this backup is newer than this
 /// version of codeg" refusal. Reading OLDER archives is unaffected; the gate
 /// is `manifest.format_version > BACKUP_FORMAT_VERSION`.
-pub const BACKUP_FORMAT_VERSION: u32 = 2;
+///
+/// **3** — `group-chats/` travels with the database, preserving internal Wikis
+/// and legacy room data that earlier readers would silently discard.
+pub const BACKUP_FORMAT_VERSION: u32 = 3;
 
 /// Magic discriminator stored in every manifest so a stray ZIP can't be
 /// mistaken for a codeg backup.

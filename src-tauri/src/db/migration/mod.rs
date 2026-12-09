@@ -76,7 +76,9 @@ mod m20261202_000003_group_chat_room_run;
 mod m20261202_000004_group_chat_binding_recovery;
 mod m20261202_000005_todo_lineage_undo;
 mod m20261202_000006_delegation_workspace_lease;
+mod m20261202_000008_group_chat_sqlite_authority;
 mod m20261208_000001_group_chat_delete_scope;
+mod m20261209_000001_group_chat_delivery_confirmation;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -159,7 +161,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000004_group_chat_binding_recovery::Migration),
             Box::new(m20261202_000005_todo_lineage_undo::Migration),
             Box::new(m20261202_000006_delegation_workspace_lease::Migration),
+            Box::new(m20261202_000008_group_chat_sqlite_authority::Migration),
             Box::new(m20261208_000001_group_chat_delete_scope::Migration),
+            Box::new(m20261209_000001_group_chat_delivery_confirmation::Migration),
         ]
     }
 }

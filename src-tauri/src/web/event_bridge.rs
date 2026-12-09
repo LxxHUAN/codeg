@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use sea_orm::DatabaseConnection;
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use tokio::sync::{broadcast, RwLock};
 
@@ -27,6 +28,7 @@ impl Serialize for WebEvent {
 
 pub struct WebEventBroadcaster {
     sender: broadcast::Sender<WebEvent>,
+    conversation_database: Option<DatabaseConnection>,
 }
 
 impl Default for WebEventBroadcaster {
@@ -38,7 +40,16 @@ impl Default for WebEventBroadcaster {
 impl WebEventBroadcaster {
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(4096);
-        Self { sender }
+        Self {
+            sender,
+            conversation_database: None,
+        }
+    }
+
+    /// Attach the standalone server's database for sidebar status projection.
+    pub fn with_conversation_database(mut self, conn: DatabaseConnection) -> Self {
+        self.conversation_database = Some(conn);
+        self
     }
 
     /// Serialize `payload` once and broadcast. Returns the serialized
@@ -131,6 +142,19 @@ pub enum EventEmitter {
 }
 
 impl EventEmitter {
+    fn conversation_database(&self) -> Option<DatabaseConnection> {
+        match self {
+            #[cfg(feature = "tauri-runtime")]
+            EventEmitter::Tauri(app) => {
+                use tauri::Manager;
+                app.try_state::<crate::db::AppDatabase>()
+                    .map(|db| db.conn.clone())
+            }
+            EventEmitter::WebOnly { broadcaster, .. } => broadcaster.conversation_database.clone(),
+            EventEmitter::Noop => None,
+        }
+    }
+
     /// Build the desktop emitter from an `AppHandle`, reusing the process-wide
     /// retained handle.
     ///
@@ -323,7 +347,11 @@ pub enum ConversationChange {
     /// [`emit_with_state`] whenever a `ConversationStatusChanged` ACP event
     /// flows through, so the sidebar's status reaches every client (not just
     /// those attached to the connection).
-    Status { id: i32, status: String },
+    Status {
+        id: i32,
+        status: String,
+        sidebar_hidden: bool,
+    },
 }
 
 /// Global side-channel for cross-client folder list sync. Mirrors
@@ -571,6 +599,10 @@ pub const TOKEN_USAGE_SYNC_PROGRESS_EVENT: &str = "token-usage-sync://progress";
 /// Unified event emission: serializes the payload exactly once and dispatches
 /// the shared `Arc<Value>` to both the Tauri webview and the web broadcaster.
 pub fn emit_event(emitter: &EventEmitter, event: &str, payload: impl Serialize) {
+    emit_event_for_room(emitter, event, payload, true);
+}
+
+pub(crate) fn emit_event_for_room(emitter: &EventEmitter, event: &str, payload: impl Serialize, web_allowed: bool) {
     match emitter {
         #[cfg(feature = "tauri-runtime")]
         EventEmitter::Tauri(app) => {
@@ -582,12 +614,14 @@ pub fn emit_event(emitter: &EventEmitter, event: &str, payload: impl Serialize) 
             // `&Value` is Copy, so Tauri's `Clone` bound is satisfied without
             // copying the payload — Tauri serializes through the reference.
             let _ = app.emit(event, shared.as_ref());
-            if let Some(web) = app.try_state::<Arc<WebEventBroadcaster>>() {
-                web.send_value(event, shared);
+            if web_allowed {
+                if let Some(web) = app.try_state::<Arc<WebEventBroadcaster>>() {
+                    web.send_value(event, shared);
+                }
             }
         }
         EventEmitter::WebOnly { broadcaster, .. } => {
-            let _ = broadcaster.send(event, &payload);
+            if web_allowed { let _ = broadcaster.send(event, &payload); }
         }
         EventEmitter::Noop => {}
     }
@@ -661,12 +695,33 @@ pub async fn emit_with_state_built<F>(
 where
     F: FnOnce(&mut SessionState) -> Option<AcpEvent>,
 {
-    let (envelope_arc, stream, evicted, turn_file_jobs) = {
+    let (envelope_arc, stream, evicted, turn_file_jobs, changed_room) = {
         let mut s = state.write().await;
         let Some(payload) = build(&mut s) else {
             return false;
         };
+        let private = s.group_chat_activity.as_ref()
+            .and_then(|receipt| receipt.sink.timeline_hook())
+            .is_some_and(|delivery| !delivery.allows_public_events());
         s.apply_event(&payload);
+        if private {
+            // Keep the driver's reply accumulator available for room publication.
+            // Raw ACP events and file previews must obey the same visibility fence.
+            s.turn_file_jobs.clear();
+            return true;
+        }
+        let changed_room = if matches!(
+            &payload,
+            AcpEvent::PermissionRequest { .. } | AcpEvent::PermissionResolved { .. }
+                | AcpEvent::QuestionRequest { .. } | AcpEvent::QuestionResolved { .. }
+                | AcpEvent::PlanApprovalRequest { .. } | AcpEvent::PlanApprovalResolved { .. }
+        ) {
+            s.group_chat_activity.as_ref()
+                .and_then(|receipt| receipt.sink.timeline_hook())
+                .map(|delivery| delivery.room_id.clone())
+        } else {
+            None
+        };
         s.event_seq += 1;
         let envelope = Arc::new(EventEnvelope {
             seq: s.event_seq,
@@ -675,8 +730,11 @@ where
         });
         let evicted = s.push_recent_event(Arc::clone(&envelope));
         let turn_file_jobs = std::mem::take(&mut s.turn_file_jobs);
-        (envelope, s.event_stream(), evicted, turn_file_jobs)
+        (envelope, s.event_stream(), evicted, turn_file_jobs, changed_room)
     };
+    if let Some(room_id) = changed_room {
+        crate::group_chat::timeline::notify(emitter, &room_id);
+    }
 
     // Office auto-preview: confirm the files this turn's tool calls named.
     // Filesystem work, so off the session lock and off the async workers.
@@ -745,12 +803,30 @@ where
     } = &envelope_arc.payload
     {
         if let Ok(serde_json::Value::String(status_str)) = serde_json::to_value(status) {
+            let sidebar_hidden = match emitter.conversation_database() {
+                Some(conn) => {
+                    match crate::db::service::conversation_service::sidebar_hidden(
+                        &conn,
+                        *conversation_id,
+                    )
+                    .await
+                    {
+                        Ok(hidden) => hidden,
+                        Err(error) => {
+                            tracing::warn!(conversation_id, %error, "Could not project conversation visibility");
+                            return true;
+                        }
+                    }
+                }
+                None => false,
+            };
             emit_event(
                 emitter,
                 CONVERSATION_CHANGED_EVENT,
                 ConversationChange::Status {
                     id: *conversation_id,
                     status: status_str,
+                    sidebar_hidden,
                 },
             );
         }
@@ -842,6 +918,46 @@ mod tests {
         assert_eq!(p["kind"], "status");
         assert_eq!(p["id"], 7);
         assert_eq!(p["status"], "pending_review");
+        assert_eq!(p["sidebar_hidden"], false);
+    }
+
+    #[tokio::test]
+    async fn owned_conversation_status_carries_room_visibility() {
+        use crate::db::entities::conversation::ConversationKind;
+        use crate::db::service::conversation_service;
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_folder};
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-owned-status").await;
+        let conversation = conversation_service::create_group_owned(
+            &db.conn,
+            folder,
+            AgentType::ClaudeCode,
+            None,
+            None,
+            ConversationKind::Regular,
+            "room",
+        )
+        .await
+        .unwrap();
+        let broadcaster = Arc::new(WebEventBroadcaster::new().with_conversation_database(db.conn));
+        let mut rx = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+
+        emit_with_state(
+            &fresh_state(),
+            &emitter,
+            AcpEvent::ConversationStatusChanged {
+                conversation_id: conversation.id,
+                status: ConversationStatus::PendingReview,
+            },
+        )
+        .await;
+
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.channel, CONVERSATION_CHANGED_EVENT);
+        assert_eq!(event.payload["id"], conversation.id);
+        assert_eq!(event.payload["sidebar_hidden"], true);
     }
 
     #[tokio::test]

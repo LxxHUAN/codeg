@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::AgentType;
+use crate::{app_error::AppErrorCode, models::AgentType};
 
 /// Per-agent defaults applied when codeg-mcp spawns a subagent on behalf of a
 /// `delegate_to_agent` call. Mirrors the two knobs `ConnectionManager::spawn_agent`
@@ -447,7 +447,7 @@ pub struct BlockedOn {
 /// how many it has finished, how the latest of them ended, and what it did
 /// last. Taken from the child's live session — the turn in flight, or the one
 /// that just ended — so it is only ever as good as what the agent reported.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationProgress {
     /// Tool calls the child has finished in this task.
     pub steps: u32,
@@ -457,6 +457,18 @@ pub struct DelegationProgress {
     /// The title of the child's latest tool call (finished or not), one line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_step: Option<String>,
+    #[serde(rename = "roomPost", default, skip_serializing_if = "Option::is_none")]
+    pub room_post: Option<DelegationRoomPost>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DelegationRoomPost {
+    Posted,
+    Rejected {
+        #[serde(rename = "reasonCode")]
+        reason_code: AppErrorCode,
+    },
 }
 
 /// How a finished tool call ended. Wire-stable: it ships to the frontend and to
@@ -527,8 +539,7 @@ pub struct DelegationTaskReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot: Option<String>,
     /// The child's tool-call progress: live on a `Running` report, as it
-    /// stood at the end on a terminal one. Absent when the child called no
-    /// tool, or the session it ran in is no longer in memory.
+    /// stood at the end on a terminal one, including a room post result when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<DelegationProgress>,
 }

@@ -1,4 +1,4 @@
-//! Durable idempotency and task.md publication for structured group prompts.
+//! Compatibility receipts for the ordinary ACP prompt entry point.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -8,7 +8,15 @@ use super::*;
 use crate::{
     acp::{
         agent_mentions::render_operation_frame,
+        execution_identity::ExecutionIdentity,
         prompt_receipt::{PromptReceipt, PromptReceiptSink, ReceiptVia},
+    },
+    db::{
+        entities::{
+            group_chat_message as room_messages, room_delivery_receipt as deliveries,
+            room_member_session as sessions,
+        },
+        service::app_metadata_service::{get_value_conn, upsert_value},
     },
     models::group_chat::{
         GroupChatPromptContext, GroupChatSendReceipt, GroupChatSendStatus,
@@ -25,11 +33,13 @@ pub(crate) struct GroupChatPromptSource {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct RoomReceipts {
+pub(super) struct RoomReceipts {
     sends: BTreeMap<String, GroupChatSendReceipt>,
     publication: Option<Publication>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     superseded_publications: Vec<Publication>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owners: BTreeMap<String, ExecutionIdentity>,
 }
 
 impl RoomReceipts {
@@ -45,10 +55,51 @@ impl RoomReceipts {
             .iter()
             .position(|write| write.token == token)
         {
-            // The following snapshot already holds this publication's bytes.
-            // A confirmed or possibly delivered task ends the rollback chain.
             self.superseded_publications.drain(..=index);
         }
+    }
+
+    fn finish(
+        &mut self,
+        token: &str,
+        status: GroupChatSendStatus,
+        message: Option<String>,
+    ) -> Option<Publication> {
+        let receipt = self.sends.get_mut(token)?;
+        let status = match (receipt.status, status) {
+            (Queued, DeliveryUnknown | NotSent) => NotSent,
+            (Attempted, DeliveryUnknown | NotSent | Received | Rejected) => status,
+            _ => return None,
+        };
+        receipt.status = status;
+        receipt.message = message.or_else(|| {
+            (status == NotSent).then(|| "The connection closed before writing the prompt".into())
+        });
+        self.owners.remove(token);
+        if !matches!(status, NotSent | Rejected) {
+            self.keep_publication(token);
+            return None;
+        }
+        let mut publication = self.publication.take_if(|write| write.token == token)?;
+        while self.superseded_publications.last().is_some_and(|write| {
+            self.sends
+                .get(&write.token)
+                .is_some_and(|prior| matches!(prior.status, NotSent | Rejected))
+        }) {
+            publication.previous = self
+                .superseded_publications
+                .pop()
+                .and_then(|write| write.previous);
+        }
+        self.publication = self.superseded_publications.pop().filter(|write| {
+            self.sends
+                .get(&write.token)
+                .is_some_and(|prior| prior.status == Attempted)
+        });
+        if self.publication.is_none() {
+            self.superseded_publications.clear();
+        }
+        Some(publication)
     }
 }
 
@@ -59,234 +110,136 @@ struct Publication {
     previous: Option<Vec<u8>>,
 }
 
-#[derive(Clone)]
-struct Operation {
-    dir: PathBuf,
-    room_id: String,
-    token: String,
+fn receipt_key(room_id: &str) -> String {
+    format!("group_chat.compat_receipt.{}", room_key(room_id))
+}
+
+pub(super) fn read_legacy_sends(dir: &Path, room_id: &str) -> Result<RoomReceipts, DbError> {
+    let name = PathBuf::from(format!(".send-{}.json", room_key(room_id)));
+    match missing(open_checked_file(dir, &name))? {
+        Some((_, file)) => Ok(serde_json::from_reader(file).map_err(io::Error::from)?),
+        None => Ok(RoomReceipts::default()),
+    }
+}
+
+pub(super) async fn import_legacy_sends(
+    tx: &impl ConnectionTrait,
+    room_id: &str,
+    mut receipts: RoomReceipts,
+) -> Result<(), DbError> {
+    if receipts.sends.is_empty() {
+        return Ok(());
+    }
+    let tokens = receipts.sends.keys().cloned().collect::<Vec<_>>();
+    for token in tokens {
+        receipts.finish(&token, DeliveryUnknown, None);
+    }
+    receipts.publication = None;
+    receipts.superseded_publications.clear();
+    receipts.owners.clear();
+    write_receipts(tx, room_id, &receipts).await
+}
+
+async fn read_receipts(
+    conn: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<RoomReceipts, DbError> {
+    get_value_conn(conn, &receipt_key(room_id))
+        .await?
+        .map_or(Ok(RoomReceipts::default()), |raw| {
+            serde_json::from_str(&raw).map_err(|error| DbError::Migration(error.to_string()))
+        })
+}
+
+pub(super) async fn compatibility_receipt(
+    conn: &impl ConnectionTrait,
+    room_id: &str,
+    token: &str,
+) -> Result<Option<GroupChatSendReceipt>, DbError> {
+    Ok(read_receipts(conn, room_id).await?.sends.remove(token))
+}
+
+async fn timeline_user_message(
+    conn: &impl ConnectionTrait,
+    room_id: &str,
+    token: &str,
+) -> Result<Option<room_messages::Model>, DbError> {
+    Ok(room_messages::Entity::find()
+        .filter(room_messages::Column::RoomId.eq(room_id))
+        .filter(
+            room_messages::Column::IdempotencyKey
+                .eq(serde_json::json!(["user", token]).to_string()),
+        )
+        .one(conn)
+        .await?)
+}
+
+async fn write_receipts(
+    conn: &impl ConnectionTrait,
+    room_id: &str,
+    receipts: &RoomReceipts,
+) -> Result<(), DbError> {
+    let encoded =
+        serde_json::to_string(receipts).map_err(|error| DbError::Migration(error.to_string()))?;
+    upsert_value(conn, &receipt_key(room_id), &encoded).await
+}
+
+pub(super) async fn cancel_compat_sends(
+    conn: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<(), DbError> {
+    let mut receipts = read_receipts(conn, room_id).await?;
+    if receipts.owners.is_empty() {
+        return Ok(());
+    }
+    let tokens = receipts.owners.keys().cloned().collect::<Vec<_>>();
+    for token in tokens {
+        receipts.finish(&token, DeliveryUnknown, None);
+    }
+    write_receipts(conn, room_id, &receipts).await
+}
+
+pub(super) async fn compat_send_in_use(
+    conn: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<bool, DbError> {
+    Ok(!read_receipts(conn, room_id).await?.owners.is_empty())
+}
+
+pub(super) async fn reconcile_compat_sends(
+    conn: &DatabaseConnection,
+    room_id: &str,
+) -> Result<(), AppCommandError> {
+    let mut abandoned = Vec::new();
+    for (token, owner) in read_receipts(conn, room_id).await?.owners {
+        if owner.reconcile_release().await? {
+            abandoned.push(token);
+        }
+    }
+    if !abandoned.is_empty() {
+        let tx = authority::writer(conn).await?;
+        let mut receipts = read_receipts(&tx, room_id).await?;
+        for token in abandoned {
+            receipts.finish(&token, DeliveryUnknown, None);
+        }
+        write_receipts(&tx, room_id, &receipts).await?;
+        tx.commit().await.map_err(DbError::from)?;
+    }
+    Ok(())
 }
 
 pub(crate) struct GroupChatPrompt {
-    operation: Operation,
-    conversation_id: i32,
     db: DatabaseConnection,
     data_dir: PathBuf,
-    web: bool,
+    room_id: String,
+    token: String,
+    conversation_id: i32,
     binding_rev: i64,
     working_dir: Option<PathBuf>,
     task_content: String,
     mention_member_ids: Option<Vec<String>>,
-    lease: Option<File>,
-}
-
-impl Operation {
-    fn receipt_file(&self) -> PathBuf {
-        PathBuf::from(format!(".send-{}.json", room_key(&self.room_id)))
-    }
-
-    fn lease_file(&self) -> PathBuf {
-        self.dir.join(format!(
-            "{}{}.lock",
-            sender_prefix(&self.room_id),
-            room_key(&self.token)
-        ))
-    }
-
-    async fn lock(&self) -> Result<File, AppCommandError> {
-        let file = match open_room_for_mutation(&self.dir, &self.room_id).await {
-            Err(error) if matches!(error.code, AppErrorCode::NotFound) => {
-                let op = self.clone();
-                // Older receipts may outlive their room and predate room locks.
-                run_blocking(move || {
-                    if missing(checked_child_entry(&op.dir.join(op.receipt_file())))?.is_none() {
-                        return Err(room_not_found(&op.room_id));
-                    }
-                    open_lock_file(&room_lock_path(&op.dir, &op.room_id))
-                })
-                .await?
-            }
-            result => result?,
-        };
-        wait_for_lock(file, ROOM_LOCK_WAIT)
-            .await
-            .map_err(command_error)
-    }
-
-    fn has_live_sender(&self) -> Result<bool, DbError> {
-        live_sender_lease(&self.lease_file())
-    }
-
-    fn read(&self) -> Result<RoomReceipts, DbError> {
-        match missing(open_checked_file(&self.dir, &self.receipt_file()))? {
-            Some((_, file)) => Ok(serde_json::from_reader(file).map_err(io::Error::from)?),
-            None => Ok(RoomReceipts::default()),
-        }
-    }
-
-    fn save(&self, receipts: &RoomReceipts) -> Result<(), DbError> {
-        let bytes = serde_json::to_vec(receipts).map_err(io::Error::from)?;
-        atomic_write(&self.dir.join(self.receipt_file()), &bytes)
-    }
-
-    fn resolve_locked(
-        &self,
-        status: GroupChatSendStatus,
-        message: Option<String>,
-        roots: Option<&[PathBuf]>,
-    ) -> Result<(), DbError> {
-        let mut receipts = self.read()?;
-        let Some(receipt) = receipts.sends.get_mut(&self.token) else {
-            return Ok(());
-        };
-        // An echo is proof of acceptance even if the agent rejects later.
-        // A transport close cannot override any definitive receipt.
-        let status = match (receipt.status, status) {
-            (Queued, DeliveryUnknown | NotSent) => NotSent,
-            (Attempted, DeliveryUnknown | NotSent | Received | Rejected) => status,
-            _ => return Ok(()),
-        };
-        receipt.status = status;
-        receipt.message = message.or_else(|| {
-            (status == NotSent).then(|| "The connection closed before writing the prompt".into())
-        });
-        if !matches!(status, NotSent | Rejected) {
-            receipts.keep_publication(&self.token);
-        } else if let Some(publication) = receipts
-            .publication
-            .take_if(|write| write.token == self.token)
-        {
-            let mut previous = publication.previous;
-            // Walk past every already-rejected publication without
-            // writing any of their bytes back to task.md.
-            while receipts
-                .superseded_publications
-                .last()
-                .is_some_and(|write| {
-                    receipts
-                        .sends
-                        .get(&write.token)
-                        .is_some_and(|prior| matches!(prior.status, NotSent | Rejected))
-                })
-            {
-                previous = receipts.superseded_publications.pop().unwrap().previous;
-            }
-            match self.restore_task(publication.digest, previous.as_deref(), roots) {
-                Ok(true) => {
-                    receipts.publication = receipts.superseded_publications.pop().filter(|write| {
-                        receipts
-                            .sends
-                            .get(&write.token)
-                            .is_some_and(|prior| prior.status == Attempted)
-                    });
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(room_id = %self.room_id, %error, "Could not restore group chat task");
-                    let receipt = receipts.sends.get_mut(&self.token).expect("receipt exists");
-                    receipt.message = Some(match receipt.message.take() {
-                        Some(message) => format!("{message}. Could not restore task.md: {error}"),
-                        None => format!("Could not restore task.md: {error}"),
-                    });
-                }
-            }
-            if receipts.publication.is_none() {
-                receipts.superseded_publications.clear();
-            }
-        }
-        self.save(&receipts)
-    }
-
-    fn restore_task(
-        &self,
-        digest: [u8; 32],
-        previous: Option<&[u8]>,
-        roots: Option<&[PathBuf]>,
-    ) -> Result<bool, DbError> {
-        let room = find_room(&self.dir, &self.room_id)?;
-        if room.deleting {
-            return Ok(false);
-        }
-        let wiki = room_wiki_dir(&self.dir, &room, false, roots)?;
-        let task = wiki.join(TASK_FILE);
-        let _guard = guard_parent(&task)?;
-        let Some(current) = read_task(&wiki)? else {
-            return Ok(false);
-        };
-        if <[u8; 32]>::from(Sha256::digest(&current)) != digest {
-            return Ok(false);
-        }
-        if let Some(previous) = previous {
-            atomic_write(&task, previous)?;
-        } else {
-            fs::remove_file(task)?;
-        }
-        Ok(true)
-    }
-}
-
-fn sender_prefix(room_id: &str) -> String {
-    format!(".sending-{}-", room_key(room_id))
-}
-
-fn live_sender_lease(path: &Path) -> Result<bool, DbError> {
-    let Some(file) = missing(open_fs_lock(path, false))? else {
-        return Ok(false);
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
-/// The caller holds .room. Never wait behind a sender that might need it.
-pub(super) fn has_live_sender(dir: &Path, room_id: &str) -> Result<bool, DbError> {
-    let prefix = sender_prefix(room_id);
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".lock"))
-            && live_sender_lease(&entry.path())?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// An ordinary ACP prompt targeting a room needs the same cross-process
-/// sender fence, even when it has no durable structured group receipt.
-pub(super) struct RoomSendLease {
-    path: PathBuf,
-    file: Option<File>,
-}
-
-impl RoomSendLease {
-    pub(super) async fn acquire(dir: PathBuf, room_id: String) -> Result<Self, AppCommandError> {
-        run_blocking(move || {
-            let path = dir.join(format!(
-                "{}{}.lock",
-                sender_prefix(&room_id),
-                Uuid::new_v4()
-            ));
-            let file = open_lock_file(&path)?;
-            file.try_lock().map_err(io::Error::from)?;
-            Ok(Self {
-                path,
-                file: Some(file),
-            })
-        })
-        .await
-    }
-}
-
-impl Drop for RoomSendLease {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
-    }
+    web: bool,
+    _activity: authority::RoomReservation,
 }
 
 fn validate_mention_member_ids(
@@ -306,8 +259,6 @@ fn validate_mention_member_ids(
 }
 
 impl GroupChatPrompt {
-    /// A repeated send returns the original admission without enqueuing twice,
-    /// including after the client reconnects to a different ACP connection.
     pub(crate) async fn register(
         conn: &DatabaseConnection,
         source: GroupChatPromptSource,
@@ -327,111 +278,87 @@ impl GroupChatPrompt {
             context,
             web,
         } = source;
-        let path = data_dir.clone();
-        let id = context.room_id.clone();
-        let dir = run_blocking(move || existing_rooms_dir(&path, &id)).await?;
-        let op = Operation {
-            dir,
-            room_id: context.room_id,
-            token,
-        };
-        let lock = op.lock().await?;
-        let room =
-            binding::recover_under_lock(conn, &op.dir, read_room(&op.dir, &op.room_id).await?)
-                .await?;
-        binding::check_binding_rev(&room, context.expected_binding_rev)?;
-        if let Some(rev) = connection_rev {
-            binding::check_binding_rev(&room, rev)?;
+        authority::ensure(conn, &data_dir).await?;
+        let room = authority::active_room(conn, &context.room_id).await?;
+        if web {
+            binding::authorize_web_room(conn, &data_dir, &room).await?;
         }
         if room.conversation_id == Some(conversation_id) {
-            let row = verify_live_binding(conn, &room.id, conversation_id, false).await?;
+            let row = verify_live_binding(conn, &room.id, conversation_id, true).await?;
             if let Some(cwd) = &working_dir {
                 admission::check_working_dir(conn, &room, row.folder_id, cwd).await?;
             }
         }
-        let db = conn.clone();
-        run_blocking(move || {
-            let _lock = lock;
-            let mut receipts = op.read()?;
-            if let Some(existing) = receipts.sends.get(&op.token) {
-                if existing.conversation_id != conversation_id {
-                    return Err(DbError::Validation(
-                        "Group chat token belongs to a different conversation".into(),
-                    ));
-                }
-                return Ok(Ok(None));
+        let owner = ExecutionIdentity::capture(std::process::id())?
+            .ok_or_else(|| AppCommandError::io_error("Could not identify the host process"))?;
+        let tx = authority::writer(conn).await?;
+        let room = authority::active_room(&tx, &context.room_id).await?;
+        binding::check_binding_rev(&room, context.expected_binding_rev)?;
+        if let Some(rev) = connection_rev {
+            binding::check_binding_rev(&room, rev)?;
+        }
+        let mut receipts = read_receipts(&tx, &room.id).await?;
+        if let Some(existing) = receipts.sends.get(&token) {
+            if existing.conversation_id != conversation_id {
+                return Err(AppCommandError::invalid_input(
+                    "Group chat token belongs to a different conversation",
+                ));
             }
-            // Existing tokens report their recorded admission. Check member
-            // IDs for new sends before creating a lease or writing a receipt.
-            if let Err(error) =
-                validate_mention_member_ids(&room, context.mention_member_ids.as_deref())
-            {
-                return Ok(Err(error));
-            }
-            let rejection = if room.conversation_id != Some(conversation_id) {
-                Some("Group chat prompt does not match the room's bound conversation")
-            } else if context.task_content.trim().is_empty() {
-                Some("Group chat task is empty")
-            } else {
-                None
-            };
-            // Hold a per-operation OS lease until the connection drops its
-            // last receipt. It disappears on process exit even if Drop cannot
-            // record a final status, including on a separately hosted Web UI.
-            let lease = if rejection.is_none() {
-                let lease = open_lock_file(&op.lease_file())?;
-                match lease.try_lock() {
-                    Ok(()) => {}
-                    Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(DbError::Conflict("Group chat send token is in use".into()));
-                    }
-                    Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-                }
-                Some(lease)
-            } else {
-                None
-            };
-            receipts.sends.insert(
-                op.token.clone(),
-                GroupChatSendReceipt {
-                    conversation_id,
-                    connection_id,
-                    status: if rejection.is_some() { NotSent } else { Queued },
-                    message: rejection.map(str::to_owned),
-                },
-            );
-            if let Err(error) = op.save(&receipts) {
-                drop(lease);
-                let _ = fs::remove_file(op.lease_file());
-                return Err(error);
-            }
-            if let Some(reason) = rejection {
-                return Err(DbError::Validation(reason.into()));
-            }
-            Ok(Ok(Some(Arc::new(Self {
-                operation: op,
+            return Ok(None);
+        }
+        admission::require_compatibility_mode(&room)?;
+        if timeline_user_message(&tx, &room.id, &token).await?.is_some() {
+            return Ok(None);
+        }
+        validate_mention_member_ids(&room, context.mention_member_ids.as_deref())?;
+        let rejection = if room.conversation_id != Some(conversation_id) {
+            Some("Group chat prompt does not match the room's bound conversation")
+        } else if context.task_content.trim().is_empty() {
+            Some("Group chat task is empty")
+        } else {
+            None
+        };
+        receipts.sends.insert(
+            token.clone(),
+            GroupChatSendReceipt {
                 conversation_id,
-                db,
-                data_dir,
-                web,
-                binding_rev: room.binding_rev,
-                working_dir,
-                task_content: context.task_content,
-                mention_member_ids: context.mention_member_ids,
-                lease,
-            }))))
-        })
-        .await?
+                connection_id,
+                status: if rejection.is_some() { NotSent } else { Queued },
+                message: rejection.map(str::to_owned),
+            },
+        );
+        if let Some(reason) = rejection {
+            write_receipts(&tx, &room.id, &receipts).await?;
+            tx.commit().await.map_err(DbError::from)?;
+            return Err(AppCommandError::invalid_input(reason));
+        }
+        receipts.owners.insert(token.clone(), owner);
+        write_receipts(&tx, &room.id, &receipts).await?;
+        let activity = authority::reserve_activity(conn, &tx, &room, owner).await?;
+        tx.commit().await.map_err(DbError::from)?;
+        Ok(Some(Arc::new(Self {
+            db: conn.clone(),
+            data_dir,
+            room_id: room.id,
+            token,
+            conversation_id,
+            binding_rev: room.binding_rev,
+            working_dir,
+            task_content: context.task_content,
+            mention_member_ids: context.mention_member_ids,
+            web,
+            _activity: activity,
+        })))
     }
 
     pub(crate) fn receipt(self: &Arc<Self>) -> PromptReceipt {
         PromptReceipt {
-            op_id: self.operation.token.clone(),
+            op_id: self.token.clone(),
             sink: self.clone(),
             room_source: Some(super::room_run::RoomRunSource {
                 conn: self.db.clone(),
                 data_dir: self.data_dir.clone(),
-                room_id: self.operation.room_id.clone(),
+                room_id: self.room_id.clone(),
             }),
             room_run: None,
         }
@@ -441,42 +368,119 @@ impl GroupChatPrompt {
         self.resolve(NotSent, Some(message)).await;
     }
 
-    async fn resolve(&self, status: GroupChatSendStatus, message: Option<String>) {
-        let op = self.operation.clone();
-        // If workspace access changed after dispatch, do not overwrite its
-        // task file while settling the receipt. An empty allowlist still
-        // permits Codeg's own data directory.
-        let roots = if matches!(status, NotSent | Rejected) {
-            match self.workspace_roots().await {
-                Ok(roots) => roots,
-                Err(error) => {
-                    tracing::warn!(room_id = %op.room_id, error = %error.message, "Unable to refresh group chat workspace access");
-                    Some(Vec::new())
-                }
-            }
-        } else {
-            None
-        };
-        let result = async {
-            let lock = op.lock().await?;
-            run_blocking(move || {
-                let _lock = lock;
-                op.resolve_locked(status, message, roots.as_deref())
-            })
-            .await
-        }
-        .await;
-        if let Err(error) = result {
-            tracing::warn!(room_id = %self.operation.room_id, %error, "Could not record group chat receipt");
-        }
-    }
-
     async fn workspace_roots(&self) -> Result<Option<Vec<PathBuf>>, AppCommandError> {
         if self.web {
             Ok(Some(registered_workspace_paths(&self.db).await?))
         } else {
             Ok(None)
         }
+    }
+
+    async fn resolve(&self, status: GroupChatSendStatus, message: Option<String>) {
+        let result = async {
+            // Only definitive failures can undo a publication, while a matching
+            // digest guards manual or later updates to the Wiki.
+            let reservation = if matches!(status, NotSent | Rejected) {
+                authority::reserve_wiki(&self.db, &self.data_dir, &self.room_id)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let tx = authority::writer(&self.db).await?;
+            let mut receipts = read_receipts(&tx, &self.room_id).await?;
+            let rollback = receipts.finish(&self.token, status, message);
+            write_receipts(&tx, &self.room_id, &receipts).await?;
+            tx.commit().await.map_err(DbError::from)?;
+            if let (Some(reservation), Some(rollback)) = (&reservation, rollback) {
+                if reservation.room.binding_rev == self.binding_rev {
+                    let roots = self.workspace_roots().await?;
+                    let data_dir = self.data_dir.clone();
+                    let room = reservation.room.clone();
+                    run_blocking(move || {
+                        restore_task(&data_dir, &room, rollback, roots.as_deref())
+                    })
+                    .await?;
+                }
+            }
+            if let Some(reservation) = reservation {
+                reservation.release().await?;
+            }
+            Ok::<_, AppCommandError>(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(room_id = %self.room_id, %error, "Could not settle group chat compatibility receipt");
+        }
+    }
+
+    async fn publish_attempt(&self) -> Result<(), AppCommandError> {
+        let roots = self.workspace_roots().await?;
+        let reservation = authority::reserve_wiki(&self.db, &self.data_dir, &self.room_id).await?;
+        let room = &reservation.room;
+        binding::check_binding_rev(room, self.binding_rev)?;
+        validate_mention_member_ids(room, self.mention_member_ids.as_deref())?;
+        let row = verify_live_binding(&self.db, &room.id, self.conversation_id, true).await?;
+        if room.conversation_id != Some(row.id) {
+            return Err(command_error(DbError::GroupChatSessionChanged));
+        }
+        if let Some(cwd) = &self.working_dir {
+            admission::check_working_dir(&self.db, room, row.folder_id, cwd).await?;
+        }
+        let room = room.clone();
+        let data_dir = self.data_dir.clone();
+        let content = task_markdown(&self.task_content);
+        let digest = Sha256::digest(content.as_bytes()).into();
+        let (staged, task, previous) = run_blocking(move || {
+            let dir = rooms_dir(&data_dir, false)?;
+            let wiki = initialize_wiki(&dir, &room, roots.as_deref())?;
+            ensure_wiki_file(&wiki, INDEX_FILE, INITIAL_INDEX)?;
+            let task = wiki.join(TASK_FILE);
+            let previous = read_task(&wiki)?;
+            let staged = staged_file(&task, content.as_bytes())?;
+            Ok((staged, task, previous))
+        })
+        .await?;
+        let tx = authority::writer(&self.db).await?;
+        let room = authority::active_room(&tx, &self.room_id).await?;
+        admission::require_compatibility_mode(&room)?;
+        binding::check_binding_rev(&room, self.binding_rev)?;
+        validate_mention_member_ids(&room, self.mention_member_ids.as_deref())?;
+        if room.conversation_id != Some(self.conversation_id) {
+            return Err(command_error(DbError::GroupChatSessionChanged));
+        }
+        let mut receipts = read_receipts(&tx, &self.room_id).await?;
+        let receipt = receipts
+            .sends
+            .get_mut(&self.token)
+            .filter(|receipt| receipt.status == Queued)
+            .ok_or_else(|| {
+                AppCommandError::invalid_input("Group chat prompt was already handled")
+            })?;
+        receipt.status = Attempted;
+        let previous_digest = previous
+            .as_ref()
+            .map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)));
+        if let Some(old) = receipts.publication.replace(Publication {
+            token: self.token.clone(),
+            digest,
+            previous,
+        }) {
+            if Some(old.digest) == previous_digest {
+                receipts.superseded_publications.push(old);
+            } else {
+                receipts.superseded_publications.clear();
+            }
+        }
+        write_receipts(&tx, &self.room_id, &receipts).await?;
+        tx.commit().await.map_err(DbError::from)?;
+        run_blocking(move || {
+            let _guard = guard_parent(&task)?;
+            publish_staged_file(staged, &task)
+        })
+        .await?;
+        reservation.release().await?;
+        Ok(())
     }
 }
 
@@ -487,102 +491,8 @@ impl PromptReceiptSink for GroupChatPrompt {
     }
 
     async fn attempted(&self, op_id: &str) -> Result<(), String> {
-        debug_assert_eq!(self.operation.token, op_id);
-        let op = self.operation.clone();
-        let conversation_id = self.conversation_id;
-        let roots = match self.workspace_roots().await {
-            Ok(roots) => roots,
-            Err(error) => {
-                let message = error.detail.unwrap_or(error.message);
-                self.not_sent(message.clone()).await;
-                return Err(message);
-            }
-        };
-        let content = task_markdown(&self.task_content);
-        let result = async {
-            let lock = op.lock().await?;
-            let room = binding::recover_under_lock(
-                &self.db,
-                &op.dir,
-                read_room(&op.dir, &op.room_id).await?,
-            )
-            .await?;
-            binding::check_binding_rev(&room, self.binding_rev)?;
-            if room.conversation_id != Some(conversation_id) {
-                return Err(command_error(DbError::GroupChatSessionChanged));
-            }
-            validate_mention_member_ids(&room, self.mention_member_ids.as_deref())?;
-            let row = verify_live_binding(&self.db, &room.id, conversation_id, false).await?;
-            if let Some(cwd) = &self.working_dir {
-                admission::check_working_dir(&self.db, &room, row.folder_id, cwd).await?;
-            }
-            run_blocking(move || {
-                let _lock = lock;
-                let mut receipts = op.read()?;
-                let receipt = receipts.sends.get_mut(&op.token).ok_or_else(|| {
-                    DbError::Validation("Group chat prompt has no admission receipt".into())
-                })?;
-                if receipt.status != Queued {
-                    return Err(DbError::Validation(
-                        "Group chat prompt was already handled".into(),
-                    ));
-                }
-                let wiki = initialize_wiki(&op.dir, &room, roots.as_deref())?;
-                ensure_wiki_file(&wiki, INDEX_FILE, INITIAL_INDEX)?;
-                let task = wiki.join(TASK_FILE);
-                let _guard = guard_parent(&task)?;
-                let previous = read_task(&wiki)?;
-                let previous_digest = previous
-                    .as_ref()
-                    .map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)));
-                // Stage the entire replacement first. If we lose the runtime after
-                // recording the attempt, the same token still cannot dispatch again.
-                let staged = staged_file(&task, content.as_bytes())?;
-                ensure_regular_file_or_missing(&task)?;
-                receipt.status = Attempted;
-                let mut previous_publication = receipts.publication.replace(Publication {
-                    token: op.token.clone(),
-                    digest: Sha256::digest(content.as_bytes()).into(),
-                    previous,
-                });
-                // Continue the chain only when the snapshot actually belongs to
-                // that publication. A manual edit starts a new baseline.
-                let detached = if previous_publication
-                    .as_ref()
-                    .is_some_and(|write| Some(write.digest) == previous_digest)
-                {
-                    receipts
-                        .superseded_publications
-                        .push(previous_publication.take().expect("matching publication"));
-                    None
-                } else {
-                    Some(std::mem::take(&mut receipts.superseded_publications))
-                };
-                op.save(&receipts)?;
-                if let Err(error) = publish_staged_file(staged, &task) {
-                    // The original task file is still in place. Restore the prior
-                    // token's ownership so its late rejection can still reconcile.
-                    let message = format!("Could not publish task.md: {error}");
-                    receipts.publication = match detached {
-                        Some(chain) => {
-                            receipts.superseded_publications = chain;
-                            previous_publication
-                        }
-                        None => receipts.superseded_publications.pop(),
-                    };
-                    if let Some(receipt) = receipts.sends.get_mut(&op.token) {
-                        receipt.status = NotSent;
-                        receipt.message = Some(message);
-                    }
-                    op.save(&receipts)?;
-                    return Err(error);
-                }
-                Ok(())
-            })
-            .await
-        }
-        .await;
-        if let Err(error) = result {
+        debug_assert_eq!(op_id, self.token);
+        if let Err(error) = self.publish_attempt().await {
             let message = error.detail.unwrap_or(error.message);
             self.not_sent(message.clone()).await;
             return Err(message);
@@ -591,7 +501,7 @@ impl PromptReceiptSink for GroupChatPrompt {
     }
 
     async fn received(&self, op_id: &str, via: ReceiptVia) {
-        debug_assert_eq!(self.operation.token, op_id);
+        debug_assert_eq!(op_id, self.token);
         let status = if via == ReceiptVia::PromptRejected {
             Rejected
         } else {
@@ -601,36 +511,30 @@ impl PromptReceiptSink for GroupChatPrompt {
     }
 
     async fn not_sent(&self, op_id: &str, reason: &str) {
-        debug_assert_eq!(self.operation.token, op_id);
+        debug_assert_eq!(op_id, self.token);
         GroupChatPrompt::not_sent(self, reason.to_owned()).await;
     }
 }
 
 impl Drop for GroupChatPrompt {
     fn drop(&mut self) {
-        // Last handle: the command was dropped before dispatch, or its
-        // connection ended. Keep the task file whenever delivery is uncertain.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let op = self.operation.clone();
-        let lease = self.lease.take();
+        let conn = self.db.clone();
+        let token = self.token.clone();
+        let room_id = self.room_id.clone();
         runtime.spawn(async move {
-            let room_id = op.room_id.clone();
             let result = async {
-                let lock = op.lock().await?;
-                run_blocking(move || {
-                    let _lock = lock;
-                    let result = op.resolve_locked(DeliveryUnknown, None, None);
-                    drop(lease);
-                    let _ = fs::remove_file(op.lease_file());
-                    result
-                })
-                .await
-            }
-            .await;
+                let tx = authority::writer(&conn).await?;
+                let mut receipts = read_receipts(&tx, &room_id).await?;
+                receipts.finish(&token, DeliveryUnknown, None);
+                write_receipts(&tx, &room_id, &receipts).await?;
+                tx.commit().await.map_err(DbError::from)?;
+                Ok::<_, AppCommandError>(())
+            }.await;
             if let Err(error) = result {
-                tracing::warn!(%room_id, %error, "Could not close group chat receipt");
+                tracing::warn!(%room_id, %error, "Could not finish group chat compatibility receipt");
             }
         });
     }
@@ -646,45 +550,80 @@ fn read_task(wiki: &Path) -> Result<Option<Vec<u8>>, DbError> {
         .transpose()
 }
 
+fn restore_task(
+    data_dir: &Path,
+    room: &GroupChatRoom,
+    rollback: Publication,
+    roots: Option<&[PathBuf]>,
+) -> Result<(), DbError> {
+    let dir = rooms_dir(data_dir, false)?;
+    let wiki = room_wiki_dir(&dir, room, false, roots)?;
+    let task = wiki.join(TASK_FILE);
+    let _guard = guard_parent(&task)?;
+    let Some(current) = read_task(&wiki)? else {
+        return Ok(());
+    };
+    if <[u8; 32]>::from(Sha256::digest(current)) == rollback.digest {
+        if let Some(previous) = rollback.previous {
+            atomic_write(&task, &previous)?;
+        } else {
+            fs::remove_file(task)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn group_chat_send_receipt(
+    conn: &DatabaseConnection,
     data_dir: PathBuf,
     room_id: String,
     client_message_id: String,
 ) -> Result<Option<GroupChatSendReceipt>, AppCommandError> {
-    let Some(dir) = run_blocking(move || missing(rooms_dir(&data_dir, false))).await? else {
+    authority::ensure(conn, &data_dir).await?;
+    reconcile_compat_sends(conn, &room_id).await?;
+    if let Some(receipt) = compatibility_receipt(conn, &room_id, &client_message_id).await? {
+        return Ok(Some(receipt));
+    }
+    let tx = conn.begin().await.map_err(DbError::from)?;
+    let Some(message) = timeline_user_message(&tx, &room_id, &client_message_id).await? else {
         return Ok(None);
     };
-    let op = Operation {
-        dir,
-        room_id,
-        token: client_message_id,
+    let rows = deliveries::Entity::find()
+        .filter(deliveries::Column::RoomId.eq(&room_id))
+        .filter(deliveries::Column::SourceMessageId.eq(&message.message_id))
+        .filter(deliveries::Column::RequestId.eq(&client_message_id))
+        .all(&tx)
+        .await
+        .map_err(DbError::from)?;
+    let [delivery] = rows.as_slice() else {
+        return Ok(None);
     };
-    let lock = match op.lock().await {
-        Err(error) if matches!(error.code, AppErrorCode::NotFound) => return Ok(None),
-        result => result?,
+    let Some(binding_id) = delivery.binding_id.as_ref() else {
+        return Ok(None);
     };
-    run_blocking(move || {
-        let _lock = lock;
-        let mut receipts = op.read()?;
-        let Some(receipt) = receipts.sends.get_mut(&op.token) else {
-            return Ok(None);
-        };
-        if matches!(receipt.status, Queued | Attempted) && !op.has_live_sender()? {
-            if receipt.status == Queued {
-                receipt.status = NotSent;
-                receipt.message = Some("The connection closed before writing the prompt".into());
-            } else {
-                receipt.status = DeliveryUnknown;
-            }
-            let receipt = receipt.clone();
-            receipts.keep_publication(&op.token);
-            op.save(&receipts)?;
-            let _ = fs::remove_file(op.lease_file());
-            return Ok(Some(receipt));
-        }
-        Ok(Some(receipt.clone()))
-    })
-    .await
+    let Some(binding) = sessions::Entity::find_by_id(binding_id)
+        .one(&tx)
+        .await
+        .map_err(DbError::from)?
+    else {
+        return Ok(None);
+    };
+    let status = match delivery.status.as_str() {
+        "queued" | "reserved" => Queued,
+        "sending" => Attempted,
+        "running" | "completed" => Received,
+        "rejected" | "rejected_budget" | "canceled_policy" => Rejected,
+        "canceled" | "not_sent" => NotSent,
+        "failed" if delivery.turn_key.is_none() => NotSent,
+        _ => DeliveryUnknown,
+    };
+    tx.commit().await.map_err(DbError::from)?;
+    Ok(Some(GroupChatSendReceipt {
+        conversation_id: binding.conversation_id,
+        connection_id: String::new(),
+        status,
+        message: delivery.reason_code.clone(),
+    }))
 }
 
 #[cfg(test)]
@@ -755,15 +694,104 @@ mod tests {
         }
 
         async fn receipt(&self, token: &str) -> GroupChatSendReceipt {
-            group_chat_send_receipt(self.data_dir.clone(), self.room.id.clone(), token.into())
-                .await
-                .unwrap()
-                .unwrap()
+            group_chat_send_receipt(
+                &self.db.conn,
+                self.data_dir.clone(),
+                self.room.id.clone(),
+                token.into(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
         }
 
         fn task(&self) -> String {
             fs::read_to_string(&self.task).unwrap()
         }
+
+        async fn send_timeline(
+            &self,
+            room: &GroupChatRoom,
+            token: &str,
+        ) -> Result<crate::models::group_chat::GroupChatSendResult, AppCommandError> {
+            super::super::timeline::send(
+                super::super::room_run::GroupChatRuntime {
+                    conn: self.db.conn.clone(),
+                    emitter: EventEmitter::Noop,
+                    manager: crate::acp::manager::ConnectionManager::new(),
+                    data_dir: self.data_dir.clone(),
+                    web: false,
+                },
+                crate::models::group_chat::GroupChatSendRequest {
+                    room_id: room.id.clone(),
+                    client_message_id: token.into(),
+                    text: "Timeline prompt".into(),
+                    mention_member_ids: vec![],
+                    blind: Some(false),
+                    expected_binding_rev: room.binding_rev.to_string(),
+                },
+                None,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn group_chat_team_compatibility_cannot_replay_a_timeline_token() {
+        let f = Fixture::new().await;
+        let room = authority::active_room(&f.db.conn, &f.room.id)
+            .await
+            .unwrap();
+        assert_eq!(room.mode, crate::models::group_chat::GroupChatMode::Team);
+        let token = "accepted-by-timeline";
+        f.send_timeline(&room, token).await.unwrap();
+
+        assert!(f
+            .register(token, "compat", "Timeline prompt")
+            .await
+            .is_none());
+        assert!(compatibility_receipt(&f.db.conn, &room.id, token)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!compat_send_in_use(&f.db.conn, &room.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn group_chat_team_send_entries_interlock_in_both_directions() {
+        let f = Fixture::new().await;
+        let room = authority::active_room(&f.db.conn, &f.room.id)
+            .await
+            .unwrap();
+        let token = "accepted-by-compat";
+        let prompt = f
+            .register(token, "compat", "Timeline prompt")
+            .await
+            .unwrap()
+            .receipt();
+        for status in [Queued, Attempted, Received] {
+            match status {
+                Attempted => prompt.attempted().await.unwrap(),
+                Received => prompt.received(ReceiptVia::PromptResponse).await,
+                _ => {}
+            }
+            assert_eq!(f.receipt(token).await.status, status);
+            assert_eq!(
+                f.send_timeline(&room, token).await.unwrap_err().code,
+                AppErrorCode::IdempotencyConflict
+            );
+        }
+        assert!(super::super::room_run::latest(&f.db.conn, &room.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let token = "accepted-by-timeline";
+        f.send_timeline(&room, token).await.unwrap();
+        assert!(f
+            .register(token, "compat", "Timeline prompt")
+            .await
+            .is_none());
     }
 
     #[tokio::test]
@@ -776,7 +804,8 @@ mod tests {
             members: Some(members),
             ..Default::default()
         };
-        update_room(
+        update_room_authoritative(
+            &f.db.conn,
             &f.data_dir,
             &f.room.id,
             update(vec![first.clone(), same_name.clone()]),
@@ -809,9 +838,14 @@ mod tests {
             .await
             .unwrap()
             .expect("a current member ID should be admitted");
-        update_room(&f.data_dir, &f.room.id, update(vec![same_name.clone()]))
-            .await
-            .unwrap();
+        update_room_authoritative(
+            &f.db.conn,
+            &f.data_dir,
+            &f.room.id,
+            update(vec![same_name.clone()]),
+        )
+        .await
+        .unwrap();
 
         assert!(register("valid-mention", vec![first.id.clone()], false)
             .await
@@ -835,10 +869,15 @@ mod tests {
                 .err()
                 .expect("stale member IDs must reject the whole send");
             assert!(matches!(error.code, AppErrorCode::InvalidInput));
-            assert!(group_chat_send_receipt(f.data_dir.clone(), f.room.id.clone(), token.into())
-                .await
-                .unwrap()
-                .is_none());
+            assert!(group_chat_send_receipt(
+                &f.db.conn,
+                f.data_dir.clone(),
+                f.room.id.clone(),
+                token.into()
+            )
+            .await
+            .unwrap()
+            .is_none());
         }
     }
 
@@ -1001,16 +1040,25 @@ mod tests {
         assert!(f.task().ends_with("initial"));
     }
 
+    async fn wait_for_receipt(f: &Fixture, token: &str, expected: GroupChatSendStatus) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while f.receipt(token).await.status != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
-    async fn group_chat_receipt_reconciles_an_abandoned_sender_after_restart() {
+    async fn group_chat_receipt_reconciles_a_dropped_sender() {
         let f = Fixture::new().await;
         let queued = f
             .register("abandoned-before-send", "conn1", "never written")
             .await
             .unwrap();
-        let mut queued = Arc::try_unwrap(queued).ok().unwrap();
-        // Closing the OS lease without running Drop models a process exit.
-        drop(queued.lease.take());
+        drop(queued);
+        wait_for_receipt(&f, "abandoned-before-send", NotSent).await;
         assert_eq!(f.receipt("abandoned-before-send").await.status, NotSent);
         assert_eq!(f.task(), INITIAL_TASK);
 
@@ -1022,8 +1070,8 @@ mod tests {
             .attempted("abandoned-after-attempt")
             .await
             .unwrap();
-        let mut attempted = Arc::try_unwrap(attempted).ok().unwrap();
-        drop(attempted.lease.take());
+        drop(attempted);
+        wait_for_receipt(&f, "abandoned-after-attempt", DeliveryUnknown).await;
         assert_eq!(
             f.receipt("abandoned-after-attempt").await.status,
             DeliveryUnknown

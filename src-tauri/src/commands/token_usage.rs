@@ -1435,6 +1435,7 @@ mod tests {
             summary: DbConversationSummary {
                 id: 1,
                 folder_id: 1,
+                sidebar_hidden: false,
                 title: None,
                 title_locked: false,
                 agent_type: crate::models::AgentType::Hermes,

@@ -2749,6 +2749,7 @@ pub struct SpawnSeed {
     /// Admission is checked at registration, where room deletion can see
     /// and cancel the connection before its handshake finishes.
     pub(crate) group_chat: Option<crate::group_chat::RoomAcpTarget>,
+    pub(crate) group_chat_predecessor: Option<String>,
     pub(crate) delegation: Option<Arc<crate::acp::delegation::ledger::DelegationAttempt>>,
 }
 
@@ -2838,6 +2839,10 @@ pub async fn spawn_agent_connection(
     // The personal agent's connection, the same way: its tool group is decided
     // by the injection below, which reads this.
     initial_state.personal_agent = seed.personal_agent;
+    initial_state.group_chat_predecessor = seed.group_chat_predecessor;
+    if let Some(target) = &seed.group_chat {
+        initial_state.selection_conversation_id = Some(target.conversation_id);
+    }
     if agent_type == AgentType::Pi {
         initial_state.pi_enabled_model_patterns =
             crate::commands::acp::pi_enabled_model_patterns_for_env(&runtime_env, &launch_cwd);
@@ -3075,10 +3080,9 @@ pub async fn spawn_agent_connection(
     // Insert the entry BEFORE spawning the background task so that a
     // fast-failing `run_connection` can never remove it before it was
     // inserted (would otherwise leak the entry).
-    let room_lock = match &seed.group_chat {
-        Some(target) => Some(target.lock_for_working_dir(Some(&launch_cwd)).await?),
-        None => None,
-    };
+    if let Some(target) = &seed.group_chat {
+        target.lock_for_working_dir(Some(&launch_cwd)).await?;
+    }
     let spawn_canceled = seed
         .delegation
         .as_ref()
@@ -3097,13 +3101,10 @@ pub async fn spawn_agent_connection(
                     .map_err(agent_client_protocol::Error::into_internal_error);
             }
             if let Some(target) = target {
-                let lock = target
+                target
                     .lock_for_working_dir(Some(&launch_cwd))
                     .await
                     .map_err(agent_client_protocol::Error::into_internal_error)?;
-                return Ok(crate::acp::prompt_receipt::DelegationHandoffGuard::room(
-                    lock,
-                ));
             }
             Ok(crate::acp::prompt_receipt::DelegationHandoffGuard::default())
         }
@@ -3131,7 +3132,6 @@ pub async fn spawn_agent_connection(
             child_identity,
         },
     );
-    drop(room_lock);
 
     // Fast cold-broker errors can arrive before the Web client subscribes.
     let (workbuddy_startup_tx, workbuddy_startup_rx) = if workbuddy_no_auto_launch == Some(true) {
@@ -10723,7 +10723,10 @@ async fn run_connection(
                 ).await?;
                 let preferred_mode_id =
                     mode_to_replay_after_gate(agent_type, preferred_mode_id.clone());
-                record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                let predecessor = state.write().await.group_chat_predecessor.take();
+                record_transcript_header_continuing(
+                    agent_type, &sid, &cwd.to_string_lossy(), predecessor.as_deref(),
+                ).await;
                 emit_with_state(
                     &state,
                     &emitter_clone,
@@ -15417,7 +15420,7 @@ fn is_agent_output_update(agent_type: AgentType, update: &SessionUpdate) -> bool
 
 /// Whether `update` is the agent echoing back a prompt that carried the
 /// operation frame of `op_id`.
-fn echoes_operation(update: &SessionUpdate, op_id: &str) -> bool {
+pub(crate) fn echoes_operation(update: &SessionUpdate, op_id: &str) -> bool {
     match update {
         SessionUpdate::UserMessageChunk(ContentChunk {
             content: ContentBlock::Text(text),
@@ -16294,7 +16297,7 @@ async fn run_conversation_loop(
                         if let Some(lease) = &mut workspace_lease {
                             lease.finish().await;
                         }
-                        receipt.finish_room_run("not_sent").await;
+                        receipt.finish_room_run("not_sent", None).await;
                         tracing::warn!(
                             "[ACP][{conn_id}] a prompt was not written: its sender withdrew it ({why})"
                         );
@@ -16330,17 +16333,10 @@ async fn run_conversation_loop(
                 if let Some(watch) = &agy_watch {
                     watch.refresh(state, emitter, false).await;
                 }
-                // Hold the final admission fence through the local projection and
-                // synchronous ACP handoff. A rejected turn never reaches either.
+                // Identify the driver before taking the final room write slot.
                 let handoff = async {
                     let guard = match &receipt {
-                        Some(receipt) => match &receipt.room_run {
-                            Some(run) => run
-                                .lock_handoff()
-                                .await
-                                .map(crate::acp::prompt_receipt::DelegationHandoffGuard::room),
-                            None => receipt.sink.delegation_handoff(None).await,
-                        },
+                        Some(receipt) => receipt.sink.delegation_handoff(None).await,
                         None => Ok(crate::acp::prompt_receipt::DelegationHandoffGuard::default()),
                     }?;
                     if let Some(lease) = &mut workspace_lease {
@@ -16358,7 +16354,7 @@ async fn run_conversation_loop(
                         }
                         if let Some(receipt) = &receipt {
                             receipt.not_sent(&error.to_string()).await;
-                            receipt.finish_room_run("not_sent").await;
+                            receipt.finish_room_run("not_sent", None).await;
                         }
                         emit_with_state(
                             state,
@@ -16395,66 +16391,98 @@ async fn run_conversation_loop(
                     }
                 };
 
-                // Broadcast the user's prompt to cross-client viewers BEFORE
-                // issuing the agent request. Emitting here (rather than at the
-                // manager enqueue site) guarantees its seq strictly precedes the
-                // turn's assistant/status events — viewers apply events in seq
-                // order, so otherwise the reply could render above the message.
-                // It also means a prompt that is never processed (rejected /
-                // dropped) broadcasts nothing. `apply_event` records it as
-                // `pending_user_message` so a client attaching mid-turn still
-                // renders the user turn from the snapshot.
-                if let Some((message_id, blocks)) = user_message {
-                    emit_with_state(state, emitter, AcpEvent::UserMessage { message_id, blocks })
-                        .await;
-                }
-
-                // Stamp the journal's turn start AFTER the `UserMessage`
-                // broadcast: `apply_in_flight_message_id`'s recency gate
-                // compares parsed user-turn timestamps — which the journal
-                // upgrade rewrites to this stamp — against the broadcast's
-                // application instant (`pending_user_message_started_at`,
-                // stored at millisecond precision for exactly this
-                // comparison). `emit_with_state` applies the event before
-                // returning, so this stamp is never earlier than the gate's
-                // threshold and the in-flight user turn stays stampable in
-                // the journal-written-but-turn-still-pending window.
-                let mut turn_timing_probe = turn_timing_prep.map(|(prompt_sha, ord)| {
-                    (crate::turn_timings::now_epoch_ms(), prompt_sha, ord)
+                let remote_control = remote_control_command(agent_type, &prompt_blocks);
+                let transcript_blocks = transcript_dir_for(agent_type).map(|_| prompt_blocks.clone());
+                let room_fence = match &receipt {
+                    Some(receipt) if receipt.sink.timeline_hook().is_some() => {
+                        receipt.sink.timeline_hook().expect("delivery hook").fence("sending").await.map(Some)
+                    }
+                    Some(receipt) if receipt.room_run.is_some() => {
+                        receipt.room_run.as_ref().expect("room run").lock_handoff().await.map(Some)
+                    }
+                    Some(receipt) => receipt.sink.room_handoff_fence().await,
+                    None => Ok(None),
+                };
+                let room_fence = room_fence.and_then(|fence| {
+                    if group_prompt && cx.is_incoming_closed() {
+                        Err(crate::app_error::AppCommandError::task_execution_failed(
+                            "The connection closed before writing the prompt",
+                        ))
+                    } else {
+                        Ok(fence)
+                    }
                 });
-
-                // Record the prompt BEFORE sending, so the transcript's line
-                // order matches the wire order even if the agent replies
-                // instantly — and awaited, so the replay gate can never see
-                // this conversation as transcript-less (see `record_prompt`).
-                record_prompt(agent_type, &sid.0, &prompt_blocks).await;
-                prompted = true;
-                // claude-agent-acp answers a `/remote-control` prompt itself;
-                // its reply says whether Remote Control is on.
-                cb_state.claude_remote_control = remote_control_command(agent_type, &prompt_blocks);
-                let turn_started_at_ms = crate::acp_transcript::now_epoch_ms();
-                let prompt_request = PromptRequest::new(sid.clone(), prompt_blocks);
-                // Snapshot the stderr write position BEFORE the request is
-                // dispatched. An agent that fails the moment the prompt lands
-                // (bad credentials, unknown model) prints its error almost
-                // immediately; marking after dispatch would race those lines
-                // out of "this turn" and demote the most relevant evidence to a
-                // stale-looking `recent` fallback.
+                let room_fence = match room_fence {
+                    Ok(fence) => fence,
+                    Err(error) => {
+                        drop(guard);
+                        if let Some(lease) = &mut workspace_lease { lease.finish().await; }
+                        if let Some(receipt) = &receipt {
+                            receipt.not_sent(&error.to_string()).await;
+                            receipt.finish_room_run("not_sent", None).await;
+                        }
+                        drain_permissions_then_emit(perms, state, emitter, AcpEvent::TurnComplete {
+                            session_id: sid.0.to_string(), stop_reason: "rejected".into(), agent_type: agent_type.to_string(),
+                        }).await;
+                        emit_with_state(state, emitter, AcpEvent::StatusChanged { status: ConnectionStatus::Connected }).await;
+                        continue;
+                    }
+                };
+                // Capture diagnostics immediately before publishing to ACP.
                 let stderr_mark = stderr_tail.mark();
-                // Use Box::pin (heap) instead of tokio::pin! (stack) so the
-                // future can be moved into a background task on cancel.
-                let prepared = cx.prepare_request_to(Agent, prompt_request);
-                if let Some(lease) = &mut workspace_lease {
-                    lease.handed_off();
+                let turn_started_at_ms = crate::acp_transcript::now_epoch_ms();
+                let prepared = cx.prepare_request_to(Agent, PromptRequest::new(sid.clone(), prompt_blocks));
+                let mut response = Box::pin(prepared.block_task());
+                // The SDK queues synchronously and returns immediate local
+                // publication errors through the response future.
+                let first = futures::FutureExt::now_or_never(response.as_mut());
+                let early_error = first.as_ref().and_then(|result| result.as_ref().err());
+                let local_refusal = early_error.is_some_and(prompt_failed_before_publication);
+                let project_prompt = !local_refusal
+                    && !(group_prompt && early_error.is_some_and(lost_the_connection));
+                if !local_refusal {
+                    if let Some(lease) = &mut workspace_lease {
+                        lease.handed_off();
+                    }
                 }
-                let mut prompt_response = Box::pin(prepared.block_task());
-                if let Some(run) = receipt
-                    .as_ref()
-                    .and_then(|receipt| receipt.room_run.as_ref())
-                {
-                    run.handed_off();
+                let mut prompt_response = Box::pin(async move {
+                    match first {
+                        Some(result) => result,
+                        None => response.await,
+                    }
+                });
+                if let Some(fence) = room_fence {
+                    // block_task publishes synchronously to the local ACP transport.
+                    // Release SQLite before awaiting any peer response.
+                    if let Err(error) = fence.commit().await {
+                        tracing::warn!(%error, "Group chat handoff fence release failed");
+                    }
+                }
+                if !local_refusal {
+                    if let Some(run) = receipt.as_ref().and_then(|receipt| receipt.room_run.as_ref()) {
+                        run.handed_off();
+                    }
                 }
                 drop(guard);
+                let mut turn_timing_probe = None;
+                if project_prompt {
+                    // This driver processes the response and its notifications
+                    // below, after projecting and recording the user message.
+                    if let Some((message_id, blocks)) = user_message {
+                        emit_with_state(state, emitter, AcpEvent::UserMessage { message_id, blocks })
+                            .await;
+                    }
+                    // The journal's timestamp must be no earlier than the
+                    // pending UserMessage timestamp set by emit_with_state.
+                    turn_timing_probe = turn_timing_prep.map(|(prompt_sha, ord)| {
+                        (crate::turn_timings::now_epoch_ms(), prompt_sha, ord)
+                    });
+                    if let Some(blocks) = transcript_blocks {
+                        record_prompt(agent_type, &sid.0, &blocks).await;
+                    }
+                    prompted = true;
+                    cb_state.claude_remote_control = remote_control;
+                }
                 let mut tracked_terminal_tool_calls: HashMap<String, TrackedTerminalToolCall> =
                     HashMap::new();
                 let mut terminal_poll_interval = tokio::time::interval(
@@ -16701,6 +16729,10 @@ async fn run_conversation_loop(
                             } else if let Err(e) = MatchDispatch::new(dispatch)
                                 .if_notification(
                                     async |notif: SessionNotification| {
+                                        let delivery = receipt.as_ref().and_then(|receipt| receipt.sink.timeline_hook());
+                                        if let Some(delivery) = delivery.filter(|_| is_agent_output_update(agent_type, &notif.update)) {
+                                            delivery.note_output_activity();
+                                        }
                                         // The agent echoing this prompt back
                                         // with its operation frame is proof
                                         // it got it.
@@ -16717,6 +16749,7 @@ async fn run_conversation_loop(
                                         // function so this closure is
                                         // infallible by construction —
                                         // see `handle_turn_notification`.
+                                        let stream_text = matches!(&notif.update, SessionUpdate::AgentMessageChunk(_));
                                         handle_turn_notification(
                                             notif,
                                             agent_type,
@@ -16731,6 +16764,10 @@ async fn run_conversation_loop(
                                             &mut probe,
                                         )
                                         .await;
+                                        if let Some(delivery) = delivery.filter(|_| stream_text) {
+                                            let snapshot = st.read().await;
+                                            delivery.preview(|| snapshot.group_chat_reply());
+                                        }
                                         Ok(())
                                     },
                                 )
@@ -16793,8 +16830,9 @@ async fn run_conversation_loop(
                                 report_prompt_receipt_response(receipt, &prompt_result, group_prompt)
                                     .await;
                             }
+                            let timeline = receipt.as_ref().is_some_and(|r| r.sink.timeline_hook().is_some());
                             if let Some(lease) = &mut workspace_lease {
-                                if prompt_result.as_ref().err().is_none_or(|error| !prompt_rejection_is_terminal(error)) {
+                                if !timeline && prompt_result.as_ref().err().is_none_or(|error| !prompt_rejection_is_terminal(error)) {
                                     lease.finish().await;
                                 }
                             }
@@ -16868,21 +16906,24 @@ async fn run_conversation_loop(
                                     // ended here, and omitting it would leave the
                                     // history parser reading the next prompt as a
                                     // continuation of this one.
-                                    record_turn_end(
-                                        agent_type,
-                                        &sid.0,
-                                        reason_str,
-                                        turn_started_at_ms,
-                                        current_session_model_id(state).await,
-                                        None,
-                                        zcode_turn.metrics(),
-                                    )
-                                    .await;
+                                    if project_prompt {
+                                        record_turn_end(
+                                            agent_type,
+                                            &sid.0,
+                                            reason_str,
+                                            turn_started_at_ms,
+                                            current_session_model_id(state).await,
+                                            None,
+                                            zcode_turn.metrics(),
+                                        )
+                                        .await;
+                                    }
                                     // Same wedge guard as the normal turn exit
                                     // below — see there for why the drain and the
                                     // event must share one critical section.
                                     if let Some(receipt) = &receipt {
-                                        receipt.finish_room_run(reason_str).await;
+                                        let lease = if timeline { workspace_lease.take() } else { None };
+                                        receipt.finish_room_turn(reason_str, None, lease).await;
                                     }
                                     drain_permissions_then_emit(
                                         perms,
@@ -17039,7 +17080,20 @@ async fn run_conversation_loop(
                                 watch.before_turn_complete(state, emitter).await;
                             }
                             if let Some(receipt) = &receipt {
-                                receipt.finish_room_run(reason_str).await;
+                                let body = if timeline {
+                                    Some(state.read().await.group_chat_reply())
+                                } else {
+                                    None
+                                };
+                                let receipt_reason = if timeline
+                                    && terminal_failure.as_ref().is_some_and(|record| record.severity == "error")
+                                {
+                                    "terminal_agent_failure"
+                                } else {
+                                    reason_str
+                                };
+                                let lease = if timeline { workspace_lease.take() } else { None };
+                                receipt.finish_room_turn(receipt_reason, body, lease).await;
                             }
                             // The turn is over, so any card still parked here
                             // is moot — `TurnComplete` clears
@@ -17470,10 +17524,10 @@ async fn run_conversation_loop(
                                         if let Some(answered) = answered {
                                             let _ = answered.send(tokio::time::Instant::now());
                                         }
-                                        if let Some(lease) = &mut workspace_lease {
-                                            if answer.as_ref().err().is_none_or(|error| !prompt_rejection_is_terminal(error)) {
-                                                lease.finish().await;
-                                            }
+                                        let release = answer.as_ref().err().is_none_or(|error| !prompt_rejection_is_terminal(error));
+                                        let timeline = receipt.as_ref().is_some_and(|r| r.sink.timeline_hook().is_some());
+                                        if release && !timeline {
+                                            if let Some(lease) = &mut workspace_lease { lease.finish().await; }
                                         }
                                         // The cancelled turn's answer is still
                                         // the agent's answer to this request.
@@ -17486,9 +17540,20 @@ async fn run_conversation_loop(
                                             // TurnComplete is projected eagerly on
                                             // Cancel. Only a reply or confirmed
                                             // teardown releases the durable round.
-                                            if answer.is_ok() {
-                                                receipt.finish_room_run("cancelled").await;
+                                            let canceled = group_prompt && answer.as_ref().is_err_and(|error| {
+                                                error.code == agent_client_protocol::schema::v1::ErrorCode::RequestCancelled
+                                            });
+                                            if answer.is_ok() || canceled {
+                                                let lease = if release && timeline { workspace_lease.take() } else { None };
+                                                if release {
+                                                    receipt.finish_room_turn("cancelled", None, lease).await;
+                                                } else {
+                                                    receipt.finish_room_run("cancelled", None).await;
+                                                }
                                             }
+                                        }
+                                        if release && timeline {
+                                            if let Some(lease) = &mut workspace_lease { lease.finish().await; }
                                         }
                                     });
                                     break;
@@ -54406,10 +54471,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_final_handoff_leaves_no_user_event_or_transcript_prompt() {
-        use crate::acp::prompt_receipt::{
-            DelegationHandoffGuard, PromptReceipt, PromptReceiptSink, ReceiptVia,
-        };
+    async fn group_chat_rejected_final_handoff_leaves_no_user_event_or_transcript_prompt() {
+        use crate::acp::prompt_receipt::{PromptReceipt, PromptReceiptSink, ReceiptVia};
         use crate::app_error::{AppCommandError, AppErrorCode};
 
         struct StoppedRoom;
@@ -54421,10 +54484,9 @@ mod tests {
             async fn received(&self, _: &str, _: ReceiptVia) {
                 panic!("prompt was refused");
             }
-            async fn delegation_handoff(
+            async fn room_handoff_fence(
                 &self,
-                _: Option<(i32, String)>,
-            ) -> Result<DelegationHandoffGuard, AppCommandError> {
+            ) -> Result<Option<sea_orm::DatabaseTransaction>, AppCommandError> {
                 Err(AppCommandError::new(
                     AppErrorCode::RoomStopping,
                     "Round is stopping",

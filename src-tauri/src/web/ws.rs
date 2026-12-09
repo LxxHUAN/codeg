@@ -106,6 +106,7 @@ async fn handle_ws_connection(
     let (sink, stream) = socket.split();
     let manager = &state.connection_manager;
     let metrics = state.acp_event_bus.metrics();
+    let app = &state;
     drive_connection(
         sink,
         stream,
@@ -113,6 +114,8 @@ async fn handle_ws_connection(
         &shutdown_signal,
         mpsc::channel(OUTBOUND_CAPACITY),
         |id, connection, seq| async move {
+            crate::group_chat::timeline::authorize_web_connection(app, &connection)
+                .await.map_err(|_| DetachReason::ConnectionGone)?;
             let outcome = ws_attach::handle_attach(manager, metrics, id, connection, seq).await?;
             Ok((outcome, metrics.clone()))
         },

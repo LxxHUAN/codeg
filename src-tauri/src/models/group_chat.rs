@@ -61,6 +61,8 @@ pub struct GroupChatRoom {
     pub collab_rules: Option<String>,
     pub max_rounds: u8,
     pub single_exec_policy: SingleExecPolicy,
+    #[serde(default)]
+    pub blind_default: bool,
     pub workbuddy_team_id: Option<String>,
     pub conversation_id: Option<i32>,
     #[serde(default)]
@@ -105,6 +107,122 @@ pub struct GroupChatRunControlRequest {
     pub run_id: String,
     pub generation: String,
     pub request_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatSendRequest {
+    pub room_id: String,
+    pub client_message_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub mention_member_ids: Vec<String>,
+    pub blind: Option<bool>,
+    pub expected_binding_rev: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatContinueRequest {
+    #[serde(flatten)]
+    pub send: GroupChatSendRequest,
+    pub previous_run_id: String,
+    pub expected_state_rev: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatListMessagesRequest {
+    pub room_id: String,
+    pub after_seq: Option<String>,
+    pub limit: Option<u32>,
+    pub known_state_rev: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatSendResult {
+    pub message_id: String,
+    pub seq: String,
+    pub run_id: String,
+    pub generation: String,
+    pub state_rev: String,
+    pub deliveries: Vec<GroupChatDelivery>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatDelivery {
+    pub receipt_id: String,
+    pub run_id: String,
+    pub target_member_id: String,
+    pub request_id: String,
+    pub status: String,
+    pub reason_code: Option<String>,
+    pub turn_key: Option<String>,
+    pub binding_rev: String,
+    pub session_epoch: Option<String>,
+    pub context_from_seq: Option<String>,
+    pub context_through_seq: Option<String>,
+    pub trigger_seq: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_prompts: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatTimelineMessage {
+    pub message_id: String,
+    pub room_id: String,
+    pub run_id: String,
+    pub round_no: String,
+    pub seq: String,
+    pub visibility: String,
+    pub sender_kind: String,
+    pub member_id: Option<String>,
+    pub sender_snapshot: serde_json::Value,
+    pub agent_type: Option<String>,
+    pub kind: String,
+    pub body_md: String,
+    pub mention_member_ids: Vec<String>,
+    pub source_conversation_id: Option<i32>,
+    pub source_turn_key: Option<String>,
+    pub reply_to_seq: Option<String>,
+    pub artifact_ref: Option<String>,
+    pub task_id: Option<String>,
+    pub client_message_id: Option<String>,
+    pub created_at: String,
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatTimelineControl {
+    #[serde(flatten)]
+    pub round: GroupChatRunStatus,
+    pub blind_state: String,
+    pub blind_deadline_at: Option<String>,
+    pub blind_completed: u64,
+    pub blind_total: u64,
+    pub deliveries: Vec<GroupChatDelivery>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatTimelinePage {
+    pub items: Vec<GroupChatTimelineMessage>,
+    pub next_after_seq: String,
+    pub has_more: bool,
+    pub last_public_seq: String,
+    pub state_rev: String,
+    pub binding_rev: String,
+    pub control_state: Option<GroupChatTimelineControl>,
+    pub legacy_history_ref: Option<serde_json::Value>,
+    pub shared_directory: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reset_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -176,7 +294,7 @@ pub struct RebindGroupChatFolderResponse {
     pub room: GroupChatRoom,
 }
 
-mod decimal_revision {
+pub(crate) mod decimal_revision {
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
     #[derive(Deserialize)]
@@ -222,6 +340,8 @@ pub struct GroupChatSendReceipt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateGroupChatRoomRequest {
+    #[serde(default)]
+    pub blind_default: bool,
     pub title: String,
     pub mode: GroupChatMode,
     pub lead: GroupMemberSpec,
@@ -240,6 +360,8 @@ pub struct CreateGroupChatRoomRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateGroupChatRoomRequest {
+    #[serde(default)]
+    pub blind_default: Option<bool>,
     pub title: Option<String>,
     pub max_rounds: Option<u8>,
     pub single_exec_policy: Option<SingleExecPolicy>,

@@ -1,15 +1,26 @@
-use super::room_run::GroupChatRuntime;
-use super::*;
+use serde::Serialize;
+
+use super::{authority::sql, room_run::GroupChatRuntime, *};
 use crate::{
     acp::manager::ConnectionManager,
     commands::{canvas, conversations},
     db::entities::{
         folder::{self, FolderKind},
-        group_chat_room_state,
+        group_chat_room_state as states, room_member_session,
     },
-    models::group_chat::{GroupChatDeleteCleanup, GroupChatScratchCleanup},
+    models::group_chat::GroupChatScratchCleanup,
     web::event_bridge::emit_event,
 };
+
+#[derive(Serialize, Deserialize)]
+enum Cleanup {
+    Conversation {
+        id: i32,
+        scratch: Option<GroupChatScratchCleanup>,
+    },
+    InternalWiki,
+    Finalize,
+}
 
 pub(crate) async fn resume_pending_deletions(
     conn: DatabaseConnection,
@@ -17,58 +28,32 @@ pub(crate) async fn resume_pending_deletions(
     manager: ConnectionManager,
     data_dir: PathBuf,
 ) {
-    let dir = data_dir.clone();
-    let rooms = match run_blocking(move || list_rooms(&dir)).await {
-        Ok(rooms) => rooms,
-        Err(error) => {
-            tracing::warn!(%error, "Could not list group chats to resume pending deletions");
-            return;
-        }
+    let runtime = GroupChatRuntime {
+        conn,
+        emitter,
+        manager,
+        data_dir,
+        web: false,
     };
-    for room in rooms.into_iter().filter(|room| room.deleting) {
-        let id = room.id;
-        let mut io_errors = 0;
-        if let Err(error) = delete_room_with_cleanup(
-            conn.clone(),
-            emitter.clone(),
-            manager.clone_ref(),
-            data_dir.clone(),
-            id.clone(),
-        )
-        .await
-        {
-            if retry_cleanup(&error, &mut io_errors) {
-                let runtime = GroupChatRuntime {
-                    conn: conn.clone(),
-                    emitter: emitter.clone(),
-                    manager: manager.clone_ref(),
-                    data_dir: data_dir.clone(),
-                    web: false,
-                };
-                tokio::spawn(async move {
-                    let mut delay = DELETE_RETRY_DELAY;
-                    loop {
-                        wait_to_retry(&mut delay).await;
-                        match delete_room_inner(runtime.clone(), id.clone()).await {
-                            Ok(()) => break,
-                            Err(error) if matches!(error.code, AppErrorCode::RoomDeleting) => break,
-                            Err(error) if retry_cleanup(&error, &mut io_errors) => {
-                                tracing::debug!(room_id = %id, %error, ?delay, "Group chat deletion waiting to resume");
-                            }
-                            Err(error) => {
-                                tracing::warn!(room_id = %id, %error, "Could not resume pending group chat deletion");
-                                break;
-                            }
-                        }
-                    }
-                });
-            } else if !matches!(error.code, AppErrorCode::RoomDeleting) {
-                tracing::warn!(room_id = %id, %error, "Could not resume pending group chat deletion");
+    let result = async {
+        authority::ensure(&runtime.conn, &runtime.data_dir).await?;
+        let rows = states::Entity::find().filter(states::Column::Lifecycle.eq("deleting"))
+            .all(&runtime.conn).await.map_err(DbError::from)?;
+        for row in rows {
+            if let Err(error) = delete_room_inner(runtime.clone(), row.room_id.clone()).await {
+                if !matches!(error.code, AppErrorCode::RoomDeleting) {
+                    tracing::warn!(room_id = %row.room_id, %error, "Could not resume group chat deletion");
+                }
             }
         }
+        Ok::<_, AppCommandError>(())
+    }.await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "Could not list pending group chat deletions");
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn delete_room_with_cleanup(
     conn: DatabaseConnection,
     emitter: EventEmitter,
@@ -93,38 +78,30 @@ pub(super) async fn delete_room(
     runtime: GroupChatRuntime,
     id: String,
 ) -> Result<(), AppCommandError> {
-    // A window closing or a lost HTTP response must not cancel cleanup.
     tokio::spawn(delete_room_inner(runtime, id))
         .await
         .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?
 }
 
 async fn delete_room_inner(runtime: GroupChatRuntime, id: String) -> Result<(), AppCommandError> {
-    let Some((dir, cleanup, lease)) =
-        begin_delete(&runtime.conn, &runtime.data_dir, &id, runtime.web).await?
-    else {
+    if !mark_deleting(&runtime, &id).await? {
         return Ok(());
-    };
-
+    }
     let mut io_errors = 0;
-    match finish_delete(&runtime, &dir, &id, &cleanup).await {
+    match finish_delete(&runtime, &id).await {
         Err(error) if retry_cleanup(&error, &mut io_errors) => {
-            if !matches!(error.code, AppErrorCode::RoomStopping) {
-                tracing::warn!(room_id = %id, %error, "Group chat deletion will retry in the background");
-            }
             tokio::spawn(async move {
-                // Keep the original cleanup lease while the caller sees 409.
-                let _lease = lease;
-                let mut delay = DELETE_RETRY_DELAY;
+                let mut delay = Duration::from_millis(400);
                 loop {
-                    wait_to_retry(&mut delay).await;
-                    match finish_delete(&runtime, &dir, &id, &cleanup).await {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                    match finish_delete(&runtime, &id).await {
                         Ok(()) => break,
                         Err(error) if retry_cleanup(&error, &mut io_errors) => {
-                            tracing::debug!(room_id = %id, %error, ?delay, "Group chat deletion still pending");
+                            tracing::debug!(room_id = %id, %error, "Group chat deletion is pending");
                         }
                         Err(error) => {
-                            tracing::warn!(room_id = %id, %error, "Background group chat deletion failed");
+                            tracing::warn!(room_id = %id, %error, "Could not finish group chat deletion");
                             break;
                         }
                     }
@@ -137,7 +114,10 @@ async fn delete_room_inner(runtime: GroupChatRuntime, id: String) -> Result<(), 
 }
 
 fn retry_cleanup(error: &AppCommandError, io_errors: &mut u32) -> bool {
-    *io_errors = if matches!(error.code, AppErrorCode::IoError) {
+    *io_errors = if matches!(
+        error.code,
+        AppErrorCode::IoError | AppErrorCode::DatabaseError
+    ) {
         *io_errors + 1
     } else {
         0
@@ -151,19 +131,82 @@ fn retry_cleanup(error: &AppCommandError, io_errors: &mut u32) -> bool {
     }
 }
 
-const DELETE_RETRY_DELAY: Duration = Duration::from_millis(400);
-
-async fn wait_to_retry(delay: &mut Duration) {
-    tokio::time::sleep(*delay).await;
-    *delay = (*delay * 2).min(Duration::from_secs(5));
+async fn mark_deleting(runtime: &GroupChatRuntime, id: &str) -> Result<bool, AppCommandError> {
+    let GroupChatRuntime {
+        conn,
+        data_dir,
+        web,
+        ..
+    } = runtime;
+    authority::ensure(conn, data_dir).await?;
+    let state = match authority::state_row(conn, id).await {
+        Ok(state) => state,
+        Err(error)
+            if matches!(error.code, AppErrorCode::NotFound)
+                && can_replay_delete(conn, data_dir, id, *web).await? =>
+        {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    };
+    if state.lifecycle == "deleted" {
+        return if can_replay_delete(conn, data_dir, id, *web).await? {
+            Ok(false)
+        } else {
+            Err(command_error(room_not_found(id)))
+        };
+    }
+    if state.lifecycle == "rebinding" {
+        return Err(AppCommandError::new(
+            AppErrorCode::RoomRebinding,
+            "Group chat project switch is in progress",
+        ));
+    }
+    let room = authority::from_state(conn, state).await?;
+    let paths = binding::web_room_project_paths(conn, &room).await?;
+    let approved_roots = if *web {
+        let roots = project::registered_project_roots(conn).await?;
+        project::authorize_web_projects(&roots, paths.clone(), Some(data_dir))
+            .await
+            .map_err(|_| command_error(room_not_found(id)))?;
+        Some(roots)
+    } else {
+        None
+    };
+    let encoded = serde_json::to_string(&paths)
+        .map_err(io::Error::from)
+        .map_err(AppCommandError::io)?;
+    let tx = authority::writer(conn).await?;
+    let current = authority::state_row(&tx, id).await?;
+    if current.lifecycle == "deleted" {
+        return Ok(false);
+    }
+    let current_room = authority::from_state(&tx, current.clone()).await?;
+    binding::check_binding_rev(&current_room, room.binding_rev)?;
+    if let Some(approved_roots) = approved_roots {
+        if project::registered_project_roots(&tx).await? != approved_roots
+            || binding::web_room_project_paths(&tx, &current_room).await? != paths
+        {
+            return Err(command_error(room_not_found(id)));
+        }
+    }
+    if current.lifecycle == "active" || current.delete_projects_json.is_none() {
+        tx.execute(sql(
+            "UPDATE group_chat_room_state SET lifecycle = 'deleting',
+             delete_projects_json = COALESCE(delete_projects_json, ?),
+             state_rev = state_rev + 1, updated_at = ? WHERE room_id = ?",
+            [encoded.into(), timestamp(Utc::now()).into(), id.into()],
+        ))
+        .await
+        .map_err(DbError::from)?;
+        authority::bump_projection(&tx).await?;
+    }
+    tx.commit().await.map_err(DbError::from)?;
+    authority::project_best_effort(conn, data_dir).await;
+    Ok(true)
 }
 
-async fn finish_delete(
-    runtime: &GroupChatRuntime,
-    dir: &Path,
-    id: &str,
-    cleanup: &GroupChatDeleteCleanup,
-) -> Result<(), AppCommandError> {
+async fn finish_delete(runtime: &GroupChatRuntime, id: &str) -> Result<(), AppCommandError> {
     let GroupChatRuntime {
         conn,
         emitter,
@@ -171,139 +214,202 @@ async fn finish_delete(
         data_dir,
         ..
     } = runtime;
-    let (_, lock) = lock_registered_room(data_dir, id).await?;
-    let room = read_room(dir, id).await?;
-    if !owns_cleanup(&room, &cleanup.operation_id) {
+    let state = authority::state_row(conn, id).await?;
+    if state.lifecycle == "deleted" {
+        return Ok(());
+    }
+    super::room_run::drain_deleted_room(runtime, id).await?;
+    authority::reap_wiki_use(conn, id).await?;
+    let room = authority::from_state(conn, state).await?;
+    let owned = owned_rows(conn, id).await?;
+    // All the room gates are already closed. Await foreign work and drivers
+    // with no SQLite writer transaction open.
+    for row in &owned {
+        manager.disconnect_by_conversation_id(row.id).await;
+    }
+    authority::reap_activity(conn, id).await?;
+    let data = data_dir.clone();
+    let legacy_room = room.clone();
+    let internal_wiki = run_blocking(move || {
+        let Some(dir) = missing(rooms_dir(&data, false))? else {
+            return Ok(false);
+        };
+        Ok(internal_legacy_room_dir(&dir, &legacy_room).is_some())
+    })
+    .await?;
+    let tx = authority::writer(conn).await?;
+    let current = authority::state_row(&tx, id).await?;
+    if current.lifecycle == "deleted" {
+        return Ok(());
+    }
+    if current.lifecycle != "deleting" || current.binding_rev != room.binding_rev {
         return Err(command_error(DbError::GroupChatSessionChanged));
     }
-    remember_delete_scope(conn, &room, cleanup.conversation_id).await?;
-    super::room_run::drain_deleted_room(runtime, id, lock).await?;
-
-    // Disconnect and receipt settlement can themselves need .room.
-    if let Some(cid) = cleanup.conversation_id {
-        // A retry may arrive after the user explicitly restored the row.
-        if owned_acp_target(conn, data_dir, cid)
-            .await?
-            .is_some_and(|target| target.room_id == id)
-        {
-            manager.disconnect_by_conversation_id(cid).await;
-        }
-        if conversation_service::soft_delete_group_owned(conn, cid, id).await? {
-            conversations::emit_conversation_deleted(emitter, cid);
-            conversations::cleanup_tabs_for_deleted_conversation(emitter, conn, cid, Some(id))
-                .await?;
-            canvas::cleanup_canvas_for_deleted_conversation(emitter, conn, cid, Some(id)).await?;
-            if let Some(scratch) = cleanup.scratch.clone() {
-                cleanup_scratch(conn, data_dir.clone(), scratch).await?;
-            }
-        } else {
-            tracing::info!(room_id = %id, conversation_id = cid, "Group chat conversation ownership was released");
-        }
+    if authority::wiki_in_use(&tx, id).await? {
+        return Err(command_error(DbError::RoomLockTimeout));
     }
-    if cleanup.legacy_collab {
-        let dir = dir.to_owned();
-        let id = id.to_owned();
-        run_blocking(move || {
-            let _parent = guard_directory(&dir)?;
-            let relative = single_component(&id)?;
-            missing((|| {
-                let path = checked_dir(&dir, &relative, false)?;
-                fs::remove_dir_all(path).map_err(DbError::from)
-            })())?;
-            Ok(())
-        })
-        .await?;
+    if authority::activity_in_use(&tx, id).await?
+        || super::room_run::open_run(&tx, id)
+            .await
+            .map_err(DbError::from)?
+            .is_some()
+    {
+        return Err(AppCommandError::new(
+            AppErrorCode::RoomStopping,
+            "Group chat rounds are still stopping",
+        ));
     }
-    let after_cleanup = |mut error: AppCommandError| {
-        if matches!(error.code, AppErrorCode::RoomLockTimeout) {
-            error.retryable = Some(false);
-        }
-        error
+    let cleanup = if current.pending_cleanup_json == "[]" {
+        persist_batch_cleanup(&tx, id, internal_wiki).await?
+    } else {
+        serde_json::from_str(&current.pending_cleanup_json)
+            .map_err(|_| AppCommandError::database_error("Invalid group chat cleanup manifest"))?
     };
-    let (_, _room_lock) = lock_registered_room(data_dir, id)
-        .await
-        .map_err(after_cleanup)?;
-    let id = id.to_owned();
-    let operation_id = cleanup.operation_id.clone();
-    with_registry(dir, move |dir| {
-        let mut rooms = load_rooms(dir)?;
-        if let Some(index) = rooms.iter().position(|room| room.id == id) {
-            let room = &rooms[index];
-            if !owns_cleanup(room, &operation_id) {
-                return Err(DbError::GroupChatSessionChanged);
+    tx.commit().await.map_err(DbError::from)?;
+    for item in cleanup {
+        match item {
+            Cleanup::Conversation { id: cid, scratch } => {
+                // Each cleanup helper independently rechecks deleted ownership.
+                let still_owned = conversation::Entity::find_by_id(cid)
+                    .filter(conversation::Column::GroupRoomId.eq(id))
+                    .filter(conversation::Column::DeletedAt.is_not_null())
+                    .one(conn)
+                    .await
+                    .map_err(DbError::from)?
+                    .is_some();
+                if still_owned {
+                    conversations::emit_conversation_deleted(emitter, cid);
+                }
+                conversations::cleanup_tabs_for_deleted_conversation(emitter, conn, cid, Some(id))
+                    .await?;
+                canvas::cleanup_canvas_for_deleted_conversation(emitter, conn, cid, Some(id))
+                    .await?;
+                if let Some(scratch) = scratch {
+                    cleanup_scratch(conn, data_dir.clone(), scratch).await?;
+                }
             }
-            rooms.remove(index);
-            save_rooms(dir, &rooms)?;
+            Cleanup::InternalWiki => {
+                let data = data_dir.clone();
+                let id = id.to_owned();
+                run_blocking(move || {
+                    let Some(dir) = missing(rooms_dir(&data, false))? else {
+                        return Ok(());
+                    };
+                    remove_internal_wiki(&dir, &id)
+                })
+                .await?;
+            }
+            Cleanup::Finalize => {}
         }
-        Ok(())
-    })
-    .await
-    .map_err(after_cleanup)?;
-    // The shared event invalidates the list without carrying room identifiers.
-    emit_event(emitter, "group-chat://rooms-changed", ());
+    }
+    let tx = authority::writer(conn).await?;
+    let now = timestamp(Utc::now());
+    let changed = tx
+        .execute(sql(
+            "UPDATE group_chat_room_state SET lifecycle = 'deleted', pending_cleanup_json = '[]',
+            deleted_at = ?, updated_at = ?, state_rev = state_rev + 1
+         WHERE room_id = ? AND lifecycle = 'deleting' AND pending_cleanup_json <> '[]'",
+            [now.clone().into(), now.into(), id.into()],
+        ))
+        .await
+        .map_err(DbError::from)?;
+    if changed.rows_affected() != 0 {
+        authority::bump_projection(&tx).await?;
+    }
+    tx.commit().await.map_err(DbError::from)?;
+    authority::project_best_effort(conn, data_dir).await;
+    if changed.rows_affected() != 0 {
+        emit_event(emitter, "group-chat://rooms-changed", ());
+    }
     Ok(())
 }
 
-fn owns_cleanup(room: &GroupChatRoom, operation_id: &str) -> bool {
-    room.deleting
-        && room
-            .delete_cleanup
-            .as_ref()
-            .is_some_and(|frozen| frozen.operation_id == operation_id)
-}
-
-async fn saved_delete_projects(
-    conn: &DatabaseConnection,
-    id: &str,
-) -> Result<Option<String>, AppCommandError> {
-    Ok(group_chat_room_state::Entity::find_by_id(id)
-        .one(conn)
-        .await
-        .map_err(DbError::from)?
-        .and_then(|state| state.delete_projects_json))
-}
-
-async fn remember_delete_scope(
-    conn: &DatabaseConnection,
-    room: &GroupChatRoom,
-    conversation_id: Option<i32>,
-) -> Result<(), AppCommandError> {
-    if saved_delete_projects(conn, &room.id).await?.is_some() {
-        return Ok(());
+pub(super) fn remove_internal_wiki(dir: &Path, id: &str) -> Result<(), DbError> {
+    let _parent = guard_directory(dir)?;
+    let relative = single_component(id)?;
+    let path = match checked_dir(dir, &relative, false) {
+        // A replaced or linked leaf is no longer the room's managed Wiki.
+        Err(DbError::Validation(_)) => None,
+        path => missing(path)?,
+    };
+    if let Some(path) = path {
+        missing(fs::remove_dir_all(path))?;
     }
-    let mut paths = binding::web_room_project_paths(conn, room).await?;
-    if let Some(cid) = conversation_id {
-        // A resumed cleanup may already have soft-deleted its owned conversation.
-        if let Some((_, Some(folder))) = conversation::Entity::find_by_id(cid)
-            .filter(conversation::Column::GroupRoomId.eq(&room.id))
-            .filter(conversation::Column::DeletedAt.is_not_null())
-            .find_also_related(folder::Entity)
-            .one(conn)
+    Ok(())
+}
+
+async fn owned_rows(
+    conn: &impl ConnectionTrait,
+    id: &str,
+) -> Result<Vec<conversation::Model>, DbError> {
+    Ok(conversation::Entity::find()
+        .filter(conversation::Column::GroupRoomId.eq(id))
+        .filter(authority::owned_conversation_binding())
+        .all(conn)
+        .await?)
+}
+
+async fn persist_batch_cleanup(
+    tx: &sea_orm::DatabaseTransaction,
+    id: &str,
+    internal_wiki: bool,
+) -> Result<Vec<Cleanup>, AppCommandError> {
+    let mut cleanup = vec![Cleanup::Finalize];
+    let rows = owned_rows(tx, id).await?;
+    for row in rows {
+        let binding = room_member_session::Entity::find()
+            .filter(room_member_session::Column::ConversationId.eq(row.id))
+            .one(tx)
+            .await
+            .map_err(DbError::from)?;
+        if binding
+            .as_ref()
+            .is_some_and(|binding| binding.room_id != id || binding.ownership != "owned")
+        {
+            continue;
+        }
+        if !conversation_service::soft_delete_group_owned_in(tx, row.id, id).await? {
+            continue;
+        }
+        if let Some(binding) = binding {
+            authority::retire_binding(tx, &binding, false).await?;
+        }
+        let scratch = folder::Entity::find_by_id(row.folder_id)
+            .one(tx)
             .await
             .map_err(DbError::from)?
-        {
-            paths.push(PathBuf::from(folder.path));
-        }
+            .filter(|folder| folder.kind == FolderKind::Chat)
+            .map(|folder| GroupChatScratchCleanup {
+                folder_id: folder.id,
+                path: folder.path,
+            });
+        cleanup.push(Cleanup::Conversation {
+            id: row.id,
+            scratch,
+        });
     }
-    let paths = serde_json::to_string(&paths)
-        .map_err(|error| AppCommandError::io(io::Error::from(error)))?;
-    // Record the scope before projection is removed. It is only read once the
-    // room is absent from the registry.
-    conn.execute(Statement::from_sql_and_values(
-        DbBackend::Sqlite,
-        "INSERT INTO group_chat_room_state (room_id, updated_at, delete_projects_json)
-         VALUES (?, ?, ?) ON CONFLICT(room_id) DO UPDATE
-         SET delete_projects_json = excluded.delete_projects_json
-         WHERE group_chat_room_state.delete_projects_json IS NULL",
-        [
-            room.id.clone().into(),
-            timestamp(Utc::now()).into(),
-            paths.into(),
-        ],
+    if internal_wiki {
+        cleanup.push(Cleanup::InternalWiki);
+    }
+    tx.execute(sql(
+        "DELETE FROM group_chat_message WHERE room_id = ?",
+        [id.into()],
     ))
     .await
     .map_err(DbError::from)?;
-    Ok(())
+    send::cancel_compat_sends(tx, id).await?;
+    let encoded = serde_json::to_string(&cleanup)
+        .map_err(io::Error::from)
+        .map_err(AppCommandError::io)?;
+    tx.execute(sql(
+        "UPDATE group_chat_room_state SET pending_cleanup_json = ?, last_public_seq = 0,
+         state_rev = state_rev + 1 WHERE room_id = ?",
+        [encoded.into(), id.into()],
+    ))
+    .await
+    .map_err(DbError::from)?;
+    authority::bump_projection(tx).await?;
+    Ok(cleanup)
 }
 
 async fn can_replay_delete(
@@ -312,24 +418,17 @@ async fn can_replay_delete(
     id: &str,
     web: bool,
 ) -> Result<bool, AppCommandError> {
-    if web {
-        let data = data_dir.to_owned();
-        if let Some(dir) = run_blocking(move || missing(rooms_dir(&data, false))).await? {
-            match read_room(&dir, id).await {
-                Ok(_) => return Ok(false),
-                Err(error) if matches!(error.code, AppErrorCode::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    let saved = saved_delete_projects(conn, id).await?;
+    let saved = states::Entity::find_by_id(id)
+        .one(conn)
+        .await
+        .map_err(DbError::from)?
+        .and_then(|state| state.delete_projects_json);
     let paths: Vec<PathBuf> = if let Some(saved) = saved {
         let Ok(paths) = serde_json::from_str(&saved) else {
             return Ok(false);
         };
         paths
     } else {
-        // Deletions from before we recorded the scope can still have owned audit rows.
         let rows = conversation::Entity::find()
             .filter(conversation::Column::GroupRoomId.eq(id))
             .filter(conversation::Column::DeletedAt.is_not_null())
@@ -352,12 +451,11 @@ async fn can_replay_delete(
     if !web {
         return Ok(true);
     }
-    let roots = registered_workspace_paths(conn).await?;
+    let roots = project::registered_project_roots(conn).await?;
     let data_dir = data_dir.to_owned();
     let external = run_blocking(move || {
         let mut external = Vec::new();
         for path in paths {
-            // The internal scratch path may have been removed during cleanup.
             let path = normalized_existing_prefix(&path)?;
             if !project::is_internal_project_dir(&data_dir, &path)? {
                 external.push(path);
@@ -365,98 +463,54 @@ async fn can_replay_delete(
         }
         Ok(external)
     })
-    .await;
-    match external {
-        Ok(paths) => Ok(project::authorize_web_projects(&roots, paths, None)
-            .await
-            .is_ok()),
-        Err(_) => Ok(false),
-    }
+    .await?;
+    Ok(project::authorize_web_projects(&roots, external, None)
+        .await
+        .is_ok())
 }
 
-/// Returns an execution lease that survives releasing .room. The OS releases
-/// it on process exit, so any later delete can resume the same frozen plan.
+#[cfg(test)]
 async fn begin_delete(
     conn: &DatabaseConnection,
     data_dir: &Path,
     id: &str,
     web: bool,
-) -> Result<Option<(PathBuf, GroupChatDeleteCleanup, File)>, AppCommandError> {
-    let (dir, _room_lock, mut room) =
-        match super::room_run::lock_control_room(conn, data_dir, id, web).await {
-            Ok(room) => room,
-            Err(error) if matches!(error.code, AppErrorCode::NotFound) => {
-                return if can_replay_delete(conn, data_dir, id, web).await? {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
-            }
-            Err(error) => return Err(error),
-        };
-    let path = dir.join(format!(".cleanup-{}.lock", room_key(id)));
-    let lease = run_blocking(move || open_lock_file(&path)).await?;
-    match lease.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(command_error(DbError::RoomDeleting)),
-        Err(std::fs::TryLockError::Error(error)) => return Err(AppCommandError::io(error)),
-    }
+) -> Result<
+    Option<(
+        PathBuf,
+        crate::models::group_chat::GroupChatDeleteCleanup,
+        File,
+    )>,
+    AppCommandError,
+> {
+    authority::ensure(conn, data_dir).await?;
+    let room = authority::room(conn, id).await?;
     if room.deleting {
-        if let Some(cleanup) = room.delete_cleanup {
-            return Ok(Some((dir, cleanup, lease)));
-        }
-    } else {
-        room = binding::recover_under_lock(conn, &dir, room).await?;
+        return Err(command_error(DbError::RoomDeleting));
     }
-
-    let mut owned = conversation::Entity::find().filter(conversation::Column::GroupRoomId.eq(id));
-    if let Some(cid) = room.conversation_id {
-        owned = owned.filter(conversation::Column::Id.eq(cid));
-    } else {
-        // Recover a first bind interrupted between the insert and projection.
-        owned = owned.filter(conversation::Column::DeletedAt.is_null());
-    }
-    let owned = owned.one(conn).await.map_err(DbError::from)?;
-    let scratch = if let Some(row) = &owned {
-        folder::Entity::find_by_id(row.folder_id)
-            .one(conn)
-            .await
-            .map_err(DbError::from)?
-            .filter(|folder| folder.kind == FolderKind::Chat)
-            .map(|folder| GroupChatScratchCleanup {
-                folder_id: folder.id,
-                path: folder.path,
-            })
-    } else {
-        None
+    let data = data_dir.to_owned();
+    let dir = run_blocking(move || rooms_dir(&data, true)).await?;
+    let lease = tempfile::tempfile().map_err(AppCommandError::io)?;
+    let runtime = GroupChatRuntime {
+        conn: conn.clone(),
+        emitter: EventEmitter::Noop,
+        manager: ConnectionManager::new(),
+        data_dir: data_dir.to_owned(),
+        web,
     };
-    let cleanup = GroupChatDeleteCleanup {
-        operation_id: Uuid::new_v4().to_string(),
-        conversation_id: owned.map(|row| row.id),
-        scratch,
-        legacy_collab: internal_legacy_room_dir(&dir, &room).is_some(),
-    };
-    let frozen = cleanup.clone();
-    let id = id.to_owned();
-    with_registry(&dir, move |dir| {
-        let mut rooms = load_rooms(dir)?;
-        let current = rooms
-            .iter_mut()
-            .find(|current| current.id == id)
-            .ok_or_else(|| room_not_found(&id))?;
-        current.deleting = true;
-        current.delete_cleanup = Some(frozen);
-        current.updated_at = timestamp(Utc::now());
-        save_rooms(dir, &rooms)
-    })
-    .await?;
-    if let Some(cid) = room
-        .conversation_id
-        .filter(|_| cleanup.conversation_id.is_none())
-    {
-        tracing::info!(room_id = %room.id, conversation_id = cid, "Unlinked a group chat conversation without room ownership");
+    if !mark_deleting(&runtime, id).await? {
+        return Ok(None);
     }
-    Ok(Some((dir, cleanup, lease)))
+    Ok(Some((
+        dir,
+        crate::models::group_chat::GroupChatDeleteCleanup {
+            operation_id: Uuid::new_v4().to_string(),
+            conversation_id: room.conversation_id,
+            scratch: None,
+            legacy_collab: false,
+        },
+        lease,
+    )))
 }
 
 async fn cleanup_scratch(
@@ -570,7 +624,8 @@ mod tests {
         .await
         .unwrap();
         conn.execute_unprepared(
-            "CREATE TRIGGER fail_delete BEFORE INSERT ON group_chat_room_state
+            "CREATE TRIGGER fail_delete BEFORE UPDATE OF pending_cleanup_json ON group_chat_room_state
+             WHEN NEW.lifecycle = 'deleting' AND NEW.pending_cleanup_json <> '[]'
              BEGIN SELECT RAISE(ABORT, 'temporary deletion failure'); END",
         )
         .await
@@ -579,7 +634,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error.code, AppErrorCode::RoomDeleting));
-        assert!(list_rooms(&data).unwrap()[0].deleting);
+        let sealed = authority::state_row(conn, &room.id).await.unwrap();
+        assert_eq!(sealed.lifecycle, "deleting");
+        assert_eq!(sealed.pending_cleanup_json, "[]");
         conn.execute_unprepared("DROP TRIGGER fail_delete")
             .await
             .unwrap();
@@ -599,7 +656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_chat_delete_timeout_continues_under_the_cleanup_lease() {
+    async fn group_chat_delete_timeout_continues_from_the_sql_lifecycle() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().to_owned();
         let db = fresh_in_memory_db().await;
@@ -617,7 +674,10 @@ mod tests {
             data_dir: data.clone(),
             room_id: room.id.clone(),
         };
-        let run = source.begin(EventEmitter::Noop, None, None, None).await.unwrap();
+        let run = source
+            .begin(EventEmitter::Noop, None, None, None)
+            .await
+            .unwrap();
         let error = delete_room_with_cleanup(
             db.conn.clone(),
             EventEmitter::Noop,
@@ -629,13 +689,13 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error.code, AppErrorCode::RoomDeleting));
         assert!(list_rooms(&data).unwrap()[0].deleting);
-        let lock = existing_rooms_dir(&data, &room.id)
-            .unwrap()
-            .join(format!(".cleanup-{}.lock", room_key(&room.id)));
-        assert!(matches!(
-            open_lock_file(&lock).unwrap().try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
+        assert_eq!(
+            authority::state_row(&db.conn, &room.id)
+                .await
+                .unwrap()
+                .lifecycle,
+            "deleting"
+        );
         run.finish("canceled").await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !list_rooms(&data).unwrap().is_empty() {
@@ -659,6 +719,72 @@ mod tests {
         },
     };
     use sea_orm::{ConnectionTrait, Database};
+
+    #[tokio::test]
+    async fn deleting_room_rolls_back_the_whole_owned_batch_when_a_member_fails() {
+        let data = tempfile::tempdir().unwrap();
+        let db = fresh_in_memory_db().await;
+        let legacy = test_prompt_room(data.path(), None, None);
+        authority::ensure(&db.conn, data.path()).await.unwrap();
+        let room = authority::room(&db.conn, &legacy.id).await.unwrap();
+        let lead = authority::open_member(&db.conn, data.path(), &room, &room.lead)
+            .await
+            .unwrap();
+        let member = authority::open_member(&db.conn, data.path(), &room, &room.members[0])
+            .await
+            .unwrap();
+        authority::retire_member(&db.conn, &lead).await.unwrap();
+        db.conn
+            .execute_unprepared(&format!(
+                "CREATE TRIGGER fail_room_batch BEFORE UPDATE OF deleted_at ON conversation
+             WHEN NEW.id = {} BEGIN SELECT RAISE(ABORT, 'member delete failure'); END",
+                member.conversation_id,
+            ))
+            .await
+            .unwrap();
+        let runtime = GroupChatRuntime {
+            conn: db.conn.clone(),
+            emitter: EventEmitter::Noop,
+            manager: ConnectionManager::new(),
+            data_dir: data.path().to_owned(),
+            web: false,
+        };
+        assert!(mark_deleting(&runtime, &room.id).await.unwrap());
+        assert!(finish_delete(&runtime, &room.id).await.is_err());
+        for cid in [lead.conversation_id, member.conversation_id] {
+            assert!(conversation::Entity::find_by_id(cid)
+                .one(&db.conn)
+                .await
+                .unwrap()
+                .unwrap()
+                .deleted_at
+                .is_none());
+        }
+        let state = authority::state_row(&db.conn, &room.id).await.unwrap();
+        assert_eq!(state.lifecycle, "deleting");
+        assert_eq!(state.pending_cleanup_json, "[]");
+        db.conn
+            .execute_unprepared("DROP TRIGGER fail_room_batch")
+            .await
+            .unwrap();
+        finish_delete(&runtime, &room.id).await.unwrap();
+        for cid in [lead.conversation_id, member.conversation_id] {
+            assert!(conversation::Entity::find_by_id(cid)
+                .one(&db.conn)
+                .await
+                .unwrap()
+                .unwrap()
+                .deleted_at
+                .is_some());
+        }
+        assert_eq!(
+            authority::state_row(&db.conn, &room.id)
+                .await
+                .unwrap()
+                .lifecycle,
+            "deleted"
+        );
+    }
 
     #[tokio::test]
     async fn group_chat_delete_restarts_after_committed_soft_delete() {
@@ -966,7 +1092,7 @@ mod tests {
             .unwrap();
         assert!(send.receipt().attempted().await.is_err());
         assert_eq!(fs::read(task).unwrap(), original);
-        let receipt = group_chat_send_receipt(data, room.id, token.into())
+        let receipt = group_chat_send_receipt(&db.conn, data, room.id, token.into())
             .await
             .unwrap()
             .unwrap();
@@ -1005,7 +1131,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(list_rooms(&data).unwrap()[0].conversation_id, None);
+        assert!(authority::room(&db.conn, &room.id)
+            .await
+            .unwrap()
+            .conversation_id
+            .is_none());
         let second = bind().await.unwrap();
         assert_ne!(first.conversation_id, second.conversation_id);
         let stale = acp_connect_target(
@@ -1024,6 +1154,12 @@ mod tests {
             .await
             .unwrap();
         assert!(existing().await.unwrap().is_none());
+        assert!(authority::room(&db.conn, &room.id)
+            .await
+            .unwrap()
+            .conversation_id
+            .is_none());
+        authority::project(&db.conn, &data, false).await.unwrap();
         assert_eq!(list_rooms(&data).unwrap()[0].conversation_id, None);
         let third = bind().await.unwrap();
 
@@ -1034,6 +1170,13 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(matches!(error.code, AppErrorCode::DatabaseError));
+        assert_eq!(
+            authority::room(&db.conn, &room.id)
+                .await
+                .unwrap()
+                .conversation_id,
+            Some(third.conversation_id)
+        );
         assert_eq!(
             list_rooms(&data).unwrap()[0].conversation_id,
             Some(third.conversation_id)
@@ -1066,8 +1209,11 @@ mod tests {
                 .unwrap()
         );
 
-        heal_deleted_conversation(data, cid).await.unwrap();
-        assert_eq!(list_rooms(data).unwrap()[0].conversation_id, None);
+        assert!(authority::room(&db.conn, &room.id)
+            .await
+            .unwrap()
+            .conversation_id
+            .is_none());
         let restored = conversation::Entity::find_by_id(cid)
             .one(&db.conn)
             .await

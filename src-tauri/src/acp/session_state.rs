@@ -834,6 +834,7 @@ pub struct SessionState {
     /// cleared) so the lifecycle subscriber can surface it as the
     /// `delegation_call_id`-bound child outcome. Cleared on the next prompt.
     pub last_assistant_text: Option<String>,
+    pub(crate) group_chat_predecessor: Option<String>,
 
     /// When the last turn's `TurnComplete` was applied here — the moment
     /// [`Self::last_assistant_text`] was captured, so the two read together
@@ -1146,6 +1147,7 @@ impl SessionState {
             async_tasks: BTreeMap::new(),
             async_task_activity_at: None,
             last_assistant_text: None,
+            group_chat_predecessor: None,
             last_turn_completed_at: None,
             last_turn_progress: None,
             pending_user_message: None,
@@ -2371,6 +2373,17 @@ impl SessionState {
         true
     }
 
+    pub(crate) fn group_chat_reply(&self) -> String {
+        let Some(live) = self.live_message.as_ref() else { return String::new(); };
+        let start = live.content.iter()
+            .rposition(|block| matches!(block, LiveContentBlock::ToolCallRef { .. }))
+            .map_or(0, |index| index + 1);
+        live.content[start..].iter().filter_map(|block| match block {
+            LiveContentBlock::Text { text, parent_tool_use_id: None } => Some(text.as_str()),
+            _ => None,
+        }).collect()
+    }
+
     /// A single-line "what the sub-agent is doing right now" hint, used by the
     /// delegation broker so `get_delegation_status` can prove a running child is
     /// genuinely making progress instead of returning a bare "Running.".
@@ -2513,6 +2526,7 @@ impl SessionState {
             steps,
             marks: marks.into(),
             last_step: (!label.is_empty()).then(|| truncate_one_line(label, LAST_STEP_CAP)),
+            room_post: None,
         })
     }
 

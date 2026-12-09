@@ -13566,6 +13566,37 @@
     "collapse": "Afficher moins"
   },
   "GroupChat": {
+    "timeline": "Fil de discussion",
+    "legacyHistory": "Historique avant la mise à niveau",
+    "sessionUnavailable": "Cette session est indisponible.",
+    "viewSession": "Voir la session",
+    "continueRound": "Continuer le tour",
+    "retrySend": "Réessayer l’envoi",
+    "liveResponseHint": "Si aucun membre n’est sélectionné, l’hôte répartit le travail selon les besoins.",
+    "mentionDirectHint": "Les @mentions arrivent directement dans les sessions des membres.",
+    "blindMode": "Évaluation à l’aveugle",
+    "blindModeDefault": "Activer l’évaluation à l’aveugle par défaut",
+    "blindDeadline": "Publication après {seconds} s",
+    "blindProgress": "Collecte des évaluations à l’aveugle {count}/{total} · Les réponses seront publiées ensemble",
+    "blindPublishTime": "Publication prévue à {time}",
+    "publishBlind": "Publier maintenant",
+    "blindUnavailable": "Les agents sélectionnés ne peuvent pas garder leurs réponses privées pendant l’évaluation à l’aveugle.",
+    "progressCount": "+{count} mises à jour",
+    "memberDeliveryFailed": "L’envoi à {member} a échoué.",
+    "memberDeliveryUnknown": "La livraison à {member} reste à confirmer.",
+    "memberDeliveryWorkspaceBusy": "{member} attend que l’espace de travail se libère.",
+    "memberStatus": {
+      "queued": "En file d’attente",
+      "idle": "Inactif",
+      "running": "En cours",
+      "completed": "Terminé",
+      "error": "Erreur"
+    },
+    "messageKind": {
+      "progress": "Avancement",
+      "handoff": "Passation",
+      "summary": "Synthèse de l’hôte"
+    },
     "title": "Discussion de groupe",
     "host": "Responsable de la salle",
     "member": "Membre",

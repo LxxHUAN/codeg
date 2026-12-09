@@ -1,7 +1,7 @@
 //! Compare command serialization through the desktop shared core and the real HTTP router.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -12,7 +12,6 @@ use axum_test::TestServer;
 use sea_orm::{ConnectionTrait, DbBackend, EntityTrait, QueryResult, Statement};
 use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::sync::broadcast::Receiver;
 
@@ -36,6 +35,61 @@ const AUDIT_RESULT: &str = "Completed before room deletion";
 const ORPHAN_TASK: &str = "reserved-task";
 const ORPHAN_OWNER: &str = "00000000-0000-4000-8000-000000000003";
 
+#[tokio::test]
+async fn group_chat_timeline_blind_admission_returns_the_same_422_on_both_transports() {
+    use crate::models::group_chat::GroupChatSendRequest;
+    let contract = Contract::new().await;
+    let request = GroupChatSendRequest {
+        room_id: contract.desktop.room.id.clone(),
+        client_message_id: "explicit-blind".into(),
+        text: "Private review".into(),
+        mention_member_ids: Vec::new(),
+        blind: Some(true),
+        expected_binding_rev: "0".into(),
+    };
+    let web = GroupChatSendRequest {
+        room_id: contract.web.room.id.clone(),
+        ..request.clone()
+    };
+    let desktop =
+        group_chat::timeline::send(contract.desktop.app.as_ref().into(), request, None).await;
+    let response = contract
+        .compare(
+            "group_chat_send",
+            json!({"request": web}),
+            desktop,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    assert_eq!(response["code"], "blind_isolation_unavailable");
+}
+
+#[tokio::test]
+async fn group_chat_timeline_empty_page_returns_control_coordinates() {
+    let fixture = RoomFixture::with_workspace(None).await;
+    let server = TestServer::new(build_router(
+        fixture.app.clone(),
+        TOKEN.into(),
+        fixture.app.data_dir.clone(),
+        fixture.app.web_server_state.shutdown_signal(),
+    ))
+    .unwrap();
+    let response = server
+        .post("/api/group_chat_list_messages")
+        .authorization_bearer(TOKEN)
+        .json(&json!({"roomId": fixture.room.id, "afterSeq": "0", "knownStateRev": "0"}))
+        .await;
+    response.assert_status_ok();
+    let body: Value = response.json();
+    assert_eq!(body["items"], json!([]));
+    assert_eq!(body["nextAfterSeq"], "0");
+    assert_eq!(body["lastPublicSeq"], "0");
+    assert_eq!(body["bindingRev"], "0");
+    assert!(body["stateRev"].is_string());
+    assert!(body.get("legacyHistoryRef").is_some());
+    assert!(body.get("controlState").is_some());
+}
+
 struct RoomFixture {
     app: Arc<AppState>,
     room: GroupChatRoom,
@@ -57,13 +111,16 @@ impl RoomFixture {
 
     async fn seed_active_run(&self) {
         let db = &self.app.db.conn;
+        group_chat::authority::ensure(db, &self.app.data_dir)
+            .await
+            .unwrap();
         db.execute(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "INSERT INTO group_chat_room_state (room_id, state_rev, updated_at) VALUES (?, ?, ?)",
+            "UPDATE group_chat_room_state SET state_rev = ?, updated_at = ? WHERE room_id = ?",
             [
-                self.room.id.clone().into(),
                 INITIAL_REVISION.into(),
                 TIMESTAMP.into(),
+                self.room.id.clone().into(),
             ],
         ))
         .await
@@ -172,25 +229,6 @@ impl RoomFixture {
         .await
         .unwrap()
         .expect("deletion keeps the delegation audit row")
-    }
-
-    // Hold the same cross-process cleanup lease used by another delete request.
-    fn hold_cleanup_lease(&self) -> File {
-        let room_hash = format!("{:x}", Sha256::digest(self.room.id.as_bytes()));
-        let lease = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(
-                self.app
-                    .data_dir
-                    .join("group-chats")
-                    .join(format!(".cleanup-{room_hash}.lock")),
-            )
-            .unwrap();
-        lease.try_lock().unwrap();
-        lease
     }
 }
 
@@ -495,14 +533,31 @@ async fn delete_contract_returns_conflict_then_null_and_preserves_audit() {
         contract.web.seed_delete_audit().await,
     ];
 
-    let held_leases = contract.fixtures().map(RoomFixture::hold_cleanup_lease);
+    let mut held_leases = Vec::new();
+    for fixture in contract.fixtures() {
+        held_leases.push(
+            group_chat::authority::reserve_wiki(
+                &fixture.app.db.conn,
+                &fixture.app.data_dir,
+                &fixture.room.id,
+            )
+            .await
+            .unwrap(),
+        );
+    }
     let deleting = contract.delete_room(StatusCode::CONFLICT).await;
     assert_eq!(deleting["code"], "room_deleting");
-    for fixture in contract.fixtures() {
-        let orphan = fixture.delegation_audit(ORPHAN_TASK).await;
-        assert_eq!(orphan.try_get::<String>("", "status").unwrap(), "reserved");
+    for (fixture, (owned, _)) in contract.fixtures().into_iter().zip(conversations) {
+        let row = conversation::Entity::find_by_id(owned)
+            .one(&fixture.app.db.conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.deleted_at.is_none());
     }
-    drop(held_leases);
+    for lease in held_leases {
+        lease.release().await.unwrap();
+    }
 
     assert_eq!(contract.delete_room(StatusCode::OK).await, Value::Null);
     assert_eq!(contract.delete_room(StatusCode::OK).await, Value::Null);
@@ -625,7 +680,10 @@ async fn room_controls_hide_unregistered_workspaces_before_recovery_or_mutation(
             .await;
         response.assert_status(StatusCode::NOT_FOUND);
         assert_eq!(response.json::<Value>()["code"], "not_found");
-        assert_eq!(fixture.persisted_run().await, (INITIAL_REVISION, "active".into()));
+        assert_eq!(
+            fixture.persisted_run().await,
+            (INITIAL_REVISION, "active".into())
+        );
         assert!(!group_chat::list_rooms(&fixture.app.data_dir).unwrap()[0].deleting);
     }
     test_helpers::seed_folder(&fixture.app.db, &workspace.path().to_string_lossy()).await;

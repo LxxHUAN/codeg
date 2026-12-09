@@ -6,7 +6,9 @@ pub mod service;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_helpers;
 
+use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sea_orm::{
@@ -21,6 +23,14 @@ pub struct AppDatabase {
     pub conn: DatabaseConnection,
 }
 
+/// The ownership marker acquired before opening the database. Keep it alive
+/// until the runtime (including its SQLite users) has shut down.
+#[derive(Debug)]
+pub struct DatabaseOwner {
+    pub(crate) id: String,
+    pub(crate) lock: Arc<File>,
+}
+
 pub(crate) fn database_file_name() -> &'static str {
     if cfg!(all(debug_assertions, feature = "tauri-runtime")) {
         "codeg-dev.db"
@@ -32,20 +42,22 @@ pub(crate) fn database_file_name() -> &'static str {
 pub async fn init_database(
     app_data_dir: impl AsRef<Path>,
     app_version: &str,
-) -> Result<AppDatabase, DbError> {
+) -> Result<(AppDatabase, DatabaseOwner), DbError> {
     let app_data_dir = app_data_dir.as_ref();
     std::fs::create_dir_all(app_data_dir)?;
 
-    // Apply any pending restore BEFORE opening a connection — swapping
-    // `codeg.db` under a live SQLite handle would corrupt it. A failure here
-    // aborts startup loudly (leaving the safety snapshot intact) rather than
-    // booting a half-restored data dir.
-    match crate::commands::backup::restore::apply_pending_restore_on_startup(app_data_dir) {
-        Ok(crate::commands::backup::restore::RestoreApplied::Applied { .. }) => {}
-        Ok(crate::commands::backup::restore::RestoreApplied::None) => {}
-        Err(e) => return Err(DbError::Io(e)),
-    }
-    crate::commands::backup::restore::cleanup_transient_dirs(app_data_dir);
+    // Serialize startup swaps, migrations, and restore projection across runtimes.
+    let migrate_lock = migrate_lock(app_data_dir).await?;
+
+    // The restore check and runtime registration share one directory lock.
+    // The owner is visible before SQLite opens and stays alive through startup
+    // and idle periods, before any agent or delegation needs a lease.
+    let restore_dir = app_data_dir.to_owned();
+    let owner = tokio::task::spawn_blocking(move || {
+        crate::commands::backup::restore::prepare_database_startup(&restore_dir)
+    })
+    .await
+    .map_err(|error| std::io::Error::other(error.to_string()))??;
 
     let db_path = app_data_dir.join(database_file_name());
     let db_url = format!(
@@ -59,8 +71,6 @@ pub async fn init_database(
     // to register one the first did, and its start aborts. One at a time —
     // held from the read of the pending list until the last registration is
     // written, so the one that waited finds nothing left to run.
-    let migrate_lock = migrate_lock(app_data_dir).await?;
-
     // Apply migrations on a dedicated single connection. The runtime pool below
     // keeps several connections open for read concurrency, but sea-orm spreads a
     // migration's statements across whichever pooled connections are free. A
@@ -82,7 +92,6 @@ pub async fn init_database(
         .await
         .map_err(|e| DbError::Migration(e.to_string()))?;
     migrate_conn.close().await?;
-    drop(migrate_lock);
 
     // Runtime connection pool. Migrations are already applied above, so the
     // schema is stable and spreading queries across pooled connections is safe.
@@ -95,6 +104,11 @@ pub async fn init_database(
         .sqlx_logging(false);
     let conn = Database::connect(opts).await?;
     apply_sqlite_pragmas(&conn).await?;
+    crate::commands::backup::restore::finish_group_chat_restore(&conn, app_data_dir).await?;
+    if let Err(error) = crate::group_chat::authority::ensure(&conn, app_data_dir).await {
+        tracing::warn!(%error, "Group chat authority initialization will retry when a room is accessed");
+    }
+    drop(migrate_lock);
 
     service::app_metadata_service::update_app_version(&conn, app_version).await?;
 
@@ -119,7 +133,7 @@ pub async fn init_database(
         Err(e) => tracing::warn!("[folder-link] failed to hydrate workspace links: {e}"),
     }
 
-    Ok(AppDatabase { conn })
+    Ok((AppDatabase { conn }, owner))
 }
 
 /// `<db file>.migrate.lock` next to the database, held exclusively: waits

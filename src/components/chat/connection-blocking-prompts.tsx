@@ -30,12 +30,59 @@ interface Props {
   itemClassName?: string
 }
 
-function ConnectionBlockingPromptsImpl({
-  connectionId,
-  prompts,
-  agentType,
-  itemClassName,
-}: Props) {
+export const ConnectionBlockingPromptCards = memo(
+  function ConnectionBlockingPromptCards({
+    prompts,
+    agentType,
+    itemClassName,
+    onRespondPermission,
+    onAnswerAskQuestion,
+    onAnswerPlanApproval,
+  }: Omit<Props, "connectionId"> & {
+    onRespondPermission: (requestId: string, optionId: string) => void
+    onAnswerAskQuestion: (
+      questionId: string,
+      answer: QuestionAnswer
+    ) => Promise<void>
+    onAnswerPlanApproval: (
+      approvalId: string,
+      answer: PlanApprovalAnswer
+    ) => Promise<void>
+  }) {
+    return (
+      <>
+        {prompts.permission && (
+          <div className={itemClassName}>
+            <PermissionDialog
+              permission={prompts.permission}
+              onRespond={onRespondPermission}
+              agentType={agentType}
+            />
+          </div>
+        )}
+        {prompts.askQuestion && (
+          <div className={itemClassName}>
+            <AskQuestionCard
+              question={prompts.askQuestion}
+              onAnswer={onAnswerAskQuestion}
+            />
+          </div>
+        )}
+        {prompts.planApproval && (
+          <div className={itemClassName}>
+            <PlanApprovalCard
+              key={prompts.planApproval.approval_id}
+              approval={prompts.planApproval}
+              onAnswer={onAnswerPlanApproval}
+            />
+          </div>
+        )}
+      </>
+    )
+  }
+)
+
+function ConnectionBlockingPromptsImpl({ connectionId, ...rest }: Props) {
   const { respondPermission, answerQuestion, answerPlanApproval } =
     useAcpActions()
 
@@ -57,34 +104,12 @@ function ConnectionBlockingPromptsImpl({
   )
 
   return (
-    <>
-      {prompts.permission && (
-        <div className={itemClassName}>
-          <PermissionDialog
-            permission={prompts.permission}
-            onRespond={onRespondPermission}
-            agentType={agentType}
-          />
-        </div>
-      )}
-      {prompts.askQuestion && (
-        <div className={itemClassName}>
-          <AskQuestionCard
-            question={prompts.askQuestion}
-            onAnswer={onAnswerAskQuestion}
-          />
-        </div>
-      )}
-      {prompts.planApproval && (
-        <div className={itemClassName}>
-          <PlanApprovalCard
-            key={prompts.planApproval.approval_id}
-            approval={prompts.planApproval}
-            onAnswer={onAnswerPlanApproval}
-          />
-        </div>
-      )}
-    </>
+    <ConnectionBlockingPromptCards
+      {...rest}
+      onRespondPermission={onRespondPermission}
+      onAnswerAskQuestion={onAnswerAskQuestion}
+      onAnswerPlanApproval={onAnswerPlanApproval}
+    />
   )
 }
 

@@ -13566,6 +13566,37 @@
     "collapse": "收起"
   },
   "GroupChat": {
+    "timeline": "群組聊天時間軸",
+    "legacyHistory": "升級前記錄",
+    "sessionUnavailable": "目前無法讀取此工作階段。",
+    "viewSession": "查看工作階段",
+    "continueRound": "繼續一輪",
+    "retrySend": "重試傳送",
+    "liveResponseHint": "未指定成員時，由主持人視需要分工。",
+    "mentionDirectHint": "@ 成員會直接送到其工作階段，不經主持人。",
+    "blindMode": "盲評模式",
+    "blindModeDefault": "本群預設開啟盲評",
+    "blindDeadline": "{seconds} 秒後公開",
+    "blindProgress": "收集盲評中 {count}/{total} · 完成後統一公開",
+    "blindPublishTime": "預計 {time} 公開",
+    "publishBlind": "立即提前公開",
+    "blindUnavailable": "所選 Agent 無法在盲評期間隔離回覆。",
+    "progressCount": "+{count} 則進度",
+    "memberDeliveryFailed": "訊息未能傳送給 {member}。",
+    "memberDeliveryUnknown": "尚未確認是否已傳送給 {member}。",
+    "memberDeliveryWorkspaceBusy": "{member} 正在等待工作區空閒。",
+    "memberStatus": {
+      "queued": "排隊中",
+      "idle": "閒置",
+      "running": "執行中",
+      "completed": "已完成",
+      "error": "錯誤"
+    },
+    "messageKind": {
+      "progress": "進度",
+      "handoff": "交接",
+      "summary": "主持人摘要"
+    },
     "title": "群聊",
     "host": "主理人（主持人）",
     "member": "成員",

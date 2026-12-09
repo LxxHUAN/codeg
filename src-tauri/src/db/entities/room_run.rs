@@ -16,6 +16,11 @@ pub struct Model {
     pub control_outbox_json: String,
     pub created_at: String,
     pub finished_at: Option<String>,
+    pub blind_state: String,
+    pub blind_deadline_at: Option<String>,
+    pub blind_participants_json: String,
+    pub max_posts: i64,
+    pub max_posts_per_member: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

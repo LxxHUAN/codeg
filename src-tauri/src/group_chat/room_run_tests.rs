@@ -340,7 +340,7 @@ async fn collecting_retries_steering_and_records_pull_delivery_only_after_ack() 
     assert_eq!(receipt.state, GroupChatRunState::Collecting);
     assert!(matches!(
         manager
-            .collect_group_chat_foreground(connection, &run.run_id)
+            .collect_group_chat_foreground(connection, &run.run_id, None)
             .await,
         Err(AcpError::FeedbackDisabled)
     ));

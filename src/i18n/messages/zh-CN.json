@@ -13566,6 +13566,37 @@
     "collapse": "收起"
   },
   "GroupChat": {
+    "timeline": "群聊时间线",
+    "legacyHistory": "升级前历史",
+    "sessionUnavailable": "当前无法读取该会话。",
+    "viewSession": "查看会话",
+    "continueRound": "继续一轮",
+    "retrySend": "重试发送",
+    "liveResponseHint": "未指定成员时，由主理人按需分工。",
+    "mentionDirectHint": "@ 成员将直达其会话，不经过主理人。",
+    "blindMode": "盲评模式",
+    "blindModeDefault": "本群默认开启盲评",
+    "blindDeadline": "{seconds} 秒后公开",
+    "blindProgress": "盲评收集中 {count}/{total} · 完成后统一公开",
+    "blindPublishTime": "预计 {time} 公开",
+    "publishBlind": "立即提前公开",
+    "blindUnavailable": "所选 Agent 无法在盲评期间隔离回复。",
+    "progressCount": "+{count} 条进度",
+    "memberDeliveryFailed": "消息未能投递给 {member}。",
+    "memberDeliveryUnknown": "消息是否已投递给 {member} 尚未确认。",
+    "memberDeliveryWorkspaceBusy": "{member} 正在等待工作区空闲。",
+    "memberStatus": {
+      "queued": "排队中",
+      "idle": "空闲",
+      "running": "运行中",
+      "completed": "已完成",
+      "error": "异常"
+    },
+    "messageKind": {
+      "progress": "进度",
+      "handoff": "交接",
+      "summary": "主理人汇总"
+    },
     "title": "群聊",
     "host": "主理人（主持人）",
     "member": "成员",

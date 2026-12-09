@@ -13566,6 +13566,37 @@
     "collapse": "折りたたむ"
   },
   "GroupChat": {
+    "timeline": "ルームのタイムライン",
+    "legacyHistory": "アップグレード前の履歴",
+    "sessionUnavailable": "このセッションは表示できません。",
+    "viewSession": "セッションを表示",
+    "continueRound": "ラウンドを続ける",
+    "retrySend": "送信を再試行",
+    "liveResponseHint": "メンバーを指定しない場合は、ホストが必要に応じて作業を割り振ります。",
+    "mentionDirectHint": "@メンションはメンバーのセッションに直接届きます。",
+    "blindMode": "ブラインドレビュー",
+    "blindModeDefault": "ブラインドレビューを既定で有効にする",
+    "blindDeadline": "{seconds} 秒後に公開",
+    "blindProgress": "ブラインドレビューを収集中 {count}/{total} · 回答はまとめて公開します",
+    "blindPublishTime": "{time} に公開予定",
+    "publishBlind": "今すぐ公開",
+    "blindUnavailable": "選択したエージェントはブラインドレビュー中に回答を非公開にできません。",
+    "progressCount": "+{count} 件の進捗",
+    "memberDeliveryFailed": "{member} への配信に失敗しました。",
+    "memberDeliveryUnknown": "{member} への配信は確認できていません。",
+    "memberDeliveryWorkspaceBusy": "{member} はワークスペースが空くのを待っています。",
+    "memberStatus": {
+      "queued": "キュー待ち",
+      "idle": "待機中",
+      "running": "実行中",
+      "completed": "完了",
+      "error": "エラー"
+    },
+    "messageKind": {
+      "progress": "進捗",
+      "handoff": "引き継ぎ",
+      "summary": "ホストのまとめ"
+    },
     "title": "グループチャット",
     "host": "進行役（ホスト）",
     "member": "メンバー",

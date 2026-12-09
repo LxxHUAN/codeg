@@ -96,7 +96,18 @@ async fn resume_group_chat_changes(
     manager: acp::manager::ConnectionManager,
     data_dir: std::path::PathBuf,
 ) {
+    if let Err(error) = group_chat::authority::ensure(&conn, &data_dir).await {
+        tracing::warn!(%error, "Could not initialize group chat authority");
+        return;
+    }
     if let Some(broker) = manager.delegation_broker() {
+        if let Some(ledger) = broker.ledger() {
+            if let Err(error) = ledger.ensure_room_owner() {
+                tracing::warn!(%error, "Could not register group chat runtime");
+            } else {
+                group_chat::timeline::observe_peer_starts(&data_dir, emitter.clone());
+            }
+        }
         if let Err(error) = broker.reconcile_orphaned_tasks(&emitter).await {
             tracing::warn!(%error, "Could not reconcile interrupted delegations");
         }
@@ -109,14 +120,15 @@ async fn resume_group_chat_changes(
         data_dir.clone(),
     )
     .await;
-    group_chat::room_run::resume_open_runs(group_chat::room_run::GroupChatRuntime {
+    let room_runtime = group_chat::room_run::GroupChatRuntime {
         conn,
         emitter,
         manager,
         data_dir,
         web: false,
-    })
-    .await;
+    };
+    group_chat::room_run::resume_open_runs(room_runtime.clone()).await;
+    group_chat::timeline::resume(room_runtime).await;
 }
 
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
@@ -1019,12 +1031,25 @@ mod tauri_app {
                 }
 
                 let app_version = env!("CARGO_PKG_VERSION");
-                let database = tauri::async_runtime::block_on(db::init_database(
+                let (database, database_owner) = match tauri::async_runtime::block_on(db::init_database(
                     &effective_data_dir,
                     app_version,
-                ))
-                .map_err(|e| e.to_string())?;
+                )) {
+                    Ok(database) => database,
+                    Err(error @ db::error::DbError::RestoreSessionBusy) => {
+                        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                        let handle = app.handle().clone();
+                        app.dialog()
+                            .message(error.to_string())
+                            .title("Codeg")
+                            .kind(MessageDialogKind::Error)
+                            .show(move |_| handle.exit(1));
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.to_string().into()),
+                };
                 app.manage(database);
+                app.manage(database_owner);
 
                 // The `codeg-cli` startup put first on PATH (`cli_run::shim`),
                 // written off the way of the window.
@@ -1352,6 +1377,7 @@ mod tauri_app {
                             &cm_state,
                             db_conn.clone(),
                             effective_data_dir.clone(),
+                            Some(app.state::<db::DatabaseOwner>().inner()),
                         )
                     };
                     let room_emitter = web::event_bridge::EventEmitter::from_app(app.handle());
@@ -2569,6 +2595,13 @@ mod tauri_app {
                 group_chat_commands::group_chat_rebind_folder,
                 group_chat_commands::ensure_group_chat_binding,
                 group_chat_commands::group_chat_send_receipt,
+                group_chat_commands::group_chat_send,
+                group_chat_commands::group_chat_continue_round,
+                group_chat_commands::group_chat_get_delivery_receipts,
+                group_chat_commands::group_chat_list_messages,
+                group_chat_commands::group_chat_publish_blind,
+                group_chat_commands::group_chat_read_legacy_history,
+                group_chat_commands::group_chat_read_message_session,
                 group_chat_commands::group_chat_delete_room,
                 group_chat_commands::group_chat_get_room_run,
                 group_chat_commands::group_chat_collect,

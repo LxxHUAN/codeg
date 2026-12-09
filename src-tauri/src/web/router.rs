@@ -2193,7 +2193,35 @@ pub fn build_router_with_srn(
             "/token_usage_sync",
             post(handlers::token_usage::token_usage_sync),
         )
-        // ─── TODO panel ───
+        // ─── Group chat ───
+        .route(
+            "/group_chat_send",
+            post(handlers::group_chat::group_chat_send),
+        )
+        .route(
+            "/group_chat_continue_round",
+            post(handlers::group_chat::group_chat_continue_round),
+        )
+        .route(
+            "/group_chat_get_delivery_receipts",
+            post(handlers::group_chat::group_chat_get_delivery_receipts),
+        )
+        .route(
+            "/group_chat_list_messages",
+            post(handlers::group_chat::group_chat_list_messages),
+        )
+        .route(
+            "/group_chat_publish_blind",
+            post(handlers::group_chat::group_chat_publish_blind),
+        )
+        .route(
+            "/group_chat_read_legacy_history",
+            post(handlers::group_chat::group_chat_read_legacy_history),
+        )
+        .route(
+            "/group_chat_read_message_session",
+            post(handlers::group_chat::group_chat_read_message_session),
+        )
         .route(
             "/group_chat_list_rooms",
             post(handlers::group_chat::group_chat_list_rooms),
@@ -2250,6 +2278,7 @@ pub fn build_router_with_srn(
             "/group_chat_read_wiki_file",
             post(handlers::group_chat::group_chat_read_wiki_file),
         )
+        // ─── TODO panel ───
         .route("/todo_list_goals", post(handlers::todo::todo_list_goals))
         .route("/todo_list_turn_events", post(handlers::todo::todo_list_turn_events))
         .route("/todo_get_conversation_context", post(handlers::todo::todo_get_conversation_context))

@@ -13566,6 +13566,37 @@
     "collapse": "Weniger zeigen"
   },
   "GroupChat": {
+    "timeline": "Chatverlauf",
+    "legacyHistory": "Verlauf vor dem Upgrade",
+    "sessionUnavailable": "Diese Sitzung ist nicht verfügbar.",
+    "viewSession": "Sitzung anzeigen",
+    "continueRound": "Runde fortsetzen",
+    "retrySend": "Senden erneut versuchen",
+    "liveResponseHint": "Ohne ausgewählte Mitglieder teilt die Leitung die Arbeit nach Bedarf auf.",
+    "mentionDirectHint": "@Erwähnungen gehen direkt an die Sitzungen der Mitglieder.",
+    "blindMode": "Blindbewertung",
+    "blindModeDefault": "Blindbewertung standardmäßig aktivieren",
+    "blindDeadline": "Veröffentlichung nach {seconds} s",
+    "blindProgress": "Blindbewertungen werden gesammelt {count}/{total} · Antworten erscheinen gemeinsam",
+    "blindPublishTime": "Geplant für {time}",
+    "publishBlind": "Jetzt veröffentlichen",
+    "blindUnavailable": "Die ausgewählten Agenten können Antworten während der Blindbewertung nicht abschirmen.",
+    "progressCount": "+{count} Fortschrittsmeldungen",
+    "memberDeliveryFailed": "Zustellung an {member} fehlgeschlagen.",
+    "memberDeliveryUnknown": "Zustellung an {member} nicht bestätigt.",
+    "memberDeliveryWorkspaceBusy": "{member} wartet auf den Arbeitsbereich.",
+    "memberStatus": {
+      "queued": "In Warteschlange",
+      "idle": "Inaktiv",
+      "running": "Aktiv",
+      "completed": "Abgeschlossen",
+      "error": "Fehler"
+    },
+    "messageKind": {
+      "progress": "Fortschritt",
+      "handoff": "Übergabe",
+      "summary": "Zusammenfassung der Leitung"
+    },
     "title": "Gruppenchat",
     "host": "Raumleitung",
     "member": "Mitglied",

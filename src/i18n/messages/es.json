@@ -13566,6 +13566,37 @@
     "collapse": "Ver menos"
   },
   "GroupChat": {
+    "timeline": "Cronología de la sala",
+    "legacyHistory": "Historial anterior a la actualización",
+    "sessionUnavailable": "Esta sesión no está disponible.",
+    "viewSession": "Ver sesión",
+    "continueRound": "Continuar la ronda",
+    "retrySend": "Reintentar el envío",
+    "liveResponseHint": "Si no eliges miembros, la persona que coordina reparte el trabajo según sea necesario.",
+    "mentionDirectHint": "Las menciones @ llegan directamente a las sesiones de los miembros.",
+    "blindMode": "Revisión a ciegas",
+    "blindModeDefault": "Activar la revisión a ciegas por defecto",
+    "blindDeadline": "Se publica en {seconds} s",
+    "blindProgress": "Recopilando revisiones a ciegas {count}/{total} · Las respuestas se publican juntas",
+    "blindPublishTime": "Publicación prevista a las {time}",
+    "publishBlind": "Publicar ahora",
+    "blindUnavailable": "Los agentes seleccionados no pueden mantener las respuestas privadas durante la revisión a ciegas.",
+    "progressCount": "+{count} actualizaciones de progreso",
+    "memberDeliveryFailed": "No se pudo entregar el mensaje a {member}.",
+    "memberDeliveryUnknown": "No se ha confirmado la entrega a {member}.",
+    "memberDeliveryWorkspaceBusy": "{member} está esperando a que se libere el espacio de trabajo.",
+    "memberStatus": {
+      "queued": "En cola",
+      "idle": "Inactivo",
+      "running": "En curso",
+      "completed": "Completado",
+      "error": "Error"
+    },
+    "messageKind": {
+      "progress": "Progreso",
+      "handoff": "Traspaso",
+      "summary": "Resumen de coordinación"
+    },
     "title": "Chat grupal",
     "host": "Moderador de la sala",
     "member": "Miembro",

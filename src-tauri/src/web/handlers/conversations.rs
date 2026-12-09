@@ -124,12 +124,14 @@ pub async fn get_conversation(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GetConversationParams>,
 ) -> Result<Json<ConversationDetail>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_native_session(&state, params.agent_type, &params.conversation_id).await?;
     let result = conv_commands::get_conversation_core(
         &state.db.conn,
         params.agent_type,
         params.conversation_id,
     )
     .await?;
+    crate::group_chat::timeline::authorize_web_native_session(&state, params.agent_type, &result.summary.id).await?;
     Ok(Json(result))
 }
 
@@ -149,6 +151,7 @@ pub async fn get_folder_conversation(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GetFolderConversationParams>,
 ) -> Result<Json<DbConversationDetail>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_conversation(&state, params.conversation_id).await?;
     let db = &state.db;
     let window = conv_commands::resolve_turn_window_req(params.tail_turns, params.from_index)?;
     let result = conv_commands::get_folder_conversation_with_live_core(
@@ -160,6 +163,7 @@ pub async fn get_folder_conversation(
         window,
     )
     .await?;
+    crate::group_chat::timeline::authorize_web_conversation(&state, params.conversation_id).await?;
     Ok(Json(result))
 }
 
@@ -175,6 +179,7 @@ pub async fn get_folder_conversation_turns(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GetFolderConversationTurnsParams>,
 ) -> Result<Json<ConversationTurnsPage>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_conversation(&state, params.conversation_id).await?;
     let result = conv_commands::get_folder_conversation_turns_core(
         &state.db.conn,
         params.conversation_id,
@@ -196,6 +201,7 @@ pub async fn get_folder_conversation_outline(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GetFolderConversationOutlineParams>,
 ) -> Result<Json<ConversationOutline>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_conversation(&state, params.conversation_id).await?;
     let result = conv_commands::get_folder_conversation_outline_core(
         &state.db.conn,
         params.conversation_id,

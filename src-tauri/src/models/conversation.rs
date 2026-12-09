@@ -70,6 +70,8 @@ pub struct ConversationSummary {
 pub struct DbConversationSummary {
     pub id: i32,
     pub folder_id: i32,
+    /// The conversation belongs to a group chat and is hidden from the main sidebar.
+    pub sidebar_hidden: bool,
     pub title: Option<String>,
     /// Mirror of `conversation.title_locked`: a user action named this row (a
     /// rename, or a fork's `[Fork] ` prefix), so the auto-title backfill must

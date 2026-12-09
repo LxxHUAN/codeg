@@ -16,6 +16,7 @@ import {
   selectTimelineTurns,
   useConversationRuntimeActions,
   useConversationRuntimeStore,
+  type ConversationTimelineTurn,
 } from "@/stores/conversation-runtime-store"
 import { isWindowedDetail } from "@/lib/turn-window"
 import { CompletedTurnContent } from "./completed-turn-content"
@@ -111,6 +112,7 @@ import type {
   AvailableCommandInfo,
   BackgroundOutstandingTask,
   ConnectionStatus,
+  DbConversationDetail,
   MessageTurn,
   PlanEntryInfo,
 } from "@/lib/types"
@@ -154,8 +156,12 @@ import { useStickToBottomContext } from "use-stick-to-bottom"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { MarkdownImageProvider } from "@/components/ai-elements/markdown-local-image"
 
+const emptySelectionCheck = () => null
+
 interface MessageListViewProps {
   conversationId: number
+  /** A caller-authorized, immutable transcript kept outside the live store. */
+  snapshot?: DbConversationDetail
   /** This transcript's working directory, including new-chat drafts. */
   imageRoot?: string | null
   agentType: AgentType
@@ -1454,6 +1460,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   onEditUserTurn,
   editable = false,
   editDisabled = false,
+  readOnly = false,
 }: {
   group: ResolvedMessageGroup
   dimmed?: boolean
@@ -1481,13 +1488,15 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   editable?: boolean
   /** A turn is in flight: the edit button greys out. */
   editDisabled?: boolean
+  readOnly?: boolean
 }) {
   // A message the user has just sent rises into the thread. Decided once, as
   // it mounts on its way (`dimmed`): the virtual list bringing a stored one
   // back never replays it.
   const [risesIn] = useState(dimmed && group.role === "user")
   const [editing, setEditing] = useState(false)
-  const checks = useMessageChecks()
+  const sessionChecks = useMessageChecks()
+  const checks = readOnly ? null : sessionChecks
   if (group.role === "system") {
     // A failed turn's line is the agent's account of the failure, not a
     // message the system sent: it closes the round in place, unboxed.
@@ -1545,7 +1554,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
           />
         ) : group.role === "user" ? (
           <div className="group/user-msg flex w-fit ml-auto max-w-full items-start gap-1">
-            <UserMessageTaskButton parts={group.parts} />
+            {!readOnly && <UserMessageTaskButton parts={group.parts} />}
             {canEdit ? (
               <UserMessageEditButton
                 disabled={editDisabled}
@@ -1725,6 +1734,7 @@ const AutoScrollOnSend = memo(function AutoScrollOnSend({
 
 export function MessageListView({
   conversationId,
+  snapshot,
   imageRoot,
   agentType,
   availableCommands,
@@ -1758,18 +1768,32 @@ export function MessageListView({
   // conversation's streaming token no longer re-renders this view; the timeline
   // selector returns a reference-stable array (memoized per session object) so
   // unrelated dispatches are inert here.
-  const session = useConversationRuntimeStore(
-    (s) => s.byConversationId.get(conversationId) ?? null
+  const session = useConversationRuntimeStore((s) =>
+    snapshot ? null : (s.byConversationId.get(conversationId) ?? null)
   )
   const liveMessage = session?.liveMessage ?? null
-  const timelineTurns = useConversationRuntimeStore((s) =>
-    selectTimelineTurns(s, conversationId)
+  const runtimeTurns = useConversationRuntimeStore((s) =>
+    selectTimelineTurns(s, snapshot ? 0 : conversationId)
+  )
+  const timelineTurns = useMemo<ConversationTimelineTurn[]>(
+    () =>
+      snapshot
+        ? snapshot.turns.map(
+            (turn) =>
+              ({
+                key: `${turn.role}-${turn.id}`,
+                turn,
+                phase: "persisted" as const,
+              }) satisfies ConversationTimelineTurn
+          )
+        : runtimeTurns,
+    [snapshot, runtimeTurns]
   )
 
   // Reverse infinite scroll: older history exists above the loaded window
   // (windowed detail with a non-zero offset). Legacy full responses never
   // report an offset, so the loader row and near-top trigger stay off.
-  const detail = session?.detail ?? null
+  const detail = snapshot ?? session?.detail ?? null
   const imageFolderId = detail?.summary.folder_id
   const storedImageRoot = useAppWorkspaceStore(
     (s) =>
@@ -1786,7 +1810,8 @@ export function MessageListView({
     availableCommands,
     resolvedImageRoot
   )
-  const hasOlderTurns = isWindowedDetail(detail) && detail.turns_offset > 0
+  const hasOlderTurns =
+    !snapshot && isWindowedDetail(detail) && detail.turns_offset > 0
   const loadingOlderTurns = session?.loadingOlderTurns ?? false
   const { loadOlderTurns, loadOlderTurnsThrough, refetchDetail } =
     useConversationRuntimeActions()
@@ -2113,13 +2138,14 @@ export function MessageListView({
                 forkDisabled={forkBusy}
                 isThreadTail={item.isThreadTail}
                 previousUserGroup={item.previousUserGroup}
-                checkKey={item.key}
+                checkKey={snapshot ? undefined : item.key}
                 onEditUserTurn={onEditUserTurn}
                 editable={
                   item.group.role === "user" &&
                   isEditableUserTurn(item.sourceTurns?.[0], firstUserTurnId)
                 }
                 editDisabled={forkBusy}
+                readOnly={snapshot != null}
               />
             </div>
           )
@@ -2157,6 +2183,7 @@ export function MessageListView({
       forkBusy,
       onEditUserTurn,
       firstUserTurnId,
+      snapshot,
     ]
   )
 
@@ -2289,7 +2316,7 @@ export function MessageListView({
   // user messages lie above it, and their outline is fetched while the rows
   // are shown. A server that doesn't report the count predates the outline
   // too; the navigator then covers the loaded window only.
-  const windowedDetail = isWindowedDetail(detail) ? detail : null
+  const windowedDetail = !snapshot && isWindowedDetail(detail) ? detail : null
   const earlierUserCount = insightsInSidebar
     ? (windowedDetail?.user_turns_before_offset ?? 0)
     : 0
@@ -2719,7 +2746,7 @@ export function MessageListView({
         edge), rounded on the end side — that expand toward the inline-end on
         hover. Logical `start-0` + `items-start` keep the anchor and the bullet
         on the same side, so the whole stack mirrors cleanly in RTL. */}
-        {!insightsInSidebar && (
+        {!snapshot && !insightsInSidebar && (
           <div className="pointer-events-none absolute start-0 top-4 z-20 flex max-w-[min(22rem,calc(100%-2rem))] flex-col items-start gap-2">
             <AgentPlanOverlay
               key={agentPlanOverlayKey}
@@ -2742,7 +2769,7 @@ export function MessageListView({
           onQuote={onQuoteSelection}
           renderAskComposer={renderAskComposer}
           onSaveAsNote={onSaveNoteSelection}
-          resolveCheck={resolveCheck}
+          resolveCheck={snapshot ? emptySelectionCheck : resolveCheck}
         />
       </div>
     </SessionViewerHost>

@@ -1,0 +1,609 @@
+"use client"
+
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
+import { useTranslations } from "next-intl"
+import { MessageResponse } from "@/components/ai-elements/message"
+import { MessageListView } from "@/components/message/message-list-view"
+import { SubAgentSessionDialog } from "@/components/message/sub-agent-session-dialog"
+import { Button } from "@/components/ui/button"
+import { createMessageTurnAdapter } from "@/lib/adapters/ai-elements-adapter"
+import {
+  groupChatReadLegacyHistory,
+  groupChatReadMessageSession,
+} from "@/lib/api"
+import { toErrorMessage } from "@/lib/app-error"
+import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
+import { extractRoundProjections, roleSections } from "@/lib/group-chat-prompt"
+import { subscribe } from "@/lib/platform"
+import type {
+  DbConversationDetail,
+  GroupChatDeliveryReceipt,
+  GroupChatLegacyHistoryRef,
+  GroupChatMessage,
+  GroupChatPreview,
+  GroupChatRoom,
+} from "@/lib/types"
+import { cn } from "@/lib/utils"
+import { RoundChainStrip } from "./round-chain-strip"
+
+const PROGRESS_WINDOW_MS = 8_000
+const EMPTY_PREVIEWS: ReadonlyMap<string, GroupChatPreview | null> = new Map()
+
+export interface LocalPendingTurn {
+  clientMessageId: string
+  text: string
+  mentionMemberIds?: string[]
+  checking: boolean
+}
+
+function turnKey(memberId: string, sourceTurnKey: string) {
+  return JSON.stringify([memberId, sourceTurnKey])
+}
+
+function messageTurnKey(message: GroupChatMessage) {
+  return message.memberId &&
+    message.sourceTurnKey &&
+    (message.kind === "chat" || message.kind === "summary")
+    ? turnKey(message.memberId, message.sourceTurnKey)
+    : null
+}
+
+function messageKey(message: GroupChatMessage) {
+  if (message.senderKind === "user" && message.clientMessageId)
+    return `user:${message.clientMessageId}`
+  return messageTurnKey(message) ?? `message:${message.messageId}`
+}
+
+function canGroupProgress(previous: GroupChatMessage, next: GroupChatMessage) {
+  const elapsed =
+    Date.parse(next.publishedAt ?? next.createdAt) -
+    Date.parse(previous.publishedAt ?? previous.createdAt)
+  return (
+    previous.kind === "progress" &&
+    next.kind === "progress" &&
+    previous.memberId != null &&
+    previous.memberId === next.memberId &&
+    previous.runId === next.runId &&
+    elapsed >= 0 &&
+    elapsed <= PROGRESS_WINDOW_MS
+  )
+}
+
+type TimelineRow = {
+  message?: GroupChatMessage
+  preview?: GroupChatPreview
+  pending?: LocalPendingTurn
+}
+
+export const GroupChatTimeline = memo(function GroupChatTimeline({
+  room,
+  items,
+  deliveries,
+  legacy,
+  pending,
+  selected,
+  privateRound,
+  cacheKey,
+  runId,
+  onSelectWikiFile,
+}: {
+  room: GroupChatRoom
+  items: readonly GroupChatMessage[]
+  deliveries: readonly GroupChatDeliveryReceipt[]
+  legacy: GroupChatLegacyHistoryRef | null
+  pending: LocalPendingTurn | null
+  selected: string | null
+  privateRound: boolean
+  cacheKey: string
+  runId: string | undefined
+  onSelectWikiFile: (path: string) => void
+}) {
+  const t = useTranslations()
+  const [previews, setPreviews] = useState(EMPTY_PREVIEWS)
+  const [previousView, setPreviousView] = useState({
+    cacheKey,
+    privateRound,
+    runId,
+  })
+  const cacheChanged = previousView.cacheKey !== cacheKey
+  const runChanged = previousView.runId !== runId
+  const becamePrivate = privateRound && !previousView.privateRound
+  if (cacheChanged || runChanged || previousView.privateRound !== privateRound)
+    setPreviousView({ cacheKey, privateRound, runId })
+  const clearOlderPreviews =
+    cacheChanged || (runChanged && previousView.runId !== undefined)
+  const settledKeys = useMemo(() => {
+    const keys: string[] = []
+    for (const receipt of deliveries) {
+      const recoverableUnknown =
+        receipt.status === "delivery_unknown" &&
+        (receipt.reasonCode === "ack_timeout" ||
+          receipt.reasonCode === "response_unconfirmed")
+      if (
+        receipt.turnKey &&
+        receipt.status !== "queued" &&
+        receipt.status !== "reserved" &&
+        receipt.status !== "sending" &&
+        receipt.status !== "running" &&
+        !recoverableUnknown
+      )
+        keys.push(turnKey(receipt.targetMemberId, receipt.turnKey))
+    }
+    return keys
+  }, [deliveries])
+  if (
+    clearOlderPreviews ||
+    becamePrivate ||
+    settledKeys.some((key) => previews.get(key) !== null)
+  ) {
+    const next = new Map(previews)
+    if (clearOlderPreviews) {
+      for (const [key, preview] of next) {
+        if (
+          cacheChanged ||
+          (preview && (!preview.runId || preview.runId !== runId))
+        )
+          next.set(key, null)
+      }
+    }
+    if (becamePrivate) {
+      for (const [key, preview] of next) if (preview) next.delete(key)
+    }
+    // Keep the settled key after the server switches to the next run.
+    for (const key of settledKeys) next.set(key, null)
+    setPreviews(next)
+  }
+  const [selection, setSelection] = useState<{
+    message: GroupChatMessage
+    cacheKey: string
+  } | null>(null)
+  const viewport = useRef<HTMLDivElement>(null)
+  const isAtEnd = useRef(true)
+  const publicTurnKeys = useMemo(
+    () => new Set(items.map(messageTurnKey).filter((key) => key !== null)),
+    [items]
+  )
+  const previewGate = useRef({ roomId: room.id, privateRound, publicTurnKeys })
+  useLayoutEffect(() => {
+    previewGate.current = { roomId: room.id, privateRound, publicTurnKeys }
+  }, [privateRound, publicTurnKeys, room.id])
+  const seenPending =
+    pending &&
+    items.some(
+      (item) =>
+        item.senderKind === "user" &&
+        item.clientMessageId === pending.clientMessageId
+    )
+  useEffect(() => {
+    let stopped = false
+    let release: (() => void) | undefined
+    void subscribe<GroupChatPreview>("group-chat://preview", (event) => {
+      const gate = previewGate.current
+      if (
+        stopped ||
+        document.hidden ||
+        event.roomId !== gate.roomId ||
+        gate.privateRound
+      )
+        return
+      const key = turnKey(event.memberId, event.turnKey)
+      if (gate.publicTurnKeys.has(key)) return
+      setPreviews((previous) => {
+        const latest = previous.get(key)
+        if (
+          latest === null ||
+          (latest && BigInt(latest.chunkSeq) >= BigInt(event.chunkSeq))
+        )
+          return previous
+        const next = new Map(previous)
+        for (const [previewKey, preview] of next)
+          if (preview && gate.publicTurnKeys.has(previewKey))
+            next.delete(previewKey)
+        next.set(key, event)
+        return next
+      })
+    })
+      .then((unsubscribe) => {
+        if (stopped) unsubscribe()
+        else release = unsubscribe
+      })
+      .catch(() => {})
+    return () => {
+      stopped = true
+      release?.()
+    }
+  }, [])
+  const openSession = useCallback(
+    (message: GroupChatMessage) => {
+      setSelection({ message, cacheKey })
+    },
+    [cacheKey]
+  )
+  const selectedMessage =
+    selection?.cacheKey === cacheKey &&
+    items.some((item) => item.messageId === selection.message.messageId)
+      ? selection.message
+      : null
+  const loadSession = useCallback(async () => {
+    if (!selectedMessage) return null
+    return groupChatReadMessageSession(room.id, selectedMessage.messageId)
+  }, [room.id, selectedMessage])
+
+  const entries = useMemo(() => {
+    const groups: GroupChatMessage[][] = []
+    for (const message of items) {
+      const last = groups[groups.length - 1]
+      const tail = last?.[last.length - 1]
+      if (last && tail && canGroupProgress(tail, message)) last.push(message)
+      else groups.push([message])
+    }
+    return groups
+  }, [items])
+  // One keyed sibling list lets a persisted row take over the existing DOM
+  // node even when the new position comes from the server's sequence order.
+  const publicRows = useMemo(
+    () =>
+      entries.map((group) => {
+        const first = group[0]
+        if (group.length > 1) {
+          return (
+            <details
+              key={messageKey(first)}
+              className={cn(
+                "rounded-lg border border-dashed bg-muted/20",
+                selected != null &&
+                  selected === first.memberId &&
+                  "ring-2 ring-primary/60"
+              )}
+            >
+              <summary className="cursor-pointer px-3 py-2 text-xs text-muted-foreground">
+                {first.senderSnapshot.name} ·{" "}
+                {t("GroupChat.progressCount", { count: group.length })}
+              </summary>
+              <div className="space-y-2 px-2 pb-2">
+                {group.map((message) => (
+                  <MessageBubble
+                    key={messageKey(message)}
+                    message={message}
+                    room={room}
+                    selected={selected}
+                    onOpenSession={openSession}
+                  />
+                ))}
+              </div>
+            </details>
+          )
+        }
+        return (
+          <MessageBubble
+            key={messageKey(first)}
+            message={first}
+            room={room}
+            selected={selected}
+            onOpenSession={openSession}
+          />
+        )
+      }),
+    [entries, openSession, room, selected, t]
+  )
+  const rows = [...publicRows]
+  if (!privateRound) {
+    for (const [key, preview] of previews) {
+      if (
+        preview &&
+        (!preview.runId || preview.runId === runId) &&
+        !publicTurnKeys.has(key)
+      )
+        rows.push(
+          <MessageBubble
+            key={key}
+            preview={preview}
+            room={room}
+            selected={selected}
+            onOpenSession={openSession}
+          />
+        )
+    }
+  }
+  if (pending && !seenPending) {
+    rows.push(
+      <MessageBubble
+        key={`user:${pending.clientMessageId}`}
+        pending={pending}
+        room={room}
+        selected={selected}
+        onOpenSession={openSession}
+      />
+    )
+  }
+  useLayoutEffect(() => {
+    if (isAtEnd.current && viewport.current && !document.hidden)
+      viewport.current.scrollTop = viewport.current.scrollHeight
+  }, [items, pending, previews, runId])
+
+  return (
+    <>
+      <div
+        ref={viewport}
+        role="region"
+        aria-label={t("GroupChat.timeline")}
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4"
+        onScroll={(event) => {
+          const element = event.currentTarget
+          isAtEnd.current =
+            element.scrollHeight - element.clientHeight - element.scrollTop < 48
+        }}
+      >
+        {legacy && (
+          <LegacyHistory
+            key={JSON.stringify([
+              cacheKey,
+              legacy.conversationId,
+              legacy.externalId,
+              legacy.messageCount,
+            ])}
+            room={room}
+            onSelectWikiFile={onSelectWikiFile}
+          />
+        )}
+        {rows}
+      </div>
+      {selectedMessage?.sourceConversationId != null && (
+        <SubAgentSessionDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setSelection(null)
+          }}
+          childConversationId={selectedMessage.sourceConversationId}
+          childConnectionId={null}
+          loadSnapshot={loadSession}
+          identity={{
+            agentType: selectedMessage.agentType ?? room.lead.agentType,
+            assistantId: null,
+            assistantName: selectedMessage.senderSnapshot.name ?? null,
+            botUid: null,
+          }}
+        />
+      )}
+    </>
+  )
+})
+
+const MessageBubble = memo(function MessageBubble({
+  message,
+  preview,
+  pending,
+  room,
+  selected,
+  onOpenSession,
+}: TimelineRow & {
+  room: GroupChatRoom
+  selected: string | null
+  onOpenSession: (message: GroupChatMessage) => void
+}) {
+  const t = useTranslations("GroupChat")
+  const article = useRef<HTMLElement>(null)
+  const streaming = preview != null
+  const sender = message?.memberId ?? preview?.memberId
+  const senderName =
+    message?.senderSnapshot.name ??
+    (preview &&
+      [room.lead, ...room.members].find(
+        (member) => member.id === preview.memberId
+      )?.name) ??
+    sender
+  const isUser = Boolean(pending) || message?.senderKind === "user"
+  const mentions = message?.mentionMemberIds ?? pending?.mentionMemberIds
+  const kind = message?.kind ?? "chat"
+  const body = message?.bodyMd ?? preview?.bodyMd ?? pending?.text ?? ""
+  const showTeamSections =
+    room.mode === "team" && sender === room.lead.id && !streaming
+
+  // Measure the same DOM node which will receive the durable message. Keep its
+  // largest preview height through finalization, including width reflow.
+  useLayoutEffect(() => {
+    const element = article.current
+    if (!element || !streaming || typeof ResizeObserver === "undefined") return
+    let minHeight = 0
+    const observer = new ResizeObserver(([entry]) => {
+      if (document.hidden || !entry) return
+      const height = entry.borderBoxSize?.[0]?.blockSize ?? element.offsetHeight
+      if (height > minHeight) {
+        minHeight = height
+        element.style.minHeight = `${minHeight}px`
+      }
+    })
+    observer.observe(element, { box: "border-box" })
+    return () => observer.disconnect()
+  }, [streaming])
+
+  return (
+    <article
+      ref={article}
+      data-seq={message?.seq}
+      data-preview={streaming || undefined}
+      data-member-highlighted={
+        (selected != null && selected === sender) || undefined
+      }
+      className={cn(
+        "max-w-[52rem] rounded-xl border bg-background px-3 py-2 text-sm break-words",
+        isUser && "ms-auto w-fit max-w-[85%] border-transparent bg-muted",
+        kind === "summary" && "border-s-4 border-s-primary bg-primary/5",
+        kind === "progress" &&
+          "border-dashed bg-muted/30 text-muted-foreground",
+        kind === "handoff" && "border-s-4 border-s-amber-500 bg-amber-500/5",
+        streaming && "min-h-16",
+        selected != null && selected === sender && "ring-2 ring-primary/60"
+      )}
+    >
+      {!isUser && (
+        <header className="mb-1 flex items-center gap-2 text-xs">
+          <strong>{senderName}</strong>
+          {kind !== "chat" && (
+            <span className="rounded-full bg-muted px-2 py-0.5">
+              {t(`messageKind.${kind}`)}
+            </span>
+          )}
+          {message?.sourceConversationId != null && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="ms-auto"
+              onClick={() => onOpenSession(message)}
+            >
+              {t("viewSession")}
+            </Button>
+          )}
+        </header>
+      )}
+      {isUser && Boolean(mentions?.length) && (
+        <div className="mb-1 flex flex-wrap gap-1 text-xs text-muted-foreground">
+          {mentions?.map((id) => (
+            <span key={id} className="rounded bg-background px-1.5 py-0.5">
+              @{room.members.find((member) => member.id === id)?.name ?? id}
+            </span>
+          ))}
+        </div>
+      )}
+      {showTeamSections ? (
+        <TeamMessageBody room={room} body={body} />
+      ) : (
+        <MessageResponse mode={streaming ? "streaming" : "static"}>
+          {body}
+        </MessageResponse>
+      )}
+      {pending && (
+        <p
+          role="status"
+          className="mt-1 text-end text-xs text-muted-foreground"
+        >
+          {t(pending.checking ? "sendDeliveryUnknown" : "preparingMessage")}
+        </p>
+      )}
+    </article>
+  )
+})
+
+function TeamMessageBody({
+  room,
+  body,
+}: {
+  room: GroupChatRoom
+  body: string
+}) {
+  const t = useTranslations("GroupChat")
+  const sections = Array.from(roleSections(body))
+  if (!sections.length) return <MessageResponse>{body}</MessageResponse>
+  const preamble = body.split(/\r?\n/).slice(0, sections[0].index).join("\n")
+  return (
+    <div className="space-y-2">
+      {preamble.trim() && <MessageResponse>{preamble}</MessageResponse>}
+      {sections.map(({ index, header, lines }) => {
+        const member = [room.lead, ...room.members].find(
+          (member) => member.id === header.roleId
+        )
+        return (
+          <section key={index} className="rounded-md border bg-background p-2">
+            <h3 className="mb-1 text-xs font-medium">
+              {t("roundNumber", { count: header.round })}
+              {header.roleId &&
+                ` · ${member?.name ?? t("formerRoundMember", { id: header.roleId })}`}
+            </h3>
+            <MessageResponse>{lines.join("\n")}</MessageResponse>
+          </section>
+        )
+      })}
+    </div>
+  )
+}
+
+function LegacyHistory({
+  room,
+  onSelectWikiFile,
+}: {
+  room: GroupChatRoom
+  onSelectWikiFile: (path: string) => void
+}) {
+  const t = useTranslations()
+  const pageHandoffName = usePageHandoffName()
+  const [result, setResult] = useState<{
+    detail: DbConversationDetail | null
+    error?: string
+  }>()
+  const [expanded, setExpanded] = useState(true)
+  useEffect(() => {
+    let active = true
+    void groupChatReadLegacyHistory(room.id).then(
+      (detail) => {
+        if (active) setResult({ detail })
+      },
+      (cause) => {
+        if (active) setResult({ detail: null, error: toErrorMessage(cause) })
+      }
+    )
+    return () => {
+      active = false
+    }
+  }, [room.id])
+  const turns = result?.detail?.turns
+  const rounds = useMemo(() => {
+    if (!turns?.length) return []
+    const adapter = createMessageTurnAdapter()
+    return extractRoundProjections(
+      adapter.adapt(turns, {
+        attachedResources: t("Folder.chat.shared.attachedResources"),
+        toolCallFailed: t("Folder.chat.shared.toolCallFailed"),
+        pageHandoffName,
+      }),
+      room
+    )
+  }, [pageHandoffName, room, t, turns])
+
+  return (
+    <details
+      open={expanded}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+      className="rounded-lg border"
+    >
+      <summary className="cursor-pointer px-3 py-2 text-xs font-medium text-muted-foreground">
+        {t("GroupChat.legacyHistory")}
+      </summary>
+      {expanded && result?.detail ? (
+        <>
+          {rounds.length > 0 && (
+            <RoundChainStrip
+              rounds={rounds}
+              room={room}
+              onSelectWikiFile={onSelectWikiFile}
+            />
+          )}
+          <div className="h-[min(44vh,24rem)] min-h-32">
+            <MessageListView
+              conversationId={result.detail.summary.id}
+              agentType={result.detail.summary.agent_type}
+              snapshot={result.detail}
+              availableCommands={[]}
+            />
+          </div>
+        </>
+      ) : (
+        expanded && (
+          <p role="status" className="px-3 pb-2 text-sm text-muted-foreground">
+            {result
+              ? result.error || t("GroupChat.sessionUnavailable")
+              : t("Folder.common.loading")}
+          </p>
+        )
+      )}
+    </details>
+  )
+}

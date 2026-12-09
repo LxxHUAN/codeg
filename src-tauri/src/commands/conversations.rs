@@ -362,8 +362,12 @@ pub async fn get_conversation_core(
     agent_type: AgentType,
     conversation_id: String,
 ) -> Result<ConversationDetail, AppCommandError> {
+    if crate::group_chat::timeline::native_session_read_blocked(conn, agent_type, &conversation_id).await? {
+        return Err(AppCommandError::not_found("Conversation not found"));
+    }
+    let session = conversation_id.clone();
     let env = agent_setting_service::load_agent_env(conn, agent_type).await;
-    tokio::task::spawn_blocking(move || -> Result<ConversationDetail, AppCommandError> {
+    let detail = tokio::task::spawn_blocking(move || -> Result<ConversationDetail, AppCommandError> {
         build_agent_parser(agent_type, &env)
             .get_conversation(&conversation_id)
             .map_err(parse_error_to_app_error)
@@ -372,7 +376,12 @@ pub async fn get_conversation_core(
     .map_err(|e| {
         AppCommandError::task_execution_failed("Failed to load conversation")
             .with_detail(e.to_string())
-    })?
+    })??;
+    if crate::group_chat::timeline::native_session_read_blocked(conn, agent_type, &session).await?
+        || crate::group_chat::timeline::native_session_read_blocked(conn, agent_type, &detail.summary.id).await? {
+        return Err(AppCommandError::not_found("Conversation not found"));
+    }
+    Ok(detail)
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -1554,6 +1563,9 @@ pub(crate) async fn get_folder_conversation_with_text(
     conversation_id: i32,
     text: CodexText,
 ) -> Result<(DbConversationDetail, Option<String>), AppCommandError> {
+    if crate::group_chat::timeline::session_read_blocked(conn, conversation_id).await? {
+        return Err(AppCommandError::not_found("Conversation not found"));
+    }
     let summary = conversation_service::get_by_id(conn, conversation_id)
         .await
         .map_err(AppCommandError::from)?;
@@ -1741,6 +1753,9 @@ pub(crate) async fn get_folder_conversation_with_text(
         .await
         .unwrap_or_default();
     inject_tool_approvals(&mut turns, &approvals);
+    if crate::group_chat::timeline::session_read_blocked(conn, conversation_id).await? {
+        return Err(AppCommandError::not_found("Conversation not found"));
+    }
 
     Ok((
         DbConversationDetail {
@@ -2905,6 +2920,7 @@ pub async fn create_chat_conversation_core(
         .await
 }
 
+#[cfg(test)]
 pub(crate) async fn create_group_chat_conversation_core(
     conn: &sea_orm::DatabaseConnection,
     data_dir: &std::path::Path,
@@ -3261,7 +3277,12 @@ pub async fn delete_conversation_with_cleanup_core(
     if let Some(folder_id) = folder_id {
         retire_chat_folder_if_unused(conn, folder_id).await;
     }
-    crate::group_chat::heal_deleted_conversation(data_dir, conversation_id).await
+    if pre.is_some_and(|summary| summary.sidebar_hidden) {
+        if let Err(error) = crate::group_chat::authority::project(conn, data_dir, false).await {
+            tracing::warn!(conversation_id, %error, "Group chat projection after conversation deletion is pending");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -3609,6 +3630,7 @@ mod tests {
         DbConversationSummary {
             id,
             folder_id: 1,
+            sidebar_hidden: false,
             title: None,
             title_locked: false,
             agent_type: AgentType::Codex,
@@ -8127,6 +8149,7 @@ mod tests {
             summary: DbConversationSummary {
                 id: 1,
                 folder_id: 1,
+                sidebar_hidden: false,
                 title: None,
                 title_locked: false,
                 agent_type: AgentType::ClaudeCode,

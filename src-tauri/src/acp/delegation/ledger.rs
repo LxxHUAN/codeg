@@ -322,6 +322,150 @@ input.on('line', line => {
     }
 
     #[tokio::test]
+    async fn group_chat_delegation_report_persists_posted_and_quota_rejections() {
+        use crate::{
+            db::{
+                entities::{group_chat_message, group_chat_room_state, room_delivery_receipt},
+                test_helpers,
+            },
+            group_chat::{self, authority, room_run::RoomRunSource},
+            models::group_chat::GroupChatMode,
+            web::event_bridge::EventEmitter,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let db = test_helpers::fresh_in_memory_db().await;
+        let mut room = group_chat::test_prompt_room(root.path(), None, None);
+        authority::ensure(&db.conn, root.path()).await.unwrap();
+        room.mode = GroupChatMode::Group;
+        group_chat_room_state::ActiveModel {
+            room_id: Set(room.id.clone()),
+            config_json: Set(serde_json::to_string(&room).unwrap()),
+            ..Default::default()
+        }
+        .update(&db.conn)
+        .await
+        .unwrap();
+        let lead = authority::open_member(&db.conn, root.path(), &room, &room.lead)
+            .await
+            .unwrap();
+        let run = RoomRunSource {
+            conn: db.conn.clone(),
+            data_dir: root.path().to_owned(),
+            room_id: room.id.clone(),
+        }
+        .begin(EventEmitter::Noop, None, None, None)
+        .await
+        .unwrap();
+        room_delivery_receipt::ActiveModel {
+            receipt_id: Set("lead-receipt".into()),
+            room_id: Set(room.id.clone()),
+            run_id: Set(run.run_id.clone()),
+            round_no: Set(1),
+            target_member_id: Set(room.lead.id.clone()),
+            request_id: Set("user-prompt".into()),
+            request_hash: Set("hash".into()),
+            origin: Set("lead".into()),
+            status: Set("running".into()),
+            binding_rev: Set(room.binding_rev),
+            created_at: Set(now()),
+            updated_at: Set(now()),
+            ..Default::default()
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        let ledger = DelegationLedger::new(db.conn.clone(), root.path().to_owned());
+        let member = &room.members[0];
+
+        for (id, max_posts, expected) in [
+            ("posted", 64, serde_json::json!({"status": "posted"})),
+            (
+                "member-cap",
+                64,
+                serde_json::json!({"status": "rejected", "reasonCode": "rate_limited"}),
+            ),
+            (
+                "round-cap",
+                2,
+                serde_json::json!({"status": "rejected", "reasonCode": "room_budget_exhausted"}),
+            ),
+        ] {
+            crate::db::entities::room_run::ActiveModel {
+                room_id: Set(room.id.clone()),
+                run_id: Set(run.run_id.clone()),
+                max_posts: Set(max_posts),
+                max_posts_per_member: Set(1),
+                ..Default::default()
+            }
+            .update(&db.conn)
+            .await
+            .unwrap();
+            task::ActiveModel {
+                task_id: Set(id.into()),
+                parent_conversation_id: Set(lead.conversation_id),
+                parent_turn_key: Set("turn".into()),
+                agent_type: Set(member.agent_type.clone()),
+                root_task_id: Set(id.into()),
+                room_id: Set(Some(room.id.clone())),
+                run_id: Set(Some(run.run_id.clone())),
+                generation: Set(Some(run.generation)),
+                auth_scope_json: Set(Some(
+                    serde_json::json!({"member_id": member.id}).to_string(),
+                )),
+                attempt_epoch: Set(1),
+                status: Set("running".into()),
+                created_at: Set(now()),
+                updated_at: Set(now()),
+                ..Default::default()
+            }
+            .insert(&db.conn)
+            .await
+            .unwrap();
+            let finished = ledger
+                .finish(
+                    id,
+                    1,
+                    &Terminal {
+                        status: TaskStatus::Completed,
+                        stop_reason: "end_turn".into(),
+                        child_turn_key: None,
+                        child_conversation_id: None,
+                        body: Some("Reviewed".into()),
+                        error_code: None,
+                        error_message: None,
+                        progress: (id != "round-cap").then(|| DelegationProgress {
+                            steps: 2,
+                            ..Default::default()
+                        }),
+                        restored: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let row = ledger.get(id).await.unwrap().unwrap();
+            assert_eq!(row.status, "completed");
+            assert_eq!(finished.result_progress_json, row.result_progress_json);
+            let persisted: serde_json::Value =
+                serde_json::from_str(row.result_progress_json.as_deref().unwrap()).unwrap();
+            assert_eq!(persisted["roomPost"], expected);
+            let report = serde_json::to_value(report(&row)).unwrap();
+            assert_eq!(report["status"], "completed");
+            assert_eq!(report["progress"]["roomPost"], expected);
+            if id != "round-cap" {
+                assert_eq!(report["progress"]["steps"], 2);
+            }
+            let posted = group_chat_message::Entity::find()
+                .filter(group_chat_message::Column::TaskId.eq(id))
+                .one(&db.conn)
+                .await
+                .unwrap();
+            assert_eq!(posted.is_some(), id == "posted");
+        }
+    }
+
+    #[tokio::test]
     async fn delegation_reservation_serializes_with_the_transaction_that_closes_the_round() {
         use crate::{
             db::test_helpers,
@@ -445,10 +589,9 @@ use crate::db::entities::{
     conversation, delegation_task as task, delegation_workspace_lease as lease, room_run,
 };
 use crate::db::error::DbError;
-use crate::group_chat::{
-    delegation_workspace_wiki, lock_delegation_room, locked_delegation_room_wiki,
-    open_delegation_room_lock,
-};
+use crate::group_chat::{authorize_room, delegation_workspace_wiki};
+#[cfg(test)]
+use crate::group_chat::lock_delegation_room;
 use crate::models::AgentType;
 
 use super::broker::{cap_completed_text, with_dispatch_note, COMPLETED_TEXT_CAP};
@@ -481,23 +624,19 @@ impl DelegationRoom {
         })
     }
 
-    async fn lock_active(
+    async fn require_active(
         &self,
-        conn: &DatabaseConnection,
-        data_dir: &Path,
-    ) -> Result<File, AppCommandError> {
-        let lock = lock_delegation_room(data_dir, &self.room_id).await?;
-        self.require_active(conn).await?;
-        Ok(lock)
-    }
-
-    async fn require_active(&self, conn: &impl ConnectionTrait) -> Result<(), AppCommandError> {
+        conn: &impl ConnectionTrait,
+    ) -> Result<(crate::models::group_chat::GroupChatRoom, i64), AppCommandError> {
+        let room = authorize_room(conn, &self.room_id).await?;
         let run = room_run::Entity::find_by_id((self.room_id.clone(), self.run_id.clone()))
             .one(conn)
             .await
             .map_err(db_error)?;
         match run.as_ref() {
-            Some(run) if run.generation == self.generation && run.state == "active" => Ok(()),
+            Some(run) if run.generation == self.generation && run.state == "active" => {
+                Ok((room, run.round_no))
+            }
             Some(run) if run.generation == self.generation && run.state == "collecting" => {
                 Err(AppCommandError::new(
                     AppErrorCode::RoomCollecting,
@@ -531,7 +670,7 @@ pub(crate) struct DelegationLedger {
     // Held across the whole lifetime of this runtime, independently of ACP
     // handshakes, prompts and the SQLite pool. Never unlink these files: a
     // second opener must contend on the very same OS lock.
-    owner_lease: OnceLock<Result<File, AppCommandError>>,
+    owner_lease: OnceLock<Result<Arc<File>, AppCommandError>>,
     child_attempts: Mutex<HashMap<i32, ChildAttempt>>,
 }
 
@@ -690,13 +829,7 @@ impl DelegationAttempt {
         &self,
         child_turn: Option<(i32, String)>,
     ) -> Result<DelegationHandoffGuard, AppCommandError> {
-        let room = match &self.room {
-            Some(room) => Some(
-                room.lock_active(&self.ledger.conn, &self.ledger.data_dir)
-                    .await?,
-            ),
-            None => None,
-        };
+        if let Some(room) = &self.room { room.require_active(&self.ledger.conn).await?; }
         let task = self.ledger.task_gate(&self.id).await?;
         if let Some(parent) = &self.parent_execution {
             self.ledger
@@ -739,8 +872,8 @@ impl DelegationAttempt {
             ));
         }
         Ok(DelegationHandoffGuard {
-            _room: room,
             _task: Some(task),
+            ..Default::default()
         })
     }
 
@@ -829,6 +962,27 @@ impl crate::acp::prompt_receipt::PromptReceiptSink for DelegationAttempt {
     }
 
     async fn received(&self, _op_id: &str, _via: crate::acp::prompt_receipt::ReceiptVia) {}
+
+    async fn room_handoff_fence(&self) -> Result<Option<DatabaseTransaction>, AppCommandError> {
+        let Some(room) = &self.room else { return Ok(None); };
+        let tx = crate::group_chat::room_run::begin_write(&self.ledger.conn, &room.room_id).await?;
+        let result = async {
+            room.require_active(&tx).await?;
+            if let Some(parent) = &self.parent_execution {
+                self.ledger.check_room_parent(&tx, parent, Some(room)).await?;
+            }
+            let task = task::Entity::find_by_id(self.id.clone()).one(&tx).await.map_err(db_error)?;
+            if !task.is_some_and(|task| task.attempt_epoch == self.epoch && is_active(&task) && task.stop_reason.is_none()) {
+                return Err(AppCommandError::new(AppErrorCode::RoomStopping, "The delegation was canceled"));
+            }
+            Ok::<_, AppCommandError>(())
+        }.await;
+        if let Err(error) = result {
+            let _ = self.handoff_failure.set(error.clone());
+            return Err(error);
+        }
+        Ok(Some(tx))
+    }
 
     async fn delegation_handoff(
         &self,
@@ -951,6 +1105,35 @@ impl Terminal {
     }
 }
 
+/// Keep workspace admission ordered before the room's SQLite write slot.
+pub(crate) struct ForegroundAdmission {
+    workspace: Workspace,
+    _gates: (File, Option<File>),
+}
+
+pub(crate) const OWNER_DIR: &str = "delegation-owners";
+
+pub(crate) fn lock_new_owner(data_dir: &Path, owner_id: &str) -> std::io::Result<File> {
+    let dir = data_dir.join(OWNER_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.join(owner_id))?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn try_lock_owner_file(path: &Path) -> std::io::Result<Option<File>> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 impl DelegationLedger {
     pub fn new(conn: DatabaseConnection, data_dir: PathBuf) -> Self {
         Self {
@@ -960,6 +1143,12 @@ impl DelegationLedger {
             owner_lease: OnceLock::new(),
             child_attempts: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn with_database_owner(mut self, owner: &crate::db::DatabaseOwner) -> Self {
+        self.owner_id = owner.id.clone();
+        self.owner_lease = OnceLock::from(Ok(owner.lock.clone()));
+        self
     }
 
     pub(super) fn child_attempt(&self, child: i32, connection_id: &str) -> Option<(String, i64)> {
@@ -972,24 +1161,35 @@ impl DelegationLedger {
     }
 
     fn owner_dir(&self) -> PathBuf {
-        self.data_dir.join("delegation-owners")
+        self.data_dir.join(OWNER_DIR)
     }
 
     fn ensure_owner(&self) -> Result<(), AppCommandError> {
         let result = self.owner_lease.get_or_init(|| {
-            let dir = self.owner_dir();
-            std::fs::create_dir_all(&dir).map_err(AppCommandError::io)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(dir.join(&self.owner_id))
-                .map_err(AppCommandError::io)?;
-            file.try_lock()
-                .map_err(|error| AppCommandError::io_error(error.to_string()))?;
-            Ok(file)
+            lock_new_owner(&self.data_dir, &self.owner_id)
+                .map(Arc::new)
+                .map_err(AppCommandError::io)
         });
         result.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    pub(crate) fn ensure_room_owner(&self) -> Result<(), AppCommandError> {
+        self.ensure_owner()
+    }
+
+    pub(crate) fn has_other_owner(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir(self.owner_dir()) else { return false; };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            name.to_str().is_some_and(|name| {
+                name != self.owner_id && uuid::Uuid::parse_str(name).is_ok()
+                    && matches!(self.try_owner_lock(Some(name)), Ok(None))
+            })
+        })
+    }
+
+    pub(crate) async fn recover_room_foreground_leases(&self) -> Result<(), AppCommandError> {
+        self.reconcile_foreground_leases().await
     }
 
     async fn task_gate(&self, task_id: &str) -> Result<File, AppCommandError> {
@@ -1038,19 +1238,9 @@ impl DelegationLedger {
             return Ok(None);
         }
         // Absence is not proof that a runtime has released its lease.
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(self.owner_dir().join(owner))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(AppCommandError::io(error)),
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(AppCommandError::io(error)),
+        match try_lock_owner_file(&self.owner_dir().join(owner)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            result => result.map_err(AppCommandError::io),
         }
     }
 
@@ -1081,6 +1271,15 @@ impl DelegationLedger {
                         "The parent has no active group chat round",
                     )
                 })?;
+            let is_direct = conn.query_one(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT 1 FROM room_delivery_receipt d JOIN room_member_session b ON b.binding_id=d.binding_id
+                 WHERE d.room_id=? AND d.run_id=? AND b.conversation_id=? AND d.origin <> 'lead' LIMIT 1",
+                [room_id.into(), current.run_id.as_str().into(), parent_conversation_id.into()],
+            )).await.map_err(db_error)?.is_some();
+            if is_direct {
+                return Err(AppCommandError::new(AppErrorCode::MentionDisabled, "Direct group chat turns cannot delegate to other members"));
+            }
             return Ok((Some(current.clone()), None));
         }
         if parent.kind != conversation::ConversationKind::Delegate {
@@ -1171,7 +1370,7 @@ impl DelegationLedger {
         room_id: Option<&str>,
     ) -> Result<Option<PathBuf>, AppCommandError> {
         match room_id {
-            Some(room_id) => delegation_workspace_wiki(&self.data_dir, room_id)
+            Some(room_id) => delegation_workspace_wiki(&self.conn, &self.data_dir, room_id)
                 .await
                 .map(Some),
             None => Ok(None),
@@ -1187,26 +1386,12 @@ impl DelegationLedger {
         let Some(room_id) = room_id else {
             return Ok((self.workspace_gate(deadline).await?, None));
         };
-        let (dir, room) = open_delegation_room_lock(&self.data_dir, room_id).await?;
-        loop {
-            // Only attempt the room lock while holding workspace admission.
-            // A busy room must never keep unrelated workspaces from admitting.
-            let workspace = self.workspace_gate(deadline).await?;
-            match room.try_lock() {
-                Ok(()) => {
-                    let wiki = locked_delegation_room_wiki(&dir, room_id).await?;
-                    if Some(wiki.as_path()) != expected_wiki {
-                        return Err(DbError::GroupChatSessionChanged.into());
-                    }
-                    return Ok((workspace, Some(room)));
-                }
-                Err(TryLockError::WouldBlock) => {
-                    drop(workspace);
-                    tokio::time::sleep_until((Instant::now() + ADMISSION_RETRY).min(deadline)).await;
-                }
-                Err(TryLockError::Error(error)) => return Err(AppCommandError::io(error)),
-            }
+        let workspace = self.workspace_gate(deadline).await?;
+        let wiki = delegation_workspace_wiki(&self.conn, &self.data_dir, room_id).await?;
+        if Some(wiki.as_path()) != expected_wiki {
+            return Err(DbError::GroupChatSessionChanged.into());
         }
+        Ok((workspace, None))
     }
 
     fn occupied_slots(parent_id: i32) -> sea_orm::Select<task::Entity> {
@@ -1315,25 +1500,32 @@ impl DelegationLedger {
             .map_err(db_error)
     }
 
-    pub(crate) async fn reserve_foreground(
-        self: &Arc<Self>,
+    pub(crate) async fn prepare_foreground(
+        &self,
         path: PathBuf,
         room_id: Option<&str>,
-        turn_id: String,
-        pid: Arc<AtomicU32>,
-    ) -> Result<ForegroundLease, AppCommandError> {
+    ) -> Result<ForegroundAdmission, AppCommandError> {
         self.ensure_owner()?;
         let wiki = self.workspace_wiki(room_id).await?;
         let workspace = Workspace::resolve(path, wiki.clone()).await?;
         self.reconcile_admission(&workspace, None, WorkspaceAccess::Writable).await?;
-        let (_workspace_gate, _room_gate) =
-            self.lock_workspace_and_room(room_id, wiki.as_deref()).await?;
-        let tx = workspace_lease::begin_write(&self.conn).await?;
-        workspace.admit(&tx, WorkspaceAccess::Writable, None).await?;
+        let gates = self.lock_workspace_and_room(room_id, wiki.as_deref()).await?;
+        Ok(ForegroundAdmission { workspace, _gates: gates })
+    }
+
+    pub(crate) async fn reserve_foreground_in(
+        self: &Arc<Self>,
+        tx: &DatabaseTransaction,
+        admission: &ForegroundAdmission,
+        turn_id: String,
+        pid: Arc<AtomicU32>,
+    ) -> Result<ForegroundLease, AppCommandError> {
+        let workspace = &admission.workspace;
+        workspace.admit(tx, WorkspaceAccess::Writable, None).await?;
         let group_id = uuid::Uuid::new_v4().to_string();
         workspace
             .insert(
-                &tx,
+                tx,
                 &LeaseHolder {
                     kind: FOREGROUND,
                     id: &turn_id,
@@ -1346,9 +1538,22 @@ impl DelegationLedger {
             )
             .await
             .map_err(db_error)?;
-        // Once committed, RAII owns release even if the prompt was withdrawn
-        // or the ACP command was dropped before local handoff.
-        let guard = ForegroundLease::new(self.clone(), turn_id, group_id, pid, false);
+        Ok(ForegroundLease::new(self.clone(), turn_id, group_id, pid, false))
+    }
+
+    pub(crate) async fn reserve_foreground(
+        self: &Arc<Self>,
+        path: PathBuf,
+        room_id: Option<&str>,
+        turn_id: String,
+        pid: Arc<AtomicU32>,
+    ) -> Result<ForegroundLease, AppCommandError> {
+        let admission = self.prepare_foreground(path, room_id).await?;
+        let tx = workspace_lease::begin_write(&self.conn).await?;
+        if let Some(room_id) = room_id {
+            authorize_room(&tx, room_id).await?;
+        }
+        let guard = self.reserve_foreground_in(&tx, &admission, turn_id, pid).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(guard)
     }
@@ -1707,9 +1912,22 @@ impl DelegationLedger {
                 ));
             }
         }
-        if let Some(room) = &room {
-            room.require_active(&tx).await?;
-        }
+        let agent = req.agent_type.as_wire().into_owned();
+        let member_id = if let Some(room) = &room {
+            let (roster, round_no) = room.require_active(&tx).await?;
+            crate::group_chat::timeline::resolve_delegation_member(
+                &roster,
+                round_no,
+                &agent,
+                &req.task,
+                req.assistant
+                    .as_ref()
+                    .map(|assistant| assistant.name.as_str()),
+            )
+            .map(|member| member.id.clone())
+        } else {
+            None
+        };
         let root_task_id = parent_task
             .as_ref()
             .map_or_else(|| id.clone(), |parent| parent.root_task_id.clone());
@@ -1736,7 +1954,6 @@ impl DelegationLedger {
             )
             .await
             .map_err(|error| Self::with_dispatch_error(error, &dispatch))?;
-        let agent = req.agent_type.as_wire().into_owned();
         Self::require_slot(&tx, req.parent_conversation_id, &agent, &policy)
             .await
             .map_err(|error| Self::with_dispatch_error(error, &dispatch))?;
@@ -1778,6 +1995,7 @@ impl DelegationLedger {
                     "parent_conversation_id": req.parent_conversation_id,
                     "room_id": room.as_ref().map(|room| &room.room_id),
                     "run_id": room.as_ref().map(|room| &room.run_id),
+                    "member_id": member_id,
                 })
                 .to_string(),
             )),
@@ -1991,10 +2209,27 @@ impl DelegationLedger {
             ],
         );
         let transaction = self.conn.begin().await?;
-        let finished = task::Entity::find()
+        let mut finished = task::Entity::find()
             .from_raw_sql(statement)
             .one(&transaction)
             .await?;
+        if let Some(row) = &mut finished {
+            if let Some(room_post) = crate::group_chat::timeline::finish_delegation(&transaction, row)
+                .await
+                .map_err(|error| DbErr::Custom(error.to_string()))?
+            {
+                let mut progress = outcome.progress.clone().unwrap_or_default();
+                progress.room_post = Some(room_post);
+                let encoded = serde_json::to_string(&progress)
+                    .map_err(|error| DbErr::Custom(error.to_string()))?;
+                task::Entity::update_many()
+                    .col_expr(task::Column::ResultProgressJson, sea_orm::sea_query::Expr::value(&encoded))
+                    .filter(task::Column::TaskId.eq(task_id))
+                    .exec(&transaction)
+                    .await?;
+                row.result_progress_json = Some(encoded);
+            }
+        }
         transaction.commit().await?;
         Ok(finished)
     }

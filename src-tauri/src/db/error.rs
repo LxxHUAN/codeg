@@ -44,6 +44,8 @@ pub enum DbError {
     RoomLockTimeout,
     #[error("The group chat conversation binding changed. Reopen the room and retry.")]
     GroupChatSessionChanged,
+    #[error("Close all other running Codeg instances using this data directory, then retry the restore.")]
+    RestoreSessionBusy,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

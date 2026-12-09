@@ -90,6 +90,19 @@ impl Fixture {
         .await
     }
 
+    async fn wait_for_compat_release(&self, room_id: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while authority::activity_in_use(&self.db.conn, room_id)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the retained receipt must release its SQLite reservation");
+    }
+
     async fn connect_stub(
         &self,
         manager: &ConnectionManager,
@@ -123,7 +136,10 @@ async fn group_chat_rebind_heals_an_open_run_whose_foreground_and_children_are_r
         room_id: room.id.clone(),
         data_dir: f.data.clone(),
     };
-    let run = source.begin(EventEmitter::Noop, None, None, None).await.unwrap();
+    let run = source
+        .begin(EventEmitter::Noop, None, None, None)
+        .await
+        .unwrap();
     run.finish("end_turn").await;
     f.db.conn
         .execute(sql(
@@ -179,7 +195,7 @@ async fn group_chat_web_registration_rechecks_a_soft_deleted_root() {
         .unwrap();
     let path = f.a.join("nested");
     fs::create_dir(&path).unwrap();
-    let target = ProjectTarget::resolve(&f.db.conn, &f.data, None, path.to_str())
+    let target = ProjectTarget::resolve(&f.db.conn, &f.data, None, path.to_str(), true)
         .await
         .unwrap()
         .unwrap();
@@ -198,7 +214,10 @@ async fn group_chat_web_registration_rechecks_a_soft_deleted_root() {
     let error = target.register(&txn, true).await.unwrap_err();
     assert!(matches!(error.code, AppErrorCode::PermissionDenied));
     txn.rollback().await.unwrap();
-    assert!(registered_project_roots(&f.db.conn).await.unwrap().is_empty());
+    assert!(registered_project_roots(&f.db.conn)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -213,6 +232,7 @@ async fn group_chat_channel_prompt_holds_a_send_lease_and_rejects_the_old_bindin
         &channel_manager,
         f.db.conn.clone(),
         f.data.clone(),
+        None,
     );
     let id = "channel-session";
     let mut commands = channel_manager
@@ -250,13 +270,14 @@ async fn group_chat_channel_prompt_holds_a_send_lease_and_rejects_the_old_bindin
     assert!(matches!(busy.code, AppErrorCode::SessionBusy));
 
     // The fake connection bypasses the driver that settles the round.
-    receipt.finish_room_run("end_turn").await;
+    receipt.finish_room_run("end_turn", None).await;
     drop(receipt);
     state.write().await.apply_event(&AcpEvent::TurnComplete {
         session_id: "session".into(),
         stop_reason: "end_turn".into(),
         agent_type: "codex".into(),
     });
+    f.wait_for_compat_release(&room.id).await;
     assert_eq!(f.run(switch).await.unwrap().binding_rev, 1);
     assert_eq!(
         send().await.unwrap_err().code(),
@@ -298,13 +319,14 @@ async fn group_chat_rebind_moves_in_place_and_fences_active_and_handshaking_conn
         ConnectionStatus::Connected,
     )
     .await;
+    let initial_state_rev = state_rev(&f.db.conn, &room.id).await.unwrap();
     let a = f.request(&room, "first", &f.a);
     let first = f.run(a.clone()).await.unwrap();
     assert_eq!(first.status, GroupChatRebindStatus::Projected);
     assert_eq!(first.room.conversation_id, Some(cid));
     assert_eq!(first.room.collab_dir, room.collab_dir);
     assert_eq!(first.room.binding_rev, 1);
-    assert_eq!(first.state_rev, 1);
+    assert_eq!(first.state_rev, initial_state_rev + 1);
     assert!(
         !folder_service::is_open(&f.db.conn, first.room.folder_id.unwrap())
             .await
@@ -331,7 +353,7 @@ async fn group_chat_rebind_moves_in_place_and_fences_active_and_handshaking_conn
     let no_change_request = f.request(&first.room, "same-folder", &f.a);
     let no_change = f.run(no_change_request.clone()).await.unwrap();
     assert_eq!(no_change.binding_rev, 1);
-    assert_eq!(no_change.state_rev, 1);
+    assert_eq!(no_change.state_rev, first.state_rev);
     assert!(matches!(
         f.run(f.request(&first.room, "same-folder", &f.b))
             .await
@@ -347,7 +369,7 @@ async fn group_chat_rebind_moves_in_place_and_fences_active_and_handshaking_conn
     assert_eq!(repeated.room.workspace_path, b.room.workspace_path);
     let wire = serde_json::to_value(&b).unwrap();
     assert_eq!(wire["bindingRev"], "2");
-    assert_eq!(wire["stateRev"], "2");
+    assert_eq!(wire["stateRev"], (first.state_rev + 1).to_string());
     assert_eq!(wire["room"]["bindingRev"], "2");
     let actual = f.bind(&b.room).await;
     assert_eq!(actual.session_id.as_deref(), Some("old-session"));
@@ -421,6 +443,7 @@ async fn group_chat_rebind_refuses_tasks_live_senders_and_busy_connections() {
     let f = Fixture::new().await;
     let room = f.create(Some(&f.a)).await;
     let binding = f.bind(&room).await;
+    let initial_state_rev = state_rev(&f.db.conn, &room.id).await.unwrap();
     let cid = binding.conversation_id;
     let task = work_task_service::create(
         &f.db.conn,
@@ -460,8 +483,7 @@ async fn group_chat_rebind_refuses_tasks_live_senders_and_busy_connections() {
         .await
         .unwrap();
 
-    let dir = rooms_dir(&f.data, false).unwrap();
-    let lease = send::RoomSendLease::acquire(dir, room.id.clone())
+    let lease = authority::reserve_wiki(&f.db.conn, &f.data, &room.id)
         .await
         .unwrap();
     let error = f.run(request.clone()).await.unwrap_err();
@@ -471,7 +493,7 @@ async fn group_chat_rebind_refuses_tasks_live_senders_and_busy_connections() {
         error.data.as_deref(),
         Some(&json!({"blockingConversationIds":[cid], "taskIds":[]}))
     );
-    drop(lease);
+    lease.release().await.unwrap();
 
     f.connect_stub(&f.manager, "working", &binding, ConnectionStatus::Prompting)
         .await;
@@ -479,7 +501,10 @@ async fn group_chat_rebind_refuses_tasks_live_senders_and_busy_connections() {
         f.run(request.clone()).await.unwrap_err().code,
         AppErrorCode::SessionBusy
     ));
-    assert_eq!(state_rev(&f.db.conn, &room.id).await.unwrap(), 0);
+    assert_eq!(
+        state_rev(&f.db.conn, &room.id).await.unwrap(),
+        initial_state_rev
+    );
     assert!(recovery(&f.db.conn, &room.id, Some("move"))
         .await
         .unwrap()
@@ -544,7 +569,7 @@ async fn group_chat_rebind_fences_background_delegation_across_managers() {
     else {
         panic!("room prompt must carry its durable round receipt");
     };
-    receipt.finish_room_run("end_turn").await;
+    receipt.finish_room_run("end_turn", None).await;
     {
         let mut state = state.write().await;
         state.apply_event(&AcpEvent::TurnComplete {
@@ -554,6 +579,9 @@ async fn group_chat_rebind_fences_background_delegation_across_managers() {
         });
     }
     drop(receipt); // The parent transport released its turn receipt.
+    assert!(authority::activity_in_use(&f.db.conn, &room.id)
+        .await
+        .unwrap());
 
     let peer = ConnectionManager::new();
     let switch = || {
@@ -591,11 +619,12 @@ async fn group_chat_rebind_fences_background_delegation_across_managers() {
             child_connection_id: "child".into(),
             running: false,
         });
+    f.wait_for_compat_release(&room.id).await;
     assert_eq!(switch().await.unwrap().binding_rev, 1);
 }
 
 #[tokio::test]
-async fn group_chat_rebind_continues_transcript_agent_session_in_place() {
+async fn group_chat_rebind_rotates_workbuddy_and_keeps_its_previous_native_session() {
     let f = Fixture::new().await;
     let mut request = super::super::tests::room_request("Transcript room", Some(&f.a));
     let agent = AgentType::WorkBuddy;
@@ -615,6 +644,19 @@ async fn group_chat_rebind_continues_transcript_agent_session_in_place() {
         .await
         .unwrap();
     let new = f.bind(&switched.room).await;
+    assert_ne!(new.conversation_id, cid);
+    let new_binding = authority::live_member(&f.db.conn, &room.id, &room.lead.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_binding.session_epoch, 2);
+    assert_eq!(
+        authority::previous_native_session(&f.db.conn, &new_binding, agent)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("old")
+    );
     temp_env::async_with_vars([("CODEG_HOME", Some(f._temp.path().as_os_str()))], async {
         let mut header = TranscriptHeader::new(&agent.as_wire(), "new", &new.working_dir, 1);
         header.continues_from = Some("old".into());
@@ -633,7 +675,7 @@ async fn group_chat_rebind_continues_transcript_agent_session_in_place() {
         {
             let state = f.manager.get_state("new").await.unwrap();
             let mut state = state.write().await;
-            state.selection_conversation_id = Some(cid);
+            state.selection_conversation_id = Some(new.conversation_id);
             state.group_chat_binding_rev = Some(new.room.binding_rev);
             state.external_id = Some("new".into());
             state.selectors_ready = true;
@@ -647,7 +689,7 @@ async fn group_chat_rebind_continues_transcript_agent_session_in_place() {
                     text: "Continue".into(),
                 }],
                 Some(new.folder_id),
-                Some(cid),
+                Some(new.conversation_id),
                 Some("new-workspace-prompt".into()),
                 None,
                 Some(false),
@@ -666,7 +708,7 @@ async fn group_chat_rebind_continues_transcript_agent_session_in_place() {
             )
             .await
             .unwrap();
-        assert_eq!(admitted, Some(cid));
+        assert_eq!(admitted, Some(new.conversation_id));
         assert!(matches!(
             commands.try_recv().unwrap(),
             crate::acp::connection::ConnectionCommand::Prompt {
@@ -695,17 +737,13 @@ async fn group_chat_rebind_recovers_commit_on_either_side_of_projection_and_pres
             fs::write(wiki.join("task.md"), "legacy content").unwrap();
             room.wiki_location = GroupChatWikiLocation::Legacy;
             room.collab_dir = wire_path(&wiki.canonicalize().unwrap()).unwrap();
-            let legacy = room.clone();
-            with_registry(&dir, move |dir| {
-                let mut rooms = load_rooms(dir)?;
-                rooms[0].wiki_location = legacy.wiki_location;
-                rooms[0].collab_dir = legacy.collab_dir;
-                save_rooms(dir, &rooms)
-            })
-            .await
-            .unwrap();
+            let tx = authority::writer(&f.db.conn).await.unwrap();
+            authority::write_room(&tx, &room, "active", None)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
         }
-        let target = ProjectTarget::resolve(&f.db.conn, &f.data, None, f.b.to_str())
+        let target = ProjectTarget::resolve(&f.db.conn, &f.data, None, f.b.to_str(), false)
             .await
             .unwrap()
             .unwrap();
@@ -713,10 +751,12 @@ async fn group_chat_rebind_recovers_commit_on_either_side_of_projection_and_pres
         let owned = owned_group_conversations(&f.db.conn, &room.id)
             .await
             .unwrap();
+        let initial_state_rev = state_rev(&f.db.conn, &room.id).await.unwrap();
+        let tx = authority::writer(&f.db.conn).await.unwrap();
         let record = commit_rebind(
-            &f.db.conn,
-            &dir,
-            &room,
+            &tx,
+            &f.data,
+            room.clone(),
             "crashed",
             "hash".into(),
             target,
@@ -727,6 +767,7 @@ async fn group_chat_rebind_recovers_commit_on_either_side_of_projection_and_pres
         .await
         .unwrap()
         .0;
+        tx.commit().await.unwrap();
         assert_eq!(read_room(&dir, &room.id).await.unwrap().binding_rev, 0);
         assert_eq!(
             recovery(&f.db.conn, &room.id, None)
@@ -737,18 +778,9 @@ async fn group_chat_rebind_recovers_commit_on_either_side_of_projection_and_pres
             "committed"
         );
         if legacy {
-            let projected = record.clone();
-            with_registry(&dir, move |dir| {
-                let mut rooms = load_rooms(dir)?;
-                projected.apply(&mut rooms[0]);
-                save_rooms(dir, &rooms)
-            })
-            .await
-            .unwrap();
-            resume_pending_rebindings(&f.db.conn, &f.data).await;
+            authority::project(&f.db.conn, &f.data, true).await.unwrap();
         } else {
-            // Connection admission itself finishes a crash recovery without
-            // waiting for the startup sweep.
+            // Admission sees the committed binding before the startup projection.
             let cwd = record.target_workspace_path.as_str();
             assert!(acp_connect_target(
                 &f.db.conn,
@@ -765,7 +797,10 @@ async fn group_chat_rebind_recovers_commit_on_either_side_of_projection_and_pres
         resume_pending_rebindings(&f.db.conn, &f.data).await;
         let projected = read_room(&dir, &room.id).await.unwrap();
         assert_eq!(projected.binding_rev, 1);
-        assert_eq!(state_rev(&f.db.conn, &room.id).await.unwrap(), 1);
+        assert_eq!(
+            state_rev(&f.db.conn, &room.id).await.unwrap(),
+            initial_state_rev + 1
+        );
         assert_eq!(projected.wiki_workspace_path, room.workspace_path);
         assert_eq!(projected.collab_dir, room.collab_dir);
         let roots = registered_workspace_paths(&f.db.conn).await.unwrap();

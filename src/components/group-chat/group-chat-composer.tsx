@@ -7,7 +7,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactNode,
   type RefObject,
 } from "react"
 import { useTranslations } from "next-intl"
@@ -81,9 +80,11 @@ export function GroupChatComposer({
   ambiguous,
   disabled,
   preparing,
+  blind,
+  onBlindChange,
+  canContinue,
   onDraftChange,
   send,
-  connectionStatus,
 }: {
   room: GroupChatRoom
   ref: RefObject<HTMLTextAreaElement | null>
@@ -92,15 +93,18 @@ export function GroupChatComposer({
   ambiguous: boolean
   disabled: boolean
   preparing: boolean
+  blind: boolean
+  onBlindChange: (checked: boolean) => void
+  canContinue: boolean
   onDraftChange: (draft: GroupChatDraft) => void
-  send: (draft: GroupChatDraft) => Promise<void>
-  connectionStatus: ReactNode
+  send: (draft: GroupChatDraft, continueRound: boolean) => Promise<void>
 }) {
   const t = useTranslations()
   const ime = useImeGuard()
   const responseHintId = useId()
   const removedHintId = useId()
   const ambiguousHintId = useId()
+  const blindHintId = useId()
   const popup = useRef<SuggestionPopupHandle>(null)
   const dismissed = useRef<Mention | null>(null)
   const [mention, setMention] = useState<Mention | null>(null)
@@ -248,7 +252,15 @@ export function GroupChatComposer({
         )
           return
         closeMention()
-        void send({ text, selectedMemberIds })
+        const submitter = (event.nativeEvent as SubmitEvent).submitter
+        void send(
+          {
+            text,
+            selectedMemberIds,
+          },
+          submitter instanceof HTMLButtonElement &&
+            submitter.name === "continue"
+        )
       }}
     >
       {selectedMemberIds.length > 0 && (
@@ -415,10 +427,19 @@ export function GroupChatComposer({
             }
           }}
         />
-        {connectionStatus}
         <Button disabled={disabled || hasRemovedMember} type="submit">
           {t("LiveFeedback.send")}
         </Button>
+        {canContinue && (
+          <Button
+            name="continue"
+            variant="outline"
+            disabled={disabled || hasRemovedMember}
+            type="submit"
+          >
+            {t("GroupChat.continueRound")}
+          </Button>
+        )}
       </div>
       {ambiguous && (
         <p
@@ -429,9 +450,31 @@ export function GroupChatComposer({
           {t("GroupChat.mentionAmbiguous")}
         </p>
       )}
-      <p id={responseHintId} className="text-xs text-muted-foreground">
-        {t("GroupChat.responseHint")}
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <p id={responseHintId}>
+          {t(
+            room.mode === "group"
+              ? "GroupChat.liveResponseHint"
+              : "GroupChat.responseHint"
+          )}
+        </p>
+        {room.mode === "group" && (
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={blind}
+              disabled={disabled}
+              aria-describedby={blindHintId}
+              onChange={(event) => onBlindChange(event.currentTarget.checked)}
+            />
+            {t("GroupChat.blindMode")}
+            <span id={blindHintId}>
+              {t("GroupChat.blindDeadline", { seconds: 180 })}
+            </span>
+          </label>
+        )}
+      </div>
       {trigger && (
         <SuggestionPopup
           key={scope}
@@ -439,6 +482,9 @@ export function GroupChatComposer({
           state={trigger}
           anchorRef={ref}
           trackAnchorMotion={false}
+          headerHint={
+            room.mode === "group" ? t("GroupChat.mentionDirectHint") : undefined
+          }
           headerGroups={headerGroups}
           tabs={workspacePath ? FILE_TABS : NO_TABS}
           tabLabels={{ file: fileLabel }}

@@ -72,7 +72,18 @@ impl ArchiveBuilder {
             .start_file(entry_name.to_string(), opts)
             .map_err(zip_err)?;
 
-        let f = File::open(src).map_err(AppCommandError::io)?;
+        let f = if entry_name.split('/').next() == Some(super::sections::GROUP_CHATS_SECTION) {
+            let file = crate::commands::folders::open_no_follow(src).map_err(AppCommandError::io)?;
+            let metadata = file.metadata().map_err(AppCommandError::io)?;
+            if !metadata.is_file() || is_link_or_reparse(&metadata) {
+                return Err(AppCommandError::invalid_input(
+                    "Expected a regular group chat file",
+                ));
+            }
+            file
+        } else {
+            File::open(src).map_err(AppCommandError::io)?
+        };
         let mut reader = BufReader::new(f);
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; COPY_BUF];
@@ -113,7 +124,7 @@ impl ArchiveBuilder {
         if !root.exists() {
             return Ok(());
         }
-        for entry in WalkDir::new(root).follow_links(false) {
+        for entry in walk_archive_dir(root, prefix) {
             if cancel.is_cancelled() {
                 return Err(cancelled_error());
             }
@@ -159,6 +170,47 @@ impl ArchiveBuilder {
     }
 }
 
+pub(super) fn walk_archive_dir(
+    root: &Path,
+    prefix: &str,
+) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+    let group = prefix == super::sections::GROUP_CHATS_SECTION;
+    WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(!group)
+        .into_iter()
+        .filter_entry(move |entry| {
+            if !group {
+                return true;
+            }
+            if entry.file_type().is_symlink() {
+                return false;
+            }
+            #[cfg(windows)]
+            if entry.metadata().is_ok_and(|meta| is_link_or_reparse(&meta)) {
+                return false;
+            }
+            true
+        })
+}
+
+pub(super) fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Read and validate just the manifest from an (already-plaintext) ZIP.
 pub fn read_manifest(zip_path: &Path) -> Result<BackupManifest, AppCommandError> {
     let f = File::open(zip_path).map_err(AppCommandError::io)?;
@@ -197,6 +249,15 @@ pub fn validate_manifest(manifest: &BackupManifest) -> Result<(), AppCommandErro
             && p.components().all(|c| matches!(c, Component::Normal(_)));
         if !safe {
             return Err(corrupted_error());
+        }
+        let group = super::sections::GROUP_CHATS_SECTION;
+        if let Some((top, rel)) = e.path.split_once('/') {
+            if top.eq_ignore_ascii_case(group)
+                && super::sections::find_section(group)
+                    .is_some_and(|section| section.excludes(Path::new(rel)))
+            {
+                return Err(corrupted_error());
+            }
         }
         if !seen.insert(e.path.as_str()) {
             return Err(corrupted_error());

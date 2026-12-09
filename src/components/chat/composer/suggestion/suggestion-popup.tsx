@@ -130,6 +130,7 @@ export interface SuggestionPopupProps {
   tabs?: readonly ReferenceKind[]
   /** Host-owned rows above the reference tabs, with their own stable IDs. */
   headerGroups?: readonly SuggestionHeaderGroup[]
+  headerHint?: string
   /**
    * The composer box the panel lines up with. When given, the panel adopts that
    * box's width and left edge and opens above it — the same geometry as the
@@ -173,6 +174,7 @@ export const SuggestionPopup = forwardRef<
     tabLabels = DEFAULT_TAB_LABELS,
     tabs = MENTION_TAB_KINDS,
     headerGroups,
+    headerHint,
     manageAssistants,
     anchorRef,
     trackAnchorMotion = true,
@@ -646,6 +648,11 @@ export const SuggestionPopup = forwardRef<
         // option list scrolls. The positioner clamps placement, this bounds size.
         className="flex max-h-[min(18rem,calc(100dvh_-_1rem))] w-80 max-w-[calc(100vw_-_1rem)] flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg"
       >
+        {headerHint && (
+          <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">
+            {headerHint}
+          </p>
+        )}
         {/* Tab strip: pointer-/key-driven only (tabIndex=-1 keeps editor focus).
             Each tab controls the single listbox below (no role=tabpanel, which
             cannot legally wrap a listbox). */}

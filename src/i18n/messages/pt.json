@@ -13566,6 +13566,37 @@
     "collapse": "Ver menos"
   },
   "GroupChat": {
+    "timeline": "Linha do tempo da sala",
+    "legacyHistory": "Histórico anterior à atualização",
+    "sessionUnavailable": "Esta sessão está indisponível.",
+    "viewSession": "Ver sessão",
+    "continueRound": "Continuar rodada",
+    "retrySend": "Tentar enviar novamente",
+    "liveResponseHint": "Se nenhum membro for selecionado, o anfitrião distribui o trabalho conforme necessário.",
+    "mentionDirectHint": "As @menções chegam diretamente às sessões dos membros.",
+    "blindMode": "Revisão às cegas",
+    "blindModeDefault": "Ativar a revisão às cegas por padrão",
+    "blindDeadline": "Publicação após {seconds} s",
+    "blindProgress": "Coletando revisões às cegas {count}/{total} · As respostas serão publicadas juntas",
+    "blindPublishTime": "Publicação prevista para {time}",
+    "publishBlind": "Publicar agora",
+    "blindUnavailable": "Os agentes selecionados não podem manter as respostas privadas durante a revisão às cegas.",
+    "progressCount": "+{count} atualizações de progresso",
+    "memberDeliveryFailed": "Não foi possível entregar a mensagem a {member}.",
+    "memberDeliveryUnknown": "A entrega a {member} ainda não foi confirmada.",
+    "memberDeliveryWorkspaceBusy": "{member} está aguardando a liberação do espaço de trabalho.",
+    "memberStatus": {
+      "queued": "Na fila",
+      "idle": "Inativo",
+      "running": "Em andamento",
+      "completed": "Concluído",
+      "error": "Erro"
+    },
+    "messageKind": {
+      "progress": "Progresso",
+      "handoff": "Passagem de tarefa",
+      "summary": "Resumo do anfitrião"
+    },
     "title": "Chat em grupo",
     "host": "Moderador da sala",
     "member": "Membro",

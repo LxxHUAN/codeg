@@ -104,6 +104,17 @@ pub async fn acp_connect(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpConnectParams>,
 ) -> Result<Json<String>, AppCommandError> {
+    if let Some(id) = params.conversation_id {
+        crate::group_chat::timeline::authorize_web_conversation(&state, id).await?;
+    }
+    if let Some(session_id) = params.session_id.as_deref() {
+        crate::group_chat::timeline::authorize_web_native_session(
+            &state,
+            params.agent_type,
+            session_id,
+        )
+        .await?;
+    }
     let db = &state.db;
     let manager = &state.connection_manager;
     let group_chat = crate::group_chat::acp_connect_target(
@@ -254,6 +265,10 @@ pub async fn acp_prompt(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpPromptParams>,
 ) -> Result<Json<()>, AppCommandError> {
+    if let Some(id) = params.conversation_id {
+        crate::group_chat::timeline::authorize_web_conversation(&state, id).await?;
+    }
+    crate::group_chat::timeline::authorize_web_connection(&state, &params.connection_id).await?;
     let sent = state
         .connection_manager
         .send_user_prompt(
@@ -713,8 +728,16 @@ pub async fn acp_list_connections(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<Vec<ConnectionInfo>>, AppCommandError> {
     let manager = &state.connection_manager;
-    let result = manager.list_connections().await;
-    Ok(Json(result))
+    let mut visible = Vec::new();
+    for connection in manager.list_connections().await {
+        if crate::group_chat::timeline::authorize_web_connection(&state, &connection.id)
+            .await
+            .is_ok()
+        {
+            visible.push(connection);
+        }
+    }
+    Ok(Json(visible))
 }
 
 #[derive(Deserialize)]
@@ -727,6 +750,7 @@ pub async fn acp_get_session_snapshot(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpGetSessionSnapshotParams>,
 ) -> Result<Json<Option<crate::acp::LiveSessionSnapshot>>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_connection(&state, &params.connection_id).await?;
     let snap = acp_commands::acp_get_session_snapshot_core(
         &state.connection_manager,
         &params.connection_id,
@@ -746,6 +770,7 @@ pub async fn acp_get_session_snapshot_by_conversation(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpGetSessionSnapshotByConversationParams>,
 ) -> Result<Json<Option<crate::acp::LiveSessionSnapshot>>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_conversation(&state, params.conversation_id).await?;
     let snap = acp_commands::acp_get_session_snapshot_by_conversation_core(
         &state.connection_manager,
         params.conversation_id,
@@ -771,6 +796,15 @@ pub async fn acp_find_connection_for_conversation(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpFindConnectionForConversationParams>,
 ) -> Result<Json<Option<crate::acp::ConversationConnectionInfo>>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_conversation(&state, params.conversation_id).await?;
+    if let Some(session_id) = params.session_id.as_deref() {
+        crate::group_chat::timeline::authorize_web_native_session(
+            &state,
+            params.agent_type,
+            session_id,
+        )
+        .await?;
+    }
     let info = acp_commands::acp_find_connection_for_conversation_core(
         &state.connection_manager,
         &state.db.conn,
@@ -1988,7 +2022,11 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT, "{route}");
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::CONFLICT,
+                "{route}"
+            );
             assert_eq!(
                 response.json::<serde_json::Value>().await.unwrap()["code"],
                 "group_chat_session_changed",

@@ -129,11 +129,11 @@ pub(crate) async fn create_backup_core(
         builder.add_file("db/codeg.db", &db_snapshot_c, &cancel_c, &mut prog)?;
         // Every codeg-owned section, straight off the shared table — see
         // `sections.rs` for why this must not be re-hardcoded here.
-        let exclude = |rel: &Path| sections::is_excluded_section_entry(rel);
         for section in sections::MANAGED_SECTIONS {
             let Some(live) = live_roots.path(section.id) else {
                 continue;
             };
+            let exclude = |rel: &Path| section.excludes(rel);
             match section.kind {
                 SectionKind::Dir => {
                     builder.add_dir(section.id, live, &exclude, &cancel_c, &mut prog)?
@@ -226,17 +226,14 @@ pub(crate) async fn snapshot_db_to(
 /// Plaintext bytes the archive is about to hold, so the progress bar is not
 /// stuck in the indeterminate state for the whole run. Stat-only.
 fn total_plaintext_bytes(live_roots: &LiveRoots, db_snapshot: &Path, include_external: bool) -> u64 {
-    fn dir_bytes(root: &Path, exclude: &dyn Fn(&Path) -> bool) -> u64 {
-        walkdir::WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
+    fn dir_bytes(root: &Path, section: &sections::ManagedSection) -> u64 {
+        super::archive::walk_archive_dir(root, section.id)
             .flatten()
             .filter(|e| e.file_type().is_file())
             .filter(|e| {
                 e.path()
                     .strip_prefix(root)
-                    .map(|rel| !exclude(rel))
-                    .unwrap_or(false)
+                    .is_ok_and(|rel| !section.excludes(rel))
             })
             .filter_map(|e| e.metadata().ok())
             .map(|m| m.len())
@@ -249,7 +246,7 @@ fn total_plaintext_bytes(live_roots: &LiveRoots, db_snapshot: &Path, include_ext
             continue;
         };
         total += match section.kind {
-            SectionKind::Dir => dir_bytes(live, &sections::is_excluded_section_entry),
+            SectionKind::Dir => dir_bytes(live, section),
             SectionKind::File => std::fs::metadata(live).map(|m| m.len()).unwrap_or(0),
         };
     }
@@ -513,6 +510,7 @@ mod tests {
                         &EventEmitter::Noop,
             "r1",
             &cancel,
+            None,
         )
         .await
         .unwrap();
@@ -562,6 +560,7 @@ mod tests {
                         &EventEmitter::Noop,
             "e2",
             &cancel,
+            None,
         )
         .await
         .unwrap();
@@ -619,6 +618,7 @@ mod tests {
             &EventEmitter::Noop,
             "m2",
             &cancel,
+            None,
         )
         .await
         .unwrap();
@@ -649,14 +649,22 @@ mod tests {
         let src_dir = tempfile::tempdir().unwrap();
         let db = fresh_disk_db(src_dir.path()).await;
         let live = src_dir.path().join("live");
+        let sentinel_path = |id: &str| {
+            if id == sections::GROUP_CHATS_SECTION {
+                "room-fixture/collab/sentinel.txt"
+            } else {
+                "sentinel.txt"
+            }
+        };
 
         // A sentinel in every section, at a path shaped like the real thing.
         for section in MANAGED_SECTIONS {
             let path = live.join(section.id);
             match section.kind {
                 SectionKind::Dir => {
-                    std::fs::create_dir_all(&path).unwrap();
-                    std::fs::write(path.join("sentinel.txt"), section.id.as_bytes()).unwrap();
+                    let file = path.join(sentinel_path(section.id));
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, section.id.as_bytes()).unwrap();
                 }
                 SectionKind::File => {
                     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -681,7 +689,7 @@ mod tests {
         // Packed: every section contributed its sentinel entry.
         for section in MANAGED_SECTIONS {
             let expected = match section.kind {
-                SectionKind::Dir => format!("{}/sentinel.txt", section.id),
+                SectionKind::Dir => format!("{}/{}", section.id, sentinel_path(section.id)),
                 SectionKind::File => section.id.to_string(),
             };
             assert!(
@@ -714,6 +722,7 @@ mod tests {
                         &EventEmitter::Noop,
             "sec2",
             &cancel,
+            None,
         )
         .await
         .unwrap();
@@ -723,7 +732,9 @@ mod tests {
 
         for section in MANAGED_SECTIONS {
             let path = match section.kind {
-                SectionKind::Dir => restore_live.join(section.id).join("sentinel.txt"),
+                SectionKind::Dir => restore_live
+                    .join(section.id)
+                    .join(sentinel_path(section.id)),
                 SectionKind::File => restore_live.join(section.id),
             };
             assert_eq!(
@@ -733,6 +744,188 @@ mod tests {
                 section.id,
                 path.display()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn group_chat_backup_only_packs_internal_room_data() {
+        let data = tempfile::tempdir().unwrap();
+        let db = fresh_disk_db(data.path()).await;
+        let group = data.path().join("group-chats");
+        let wiki = group.join("room-1/collab");
+        let external = data.path().join("external-wiki");
+        let nested_project = group.join("workspace/Team_wiki");
+        std::fs::create_dir_all(&wiki).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir_all(&nested_project).unwrap();
+        std::fs::write(wiki.join("index.md"), "internal").unwrap();
+        std::fs::write(group.join("rooms.json"), "[]").unwrap();
+        let legacy_receipts = format!(".send-{}.json", "a".repeat(64));
+        std::fs::write(group.join(&legacy_receipts), "[]").unwrap();
+        std::fs::write(group.join(".rooms.lock"), "lock").unwrap();
+        std::fs::write(group.join(".sending-room-request.lock"), "lock").unwrap();
+        std::fs::write(group.join(".codeg-group-chat-write.tmp"), "staged").unwrap();
+        std::fs::write(external.join("external.md"), "external").unwrap();
+        std::fs::write(nested_project.join("external.md"), "external").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, wiki.join("linked-wiki")).unwrap();
+        #[cfg(all(windows, feature = "test-utils"))]
+        junction::create(&external, wiki.join("linked-wiki")).unwrap();
+
+        let manifest = create_backup_core(
+            inputs(&db.conn, data.path(), data.path()),
+            BackupOptions::default(),
+            &data.path().join("backup.codeg.zip"),
+            &EventEmitter::Noop,
+            "group-backup-alone",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut group_entries = manifest
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .filter(|path| path.starts_with("group-chats/"))
+            .collect::<Vec<_>>();
+        group_entries.sort_unstable();
+        let legacy_entry = format!("group-chats/{legacy_receipts}");
+        assert_eq!(
+            group_entries,
+            [
+                legacy_entry.as_str(),
+                "group-chats/room-1/collab/index.md",
+                "group-chats/rooms.json"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_old_group_backup_uses_db_instead_of_newer_disk_rooms() {
+        use super::super::restore::{apply_pending_restore_with_paths, stage_restore_core};
+        use crate::group_chat::{authority, test_prompt_room};
+
+        for authoritative in [true, false] {
+            let source = tempfile::tempdir().unwrap();
+            let source_db = fresh_disk_db(source.path()).await;
+            let expected_rooms = if authoritative {
+                let room = test_prompt_room(source.path(), None, None);
+                authority::ensure(&source_db.conn, source.path())
+                    .await
+                    .unwrap();
+                vec![room.id]
+            } else {
+                Vec::new()
+            };
+            let snapshot = source.path().join("snapshot.db");
+            snapshot_db_to(&source_db.conn, &snapshot).await.unwrap();
+            let zip = source.path().join("no-group-section.zip");
+            let cancel = CancellationToken::new();
+            let mut archive = ArchiveBuilder::create(&zip).unwrap();
+            archive
+                .add_file("db/codeg.db", &snapshot, &cancel, &mut |_, _| {})
+                .unwrap();
+            let mut manifest = manifest_with_migration(&latest_migration_name(), 2);
+            manifest.managed_sections = Some(Vec::new());
+            archive.finish(manifest).unwrap();
+
+            let destination = tempfile::tempdir().unwrap();
+            let data = destination.path();
+            let newer = test_prompt_room(data, None, None);
+            let newer_wiki = Path::new(&newer.collab_dir).join("survives.md");
+            std::fs::write(&newer_wiki, "internal data").unwrap();
+            let rooms_path = data.join("group-chats/rooms.json");
+            if authoritative {
+                let later = serde_json::json!({
+                    "schemaVersion": 2,
+                    "projectionRev": "999999",
+                    "rooms": [newer],
+                });
+                std::fs::write(&rooms_path, later.to_string()).unwrap();
+            }
+
+            stage_restore_core(&zip, data, &EventEmitter::Noop, "old-group-backup", &cancel, None)
+                .await
+                .unwrap();
+            apply_pending_restore_with_paths(data, &LiveRoots::rooted_at(data)).unwrap();
+            // The projection is still pending at this point. A restart here
+            // must finish it after the restored database has been opened.
+            let (db, _owner) = crate::db::init_database(data, "0.15.0").await.unwrap();
+            assert!(authority::is_authoritative(&db.conn).await.unwrap());
+            let rooms = crate::group_chat::list_rooms(data).unwrap();
+            assert_eq!(
+                rooms.into_iter().map(|room| room.id).collect::<Vec<_>>(),
+                expected_rooms
+            );
+            assert_eq!(
+                std::fs::read_to_string(newer_wiki).unwrap(),
+                "internal data"
+            );
+            let projection: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(rooms_path).unwrap()).unwrap();
+            assert_ne!(projection["projectionRev"], "999999");
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_group_wiki_reopens_it_under_the_restored_data_dir() {
+        use super::super::restore::{apply_pending_restore_with_paths, stage_restore_core};
+        use crate::group_chat::{authority, test_prompt_room};
+
+        for authoritative in [false, true] {
+            let source = tempfile::tempdir().unwrap();
+            let source_db = fresh_disk_db(source.path()).await;
+            let room = test_prompt_room(source.path(), None, None);
+            std::fs::write(Path::new(&room.collab_dir).join("owned.md"), "owned Wiki").unwrap();
+            if authoritative {
+                authority::ensure(&source_db.conn, source.path())
+                    .await
+                    .unwrap();
+            }
+            let cancel = CancellationToken::new();
+            let zip = source.path().join("group-chat.zip");
+            create_backup_core(
+                inputs(&source_db.conn, source.path(), source.path()),
+                BackupOptions::default(),
+                &zip,
+                &EventEmitter::Noop,
+                "group-wiki-backup",
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+            let destination = tempfile::tempdir().unwrap();
+            let data = destination.path();
+            stage_restore_core(
+                &zip,
+                data,
+                &EventEmitter::Noop,
+                "group-wiki-restore",
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+            apply_pending_restore_with_paths(data, &LiveRoots::rooted_at(data)).unwrap();
+            let (db, _owner) = crate::db::init_database(data, "0.15.0").await.unwrap();
+            let restored = crate::group_chat::list_rooms_authoritative(&db.conn, data)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(restored.id, room.id);
+            assert_ne!(restored.collab_dir, room.collab_dir);
+            let preview = crate::group_chat::read_wiki_file_core(
+                &db.conn,
+                data,
+                &restored.id,
+                "owned.md",
+                Some(Vec::new()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(preview.content, "owned Wiki");
         }
     }
 
@@ -771,6 +964,7 @@ mod tests {
                         &EventEmitter::Noop,
             "d1b",
             &cancel,
+            None,
         )
         .await
         .unwrap();

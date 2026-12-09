@@ -23,12 +23,6 @@ pub struct DelegationHandoffGuard {
     pub(crate) _task: Option<std::fs::File>,
 }
 
-impl DelegationHandoffGuard {
-    pub(crate) fn room(file: std::fs::File) -> Self {
-        Self { _room: Some(file), _task: None }
-    }
-}
-
 /// How the agent's side confirmed a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptVia {
@@ -55,6 +49,15 @@ impl ReceiptVia {
 /// Where a connection reports on a prompt carrying a receipt.
 #[async_trait::async_trait]
 pub trait PromptReceiptSink: Send + Sync {
+    #[allow(private_interfaces)]
+    fn timeline_hook(&self) -> Option<&crate::group_chat::timeline::DeliveryHook> {
+        None
+    }
+
+    async fn room_handoff_fence(&self) -> Result<Option<sea_orm::DatabaseTransaction>, crate::app_error::AppCommandError> {
+        Ok(None)
+    }
+
     /// The broker already reserved a workspace lease for this prompt.
     fn holds_delegation_workspace_lease(&self) -> bool {
         false
@@ -113,9 +116,35 @@ impl PromptReceipt {
         self.sink.not_sent(&self.op_id, reason).await
     }
 
-    pub(crate) async fn finish_room_run(&self, reason: &str) {
+    pub(crate) async fn finish_room_run(&self, reason: &str, final_body: Option<&str>) {
+        if let Some(delivery) = self.sink.timeline_hook() {
+            delivery.finish(reason, final_body).await;
+        }
         if let Some(run) = &self.room_run {
             run.finish(reason).await;
+        }
+    }
+
+    pub(crate) async fn finish_room_turn(
+        &self,
+        reason: &'static str,
+        body: Option<String>,
+        lease: Option<crate::acp::delegation::workspace_lease::ForegroundLease>,
+    ) {
+        let Some(delivery) = self.sink.timeline_hook() else {
+            self.finish_room_run(reason, body.as_deref()).await;
+            return;
+        };
+        if delivery.finish_captured(reason, body).await {
+            delivery.release_finalized_lease(lease).await;
+        } else {
+            let sink = self.sink.clone();
+            tokio::spawn(async move {
+                sink.timeline_hook()
+                    .expect("delivery hook")
+                    .retry_captured(lease)
+                    .await;
+            });
         }
     }
 

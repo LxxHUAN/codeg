@@ -281,9 +281,13 @@ async fn async_main(
     tracing::info!("[SERVER] Static directory: {}", static_dir.display());
 
     // Initialize database
-    let db = codeg_lib::db::init_database(&data_dir, app_version)
-        .await
-        .expect("Failed to initialize database");
+    let (db, database_owner) = match codeg_lib::db::init_database(&data_dir, app_version).await {
+        Ok(database) => database,
+        Err(error) => {
+            tracing::error!("[SERVER] Failed to initialize database: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // Logging phase 2: override the default level from the persisted
     // `logging.level` now that the DB is open. Phase 3 (wiring the emitter)
@@ -339,7 +343,8 @@ async fn async_main(
     }
 
     // Create shared broadcaster + internal ACP event bus.
-    let broadcaster = Arc::new(WebEventBroadcaster::new());
+    let broadcaster =
+        Arc::new(WebEventBroadcaster::new().with_conversation_database(db.conn.clone()));
     let event_bus_metrics = Arc::new(codeg_lib::acp::EventBusMetrics::default());
     let acp_event_bus = Arc::new(codeg_lib::acp::InternalEventBus::new(
         event_bus_metrics.clone(),
@@ -374,6 +379,7 @@ async fn async_main(
             &connection_manager,
             db.conn.clone(),
             data_dir.clone(),
+            Some(&database_owner),
         )
     };
     delegation_broker.install_room_event_emitter(emitter.clone());

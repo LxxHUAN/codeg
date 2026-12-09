@@ -13566,6 +13566,37 @@
     "collapse": "عرض أقل"
   },
   "GroupChat": {
+    "timeline": "التسلسل الزمني للغرفة",
+    "legacyHistory": "السجل قبل الترقية",
+    "sessionUnavailable": "هذه الجلسة غير متاحة.",
+    "viewSession": "عرض الجلسة",
+    "continueRound": "متابعة الجولة",
+    "retrySend": "إعادة محاولة الإرسال",
+    "liveResponseHint": "إذا لم تحدد أعضاء، يوزع المضيف العمل حسب الحاجة.",
+    "mentionDirectHint": "تصل الإشارات بعلامة @ مباشرةً إلى جلسات الأعضاء.",
+    "blindMode": "مراجعة معماة",
+    "blindModeDefault": "تفعيل المراجعة المعماة افتراضيًا",
+    "blindDeadline": "النشر بعد {seconds} ث",
+    "blindProgress": "جارٍ جمع المراجعات المعماة {count}/{total} · تُنشر الردود معًا",
+    "blindPublishTime": "موعد النشر {time}",
+    "publishBlind": "النشر الآن",
+    "blindUnavailable": "لا يمكن للوكلاء المحددين إبقاء الردود خاصة أثناء المراجعة المعماة.",
+    "progressCount": "+{count} تحديثات للتقدم",
+    "memberDeliveryFailed": "تعذر تسليم الرسالة إلى {member}.",
+    "memberDeliveryUnknown": "لم يُؤكد تسليم الرسالة إلى {member}.",
+    "memberDeliveryWorkspaceBusy": "{member} بانتظار إتاحة مساحة العمل.",
+    "memberStatus": {
+      "queued": "في قائمة الانتظار",
+      "idle": "خامل",
+      "running": "قيد التنفيذ",
+      "completed": "مكتمل",
+      "error": "خطأ"
+    },
+    "messageKind": {
+      "progress": "التقدم",
+      "handoff": "تسليم المهمة",
+      "summary": "ملخص المضيف"
+    },
     "title": "دردشة جماعية",
     "host": "مدير الغرفة",
     "member": "عضو",

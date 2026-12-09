@@ -9,6 +9,7 @@ use crate::db::{
 pub(super) struct ProjectTarget {
     pub(super) path: PathBuf,
     folder: Option<folder::Model>,
+    web_registration_root: Option<PathBuf>,
 }
 
 impl ProjectTarget {
@@ -17,6 +18,7 @@ impl ProjectTarget {
         data_dir: &Path,
         folder_id: Option<i32>,
         path: Option<&str>,
+        web: bool,
     ) -> Result<Option<Self>, AppCommandError> {
         let path = path
             .filter(|path| !path.trim().is_empty())
@@ -43,6 +45,11 @@ impl ProjectTarget {
         } else {
             return Ok(None);
         };
+        let roots = if web {
+            registered_project_roots(conn).await?
+        } else {
+            Vec::new()
+        };
         let data_dir = data_dir.to_owned();
         run_blocking(move || {
             let supplied = path.as_deref().map(canonical_workspace).transpose()?;
@@ -66,7 +73,14 @@ impl ProjectTarget {
                     "Project folder must be outside Codeg's internal chat directories".into(),
                 ));
             }
-            Ok(Some(Self { path, folder }))
+            let web_registration_root = roots.into_iter().find(|root| {
+                normalized_existing_prefix(root).is_ok_and(|root| path.starts_with(root))
+            });
+            Ok(Some(Self {
+                path,
+                folder,
+                web_registration_root,
+            }))
         })
         .await
     }
@@ -81,21 +95,6 @@ impl ProjectTarget {
         txn: &DatabaseTransaction,
         web: bool,
     ) -> Result<i32, AppCommandError> {
-        let path = self.path.clone();
-        let registered = self.folder.as_ref().map(|row| row.path.clone());
-        run_blocking(move || {
-            if canonical_workspace(&path)? != path
-                || registered.as_deref().is_some_and(|registered| {
-                    !canonical_workspace(Path::new(registered)).is_ok_and(|current| current == path)
-                })
-            {
-                return Err(DbError::Validation(
-                    "The target project directory changed".into(),
-                ));
-            }
-            Ok(())
-        })
-        .await?;
         if let Some(expected) = &self.folder {
             let target =
                 relocation_target(txn, expected.id, RelocateTargetPolicy::AnyRegular).await?;
@@ -106,20 +105,30 @@ impl ProjectTarget {
                 "The target project folder changed",
             ));
         }
-        let candidates = folder::Entity::find()
-            .all(txn)
+        let path = wire_path(&self.path).map_err(command_error)?;
+        if let Some(row) = folder::Entity::find()
+            .filter(folder::Column::Path.eq(&path))
+            .filter(folder::Column::DeletedAt.is_null())
+            .one(txn)
             .await
-            .map_err(DbError::from)?;
-        let path = self.path.clone();
-        if let Some(row) = run_blocking(move || folder_matching_path(candidates, &path)).await? {
+            .map_err(DbError::from)?
+        {
+            validate_folder(&row).map_err(command_error)?;
             return Ok(row.id);
         }
         if web {
             let roots = registered_project_roots(txn).await?;
-            authorize_web_projects(&roots, vec![self.path.clone()], None).await?;
+            if !self
+                .web_registration_root
+                .as_ref()
+                .is_some_and(|authorized| roots.contains(authorized))
+            {
+                return Err(AppCommandError::permission_denied(
+                    "Project directory is outside registered project workspaces",
+                ));
+            }
         }
         // The existing background registration path always inserts closed.
-        let path = wire_path(&self.path).map_err(command_error)?;
         Ok(folder_service::ensure_folder_for_path(txn, &path).await?.id)
     }
 }
@@ -165,7 +174,7 @@ pub(super) fn is_internal_project_dir(data_dir: &Path, path: &Path) -> Result<bo
 pub(super) async fn registered_project_roots(
     conn: &impl ConnectionTrait,
 ) -> Result<Vec<PathBuf>, AppCommandError> {
-    Ok(folder::Entity::find()
+    let mut roots = folder::Entity::find()
         .filter(folder::Column::DeletedAt.is_null())
         .filter(folder::Column::Kind.eq(folder::FolderKind::Regular))
         .select_only()
@@ -176,7 +185,10 @@ pub(super) async fn registered_project_roots(
         .map_err(DbError::from)?
         .into_iter()
         .map(PathBuf::from)
-        .collect())
+        .collect::<Vec<_>>();
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
 }
 
 /// Only legacy room sources can use the internal chat directories.

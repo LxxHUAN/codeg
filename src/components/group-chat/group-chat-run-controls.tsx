@@ -1,37 +1,25 @@
 "use client"
 
-import {
-  useEffect,
-  useImperativeHandle,
-  useRef,
-  useState,
-  type Ref,
-} from "react"
-import { useTranslations } from "next-intl"
+import { useLayoutEffect, useRef, useState } from "react"
+import { useFormatter, useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import {
   groupChatCollect,
-  groupChatGetRoomRun,
+  groupChatPublishBlind,
   groupChatStopRound,
 } from "@/lib/api"
-import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
-import { onTransportReady, subscribe } from "@/lib/platform"
-import type { GroupChatRunSnapshot } from "@/lib/types"
+import { toErrorMessage } from "@/lib/app-error"
+import type { GroupChatControlState } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
 
-type RoundAction = "collect" | "stop"
-type PendingActions = Partial<Record<RoundAction, boolean>>
-
-interface RunView {
-  run: GroupChatRunSnapshot | null
-  pending: PendingActions
-  error: string | null
+type ControlAction = "collect" | "stop" | "publish"
+const commands = {
+  collect: groupChatCollect,
+  stop: groupChatStopRound,
+  publish: groupChatPublishBlind,
 }
 
-const EMPTY_VIEW: RunView = { run: null, pending: {}, error: null }
-const RUN_REFRESH_INTERVAL_MS = 4000
-
-function isOpen(run: GroupChatRunSnapshot | null) {
+export function isGroupChatRunOpen(run: GroupChatControlState | null) {
   return (
     run?.state === "active" ||
     run?.state === "collecting" ||
@@ -39,241 +27,152 @@ function isOpen(run: GroupChatRunSnapshot | null) {
   )
 }
 
-function sameRun(
-  left: GroupChatRunSnapshot | null,
-  right: GroupChatRunSnapshot | null
-) {
-  return left?.runId === right?.runId && left?.generation === right?.generation
-}
-
-function canControl(action: RoundAction, { run, pending }: RunView) {
-  return (
-    !pending.stop &&
-    !pending[action] &&
-    (run?.state === "active" ||
-      (action === "stop" && run?.state === "collecting"))
-  )
-}
-
 export function GroupChatRunControls({
   roomId,
   disabled,
-  refreshRef,
+  run,
+  refresh,
 }: {
   roomId: string
   disabled: boolean
-  refreshRef: Ref<() => void>
+  run: GroupChatControlState | null
+  refresh: () => void
 }) {
   const t = useTranslations("GroupChat")
-  const [view, setView] = useState(EMPTY_VIEW)
-  const controller = useRef<{
-    refresh: () => void
-    submit: (action: RoundAction, displayed: GroupChatRunSnapshot) => void
-  } | null>(null)
+  const format = useFormatter()
+  const ids = useRef<Partial<Record<ControlAction, string>>>({})
+  const inFlight = useRef(new Set<ControlAction>())
+  const displayed = useRef(run)
+  const [pending, setPending] = useState<ReadonlySet<ControlAction>>(new Set())
+  const [error, setError] = useState<{ stateRev: string; message: string }>()
+  useLayoutEffect(() => {
+    displayed.current = run
+  }, [run])
 
-  useImperativeHandle(refreshRef, () => () => controller.current?.refresh(), [])
-
-  useEffect(() => {
-    let disposed = false
-    let reading = false
-    let needsRead = false
-    let fallbackTimer: ReturnType<typeof setTimeout> | undefined
-    let current = EMPTY_VIEW
-    let requestIds: Partial<Record<RoundAction, string>> = {}
-
-    function publish(next: RunView) {
-      current = next
-      setView(next)
-    }
-
-    function updateRun(next: GroupChatRunSnapshot | null, fromRead = false) {
-      const previous = current.run
-      if (next === previous) return
-      const same = sameRun(previous, next)
-      if (previous && next) {
-        if (same) {
-          const revisionChange =
-            BigInt(next.stateRev) - BigInt(previous.stateRev)
-          // Counts come from the task ledger. A read may see an updated count
-          // before the corresponding run revision lands. A replayed command
-          // receipt can still carry its original count at that same revision.
-          const countChanged =
-            fromRead &&
-            next.state === previous.state &&
-            next.remainingCount !== previous.remainingCount
-          if (revisionChange < 0n || (revisionChange === 0n && !countChanged))
-            return
-        } else if (BigInt(next.generation) <= BigInt(previous.generation)) {
-          return
-        }
-      }
-      if (!same) requestIds = {}
-      publish({ run: next, pending: same ? current.pending : {}, error: null })
-    }
-
-    function clearFallback() {
-      clearTimeout(fallbackTimer)
-      fallbackTimer = undefined
-    }
-
-    async function refresh() {
-      if (disposed || document.hidden) return
-      if (reading) {
-        needsRead = true
-        return
-      }
-      clearFallback()
-      reading = true
-      const previous = current.run
-      try {
-        const next = await groupChatGetRoomRun(roomId)
-        // An older empty read cannot clear a snapshot learned during the request.
-        if (!disposed && (next || current.run === previous))
-          updateRun(next, true)
-      } catch (cause) {
-        const code = extractAppCommandError(cause)?.code
-        if (
-          !disposed &&
-          current.run === previous &&
-          (code === "room_deleting" || code === "not_found")
-        ) {
-          updateRun(null)
-        }
-      } finally {
-        reading = false
-        if (needsRead) {
-          needsRead = false
-          void refresh()
-        } else if (!disposed && !document.hidden && isOpen(current.run)) {
-          // Desktop and server runtimes can observe the same database without
-          // sharing an event broadcaster.
-          fallbackTimer = setTimeout(refresh, RUN_REFRESH_INTERVAL_MS)
-        }
-      }
-    }
-
-    async function submit(
-      action: RoundAction,
-      displayed: GroupChatRunSnapshot
-    ) {
-      const run = current.run
-      if (
-        disposed ||
-        !run ||
-        !sameRun(run, displayed) ||
-        !canControl(action, current)
-      )
-        return
-      // A retry after an unknown outcome is the same operation on this run.
-      const requestId = (requestIds[action] ??= randomUUID())
-      const request = {
+  async function submit(action: ControlAction) {
+    if (
+      !run ||
+      displayed.current?.stateRev !== run.stateRev ||
+      disabled ||
+      inFlight.current.has(action) ||
+      inFlight.current.has("stop")
+    )
+      return
+    inFlight.current.add(action)
+    setPending(new Set(inFlight.current))
+    setError(undefined)
+    try {
+      await commands[action]({
         roomId,
         runId: run.runId,
         generation: run.generation,
-        requestId,
-      }
-      publish({
-        ...current,
-        pending: { ...current.pending, [action]: true },
-        error: null,
+        requestId: (ids.current[action] ??= randomUUID()),
       })
-      try {
-        const command =
-          action === "collect" ? groupChatCollect : groupChatStopRound
-        const next = await command(request)
-        if (!disposed && sameRun(current.run, run) && sameRun(next, run)) {
-          updateRun(next)
-        }
-      } catch (cause) {
-        if (
-          !disposed &&
-          sameRun(current.run, run) &&
-          current.run?.stateRev === run.stateRev &&
-          !(action === "collect" && current.pending.stop)
-        ) {
-          publish({ ...current, error: toErrorMessage(cause) })
-        }
-      } finally {
-        if (!disposed && sameRun(current.run, run)) {
-          publish({
-            ...current,
-            pending: { ...current.pending, [action]: false },
-          })
-          void refresh()
-        }
+    } catch (cause) {
+      if (
+        displayed.current?.stateRev === run.stateRev &&
+        !(action === "collect" && inFlight.current.has("stop"))
+      ) {
+        setError({
+          stateRev: run.stateRev,
+          message: toErrorMessage(cause) || t("roundControlFailed"),
+        })
       }
+    } finally {
+      inFlight.current.delete(action)
+      refresh()
+      setPending(new Set(inFlight.current))
     }
+  }
 
-    controller.current = { refresh, submit }
-    const stopReady = onTransportReady(refresh)
-    let unsubscribe: (() => void) | undefined
-    void subscribe<{ roomId: string }>("group-chat://run-changed", (event) => {
-      if (event.roomId === roomId) void refresh()
-    })
-      .then((stop) => {
-        if (disposed) stop()
-        else {
-          unsubscribe = stop
-          // Cover events emitted between the first read and listener attachment.
-          void refresh()
-        }
-      })
-      .catch(() => {})
-    function onVisibilityChange() {
-      if (document.hidden) clearFallback()
-      else void refresh()
-    }
-    document.addEventListener("visibilitychange", onVisibilityChange)
-    void refresh()
-    return () => {
-      disposed = true
-      clearFallback()
-      controller.current = null
-      unsubscribe?.()
-      stopReady?.()
-      document.removeEventListener("visibilitychange", onVisibilityChange)
-    }
-  }, [roomId])
-
-  const { run, pending, error } = view
-  const state = run?.state
-  const inProgress = state === "collecting" || state === "stopping"
+  const blind = run?.blindState === "private"
+  const hasProgress = run?.state === "collecting" || run?.state === "stopping"
   return (
     <>
-      {run && isOpen(run) && (
+      {isGroupChatRunOpen(run) && (
         <>
+          {!blind && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={
+                disabled ||
+                run?.state !== "active" ||
+                pending.has("collect") ||
+                pending.has("stop")
+              }
+              aria-busy={pending.has("collect") || undefined}
+              onClick={() => void submit("collect")}
+            >
+              {t("convergeNow")}
+            </Button>
+          )}
           <Button
             type="button"
-            variant="secondary"
             size="sm"
-            disabled={disabled || !canControl("collect", view)}
-            aria-busy={pending.collect || undefined}
-            onClick={() => controller.current?.submit("collect", run)}
-          >
-            {t("convergeNow")}
-          </Button>
-          <Button
-            type="button"
             variant="outline"
-            size="sm"
-            disabled={disabled || !canControl("stop", view)}
-            aria-busy={pending.stop || undefined}
-            onClick={() => controller.current?.submit("stop", run)}
+            disabled={
+              disabled || run?.state === "stopping" || pending.has("stop")
+            }
+            aria-busy={pending.has("stop") || undefined}
+            onClick={() => void submit("stop")}
           >
             {t("stopRound")}
           </Button>
         </>
       )}
-      {run && inProgress && (
+      {blind && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border px-2 py-1 text-xs">
+          <div>
+            <p role="status">
+              {t("blindProgress", {
+                count: run.blindCompleted,
+                total: run.blindTotal,
+              })}
+            </p>
+            <progress
+              aria-label={t("blindMode")}
+              max={Math.max(1, run.blindTotal)}
+              value={run.blindCompleted}
+              className="h-1.5 w-full"
+            />
+            {run.blindDeadlineAt && (
+              <time
+                dateTime={run.blindDeadlineAt}
+                className="block text-muted-foreground"
+              >
+                {t("blindPublishTime", {
+                  time: format.dateTime(new Date(run.blindDeadlineAt), {
+                    hour: "numeric",
+                    minute: "2-digit",
+                    second: "2-digit",
+                  }),
+                })}
+              </time>
+            )}
+          </div>
+          <Button
+            type="button"
+            size="xs"
+            disabled={disabled || pending.has("publish") || pending.has("stop")}
+            aria-busy={pending.has("publish") || undefined}
+            onClick={() => void submit("publish")}
+          >
+            {t("publishBlind")}
+          </Button>
+        </div>
+      )}
+      {!blind && hasProgress && (
         <span
           role="status"
           className="self-center text-xs text-muted-foreground"
         >
-          {t(state === "collecting" ? "collectingRound" : "stoppingRound")} ·{" "}
-          {t("roundRemaining", { count: run.remainingCount })}
+          {t(run.state === "collecting" ? "collectingRound" : "stoppingRound")}{" "}
+          · {t("roundRemaining", { count: run.remainingCount })}
         </span>
       )}
-      {state === "stopped" && (
+      {run?.state === "stopped" && (
         <span
           role="status"
           className="self-center text-xs text-muted-foreground"
@@ -281,9 +180,9 @@ export function GroupChatRunControls({
           {t("stoppedRound")}
         </span>
       )}
-      {error !== null && (
+      {error && error.stateRev === run?.stateRev && (
         <span role="alert" className="self-center text-xs text-destructive">
-          {error || t("roundControlFailed")}
+          {error.message}
         </span>
       )}
     </>

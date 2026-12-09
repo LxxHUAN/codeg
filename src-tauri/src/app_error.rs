@@ -239,6 +239,7 @@ impl AppCommandError {
                 ).with_data(serde_json::json!({ "conflicts": conflicts }));
             }
             DbError::GroupChatSessionChanged => AppErrorCode::GroupChatSessionChanged,
+            DbError::RestoreSessionBusy => AppErrorCode::SessionBusy,
             DbError::RoomDeleting => AppErrorCode::RoomDeleting,
             DbError::RoomLockTimeout => AppErrorCode::RoomLockTimeout,
             _ => {

@@ -12587,6 +12587,13 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
     group_chat: Option<crate::group_chat::RoomAcpTarget>,
 ) -> Result<SpawnedConversationConnection, AcpError> {
     let group_conversation_id = group_chat.as_ref().map(|room| room.conversation_id);
+    let group_chat_predecessor = if agent_type == AgentType::WorkBuddy && session_id.is_none() {
+        match group_conversation_id {
+            Some(id) => crate::group_chat::timeline::previous_member_session(db, id, agent_type)
+                .await.map_err(AcpError::from)?,
+            None => None,
+        }
+    } else { None };
     let conversation_id = group_conversation_id.or(conversation_id);
     let selection = resolve_connect_selection(
         db,
@@ -12610,6 +12617,7 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
             selection.config_values.clone(),
             crate::acp::connection::SpawnSeed {
                 group_chat,
+                group_chat_predecessor,
                 ..Default::default()
             },
         )

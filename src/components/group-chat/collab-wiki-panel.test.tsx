@@ -128,6 +128,18 @@ beforeEach(() => {
   )
 })
 
+it("persists the room blind-review default without changing the rules draft", async () => {
+  mount("rules", { ...room, mode: "group" })
+  const setting = screen.getByRole("switch", { name: "本群默认开启盲评" })
+  const rules = screen.getByRole("textbox", { name: messages.GroupChat.rules })
+  expect(setting).not.toBeChecked()
+  fireEvent.change(rules, { target: { value: "One draft change" } })
+  fireEvent.click(setting)
+  await waitFor(() => expect(setting).toBeChecked())
+  expect(mock.update).toHaveBeenCalledWith(room.id, { blindDefault: true })
+  expect(rules).toHaveValue("One draft change")
+})
+
 describe("group chat Wiki preview", () => {
   function mountPreview() {
     function renderPreview(current: GroupChatRoom, path: string, revision = 0) {

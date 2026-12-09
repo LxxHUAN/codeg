@@ -142,6 +142,11 @@ import type {
   CollabWikiEntry,
   CollabWikiFilePreview,
   CreateGroupChatRoomRequest,
+  GroupChatContinueRoundRequest,
+  GroupChatControlState,
+  GroupChatDeliveryReceipt,
+  GroupChatListMessagesRequest,
+  GroupChatMessagePage,
   GroupChatBinding,
   GroupChatPromptContext,
   GroupChatRebindFolderRequest,
@@ -150,6 +155,8 @@ import type {
   GroupChatRunControlRequest,
   GroupChatRunSnapshot,
   GroupChatSendReceipt,
+  GroupChatSendRequest,
+  GroupChatSendResult,
   SyncGroupTaskRequest,
   SyncGroupTaskResponse,
   UpdateGroupChatRoomRequest,
@@ -8052,6 +8059,48 @@ export const groupChatStopRound = (
   request: GroupChatRunControlRequest
 ): Promise<GroupChatRunSnapshot> =>
   getTransport().call("group_chat_stop_round", { request })
+
+export const groupChatSend = (
+  request: GroupChatSendRequest
+): Promise<GroupChatSendResult> =>
+  getTransport().call("group_chat_send", { request })
+
+export const groupChatContinueRound = (
+  request: GroupChatContinueRoundRequest
+): Promise<GroupChatSendResult> =>
+  getTransport().call("group_chat_continue_round", { request })
+
+export const groupChatGetDeliveryReceipts = (
+  roomId: string,
+  runId: string,
+  clientMessageId?: string
+): Promise<GroupChatDeliveryReceipt[]> =>
+  getTransport().call("group_chat_get_delivery_receipts", {
+    roomId,
+    runId,
+    clientMessageId,
+  })
+
+export const groupChatListMessages = (
+  request: GroupChatListMessagesRequest
+): Promise<GroupChatMessagePage> =>
+  getTransport().call("group_chat_list_messages", { ...request })
+
+export const groupChatPublishBlind = (
+  request: GroupChatRunControlRequest
+): Promise<GroupChatControlState> =>
+  getTransport().call("group_chat_publish_blind", { request })
+
+export const groupChatReadMessageSession = (
+  roomId: string,
+  messageId: string
+): Promise<DbConversationDetail | null> =>
+  getTransport().call("group_chat_read_message_session", { roomId, messageId })
+
+export const groupChatReadLegacyHistory = (
+  roomId: string
+): Promise<DbConversationDetail | null> =>
+  getTransport().call("group_chat_read_legacy_history", { roomId })
 
 export const ensureGroupChatBinding = (
   roomId: string

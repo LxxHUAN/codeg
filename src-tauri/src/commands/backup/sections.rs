@@ -54,6 +54,15 @@ pub struct ManagedSection {
     pub live_path: fn(data_dir: &Path) -> PathBuf,
 }
 
+impl ManagedSection {
+    pub fn excludes(&self, rel: &Path) -> bool {
+        is_excluded_section_entry(rel)
+            || (self.id == GROUP_CHATS_SECTION && excludes_group_chat_entry(rel))
+    }
+}
+
+pub const GROUP_CHATS_SECTION: &str = "group-chats";
+
 /// Sections the *previous* archive format managed implicitly. An archive or a
 /// marker written before `managedSections` existed is normalized to exactly
 /// this set, so restoring an old backup can never clear a section that format
@@ -97,6 +106,14 @@ pub const MANAGED_SECTIONS: &[ManagedSection] = &[
         kind: SectionKind::Dir,
         policy: SectionPolicy::AlwaysReplace,
         live_path: |_| crate::paths::codeg_pets_root(),
+    },
+    ManagedSection {
+        // The legacy room registry and app-owned Wiki trees live here. Project
+        // and custom Wikis are only referenced by the registry and stay outside.
+        id: GROUP_CHATS_SECTION,
+        kind: SectionKind::Dir,
+        policy: SectionPolicy::AlwaysReplace,
+        live_path: |data_dir| data_dir.join(GROUP_CHATS_SECTION),
     },
     ManagedSection {
         // Includes user-authored skills, which exist nowhere else. Built-in
@@ -205,6 +222,36 @@ pub fn is_excluded_section_entry(rel: &Path) -> bool {
         }
         _ => false,
     })
+}
+
+fn excludes_group_chat_entry(rel: &Path) -> bool {
+    use std::path::Component::Normal;
+
+    let mut parts = rel.components();
+    let Some(Normal(first)) = parts.next() else {
+        return true;
+    };
+    if let Some(second) = parts.next() {
+        return first.to_string_lossy().starts_with('.')
+            || !matches!(second, Normal(name) if name == "collab")
+            || parts.as_path().as_os_str().is_empty()
+            || parts.any(|part| {
+                let Normal(name) = part else {
+                    return true;
+                };
+                let name = name.to_string_lossy();
+                name.starts_with('.') && name.to_ascii_lowercase().ends_with(".lock")
+            });
+    }
+    // Legacy send receipts are migration input alongside the room registry.
+    let first = first.to_string_lossy();
+    first != "rooms.json"
+        && !first
+            .strip_prefix(".send-")
+            .and_then(|name| name.strip_suffix(".json"))
+            .is_some_and(|key| {
+                key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
 }
 
 /// Live location of every managed section, resolved once so backup and restore

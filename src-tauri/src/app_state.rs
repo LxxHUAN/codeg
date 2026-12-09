@@ -135,6 +135,7 @@ pub fn build_delegation_stack(
     connection_manager: &ConnectionManager,
     db_conn: sea_orm::DatabaseConnection,
     data_dir: PathBuf,
+    database_owner: Option<&crate::db::DatabaseOwner>,
 ) -> (
     Arc<DelegationBroker>,
     Arc<TokenRegistry>,
@@ -169,6 +170,10 @@ pub fn build_delegation_stack(
     });
     let assistants_dir = data_dir.clone();
     let ledger = DelegationLedger::new(db_conn.clone(), data_dir.clone());
+    let ledger = match database_owner {
+        Some(owner) => ledger.with_database_owner(owner),
+        None => ledger,
+    };
     let spawner = Arc::new(ConnectionManagerSpawner {
         manager: cm_arc.clone(),
         db: db_arc.clone(),
@@ -251,7 +256,8 @@ impl AppState {
         use crate::acp::{EventBusMetrics, InternalEventBus};
         use crate::web::event_bridge::WebEventBroadcaster;
 
-        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let broadcaster =
+            Arc::new(WebEventBroadcaster::new().with_conversation_database(db.conn.clone()));
         let metrics = Arc::new(EventBusMetrics::default());
         let acp_event_bus = Arc::new(InternalEventBus::new(metrics));
         let emitter = EventEmitter::web_only(broadcaster.clone(), acp_event_bus.clone());
@@ -276,7 +282,7 @@ impl AppState {
             chat_authoring_config,
             browser_tools_config,
             computer_tools_config,
-        ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone());
+        ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone(), None);
         delegation_broker.install_room_event_emitter(emitter.clone());
 
         Self {

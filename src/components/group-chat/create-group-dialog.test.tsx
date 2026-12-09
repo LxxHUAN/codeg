@@ -321,7 +321,7 @@ describe("group chat creation", () => {
     fireEvent.click(screen.getByText("协作规范", { selector: "summary span" }))
     expect(
       screen.getByLabelText<HTMLTextAreaElement>("协作规范").value
-    ).toContain("盲评隔离")
+    ).not.toContain("默认盲评隔离")
     change("协作规范", "先检查验收材料。")
     fireEvent.click(screen.getByRole("button", { name: "创建" }))
     await waitFor(() =>
