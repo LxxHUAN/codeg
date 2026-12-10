@@ -1,9 +1,9 @@
 //! Pure parsing and prompt construction for conversation goal sync.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::todo::TodoGoalSummary;
+use crate::models::todo::{TodoGoalSummary, TodoSubgoalIdentity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubgoalBlock {
@@ -12,12 +12,17 @@ pub enum SubgoalBlock {
 }
 
 pub fn parse_subgoals_md(md: &str) -> Vec<SubgoalBlock> {
+    parse_subgoal_lines(md).into_iter().map(|(_, block)| block).collect()
+}
+
+fn parse_subgoal_lines(md: &str) -> Vec<(usize, SubgoalBlock)> {
     if md.is_empty() { return vec![]; }
     let normalized = md.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < lines.len() {
+        let start = i;
         let line = lines[i];
         let spaces = line.bytes().take_while(|c| *c == b' ').count();
         let task = spaces <= 8 && spaces % 2 == 0 &&
@@ -35,13 +40,32 @@ pub fn parse_subgoals_md(md: &str) -> Vec<SubgoalBlock> {
                 desc.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
                 i += 1;
             }
-            blocks.push(SubgoalBlock::Task { level, text, checked, description: desc.join("\n") });
+            blocks.push((start, SubgoalBlock::Task { level, text, checked, description: desc.join("\n") }));
         } else {
-            blocks.push(SubgoalBlock::Other { kind: if line.starts_with("### ") { "heading" } else if line.is_empty() { "blank" } else { "plain" }, raw: line.to_owned() });
+            blocks.push((start, SubgoalBlock::Other { kind: if line.starts_with("### ") { "heading" } else if line.is_empty() { "blank" } else { "plain" }, raw: line.to_owned() }));
         }
         i += 1;
     }
     blocks
+}
+
+/// Markdown exports and model context use this boundary for invisible metadata.
+/// Keep source line boundaries so a comment containing a checklist cannot move
+/// a visible task onto a different task's stored ordinal.
+pub(crate) fn strip_internal_todo_comments(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut remaining = text;
+    while let Some((before, comment)) = remaining.split_once("<!--") {
+        clean.push_str(before);
+        let (hidden, after) = comment.split_once("-->").unwrap_or((comment, ""));
+        for line in hidden.split_inclusive('\n') {
+            if line.ends_with("\r\n") { clean.push_str("\r\n"); }
+            else if line.ends_with('\n') { clean.push('\n'); }
+        }
+        remaining = after;
+    }
+    clean.push_str(remaining);
+    clean
 }
 
 pub fn serialize_subgoals_md(blocks: &[SubgoalBlock]) -> String {
@@ -117,9 +141,19 @@ fn insert_nodes(blocks: &mut Vec<SubgoalBlock>, at: &mut usize, parent: Option<u
     added
 }
 pub fn append_subgoals(blocks: &mut Vec<SubgoalBlock>, goal_id: &str, parent_ref: Option<&str>, nodes: &[NewSubgoal], refs: &HashMap<String, (String, usize)>, titles: &HashMap<String, (String, String)>, remaining: &mut usize) -> usize {
-    let (mut at, parent, level) = if let Some(reference) = parent_ref {
-        let Some(idx) = parent_index(blocks, reference, refs, goal_id, titles) else { return 0; };
-        let SubgoalBlock::Task { level, .. } = &blocks[idx] else { return 0; };
+    let parent = match parent_ref {
+        Some(reference) => match parent_index(blocks, reference, refs, goal_id, titles) {
+            Some(index) => Some(index),
+            None => return 0,
+        },
+        None => None,
+    };
+    append_subgoals_at(blocks, parent, nodes, remaining)
+}
+
+pub(crate) fn append_subgoals_at(blocks: &mut Vec<SubgoalBlock>, parent: Option<usize>, nodes: &[NewSubgoal], remaining: &mut usize) -> usize {
+    let (mut at, parent, level) = if let Some(idx) = parent {
+        let Some(SubgoalBlock::Task { level, .. }) = blocks.get(idx) else { return 0; };
         (subtree_end(blocks, idx), Some(idx), level + 1)
     } else { (blocks.len(), None, 0) };
     insert_nodes(blocks, &mut at, parent, level, nodes, remaining)
@@ -129,19 +163,23 @@ pub fn split_subgoal(blocks: &mut Vec<SubgoalBlock>, goal_id: &str, target_ref: 
 }
 pub fn toggle_subgoal(blocks: &mut [SubgoalBlock], goal_id: &str, target_ref: &str, checked: bool, refs: &HashMap<String, (String, usize)>, titles: &HashMap<String, (String, String)>) -> bool {
     let Some(idx) = parent_index(blocks, target_ref, refs, goal_id, titles) else { return false; };
-    let SubgoalBlock::Task { checked: old, .. } = &mut blocks[idx] else { return false; };
+    toggle_subgoal_at(blocks, idx, checked)
+}
+
+pub(crate) fn toggle_subgoal_at(blocks: &mut [SubgoalBlock], idx: usize, checked: bool) -> bool {
+    let Some(SubgoalBlock::Task { checked: old, .. }) = blocks.get_mut(idx) else { return false; };
     if *old == checked { return false; }
     *old = checked; true
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentTodoPatch {
     #[serde(default)] pub relation: String,
     #[serde(default, alias = "reason")] pub summary: String,
     #[serde(default)] pub goal_ref: Option<String>,
     #[serde(default)] pub ops: Vec<GoalPatch>,
 }
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GoalPatch {
     pub op: String,
     #[serde(default)] pub goal_ref: Option<String>,
@@ -167,8 +205,11 @@ pub fn extract_codeg_todo_block(text: &str) -> Option<AgentTodoPatch> {
 }
 
 pub fn strip_codeg_todo_blocks(text: &str) -> String {
-    let pattern = regex::Regex::new(r"(?is)<codeg-todo\s*/>|<codeg-todo(?:\s[^>]*)?>.*?</codeg-todo>|<codeg-todo(?:\s[^>]*)?>.*$|<codeg-tod[^>]*$|</codeg-todo>").expect("valid TODO tag regex");
-    let mut ranges: Vec<(usize, usize)> = pattern.find_iter(text).map(|m| (m.start(), m.end())).collect();
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<codeg-todo\s*/>|<codeg-todo(?:\s[^>]*)?>.*?</codeg-todo>|<codeg-todo(?:\s[^>]*)?>.*$|<codeg-tod[^>]*$|</codeg-todo>").expect("valid TODO tag regex")
+    });
+    if !text.contains('<') { return text.to_owned(); }
+    let mut ranges: Vec<(usize, usize)> = PATTERN.find_iter(text).map(|m| (m.start(), m.end())).collect();
     let tail_start = ranges.last().map(|(_, end)| *end).unwrap_or(0);
     let tail = text[tail_start..].to_ascii_lowercase();
     let open = "<codeg-todo>";
@@ -200,10 +241,28 @@ pub fn strip_codeg_todo_blocks(text: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct TodoTurnPromptMeta {
     pub goal_ref_map: HashMap<String, String>,
-    pub subgoal_ref_map: HashMap<String, (String, usize)>,
+    pub subgoal_ref_map: Option<BTreeMap<String, FrozenSubgoalRef>>,
+    pub legacy_subgoal_ref_map: HashMap<String, (String, usize)>,
     pub subgoal_title_map: HashMap<String, (String, String)>,
+    pub omitted_count: i32,
 }
-#[derive(Debug, Clone)]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenSubgoalRef {
+    pub goal_id: String,
+    pub subgoal_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FrozenTodoTurnPolicy {
+    pub(crate) v2: bool,
+    pub(crate) effect: crate::models::todo::TodoPolicyEffect,
+    pub(crate) owner_folder_id: Option<i32>,
+    pub(crate) room_dispatch: bool,
+    pub(crate) room_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PendingTodoTurnMeta {
     pub conversation_id: i32,
     pub lineage_epoch: i64,
@@ -211,8 +270,18 @@ pub struct PendingTodoTurnMeta {
     pub first_prompt_title: Option<String>,
     pub user_prompt_preview: Option<String>,
     pub goal_ref_map: HashMap<String, String>,
-    pub subgoal_ref_map: HashMap<String, (String, usize)>,
+    pub subgoal_ref_map: Option<BTreeMap<String, FrozenSubgoalRef>>,
+    pub legacy_subgoal_ref_map: HashMap<String, (String, usize)>,
     pub subgoal_title_map: HashMap<String, (String, String)>,
+    pub omitted_count: i32,
+    pub reference_only: bool,
+    pub suggestion_only: bool,
+    pub frozen_active_goal_id: Option<String>,
+    pub frozen_active_goal_version: Option<i64>,
+    #[serde(default)]
+    pub(crate) frozen_policy: Option<FrozenTodoTurnPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) web_data_dir: Option<std::path::PathBuf>,
 }
 
 pub(crate) const PRIVATE_SYNC_HEADER: &str = "[Codeg TODO private sync]";
@@ -272,15 +341,14 @@ pub fn build_todo_prompt_suffix(active: Option<&TodoGoalSummary>, linked: &[Todo
     let mut count = 0;
     if let Some(goal) = active {
         count += 1; meta.goal_ref_map.insert("G1".into(), goal.id.clone());
-        lines.push(format!("[G1] {} ({}) locked={}", goal.title, goal.status, goal.locked_fields.join(",")));
-        let blocks = parse_subgoals_md(&goal.subgoals_md);
-        let tasks: Vec<_> = blocks.iter().enumerate().filter_map(|(i,b)| if let SubgoalBlock::Task { level, text, checked, .. } = b { Some((i,*level,text,*checked)) } else { None }).collect();
-        let selected: Vec<_> = if tasks.len() > 30 { tasks.iter().filter(|(_,level,_,checked)| !checked || *level == 0).take(30).collect() } else { tasks.iter().take(30).collect() };
-        for (n,(idx,level,title,checked)) in selected.into_iter().enumerate() {
+        lines.push(strip_internal_todo_comments(&format!("[G1] {} ({}) locked={}", goal.title, goal.status, goal.locked_fields.join(","))));
+        let tasks = prompt_tasks(&goal.subgoals_md);
+        let overflow = tasks.len() > 30;
+        for (n,task) in tasks.into_iter().filter(|task| !overflow || !task.checked || task.level == 0).take(30).enumerate() {
             let reference = format!("S{}", n+1);
-            meta.subgoal_ref_map.insert(reference.clone(), (goal.id.clone(), *idx));
-            meta.subgoal_title_map.insert(reference.clone(), (goal.id.clone(), (*title).clone()));
-            lines.push(format!("[{}] {}{} {}", reference, "  ".repeat(*level), if *checked { "[x]" } else { "[ ]" }, title));
+            meta.legacy_subgoal_ref_map.insert(reference.clone(), (goal.id.clone(), task.block_index));
+            meta.subgoal_title_map.insert(reference.clone(), (goal.id.clone(), task.original_title));
+            lines.push(format!("[{}] {}{} {}", reference, "  ".repeat(task.level), if task.checked { "[x]" } else { "[ ]" }, task.title));
         }
     }
     let mut seen: HashSet<String> = meta.goal_ref_map.values().cloned().collect();
@@ -300,10 +368,156 @@ pub fn build_todo_prompt_suffix(active: Option<&TodoGoalSummary>, linked: &[Todo
     for goal in extra_goals {
         count += 1; let reference = format!("G{count}");
         meta.goal_ref_map.insert(reference.clone(), goal.id.clone());
-        lines.push(format!("[{reference}] {}", goal.title));
+        lines.push(format!("[{reference}] {}", strip_internal_todo_comments(&goal.title)));
     }
     lines.push(PRIVATE_SYNC_FOOTER.into());
     (lines.join("\n"), meta)
+}
+
+struct PromptTask {
+    ordinal: usize,
+    block_index: usize,
+    level: usize,
+    checked: bool,
+    title: String,
+    original_title: String,
+    description: String,
+}
+
+fn prompt_tasks(markdown: &str) -> Vec<PromptTask> {
+    let original = parse_subgoal_lines(markdown).into_iter().enumerate().filter_map(|(index, (line, block))| {
+        if let SubgoalBlock::Task { text, .. } = block { Some((line, (index, text))) }
+        else { None }
+    }).enumerate().map(|(ordinal, (line, (index, title)))| (line, (ordinal, index, title)))
+        .collect::<HashMap<_, _>>();
+    parse_subgoal_lines(&strip_internal_todo_comments(markdown)).into_iter().filter_map(|(line, block)| {
+        let (ordinal, block_index, original_title) = original.get(&line)?;
+        let SubgoalBlock::Task { level, text: title, checked, description } = block else { return None; };
+        Some(PromptTask { ordinal: *ordinal, block_index: *block_index, level, checked, title, original_title: original_title.clone(), description })
+    }).collect()
+}
+
+// Keep the full agent-facing frame within 12 KiB, including its envelope.
+const TODO_PROMPT_PAYLOAD_BYTES: usize = 12 * 1024 - 256;
+const MAX_GOAL_DESCRIPTION_CHARS: usize = 400;
+const MAX_SUBGOAL_DESCRIPTION_CHARS: usize = 200;
+const MAX_DESCRIBED_SUBGOALS: usize = 8;
+const MAX_PROMPT_TITLE_CHARS: usize = 120;
+
+fn clip_prompt_text(value: &str, characters: usize, bytes: usize) -> &str {
+    let end = value.char_indices().take(characters)
+        .map(|(index, ch)| index + ch.len_utf8()).take_while(|end| *end <= bytes)
+        .last().unwrap_or_default();
+    &value[..end]
+}
+
+fn one_line(text: &str) -> String {
+    text.trim().replace(['\r', '\n'], " ")
+}
+
+struct BudgetedFrame {
+    text: String,
+    footer: &'static str,
+    omitted: i32,
+}
+
+impl BudgetedFrame {
+    fn new(header: &str, footer: &'static str) -> Self {
+        Self { text: header.to_owned(), footer, omitted: 0 }
+    }
+
+    fn omit(&mut self) { self.omitted = self.omitted.saturating_add(1); }
+
+    fn line(&mut self, prefix: &str, content: &str, characters: usize) -> bool {
+        // Reserve one newline, the complete instructions, and the omission line.
+        let remaining = TODO_PROMPT_PAYLOAD_BYTES.saturating_sub(self.text.len() + self.footer.len() + 40);
+        let trimmed = clip_prompt_text(content, characters, remaining.saturating_sub(prefix.len() + 1));
+        if trimmed.len() != content.len() { self.omit(); }
+        if remaining <= prefix.len() || (trimmed.is_empty() && !content.is_empty()) {
+            if trimmed.len() == content.len() { self.omit(); }
+            return false;
+        }
+        self.text.push('\n');
+        self.text.push_str(prefix);
+        self.text.push_str(trimmed);
+        true
+    }
+
+    fn description(&mut self, prefix: &str, content: &str, characters: usize) {
+        let visible = one_line(content);
+        if !visible.is_empty() { self.line(prefix, &visible, characters); }
+    }
+
+    fn finish(mut self) -> (String, i32) {
+        if self.omitted > 0 { self.text.push_str(&format!("\nomitted_count={}", self.omitted)); }
+        self.text.push('\n');
+        self.text.push_str(self.footer);
+        (self.text, self.omitted)
+    }
+}
+
+pub(crate) fn build_budgeted_todo_prompt_suffix(active: Option<&TodoGoalSummary>, linked: &[TodoGoalSummary], recent: &[TodoGoalSummary], ids: &[TodoSubgoalIdentity]) -> (String, TodoTurnPromptMeta) {
+    let mut frame = BudgetedFrame::new(PRIVATE_SYNC_HEADER, PRIVATE_SYNC_FOOTER);
+    let mut meta = TodoTurnPromptMeta::default();
+    let mut subgoal_ref_map = BTreeMap::new();
+    if let Some(goal) = active {
+        let title = one_line(&strip_internal_todo_comments(&goal.title));
+        let title_excerpt = clip_prompt_text(&title, MAX_PROMPT_TITLE_CHARS, usize::MAX);
+        if title_excerpt.len() != title.len() { frame.omit(); }
+        let status = one_line(&strip_internal_todo_comments(&goal.status));
+        let locked = one_line(&strip_internal_todo_comments(&goal.locked_fields.join(",")));
+        frame.line("[G1] ", &format!("{title_excerpt} ({status}) locked={locked}"), 256);
+        meta.goal_ref_map.insert("G1".into(), goal.id.clone());
+        frame.description("Description: ", &strip_internal_todo_comments(&goal.description_md), MAX_GOAL_DESCRIPTION_CHARS);
+
+        let tasks = prompt_tasks(&goal.subgoals_md);
+        let ids: HashMap<_, _> = ids.iter().map(|id| (usize::try_from(id.ordinal).ok(), &id.id)).collect();
+        let overflow = tasks.len() > 30;
+        let mut active_seen = 0;
+        for task in tasks {
+            if !task.checked { active_seen += 1; }
+            if subgoal_ref_map.len() >= 30 || (overflow && task.checked && task.level != 0) {
+                frame.omit();
+                continue;
+            }
+            let Some(id) = ids.get(&Some(task.ordinal)) else { frame.omit(); continue; };
+            let reference = format!("S{}", subgoal_ref_map.len() + 1);
+            let prefix = format!("[{reference}] {}{} ", "  ".repeat(task.level), if task.checked { "[x]" } else { "[ ]" });
+            if !frame.line(&prefix, &one_line(&task.title), MAX_PROMPT_TITLE_CHARS) { continue; }
+            subgoal_ref_map.insert(reference, FrozenSubgoalRef { goal_id: goal.id.clone(), subgoal_id: (*id).clone() });
+            if !task.checked && !task.description.trim().is_empty() {
+                if active_seen <= MAX_DESCRIBED_SUBGOALS {
+                    frame.description("  Description: ", &task.description, MAX_SUBGOAL_DESCRIPTION_CHARS);
+                } else { frame.omit(); }
+            }
+        }
+    }
+
+    let mut seen: HashSet<&str> = active.into_iter().map(|goal| goal.id.as_str()).collect();
+    for candidates in [linked, recent] {
+        let mut added = 0;
+        for goal in candidates {
+            if !seen.insert(&goal.id) { continue; }
+            if added >= 5 { frame.omit(); continue; }
+            let reference = format!("G{}", meta.goal_ref_map.len() + 1);
+            if frame.line(&format!("[{reference}] "), &one_line(&strip_internal_todo_comments(&goal.title)), MAX_PROMPT_TITLE_CHARS) {
+                meta.goal_ref_map.insert(reference, goal.id.clone());
+                added += 1;
+            }
+        }
+    }
+    meta.subgoal_ref_map = Some(subgoal_ref_map);
+    let (suffix, omitted) = frame.finish();
+    meta.omitted_count = omitted;
+    (suffix, meta)
+}
+
+pub(crate) fn build_todo_reference_suffix(goal: &TodoGoalSummary) -> (String, TodoTurnPromptMeta) {
+    let mut frame = BudgetedFrame::new("[Codeg TODO read-only]", "Use this goal as reference only. Never include a <codeg-todo> block.");
+    frame.line("Goal: ", &one_line(&strip_internal_todo_comments(&goal.title)), MAX_PROMPT_TITLE_CHARS);
+    frame.description("Description: ", &strip_internal_todo_comments(&goal.description_md), MAX_GOAL_DESCRIPTION_CHARS);
+    let (suffix, omitted_count) = frame.finish();
+    (suffix, TodoTurnPromptMeta { omitted_count, ..Default::default() })
 }
 
 #[cfg(test)]
@@ -429,7 +643,47 @@ mod tests {
         assert_eq!(meta.goal_ref_map["G1"], "active");
         assert_eq!(meta.goal_ref_map["G2"], "linked");
         assert_eq!(meta.goal_ref_map["G3"], "recent");
-        assert_eq!(meta.subgoal_ref_map["S2"], ("active".into(), 1));
+        assert_eq!(meta.legacy_subgoal_ref_map["S2"], ("active".into(), 1));
+    }
+
+    #[test]
+    fn budgeted_prompt_caps_utf8_fields_and_counts_excluded_descriptions() {
+        let mut active = goal("active", "Main<!-- internal id -->");
+        active.description_md = format!("{}tail<!-- internal marker -->", "界".repeat(400));
+        active.subgoals_md = format!(
+            "- [x] Done\n  > finished\n{}\n<!--\n- [ ] Hidden task\n-->",
+            (1..=9).map(|i| format!("- [ ] Task {i}\n  > {i}:{}", "🦀".repeat(200)))
+                .collect::<Vec<_>>().join("\n"),
+        );
+        let ids: Vec<_> = (0..11).map(|ordinal| TodoSubgoalIdentity { id: format!("id-{ordinal}"), ordinal }).collect();
+        let (prompt, meta) = build_budgeted_todo_prompt_suffix(Some(&active), &[], &[], &ids);
+        assert!(prompt.contains(&format!("Description: {}\n", "界".repeat(400))));
+        assert_eq!(prompt.matches('🦀').count(), 8 * 198);
+        assert!(!prompt.contains("finished"));
+        assert!(!prompt.contains("Hidden task"));
+        assert!(!prompt.contains("internal id"));
+        assert!(!prompt.contains("internal marker"));
+        assert!(!prompt.contains("tail"));
+        assert!(prompt.contains("omitted_count=10"));
+        assert_eq!(meta.omitted_count, 10);
+        assert_eq!(meta.subgoal_ref_map.as_ref().unwrap()["S2"].subgoal_id, "id-1");
+    }
+
+    #[test]
+    fn budgeted_prompt_drops_subgoal_refs_for_rows_excluded_by_frame_size() {
+        let mut active = goal("active", &"🦀".repeat(1000));
+        active.description_md = "🦀".repeat(1000);
+        active.subgoals_md = (0..30)
+            .map(|i| format!("- [ ] {i} {}\n  > {}", "🦀".repeat(500), "🦀".repeat(300)))
+            .collect::<Vec<_>>().join("\n");
+        let ids: Vec<_> = (0..30).map(|ordinal| TodoSubgoalIdentity { id: format!("task-{ordinal}"), ordinal }).collect();
+        let (prompt, meta) = build_budgeted_todo_prompt_suffix(Some(&active), &[], &[], &ids);
+        let refs = meta.subgoal_ref_map.unwrap();
+        assert!(prompt.len() <= TODO_PROMPT_PAYLOAD_BYTES);
+        assert!(prompt.ends_with(PRIVATE_SYNC_FOOTER));
+        assert!(meta.omitted_count > 0);
+        assert_eq!(prompt.lines().filter(|line| line.starts_with("[S")).count(), refs.len());
+        assert!(refs.len() < 30);
     }
 
     #[test]
@@ -437,7 +691,7 @@ mod tests {
         let mut active = goal("active", "Main");
         active.subgoals_md = "- [ ] Plan\n  - [x] Draft".into();
         let (suffix, meta) = build_todo_prompt_suffix(Some(&active), &[], &[]);
-        assert_eq!(meta.subgoal_ref_map["S2"], ("active".into(), 1));
+        assert_eq!(meta.legacy_subgoal_ref_map["S2"], ("active".into(), 1));
         for body in [suffix.clone(), suffix.replace('\n', "\r\n")] {
             assert_eq!(
                 before_legacy_private_sync(&format!("Review task\n\n{body}")),

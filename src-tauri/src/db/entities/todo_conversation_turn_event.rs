@@ -18,6 +18,7 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub before_snapshot_json: String,
     pub lineage_epoch: i64,
+    pub omitted_count: i32,
     #[sea_orm(column_type = "Text", nullable)]
     pub undo_after_versions_json: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]

@@ -347,7 +347,7 @@ pub async fn work_task_delete(
 pub async fn work_task_start(
     Json(params): Json<IdParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    core::work_task_start_core(params.id)
+    core::work_task_start_core(params.id, true)
         .await
         .map_err(AppCommandError::from)?;
     Ok(Json(()))
@@ -356,7 +356,7 @@ pub async fn work_task_start(
 pub async fn work_task_start_all(
     Json(params): Json<StartAllParams>,
 ) -> Result<Json<u32>, AppCommandError> {
-    let claimed = core::work_task_start_all_core(params.folder_id)
+    let claimed = core::work_task_start_all_core(params.folder_id, true)
         .await
         .map_err(AppCommandError::from)?;
     Ok(Json(claimed))

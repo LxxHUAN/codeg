@@ -1,6 +1,6 @@
 "use client"
 
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import {
   ArrowLeft,
   ArrowRight,
@@ -39,6 +39,8 @@ import {
   TodoPriorityIcon,
   TodoProgressRing,
 } from "./todo-icons"
+
+const UNASSIGNED_REMINDER_MS = 24 * 60 * 60 * 1000
 
 const groups = ["status", "priority", "folder", "origin", "none"] as const
 type Group = (typeof groups)[number]
@@ -89,6 +91,7 @@ export function TodoGoalList({
   onFocus,
   onNew,
   onUpdate,
+  onAssign,
 }: {
   goals: TodoGoalDetail[]
   selectedId: string | null
@@ -101,6 +104,7 @@ export function TodoGoalList({
   onFocus: (id: string) => void
   onNew: (defaults: UpdateTodoGoalRequest) => void
   onUpdate: (goal: TodoGoalDetail, patch: UpdateTodoGoalRequest) => void
+  onAssign?: (goalIds: string[], folderId: number) => Promise<boolean>
 }) {
   const t = useTranslations("Todo")
   const [query, setQuery] = useState("")
@@ -111,6 +115,47 @@ export function TodoGoalList({
   const [synced, setSynced] = useState(false)
   const [group, setGroup] = useState<Group>("status")
   const [display, setDisplay] = useState(readDisplay)
+  const [checked, setChecked] = useState<string[]>([])
+  const [assignFolder, setAssignFolder] = useState("")
+  const [assigning, setAssigning] = useState(false)
+  const [reminderTime, setReminderTime] = useState(Date.now)
+  const showAssignment = onAssign != null
+  useEffect(() => {
+    if (!showAssignment) return
+    const nextReminder = goals.reduce((earliest, goal) => {
+      const deadline = Date.parse(goal.createdAt) + UNASSIGNED_REMINDER_MS
+      return deadline > reminderTime ? Math.min(deadline, earliest) : earliest
+    }, Number.POSITIVE_INFINITY)
+    if (!Number.isFinite(nextReminder)) return
+    const timer = setTimeout(
+      () => setReminderTime(Date.now()),
+      Math.min(2_147_483_647, Math.max(0, nextReminder - Date.now()))
+    )
+    return () => clearTimeout(timer)
+  }, [goals, reminderTime, showAssignment])
+  const checkedGoals = goals.filter((goal) => checked.includes(goal.id))
+  const overdue =
+    onAssign &&
+    goals.filter(
+      (goal) =>
+        reminderTime - Date.parse(goal.createdAt) >= UNASSIGNED_REMINDER_MS
+    ).length
+  const submitAssignment = async () => {
+    if (!onAssign || assigning || !assignFolder || checkedGoals.length === 0)
+      return
+    setAssigning(true)
+    try {
+      if (
+        await onAssign(
+          checkedGoals.map((goal) => goal.id),
+          Number(assignFolder)
+        )
+      )
+        setChecked([])
+    } finally {
+      setAssigning(false)
+    }
+  }
   const groupBy = board && group === "none" ? "status" : group
   const visible = useMemo(
     () =>
@@ -268,7 +313,10 @@ export function TodoGoalList({
               t("origin"),
               origin,
               setOrigin,
-              (["user", "agent", "system"] as const).map((v) => [v, t(origins[v])])
+              (["user", "agent", "system"] as const).map((v) => [
+                v,
+                t(origins[v]),
+              ])
             )}
             <label className="flex gap-2 text-xs">
               <input
@@ -304,6 +352,60 @@ export function TodoGoalList({
           </PopoverContent>
         </Popover>
       </div>
+      {onAssign && (
+        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-xs">
+          {!!overdue && (
+            <p
+              role="status"
+              className="me-auto text-amber-700 dark:text-amber-300"
+            >
+              {t("unassignedReminder", { count: overdue })}
+            </p>
+          )}
+          <label className="flex items-center gap-1">
+            <input
+              type="checkbox"
+              checked={
+                visible.length > 0 &&
+                visible.every((goal) => checked.includes(goal.id))
+              }
+              disabled={assigning || visible.length === 0}
+              onChange={(event) => {
+                const checked = event.target.checked
+                const visibleIds = visible.map((goal) => goal.id)
+                setChecked((current) =>
+                  checked
+                    ? [...new Set([...current, ...visibleIds])]
+                    : current.filter((id) => !visibleIds.includes(id))
+                )
+              }}
+            />
+            {t("selectVisibleGoals")}
+          </label>
+          <select
+            aria-label={t("targetFolder")}
+            className="h-8 max-w-40 rounded border bg-background px-2"
+            value={assignFolder}
+            disabled={assigning}
+            onChange={(event) => setAssignFolder(event.target.value)}
+          >
+            <option value="">{t("targetFolder")}</option>
+            {folders.map((folder) => (
+              <option key={folder.id} value={folder.id}>
+                {folder.name}
+              </option>
+            ))}
+          </select>
+          <Button
+            type="button"
+            size="sm"
+            disabled={assigning || !assignFolder || checkedGoals.length === 0}
+            onClick={() => void submitAssignment()}
+          >
+            {t("assignGoals", { count: checkedGoals.length })}
+          </Button>
+        </div>
+      )}
       <div
         className={
           board
@@ -375,6 +477,22 @@ export function TodoGoalList({
                   onFocus={() => onFocus(g.id)}
                   className={`flex items-center gap-x-2 gap-y-1 px-2 text-xs ${board ? "mb-1.5 flex-wrap rounded-md border bg-card p-2" : "border-b"} ${display.compact ? "py-1" : "py-2.5"} ${focusedId === g.id ? "ring-1 ring-inset ring-primary" : ""} ${selectedId === g.id ? "bg-accent" : "hover:bg-accent/50"}`}
                 >
+                  {onAssign && (
+                    <input
+                      type="checkbox"
+                      aria-label={t("selectGoal", { title: g.title })}
+                      checked={checked.includes(g.id)}
+                      disabled={assigning}
+                      onChange={(event) => {
+                        const checked = event.target.checked
+                        setChecked((current) =>
+                          checked
+                            ? [...current, g.id]
+                            : current.filter((id) => id !== g.id)
+                        )
+                      }}
+                    />
+                  )}
                   <span
                     className="h-3 w-0.5 shrink-0 rounded"
                     style={{ backgroundColor: g.color }}

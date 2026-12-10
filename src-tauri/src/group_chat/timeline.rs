@@ -5,6 +5,7 @@ use sea_orm::{
     DbBackend, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     Statement, TransactionTrait,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -18,6 +19,7 @@ use crate::{
         group_chat_room_state as rooms, room_delivery_receipt as receipts,
         room_member_session as members, room_run as runs,
     },
+    db::service::todo_service::dispatch,
     models::{group_chat::*, DbConversationDetail},
     web::event_bridge::{emit_event, EventEmitter},
 };
@@ -592,16 +594,92 @@ pub(crate) async fn send(
     Ok(result)
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TodoContinuationRoom {
+    pub(crate) room_id: String,
+    member_id: String,
+    binding_id: String,
+    binding_rev: String,
+    session_epoch: String,
+    conversation_id: i32,
+}
+
+pub(crate) async fn todo_continuation_room(
+    conn: &impl ConnectionTrait,
+    room_id: &str,
+    conversation_id: i32,
+) -> Result<TodoContinuationRoom, AppCommandError> {
+    let anchor = active(conn, room_id).await?;
+    let room = authority::room(conn, room_id).await?;
+    let binding = authority::live_binding(conn, room_id, conversation_id).await?;
+    if member(&room, &binding.member_id).is_none()
+        || (room.mode == GroupChatMode::Team && binding.member_id != room.lead.id)
+    {
+        return Err(AppCommandError::new(
+            AppErrorCode::GroupChatSessionChanged,
+            "The original conversation no longer receives messages in this room",
+        ));
+    }
+    if let Some(run) = room_run::open_run(conn, room_id).await.map_err(db)? {
+        return Err(room_run::closing_error(&run));
+    }
+    Ok(TodoContinuationRoom {
+        room_id: room_id.to_owned(),
+        member_id: binding.member_id,
+        binding_id: binding.binding_id,
+        binding_rev: anchor.binding_rev.to_string(),
+        session_epoch: binding.session_epoch.to_string(),
+        conversation_id,
+    })
+}
+
+pub(crate) async fn send_todo_continuation(
+    runtime: GroupChatRuntime,
+    target: &TodoContinuationRoom,
+    dispatch_id: &str,
+    text: String,
+) -> Result<(), AppCommandError> {
+    let room = authorized_room(&runtime, &target.room_id).await?;
+    let request = GroupChatSendRequest {
+        room_id: target.room_id.clone(),
+        client_message_id: crate::db::service::todo_service::dispatch::dispatch_ref(dispatch_id),
+        text,
+        mention_member_ids: vec![target.member_id.clone()],
+        blind: None,
+        expected_binding_rev: target.binding_rev.clone(),
+    };
+    let result = reserve_send_inner(&runtime.conn, &room, request, None, false, runtime.web, Some(target)).await?;
+    notify(&runtime.emitter, &room.id);
+    delivery::wake(runtime, room.id, result.run_id);
+    Ok(())
+}
+
 async fn reserve_send(
+    db_conn: &DatabaseConnection,
+    authorized: &GroupChatRoom,
+    request: GroupChatSendRequest,
+    previous: Option<(String, String)>,
+    isolated: bool,
+    web: bool,
+) -> Result<GroupChatSendResult, AppCommandError> {
+    reserve_send_inner(db_conn, authorized, request, previous, isolated, web, None).await
+}
+
+async fn reserve_send_inner(
     db_conn: &DatabaseConnection,
     authorized: &GroupChatRoom,
     mut request: GroupChatSendRequest,
     previous: Option<(String, String)>,
     isolated: bool,
     web: bool,
+    todo_source: Option<&TodoContinuationRoom>,
 ) -> Result<GroupChatSendResult, AppCommandError> {
     id(&request.room_id)?;
     id(&request.client_message_id)?;
+    if todo_source.is_none() && request.client_message_id.starts_with(dispatch::DISPATCH_REF_PREFIX) {
+        return Err(invalid("Reserved TODO dispatch request ID"));
+    }
     let expected_binding = revision(&request.expected_binding_rev)?;
     let expected_state = previous
         .as_ref()
@@ -645,6 +723,20 @@ async fn reserve_send(
         ));
     }
     let room = authority::room(&tx, &request.room_id).await?;
+    if let Some(source) = todo_source {
+        let current = todo_continuation_room(&tx, &room.id, source.conversation_id).await?;
+        if &current != source {
+            return Err(AppCommandError::new(
+                AppErrorCode::GroupChatSessionChanged,
+                "The original conversation segment changed",
+            ));
+        }
+        let dispatch_id = request.client_message_id.strip_prefix(dispatch::DISPATCH_REF_PREFIX)
+            .ok_or_else(|| invalid("Missing TODO dispatch operation"))?;
+        dispatch::check_room_delivery_in(
+            &tx, dispatch_id, source.conversation_id,
+        ).await?;
+    }
     for member_id in &request.mention_member_ids {
         if member(&room, member_id).is_none() {
             return Err(invalid("A group chat member was removed")
@@ -766,6 +858,8 @@ async fn reserve_send(
                 }),
                 origin: Set(if lead_only { "lead" } else { "user_direct" }.into()),
                 binding_rev: Set(anchor.binding_rev),
+                binding_id: Set(todo_source.map(|source| source.binding_id.clone())),
+                session_epoch: Set(todo_source.map(|source| revision(&source.session_epoch)).transpose()?),
                 source_message_id: Set(Some(m.message_id.clone())),
                 trigger_seq: Set(Some(seq)),
                 turn_key: Set(Some(Uuid::new_v4().to_string())),
@@ -917,7 +1011,7 @@ pub(super) async fn cancel(
     tx: &DatabaseTransaction,
     room_id: &str,
     run_id: &str,
-) -> Result<(), AppCommandError> {
+) -> Result<Vec<receipts::Model>, AppCommandError> {
     tx.execute(sql(
         "UPDATE room_run SET blind_state = 'void' WHERE room_id = ? AND run_id = ? AND blind_state = 'private'",
         [room_id.into(), run_id.into()],
@@ -926,12 +1020,27 @@ pub(super) async fn cancel(
         "UPDATE group_chat_message SET visibility = 'void' WHERE room_id = ? AND run_id = ? AND visibility = 'private'",
         [room_id.into(), run_id.into()],
     )).await.map_err(db)?;
-    tx.execute(sql(
-        "UPDATE room_delivery_receipt SET status = 'canceled', reason_code = 'room_stopped', updated_at = ?
-         WHERE room_id = ? AND run_id = ? AND status = 'queued'",
-        [now().into(), room_id.into(), run_id.into()],
-    )).await.map_err(db)?;
-    Ok(())
+    cancel_queued(tx, room_id, run_id, "room_stopped").await
+}
+
+pub(super) async fn cancel_queued(
+    tx: &DatabaseTransaction,
+    room_id: &str,
+    run_id: &str,
+    reason: &str,
+) -> Result<Vec<receipts::Model>, AppCommandError> {
+    let canceled = receipts::Entity::find().from_raw_sql(sql(
+        "UPDATE room_delivery_receipt SET status = 'canceled', reason_code = ?, updated_at = ?
+         WHERE room_id = ? AND run_id = ? AND status = 'queued' RETURNING *",
+        [reason.into(), now().into(), room_id.into(), run_id.into()],
+    )).all(tx).await.map_err(db)?;
+    let mut changed = Vec::new();
+    for delivery in canceled {
+        if dispatch::record_room_outcome_in(tx, &delivery, "canceled", Some(reason), false).await? {
+            changed.push(delivery);
+        }
+    }
+    Ok(changed)
 }
 
 pub(super) async fn remaining(

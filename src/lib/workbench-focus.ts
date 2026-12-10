@@ -24,8 +24,13 @@ export interface TasksFocus {
   folderId: number | null
 }
 
+export interface GroupChatFocus {
+  roomId: string
+}
+
 let automationsFocus: AutomationsFocus | null = null
 let tasksFocus: TasksFocus | null = null
+let groupChatFocus: GroupChatFocus | null = null
 
 /** Park a focus for the Automations page (the caller then switches routes). */
 export function requestAutomationsFocus(focus: AutomationsFocus): void {
@@ -54,4 +59,16 @@ export function peekTasksFocus(): TasksFocus | null {
 
 export function clearTasksFocus(focus: TasksFocus | null): void {
   if (focus != null && tasksFocus === focus) tasksFocus = null
+}
+
+export function requestGroupChatFocus(focus: GroupChatFocus): void {
+  groupChatFocus = focus
+}
+
+export function peekGroupChatFocus(): GroupChatFocus | null {
+  return groupChatFocus
+}
+
+export function clearGroupChatFocus(focus: GroupChatFocus | null): void {
+  if (focus != null && groupChatFocus === focus) groupChatFocus = null
 }

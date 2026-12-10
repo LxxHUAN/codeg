@@ -9,8 +9,11 @@ pub struct Model {
     pub active_goal_id: Option<String>,
     pub last_synced_turn_key: Option<String>,
     pub lineage_epoch: i64,
+    pub policy: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub policy_origin: Option<String>,
+    pub owner_folder_id: Option<i32>,
+    pub owner_source: Option<String>,
     pub updated_at: DateTimeUtc,
 }
 

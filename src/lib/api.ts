@@ -24,6 +24,16 @@ import type {
   TodoTurnEventListQuery,
   TodoConversationTurnEventItem,
   TodoConversationContext,
+  TodoConversationPolicy,
+  TodoPolicyRelease,
+  TodoSuggestion,
+  TodoSuggestionQuery,
+  SetTodoRoomPolicyRequest,
+  TodoAddMessageRequest,
+  TodoAssignGoalsRequest,
+  TodoDispatchRequest,
+  TodoDispatchReceipt,
+  TodoReopenGoalRequest,
   UpdateConversationTodoStateRequest,
   LinkConversationGoalRequest,
   UnlinkConversationGoalRequest,
@@ -44,6 +54,51 @@ export const todoGetConversationContext = (
   conversationId: number
 ): Promise<TodoConversationContext> =>
   getTransport().call("todo_get_conversation_context", { conversationId })
+export const todoGetPolicyV2 = (): Promise<TodoPolicyRelease> =>
+  getTransport().call("todo_get_policy_v2", {})
+export const todoSetPolicyV2 = (enabled: boolean): Promise<TodoPolicyRelease> =>
+  getTransport().call("todo_set_policy_v2", { enabled })
+export const todoGetRoomPolicy = (
+  roomId: string
+): Promise<TodoConversationPolicy> =>
+  getTransport().call("todo_get_room_policy", { roomId })
+export const todoSetRoomPolicy = (
+  request: SetTodoRoomPolicyRequest
+): Promise<TodoConversationPolicy> =>
+  getTransport().call("todo_set_room_policy", { request })
+export const todoListSuggestions = (
+  query: TodoSuggestionQuery = {}
+): Promise<TodoSuggestion[]> =>
+  getTransport().call("todo_list_suggestions", { ...query })
+export const todoResolveSuggestion = (
+  id: string,
+  adopt: boolean
+): Promise<TodoSuggestion> =>
+  getTransport().call("todo_resolve_suggestion", { id, adopt })
+export const todoAssignGoals = (
+  request: TodoAssignGoalsRequest
+): Promise<TodoGoalDetail[]> =>
+  getTransport().call("todo_assign_goals", { request })
+export const todoAddMessage = (
+  request: TodoAddMessageRequest
+): Promise<TodoGoalDetail> =>
+  getTransport().call("todo_add_message", { request })
+export const todoDispatch = (
+  request: TodoDispatchRequest
+): Promise<TodoDispatchReceipt> =>
+  getTransport().call("todo_dispatch", { request })
+export const todoGetDispatch = (
+  dispatchId: string
+): Promise<TodoDispatchReceipt> =>
+  getTransport().call("todo_get_dispatch", { dispatchId })
+export const todoListDispatches = (
+  goalId: string
+): Promise<TodoDispatchReceipt[]> =>
+  getTransport().call("todo_list_dispatches", { goalId })
+export const todoReopenGoal = (
+  request: TodoReopenGoalRequest
+): Promise<TodoGoalDetail> =>
+  getTransport().call("todo_reopen_goal", { request })
 export const todoUpdateConversationState = (
   request: UpdateConversationTodoStateRequest
 ): Promise<TodoConversationContext> =>

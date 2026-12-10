@@ -49,6 +49,29 @@ function context(title: string): TodoConversationContext {
 }
 
 describe("useConversationTodo", () => {
+  it("reads a saved conversation even when its draft could not track TODOs", async () => {
+    getContext.mockReset().mockResolvedValue({
+      ...context("Reference"),
+      policy: {
+        enabled: true,
+        mode: "off",
+        origin: "default",
+        effect: "reference",
+        ownerFolderId: null,
+        ownerSource: "unassigned_bucket",
+        canTrack: false,
+        canAddMessage: true,
+      },
+    })
+    const { result } = renderHook(() =>
+      useConversationTodo({ conversationId: 1, enabled: false })
+    )
+    await waitFor(() => expect(result.current.canAddMessage).toBe(true))
+    expect(result.current.eligible).toBe(false)
+    expect(result.current.context?.linkedGoals[0].title).toBe("Reference")
+    expect(getContext).toHaveBeenCalledTimes(1)
+  })
+
   it("keeps the live context and shows the localized undo conflict", async () => {
     const failure = vi.spyOn(toast, "error").mockImplementation(() => "")
     getContext.mockReset().mockResolvedValue(context("Current"))

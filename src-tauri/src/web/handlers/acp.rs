@@ -289,6 +289,7 @@ pub async fn acp_prompt(
                     web: true,
                 }),
             &state.data_dir,
+            true,
         )
         .await;
     sent.map_err(|e| {

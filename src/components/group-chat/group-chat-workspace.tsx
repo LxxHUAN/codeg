@@ -45,6 +45,10 @@ import {
   isGroupChatRunOpen,
 } from "./group-chat-run-controls"
 import { GroupChatTimeline } from "./group-chat-timeline"
+import {
+  GroupChatTodoControls,
+  useGroupChatTodoPolicy,
+} from "./group-chat-todo"
 import type {
   GroupChatScope,
   GroupChatSubmission,
@@ -127,6 +131,7 @@ export function GroupChatWorkspace({
   const key = groupChatDraftKey(room.id)
   const input = useRef<HTMLTextAreaElement>(null)
   const { bindingRev } = room
+  const groupTodo = useGroupChatTodoPolicy(room.id, bindingRev)
   const {
     cacheEpoch,
     items,
@@ -441,6 +446,14 @@ export function GroupChatWorkspace({
             </Button>
           </div>
         </header>
+        {groupTodo.policy?.enabled && groupTodo.policy.canTrack && (
+          <GroupChatTodoControls
+            key={cacheKey}
+            policy={groupTodo.policy}
+            updatePolicy={groupTodo.updatePolicy}
+            disabled={deleting || rebinding}
+          />
+        )}
         {view?.rebindCommitted && (
           <p role="status" className="px-4 py-1 text-xs text-muted-foreground">
             {t("GroupChat.rebindCommitted")}
@@ -490,6 +503,11 @@ export function GroupChatWorkspace({
           })}
         <GroupChatTimeline
           room={room}
+          todoEnabled={groupTodo.policy?.enabled === true}
+          canAddTodo={
+            groupTodo.policy?.canAddMessage === true && !deleting && !rebinding
+          }
+          lastPublicSeq={snapshot?.lastPublicSeq}
           items={items}
           deliveries={deliveries}
           legacy={snapshot?.legacyHistoryRef ?? null}

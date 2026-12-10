@@ -23,6 +23,7 @@ use crate::{
     },
     app_state::AppState,
     db::entities::{delegation_task, group_chat_room_state as anchor, room_run as runs},
+    db::service::todo_service::dispatch,
     models::group_chat::{GroupChatRunControlRequest, GroupChatRunState, GroupChatRunStatus},
     web::event_bridge::emit_event,
 };
@@ -566,20 +567,17 @@ async fn change(
     let mut outbox = decode(&run)?;
     let mut count = remaining(&tx, &room_id, &run_id).await?;
     let previous_state = run.state.clone();
+    let mut canceled = Vec::new();
     match (action, run.state.as_str()) {
         (Action::Collect, "stopping") => return Err(closing_error(&run)),
         (Action::Collect, "active") => {
             run.state = "collecting".into();
-            tx.execute(sql(
-                "UPDATE room_delivery_receipt SET status='canceled', reason_code='room_collecting', updated_at=?
-                 WHERE room_id=? AND run_id=? AND status='queued'",
-                [timestamp(Utc::now()).into(), room_id.as_str().into(), run_id.as_str().into()],
-            )).await.map_err(database)?;
+            canceled = super::timeline::cancel_queued(&tx, &room_id, &run_id, "room_collecting").await?;
             count = remaining(&tx, &room_id, &run_id).await?;
         }
         (Action::Stop, "active" | "collecting" | "stopping") => {
             run.state = "stopping".into();
-            super::timeline::cancel(&tx, &room_id, &run_id).await?;
+            canceled = super::timeline::cancel(&tx, &room_id, &run_id).await?;
             count = remaining(&tx, &room_id, &run_id).await?;
             complete_if_drained(&mut run, &outbox, count);
         }
@@ -599,6 +597,9 @@ async fn change(
     });
     update(&tx, run, &outbox).await?;
     tx.commit().await.map_err(database)?;
+    for delivery in canceled {
+        dispatch::emit_room_outcome(&runtime, &delivery).await;
+    }
     if changed {
         crate::acp::delegation::listener::notify_tools_changed();
         notify(&runtime.emitter, &room_id);
@@ -1124,8 +1125,9 @@ pub(super) async fn drain_deleted_room(
 ) -> Result<(), AppCommandError> {
     let tx = begin_write(&runtime.conn, room_id).await?;
     let mut changed = false;
+    let mut canceled = Vec::new();
     if let Some(mut run) = open_run(&tx, room_id).await.map_err(database)? {
-        super::timeline::cancel(&tx, room_id, &run.run_id).await?;
+        canceled = super::timeline::cancel(&tx, room_id, &run.run_id).await?;
         if run.state != "stopping" || run.close_reason.as_deref() != Some("room_deleted") {
             let outbox = decode(&run)?;
             run.state = "stopping".into();
@@ -1136,6 +1138,9 @@ pub(super) async fn drain_deleted_room(
         }
     }
     tx.commit().await.map_err(database)?;
+    for delivery in canceled {
+        dispatch::emit_room_outcome(runtime, &delivery).await;
+    }
     if changed {
         notify(&runtime.emitter, room_id);
     }

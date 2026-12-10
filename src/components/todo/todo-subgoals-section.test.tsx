@@ -3,11 +3,12 @@ import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import messages from "@/i18n/messages/zh-CN.json"
+import type { TodoSubgoalIdentity } from "@/lib/types"
 import { TodoSubgoalsSection } from "./todo-subgoals-section"
 
 const md = "- [ ] Parent\n  > Details\n  - [x] Existing child\n  - [ ] "
 
-function setup(value = md) {
+function setup(value = md, identities?: TodoSubgoalIdentity[]) {
   const onSave = vi.fn()
   const onDirtyChange = vi.fn()
   const user = userEvent.setup()
@@ -16,6 +17,7 @@ function setup(value = md) {
       <TodoSubgoalsSection
         goalId="goal"
         md={value}
+        identities={identities}
         onDirtyChange={onDirtyChange}
         onSave={onSave}
         onDispatch={vi.fn()}
@@ -27,6 +29,25 @@ function setup(value = md) {
 
 describe("TodoSubgoalsSection", () => {
   beforeEach(() => sessionStorage.clear())
+
+  it("passes the existing subgoal ID when the visual title changes", () => {
+    vi.useFakeTimers()
+    try {
+      const identities = [{ id: "original-id", ordinal: 0 }]
+      const { onSave } = setup("- [ ] Original", identities)
+      const input = screen.getByRole("textbox", { name: "Subgoal 1" })
+      act(() => {
+        input.focus()
+      })
+      fireEvent.change(input, { target: { value: "Renamed" } })
+      act(() => {
+        vi.advanceTimersByTime(650)
+      })
+      expect(onSave).toHaveBeenCalledWith("- [ ] Renamed", identities)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it("keeps the same focused title input after autosave", () => {
     vi.useFakeTimers()
@@ -137,7 +158,9 @@ describe("TodoSubgoalsSection", () => {
     expect(sessionStorage.getItem("codeg:todo:raw-draft:goal")).toBeNull()
     let saved!: () => void
     second.onSave.mockReturnValueOnce(
-      new Promise<void>((resolve) => { saved = resolve })
+      new Promise<void>((resolve) => {
+        saved = resolve
+      })
     )
     fireEvent.change(source(), { target: { value: "new draft" } })
     await second.user.click(
@@ -154,8 +177,8 @@ describe("TodoSubgoalsSection", () => {
   it("coalesces rapid edits and keeps the mounted inputs through intermediate echoes", async () => {
     const user = userEvent.setup()
     let resolve!: () => void
-    const onSave = vi.fn(
-      (_value: string) =>
+    const onSave = vi.fn<(markdown: string) => Promise<void>>(
+      () =>
         new Promise<void>((done) => {
           resolve = done
         })

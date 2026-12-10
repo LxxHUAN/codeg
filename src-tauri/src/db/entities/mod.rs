@@ -64,6 +64,7 @@ pub mod todo_attachment;
 pub mod todo_goal;
 pub mod todo_conversation_state;
 pub mod todo_goal_conversation;
+pub mod todo_suggestion;
 pub mod todo_conversation_turn_event;
 pub mod todo_conversation_turn_receipt;
 pub mod tool_approval;

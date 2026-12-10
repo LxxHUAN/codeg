@@ -406,6 +406,7 @@ async fn group_chat_rebind_moves_in_place_and_fences_active_and_handshaking_conn
             None,
             None,
             &f.data,
+            false,
         )
         .await
         .unwrap_err();
@@ -559,6 +560,7 @@ async fn group_chat_rebind_fences_background_delegation_across_managers() {
             None,
             None,
             &f.data,
+            false,
         )
         .await
         .unwrap();
@@ -705,6 +707,7 @@ async fn group_chat_rebind_rotates_workbuddy_and_keeps_its_previous_native_sessi
                     web: false,
                 }),
                 &f.data,
+                false,
             )
             .await
             .unwrap();

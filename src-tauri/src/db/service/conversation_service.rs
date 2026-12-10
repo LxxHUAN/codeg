@@ -13,7 +13,7 @@ use crate::db::service::conversation_tag_service;
 use crate::models::{AgentType, AssistantRunSnapshot, ConversationSelection, DbConversationSummary};
 
 pub async fn create(
-    conn: &DatabaseConnection,
+    conn: &impl ConnectionTrait,
     folder_id: i32,
     agent_type: AgentType,
     title: Option<String>,
@@ -38,7 +38,7 @@ pub async fn create(
 /// section. Callers must pair it with the hidden chat folder created in the
 /// same flow (`create_chat_conversation_core`).
 pub async fn create_chat(
-    conn: &DatabaseConnection,
+    conn: &impl ConnectionTrait,
     folder_id: i32,
     agent_type: AgentType,
     title: Option<String>,

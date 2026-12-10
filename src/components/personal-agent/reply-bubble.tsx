@@ -759,6 +759,7 @@ export function ReplyBubble({ item }: { item: ReplyItem }) {
         at: (row ?? item.anchor).created_at,
         durationMs: view.durationMs,
         live: liveTurn,
+        todoMessage: row != null && !liveTurn && replyState(row) !== "silent",
         // A run that found nothing new is no message to answer.
         quote: row && replyState(row) === "silent" ? false : undefined,
       }}

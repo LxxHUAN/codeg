@@ -8,6 +8,14 @@ pub use crate::db::entities::work_task::WorkTaskStatus;
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkTaskInfo {
     pub id: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subgoal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_title_snapshot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub todo_dispatch_id: Option<String>,
     pub folder_id: i32,
     pub title: String,
     /// Opaque `WorkTaskConfig` snapshot (prompt blocks + per-task overrides);

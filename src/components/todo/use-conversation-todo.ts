@@ -17,6 +17,7 @@ import {
 import { todoUndoConflictKey, toErrorMessage } from "@/lib/app-error"
 import {
   TODO_CONVERSATION_SYNC_EVENT,
+  TODO_POLICY_CHANGED_EVENT,
   type TodoConversationContext,
   type TodoConversationSyncEventPayload,
 } from "@/lib/types"
@@ -72,22 +73,17 @@ export function useConversationTodo({
       suppressSelfEventRef.current = false
     }
   }, [])
-  const current =
-    enabled && context?.conversationId === conversationId ? context : null
+  const current = context?.conversationId === conversationId ? context : null
   const currentRef = useRef(current)
   useEffect(() => {
     currentRef.current = current
   }, [current])
   const loadFailed = conversationId != null && loadFailure === conversationId
   const initialLoading =
-    enabled && conversationId != null && current == null && !loadFailed
+    conversationId != null && current == null && !loadFailed
 
   const refresh = useCallback(async () => {
-    if (
-      !enabled ||
-      conversationId == null ||
-      backend !== getActiveTransportGeneration()
-    )
+    if (conversationId == null || backend !== getActiveTransportGeneration())
       return
     pendingRefreshRef.current = false
     const generation = ++reqGenRef.current
@@ -111,7 +107,7 @@ export function useConversationTodo({
         toast.error(toErrorMessage(error))
       }
     }
-  }, [conversationId, enabled, backend])
+  }, [conversationId, backend])
 
   useEffect(() => {
     pendingRefreshRef.current = false
@@ -119,7 +115,7 @@ export function useConversationTodo({
 
   useEffect(() => {
     let alive = true
-    if (enabled && conversationId != null)
+    if (conversationId != null)
       queueMicrotask(() => {
         if (alive) void refresh()
       })
@@ -128,18 +124,26 @@ export function useConversationTodo({
       alive = false
       ++requestGeneration.current
     }
-  }, [conversationId, enabled, refresh])
+  }, [conversationId, refresh])
 
   useEffect(() => {
-    if (!enabled || conversationId == null) return
+    if (conversationId == null) return
     let alive = true
     let unsubscribe: (() => void) | undefined
+    let stopPolicy: (() => void) | undefined
     const handleLocalChange = () => {
       if (suppressSelfEventRef.current) return
       if (mutatingRef.current) pendingRefreshRef.current = true
       else void refresh()
     }
     window.addEventListener(TODO_CHANGED_EVENT, handleLocalChange)
+    void subscribe(TODO_POLICY_CHANGED_EVENT, handleLocalChange).then(
+      (stop) => {
+        if (alive) stopPolicy = stop
+        else stop()
+      },
+      () => {}
+    )
     void subscribe<TodoConversationSyncEventPayload>(
       TODO_CONVERSATION_SYNC_EVENT,
       (payload) => {
@@ -182,10 +186,11 @@ export function useConversationTodo({
     return () => {
       alive = false
       unsubscribe?.()
+      stopPolicy?.()
       stopReconnect?.()
       window.removeEventListener(TODO_CHANGED_EVENT, handleLocalChange)
     }
-  }, [conversationId, enabled, refresh, announceOwnChange, backend, t])
+  }, [conversationId, refresh, announceOwnChange, backend, t])
 
   const mutate = useCallback(
     async (action: () => Promise<TodoConversationContext | void>) => {
@@ -297,7 +302,10 @@ export function useConversationTodo({
   return {
     context: current,
     eligible:
-      enabled && (conversationId == null || (current?.eligible ?? false)),
+      conversationId == null
+        ? enabled
+        : (current?.policy?.canTrack ?? current?.eligible ?? false),
+    canAddMessage: current?.policy?.canAddMessage === true,
     trackingEnabled: current?.trackingEnabled ?? draftTrackingEnabled,
     loading: initialLoading,
     loadFailed,

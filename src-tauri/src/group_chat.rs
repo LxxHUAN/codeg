@@ -1498,6 +1498,32 @@ fn rooms_dir(data_dir: &Path, create: bool) -> Result<PathBuf, DbError> {
     checked_dir(&data_dir.canonicalize()?, Path::new("group-chats"), create)
 }
 
+fn stage_room_workspace(data_dir: &Path, room_id: &str) -> Result<String, DbError> {
+    let root = rooms_dir(data_dir, true)?;
+    let relative = single_component(room_id)?
+        .join("workspaces")
+        .join(uuid::Uuid::new_v4().simple().to_string());
+    wire_path(&checked_dir(&root, &relative, true)?)
+}
+
+pub(crate) fn restored_room_workspace(
+    data_dir: &Path,
+    room_id: &str,
+    saved_path: &str,
+) -> Result<Option<String>, DbError> {
+    let normalized = saved_path.replace('\\', "/");
+    let parts: Vec<_> = normalized.rsplitn(5, '/').collect();
+    let [id, "workspaces", saved_room, "group-chats", _] = parts.as_slice() else {
+        return Ok(None);
+    };
+    if *saved_room != room_id || id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let root = rooms_dir(data_dir, true)?;
+    let relative = single_component(room_id)?.join("workspaces").join(id);
+    Ok(Some(wire_path(&checked_dir(&root, &relative, true)?)?))
+}
+
 fn existing_rooms_dir(data_dir: &Path, id: &str) -> Result<PathBuf, DbError> {
     missing(rooms_dir(data_dir, false))?.ok_or_else(|| room_not_found(id))
 }
@@ -1678,7 +1704,7 @@ fn recorded_wiki_leaf(collab: &Path, id: &str) -> Result<PathBuf, DbError> {
     single_component(leaf)
 }
 
-fn normalized_existing_prefix(path: &Path) -> Result<PathBuf, DbError> {
+pub(crate) fn normalized_existing_prefix(path: &Path) -> Result<PathBuf, DbError> {
     validate_absolute_path(path)?;
     for ancestor in path.ancestors().take_while(|part| part.is_absolute()) {
         if let Some(resolved) = missing(ancestor.canonicalize())? {
@@ -1922,7 +1948,7 @@ fn checked_child(
     Ok((path, meta))
 }
 
-fn checked_dir(root: &Path, relative: &Path, create: bool) -> Result<PathBuf, DbError> {
+pub(crate) fn checked_dir(root: &Path, relative: &Path, create: bool) -> Result<PathBuf, DbError> {
     let (path, meta) = checked_child(root, relative, create)?;
     if !meta.is_dir() {
         return Err(DbError::Validation("Expected a directory".into()));

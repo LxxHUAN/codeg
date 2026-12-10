@@ -53,6 +53,7 @@ use crate::db::service::personal_agent_matter_service as matter_svc;
 use crate::db::service::personal_agent_message_service as msvc;
 use crate::db::service::personal_agent_service as svc;
 use crate::db::service::personal_agent_service::{NewRow, ReadMark};
+use crate::db::service::todo_service::dispatch as todo_dispatch;
 use crate::db::AppDatabase;
 use crate::models::personal_agent::{
     CompactCheck, CompactInitiator, EngineHost, LiveReply, PersonalAgentChange, PersonalAgentInfo,
@@ -64,6 +65,7 @@ use crate::models::personal_agent_bots::BotAvatar;
 use crate::models::personal_agent_prefs::TidyMode;
 use crate::models::{AgentType, AssistantAgentConfig, AssistantLabelSnapshot};
 use crate::web::event_bridge::{emit_event, EventEmitter};
+use crate::web::handlers::todo::ensure_web_path_allowed;
 use crate::work_task::compact;
 
 /// Channel of [`PersonalAgentChange`].
@@ -881,7 +883,7 @@ impl PersonalAgentEngine {
     ) -> Result<(), String> {
         let row = self.agent_row().await.ok_or("no assistant")?;
         let session = self.ensure_session(&row).await?;
-        self.deliver(&row, &session, Vec::new(), events).await
+        self.deliver(&row, &session, Vec::new(), events, false).await
     }
 
     /// Whether a delivery asked to be built again.
@@ -2408,7 +2410,7 @@ impl PersonalAgentEngine {
         if self.state.lock().await.turn.is_some() {
             return Ok(());
         }
-        let Some(row) = self.agent_row().await else {
+        let Some(mut row) = self.agent_row().await else {
             return Ok(());
         };
         // The compaction the owner asked for, now that its notes are taken
@@ -2427,9 +2429,15 @@ impl PersonalAgentEngine {
                 }
             }
         }
-        let owners = svc::queued_owner_rows(&self.db.conn, self.bot().await)
+        let mut owners = svc::queued_owner_rows(&self.db.conn, self.bot().await)
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(todo) = owners.iter().position(|row| {
+            row.ref_id.as_deref().is_some_and(|id| id.starts_with("todo-dispatch:"))
+        }) {
+            // Give each explicitly tracked dispatch its own turn and active goal.
+            owners.truncate(todo.max(1));
+        }
         let mut events = svc::pending_events(&self.db.conn, self.bot().await)
             .await
             .map_err(|e| e.to_string())?;
@@ -2452,7 +2460,25 @@ impl PersonalAgentEngine {
         if owners.is_empty() && !events.iter().any(|e| e.wake) {
             return Ok(());
         }
-        let session = self.ensure_session(&row).await?;
+        let web_dispatch = owners.first().and_then(|message| {
+            let id = message.ref_id.as_deref()?.strip_prefix(todo_dispatch::DISPATCH_REF_PREFIX)?;
+            // An older queued dispatch has no record of its transport.
+            let web = matter_svc::row_data(message)["todo_dispatch_web"].as_bool().unwrap_or(true);
+            web.then_some((id, message.id))
+        });
+        let web = web_dispatch.is_some();
+        let session = match self.ensure_session_scoped(&row, web).await {
+            Ok(session) => session,
+            Err(error) => {
+                if let Some((id, message_id)) = web_dispatch {
+                    self.fail_queued_todo_dispatch(id, message_id).await?;
+                }
+                return Err(error);
+            }
+        };
+        if web {
+            row.workdir = Some(session.workdir.to_string_lossy().into_owned());
+        }
 
         if !session.fresh {
             let seg_state = SegmentState::parse(&session.segment.state);
@@ -2501,7 +2527,7 @@ impl PersonalAgentEngine {
                 PreDelivery::Deliver(outcome) => self.note_check(outcome, reading).await,
             }
         }
-        self.deliver(&row, &session, owners, events).await
+        self.deliver(&row, &session, owners, events, web).await
     }
 
     async fn note_check(&self, outcome: &'static str, reading: Option<UsageReading>) {
@@ -2523,6 +2549,10 @@ impl PersonalAgentEngine {
     /// one is due, and resuming the old session after an idle sweep or a
     /// restart.
     async fn ensure_session(&self, row: &agent_entity::Model) -> Result<Session, String> {
+        self.ensure_session_scoped(row, false).await
+    }
+
+    async fn ensure_session_scoped(&self, row: &agent_entity::Model, web: bool) -> Result<Session, String> {
         let config = brain_of(row).ok_or("the personal agent's agent is not readable")?;
         // Its directory made (when it is not there) in a hold of the claim,
         // its row read again in it: an assistant deleted meanwhile — its
@@ -2531,11 +2561,18 @@ impl PersonalAgentEngine {
         // a directory it was on before, which another may have since.
         // A worker converted on upgrade or imported has its own made first,
         // with the persona it came with.
-        super::ready::ensure_worker_ready(&self.db, &self.data_dir, self.bot().await).await?;
+        super::ready::ensure_worker_ready_scoped(&self.db, &self.data_dir, self.bot().await, web).await?;
         let (workdir, folder_id) = {
             let _claim = workdir::WORKDIR_CLAIM.lock().await;
             let now = self.agent_row().await.ok_or("this assistant was deleted")?;
             let workdir = self.workdir_of(&now);
+            let workdir = if web {
+                let resolved = ensure_web_path_allowed(&self.db.conn, &self.data_dir, &workdir)
+                    .await.map_err(|error| error.to_string())?;
+                crate::paths::simplify_verbatim_path(&resolved)
+            } else {
+                workdir
+            };
             workdir::ensure_bot_workdir(
                 &workdir,
                 self.owner_locale(&now, None).await,
@@ -2575,10 +2612,20 @@ impl PersonalAgentEngine {
         };
         if let Some(conn_id) = live {
             if self.manager.touch(&conn_id).await {
+                let workdir = if web {
+                    let state = self.manager.get_state(&conn_id).await.ok_or("assistant session ended")?;
+                    let cwd = state.read().await.working_dir.clone().ok_or("assistant session has no working directory")?;
+                    let resolved = ensure_web_path_allowed(&self.db.conn, &self.data_dir, &cwd)
+                        .await.map_err(|error| error.to_string())?;
+                    crate::paths::simplify_verbatim_path(&resolved)
+                } else {
+                    workdir
+                };
                 return Ok(Session {
                     segment: seg,
                     conn_id,
                     folder_id,
+                    workdir,
                     fresh: false,
                 });
             }
@@ -2602,6 +2649,7 @@ impl PersonalAgentEngine {
                             segment: seg,
                             conn_id,
                             folder_id,
+                            workdir,
                             fresh: false,
                         })
                     }
@@ -2786,6 +2834,7 @@ impl PersonalAgentEngine {
             segment: seg,
             conn_id,
             folder_id,
+            workdir: workdir.to_owned(),
             fresh: true,
         })
     }
@@ -2964,6 +3013,8 @@ impl PersonalAgentEngine {
                 vec![PromptInputBlock::Text { text }],
                 Some(session.folder_id),
                 session.segment.conversation_id,
+                None,
+                false,
                 None,
             )
             .await;
@@ -3367,7 +3418,16 @@ impl PersonalAgentEngine {
         session: &Session,
         owners: Vec<crate::db::entities::personal_agent_timeline::Model>,
         events: Vec<crate::db::entities::personal_agent_event::Model>,
+        web: bool,
     ) -> Result<(), String> {
+        let mut track_dispatched_goal = false;
+        if let (Some(owner), Some(cid)) = (owners.first(), session.segment.conversation_id) {
+            if let Some(id) = owner.ref_id.as_deref().and_then(|id| id.strip_prefix("todo-dispatch:")) {
+                track_dispatched_goal = todo_dispatch::bind_assistant_conversation(
+                    &self.db.conn, &self.emitter, id, owner.id, cid,
+                ).await.map_err(|err| err.to_string())?;
+            }
+        }
         let workdir = self.workdir_of(row);
         let settings = settings_of(row);
         let config = brain_of(row).ok_or("the personal agent's agent is not readable")?;
@@ -3902,6 +3962,8 @@ impl PersonalAgentEngine {
                 Some(session.folder_id),
                 session.segment.conversation_id,
                 (reply.is_some() || internal.is_some()).then(|| token.clone()),
+                track_dispatched_goal,
+                web.then(|| self.data_dir.clone()),
             )
             .await;
         if let Err(e) = sent {
@@ -4785,6 +4847,56 @@ impl PersonalAgentEngine {
         .await
     }
 
+    pub(crate) async fn send_todo_dispatch(
+        &self,
+        dispatch_id: uuid::Uuid,
+        text: String,
+        web: bool,
+    ) -> Result<TimelineRow, String> {
+        use sea_orm::TransactionTrait;
+
+        let me = self.agent_row().await.ok_or("Configure the personal agent first")?;
+        if brain_of(&me).is_none() {
+            return Err("Configure this assistant's agent before dispatching".into());
+        }
+        let id = dispatch_id.to_string();
+        let mut message = NewRow::new(TimelineKind::Owner, text);
+        message.status = Some(OwnerStatus::Queued);
+        message.ref_id = Some(todo_dispatch::dispatch_ref(&id));
+        message.data = Some(serde_json::json!({ "todo_dispatch_web": web }));
+        let bot = self.bot().await;
+        let tx = self.db.conn.begin().await.map_err(|err| err.to_string())?;
+        let inserted = svc::insert_row_on(&tx, bot, message).await.map_err(|err| err.to_string())?;
+        todo_dispatch::record_assistant_in(&tx, &id, inserted.id).await.map_err(|err| err.to_string())?;
+        tx.commit().await.map_err(|err| err.to_string())?;
+        let row = svc::to_row(inserted);
+        self.emit_rows(vec![row.clone()]);
+        self.emit(PersonalAgentChange::Status);
+        self.nudge();
+        Ok(row)
+    }
+
+    async fn fail_queued_todo_dispatch(&self, id: &str, message_id: i32) -> Result<(), String> {
+        use sea_orm::TransactionTrait;
+
+        let tx = self.db.conn.begin().await.map_err(|error| error.to_string())?;
+        if !todo_dispatch::fail_queued_assistant_in(&tx, id, message_id).await.map_err(|error| error.to_string())? {
+            return Ok(());
+        }
+        let rows = svc::move_owner_rows(
+            &tx, &[message_id], &[OwnerStatus::Queued], OwnerStatus::Interrupted,
+            None, None, ReadMark::Unread,
+        ).await.map_err(|error| error.to_string())?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        self.emit_rows(rows.into_iter().map(svc::to_row).collect());
+        self.pump_again.store(true, Ordering::SeqCst);
+        match todo_dispatch::get_dispatch(&self.db.conn, id).await {
+            Ok(receipt) => emit_event(&self.emitter, "todo://dispatch-changed", receipt),
+            Err(error) => tracing::warn!(dispatch_id = id, %error, "TODO assistant dispatch receipt could not be emitted"),
+        }
+        Ok(())
+    }
+
     /// Show what moving owner rows wrote: the rows, and the questions
     /// their answers settled.
     pub(super) fn emit_moved(&self, moved: matter_svc::RowsMoved) {
@@ -5520,6 +5632,14 @@ impl PersonalAgentEngine {
             .ok_or("no such message")?;
         if row.kind != TimelineKind::Owner || row.status != Some(OwnerStatus::Interrupted) {
             return Err("only an interrupted message can be sent again".into());
+        }
+        if row
+            .ref_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(todo_dispatch::DISPATCH_REF_PREFIX))
+            || matter_svc::row_data(&row).get("todo_dispatch_web").is_some()
+        {
+            return Err("Send this dispatch again from TODO".into());
         }
         // Sent again already (a second click): that copy.
         if matter_svc::row_data(&row).get("resent_as").is_some_and(|v| !v.is_null()) {
@@ -6306,6 +6426,7 @@ struct Session {
     segment: segment_entity::Model,
     conn_id: String,
     folder_id: i32,
+    workdir: PathBuf,
     /// The connection is a brand-new session (nothing to compact).
     fresh: bool,
 }

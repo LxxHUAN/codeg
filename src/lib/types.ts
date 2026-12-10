@@ -4598,6 +4598,10 @@ export interface WorkTask {
   id: number
   folder_id: number
   title: string
+  goal_id?: string | null
+  subgoal_id?: string | null
+  goal_title_snapshot?: string | null
+  todo_dispatch_id?: string | null
   // Serialized from an opaque JSON column; guard against a null parse fallback.
   config: WorkTaskConfig | null
   status: WorkTaskStatus
@@ -5424,6 +5428,11 @@ export interface WorkTaskDraft {
 }
 
 // Independent TODO panel DTOs. These use the backend's camelCase serde contract.
+export interface TodoSubgoalIdentity {
+  id: string
+  ordinal: number
+}
+
 export interface TodoAttachmentInfo {
   id: string
   goalId: string
@@ -5446,9 +5455,11 @@ export interface TodoGoalDetail {
   lockedFields?: string[]
   rev?: number
   writeVersion?: number
+  writeVersionDecimal?: string
   linkedConversationIds?: number[]
   descriptionMd: string
   subgoalsMd: string
+  subgoals?: TodoSubgoalIdentity[]
   status: string
   priority: string
   folderId: number | null
@@ -5506,6 +5517,7 @@ export interface UpdateTodoGoalRequest {
   title?: string
   descriptionMd?: string
   subgoalsMd?: string
+  subgoalIdentities?: TodoSubgoalIdentity[]
   status?: string
   priority?: string
   folderId?: number | null
@@ -5563,9 +5575,121 @@ export interface TodoConversationTurnEventItem {
   summary: string
   ops: TodoTurnOpSummary[]
   skippedLocked: string[]
+  omittedCount?: number
   revertedAt: string | null
   createdAt: string
 }
+
+export type TodoPolicyMode = "inherit" | "track" | "off"
+
+export interface TodoConversationPolicy {
+  enabled: boolean
+  mode: TodoPolicyMode
+  origin: string
+  ownerFolderId: number | null
+  ownerSource:
+    | "explicit_user"
+    | "room_or_dispatch_regular_project"
+    | "linked_goal_project"
+    | "unassigned_bucket"
+  effect: "sync" | "suggest" | "reference" | "off"
+  canTrack: boolean
+  canAddMessage: boolean
+  activeGoalId?: string | null
+}
+
+export interface TodoPolicyRelease {
+  enabled: boolean
+}
+
+export const TODO_POLICY_CHANGED_EVENT = "todo://policy-changed"
+
+export interface TodoSuggestion {
+  id: string
+  conversationId: number
+  roomId: string
+  memberId: string
+  turnKey: string
+  goalId: string | null
+  relation: string
+  summary: string
+  status: "pending" | "adopted" | "dismissed"
+  createdAt: string
+  resolvedAt: string | null
+}
+
+export interface TodoSuggestionQuery {
+  roomId?: string
+  goalId?: string
+}
+
+export interface TodoSuggestionChangedPayload {
+  roomId: string
+  goalId: string | null
+}
+
+export const TODO_SUGGESTION_CHANGED_EVENT = "todo://suggestion-changed"
+
+export interface SetTodoRoomPolicyRequest {
+  roomId: string
+  mode: TodoPolicyMode
+  goalId?: string | null
+}
+
+export type TodoAddMessageRequest =
+  | { conversationId: number; title?: string; text: string }
+  | { roomId: string; messageId: string }
+  | { assistantId: number | null; personalRowId: number }
+
+export interface TodoAssignGoalsRequest {
+  goalIds: string[]
+  folderId: number
+}
+
+export type TodoDispatchDestination =
+  | {
+      channel: "continue_conversation"
+      target: { conversationId: number; changeDescription: string }
+    }
+  | {
+      channel: "new_conversation"
+      target: { folderId?: number | null; agentType?: AgentType }
+    }
+  | { channel: "work_task"; target: { folderId: number } }
+  | { channel: "assistant"; target: { assistantId: number } }
+
+export interface TodoReopenGoalRequest {
+  goalId: string
+  subgoalId?: string
+  expectedWriteVersion: string
+}
+
+export type TodoDispatchRequest = TodoReopenGoalRequest &
+  TodoDispatchDestination & {
+    idempotencyKey: string
+    reopen: boolean
+    attachmentIds: string[]
+  }
+
+export type TodoDispatchReceipt = TodoDispatchDestination & {
+  dispatchId: string
+  idempotencyKey: string
+  goalId: string
+  subgoalId: string | null
+  goalTitleSnapshot: string
+  writeVersion: string
+  attachmentIds: string[]
+  status: "pending" | "sending" | "sent" | "failed" | "delivery_unknown"
+  conversationId: number | null
+  workTaskId: number | null
+  assistantMessageId?: number | null
+  roomId?: string | null
+  reasonCode: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export const TODO_DISPATCH_CHANGED_EVENT = "todo://dispatch-changed"
 
 export interface TodoConversationContext {
   conversationId: number
@@ -5574,6 +5698,7 @@ export interface TodoConversationContext {
   activeGoalId: string | null
   linkedGoals: TodoGoalSummary[]
   recentEvents: TodoConversationTurnEventItem[]
+  policy?: TodoConversationPolicy
 }
 
 export interface UpdateConversationTodoStateRequest {
@@ -5637,6 +5762,8 @@ export interface ImportTodoMarkdownRequest {
   markdown: string
   folderId: number | null
   mdSyncPath: string | null
+  goalId?: string
+  expectedWriteVersion?: number
 }
 export interface SyncTodoMarkdownRequest {
   mdSyncPath: string | null

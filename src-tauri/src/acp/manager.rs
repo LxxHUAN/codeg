@@ -47,8 +47,18 @@ use crate::db::service::todo_service;
 use crate::web::event_bridge::{emit_with_state, emit_with_state_gated, EventEmitter};
 
 enum TodoPromptTracking {
-    Conversation(Option<bool>),
+    Conversation(Option<bool>, Option<PathBuf>),
+    ContinueDispatch(String, Option<PathBuf>),
+    PersonalReference,
     Omit,
+}
+
+struct TodoDispatchAdmission {
+    db: DatabaseConnection,
+    dispatch_id: String,
+    first_prompt_title: Option<String>,
+    user_prompt_preview: Option<String>,
+    web_data_dir: Option<PathBuf>,
 }
 
 /// Cap on the number of prompt-text chars kept in the `user_prompt_sent`
@@ -844,6 +854,16 @@ impl ConnectionManager {
 
     pub(crate) fn install_runtime_context(&self, db: DatabaseConnection, data_dir: PathBuf) {
         let _ = self.runtime_context.set((db, data_dir));
+    }
+
+    fn todo_web_data_dir(&self, emitter: &EventEmitter, explicit: Option<PathBuf>) -> Option<PathBuf> {
+        explicit.or_else(|| {
+            if matches!(emitter, EventEmitter::WebOnly { .. }) {
+                self.runtime_context.get().map(|(_, dir)| dir.clone())
+            } else {
+                None
+            }
+        })
     }
 
     /// Install the chat-channel manager exactly once during bootstrap so
@@ -1746,6 +1766,7 @@ impl ConnectionManager {
         mut workspace_lease: Option<crate::acp::delegation::workspace_lease::ForegroundLease>,
         // The token of a `RewindHold` this prompt is the edited message for.
         hold_token: Option<&str>,
+        todo_dispatch: Option<TodoDispatchAdmission>,
     ) -> Result<(), AcpError> {
         let result = async {
             // Reject an empty prompt BEFORE touching the concurrency gate. An empty
@@ -1818,7 +1839,7 @@ impl ConnectionManager {
                     }
                     let execution = child_identity.get().cloned().transpose()?.flatten();
                     let group = workspace_lease.as_ref().and_then(|lease| lease.group_id());
-                    receipt.room_run = Some(source.begin(emitter, execution, Some(child_pid), group).await?);
+                    receipt.room_run = Some(source.begin(emitter.clone(), execution, Some(child_pid), group).await?);
                 }
             }
             if !receipt.as_ref().is_some_and(|r| r.sink.holds_delegation_workspace_lease()) {
@@ -1849,7 +1870,7 @@ impl ConnectionManager {
                 }
                 None => None,
             };
-            {
+            let todo_link = {
                 let mut s = state_arc.write().await;
                 if s.turn_in_flight {
                     // Names the gate, not just the outcome: the linked path checks
@@ -1873,6 +1894,29 @@ impl ConnectionManager {
                     );
                     return Err(AcpError::TurnInProgress);
                 }
+                let mut pending_todo_turn = pending_todo_turn;
+                let todo_link = if let Some(dispatch) = todo_dispatch {
+                    let cid = s.conversation_id.ok_or(AcpError::GroupChatSessionChanged)?;
+                    // The prompt lock, reserved channel slot and final state check
+                    // fence this mutation to the turn that will be enqueued below.
+                    let (goal_id, injection) = todo_service::dispatch::admit_conversation_turn(
+                        &dispatch.db, &dispatch.dispatch_id, cid,
+                        dispatch.first_prompt_title, dispatch.user_prompt_preview,
+                    ).await?;
+                    if let Some((suffix, mut meta)) = injection {
+                        meta.web_data_dir = dispatch.web_data_dir;
+                        append_todo_sync(&mut internal_suffix, &suffix);
+                        pending_todo_turn = Some(PendingTodoCompletion {
+                            queue: self.todo_turns.clone(), db: dispatch.db.clone(),
+                            emitter: emitter.clone(), conversation_id: cid,
+                            lineage_epoch: meta.lineage_epoch, turn_key: meta.turn_key.clone(),
+                            meta: Some(meta), omission: todo_service::TodoContextOmission::TrackingDisabled,
+                        });
+                    }
+                    Some((dispatch.db, goal_id))
+                } else {
+                    None
+                };
                 s.rewind_hold = None;
                 s.pending_todo_turn = pending_todo_turn;
                 s.turn_in_flight = true;
@@ -1882,7 +1926,8 @@ impl ConnectionManager {
                 {
                     s.group_chat_activity = Some(receipt.clone());
                 }
-            }
+                todo_link
+            };
             let room_run = receipt.as_ref().and_then(|receipt| receipt.room_run.clone());
             permit.send(ConnectionCommand::Prompt {
                 blocks,
@@ -1899,6 +1944,9 @@ impl ConnectionManager {
             drop(delegation_guard);
             if let Some(run) = room_run {
                 run.watch(self.clone_ref(), conn_id.to_owned());
+            }
+            if let Some((db, goal_id)) = todo_link {
+                todo_service::dispatch::emit_link_change(&db, &emitter, &goal_id).await;
             }
             Ok(())
         }
@@ -1984,6 +2032,7 @@ impl ConnectionManager {
             false,
             workspace_lease,
             None,
+            None,
         )
         .await
     }
@@ -2060,10 +2109,28 @@ impl ConnectionManager {
             None,
             None,
             None,
-            TodoPromptTracking::Conversation(track_todo_goal),
+            TodoPromptTracking::Conversation(track_todo_goal, None),
             false,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_work_task_prompt(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: i32,
+        conversation_id: i32,
+        track_dispatched_goal: bool,
+        web_data_dir: Option<PathBuf>,
+    ) -> Result<Option<i32>, AcpError> {
+        let tracking = TodoPromptTracking::Conversation((!track_dispatched_goal).then_some(false), web_data_dir);
+        self.send_prompt_linked_full(
+            db, conn_id, blocks, Some(folder_id), Some(conversation_id), None, None,
+            Vec::new(), None, None, None, tracking, false,
+        ).await
     }
 
     /// Desktop and Web prompt ingress. Context and any edited-turn rewind
@@ -2082,6 +2149,7 @@ impl ConnectionManager {
         internal_context: Option<String>,
         group_chat: Option<GroupChatPromptSource>,
         data_dir: &std::path::Path,
+        web: bool,
     ) -> Result<Option<i32>, AcpError> {
         let (connected_id, connected_dir, connected_agent, connected_session_id, connected_rev) =
             match self.get_state(conn_id).await {
@@ -2237,7 +2305,7 @@ impl ConnectionManager {
                 None,
                 receipt,
                 rewind,
-                TodoPromptTracking::Conversation(track_todo_goal),
+                TodoPromptTracking::Conversation(track_todo_goal, web.then(|| data_dir.to_owned())),
                 group_prompt.is_some(),
             )
             .await;
@@ -2267,6 +2335,7 @@ impl ConnectionManager {
     /// The personal agent engine's send: as [`Self::send_prompt_linked`],
     /// tagged with `reply_token` so the connection builds the reply of this
     /// prompt's turn under it (see [`crate::acp::reply_turn`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_personal_agent_prompt(
         &self,
         db: &AppDatabase,
@@ -2275,7 +2344,16 @@ impl ConnectionManager {
         folder_id: Option<i32>,
         conversation_id: Option<i32>,
         reply_token: Option<String>,
+        track_dispatched_goal: bool,
+        web_data_dir: Option<PathBuf>,
     ) -> Result<Option<i32>, AcpError> {
+        let tracking = if track_dispatched_goal {
+            TodoPromptTracking::Conversation(None, web_data_dir)
+        } else if reply_token.is_some() {
+            TodoPromptTracking::PersonalReference
+        } else {
+            TodoPromptTracking::Omit
+        };
         self.send_prompt_linked_full(
             db,
             conn_id,
@@ -2288,7 +2366,7 @@ impl ConnectionManager {
             reply_token,
             None,
             None,
-            TodoPromptTracking::Omit,
+            tracking,
             false,
         )
         .await
@@ -2358,11 +2436,29 @@ impl ConnectionManager {
         message_id: String,
         suffix: Vec<PromptInputBlock>,
         receipt: crate::acp::prompt_receipt::PromptReceipt,
+        web_data_dir: Option<PathBuf>,
     ) -> Result<Option<i32>, AcpError> {
         self.send_prompt_linked_full(
             db, conn_id, vec![PromptInputBlock::Text { text }], Some(folder),
             Some(conversation), None, Some(message_id), suffix, None, Some(receipt),
-            None, TodoPromptTracking::Omit, true,
+            None, TodoPromptTracking::Conversation(None, web_data_dir), true,
+        ).await
+    }
+
+    pub(crate) async fn send_todo_continuation_prompt(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        folder: i32,
+        conversation: i32,
+        text: String,
+        dispatch_id: String,
+        web_data_dir: Option<PathBuf>,
+    ) -> Result<Option<i32>, AcpError> {
+        self.send_prompt_linked_full(
+            db, conn_id, vec![PromptInputBlock::Text { text }], Some(folder),
+            Some(conversation), None, Some(dispatch_id.clone()), Vec::new(),
+            None, None, None, TodoPromptTracking::ContinueDispatch(dispatch_id, web_data_dir), false,
         ).await
     }
 
@@ -3002,43 +3098,95 @@ impl ConnectionManager {
         // row would be stuck until a follow-up `send_prompt_linked` re-flipped it.
         let mut pending_todo_turn = None;
         let mut todo_timeout = None;
-        if let (TodoPromptTracking::Conversation(track_todo_goal), Some(cid), false) = (
-            todo_tracking, conversation_id_for_status, delegation.is_some() || group_prompt,
+        let todo_dispatch = if let TodoPromptTracking::ContinueDispatch(id, web_data_dir) = &todo_tracking {
+            if let Some(cid) = conversation_id_for_status {
+                self.todo_turns.wait_for_previous(cid, CONTEXT_WAIT).await;
+            }
+            Some(TodoDispatchAdmission {
+                db: db.conn.clone(), dispatch_id: id.clone(),
+                first_prompt_title: first_prompt_title.clone(),
+                user_prompt_preview: user_prompt_preview.clone(),
+                web_data_dir: self.todo_web_data_dir(&emitter, web_data_dir.clone()),
+            })
+        } else {
+            None
+        };
+        if let (TodoPromptTracking::PersonalReference, Some(cid)) = (&todo_tracking, conversation_id_for_status) {
+            match todo_service::build_personal_todo_reference(&db.conn, cid).await {
+                Ok(Some(suffix)) => append_todo_sync(&mut internal_suffix, &suffix),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(conversation_id = cid, %error, "Personal TODO reference preparation failed"),
+            }
+        }
+        let group_turn_key = receipt.as_ref().and_then(|receipt| receipt.sink.timeline_hook())
+            .map(|delivery| delivery.turn_key.as_str());
+        let group_todo_allowed = if group_prompt {
+            match (conversation_id_for_status, group_turn_key) {
+                (Some(cid), Some(key)) if todo_service::policy::enabled(&db.conn).await.unwrap_or(false) =>
+                    todo_service::policy::group_turn_can_use_todo(&db.conn, cid, key).await.unwrap_or(false),
+                _ => false,
+            }
+        } else { true };
+        if let (TodoPromptTracking::Conversation(track_todo_goal, web_data_dir), Some(cid), true) = (
+            todo_tracking, conversation_id_for_status, delegation.is_none() && group_todo_allowed,
         ) {
             let lineage = todo_service::conversation_lineage_epoch(&db.conn, cid).await;
             if let Ok(lineage_epoch) = lineage {
                 let requested_tracking = self.todo_turns.requested_tracking(cid, lineage_epoch, track_todo_goal);
-                let turn_key = user_message
-                    .as_ref()
-                    .map(|(id, _)| id.clone())
+                let turn_key = group_turn_key.map(str::to_owned)
+                    .or_else(|| user_message.as_ref().map(|(id, _)| id.clone()))
                     .unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4()));
+                let dispatched_room_turn = group_prompt && todo_service::policy::room_dispatch_for_turn(&db.conn, cid, &turn_key)
+                    .await.ok().flatten().is_some();
                 let previous = if self.todo_turns.is_pending(cid)
-                    && todo_service::should_wait_for_turn_tracking(&db.conn, cid, requested_tracking)
-                        .await.unwrap_or(false)
+                    && (dispatched_room_turn || todo_service::should_wait_for_turn_tracking(&db.conn, cid, requested_tracking)
+                        .await.unwrap_or(false))
                 {
                     self.todo_turns.wait_for_previous(cid, CONTEXT_WAIT).await
                 } else {
                     PreviousTurn::Ready
                 };
                 let mut meta = None;
+                let mut omission = todo_service::TodoContextOmission::TrackingDisabled;
                 let eligible = if previous == PreviousTurn::TimedOut {
                     tracing::warn!(conversation_id = cid, %turn_key, "TODO context omitted while the previous turn commits");
                     todo_timeout = Some((cid, lineage_epoch, turn_key.clone(), state_arc.read().await.turns_completed, track_todo_goal == Some(true)));
+                    let timeout_db = db.conn.clone();
+                    let timeout_key = turn_key.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = super::todo_turn_queue::persist_context_timeout(&timeout_db, cid, &timeout_key, lineage_epoch).await {
+                            tracing::warn!(conversation_id = cid, turn_key = %timeout_key, %error, "TODO timeout receipt write failed");
+                        }
+                    });
+                    omission = todo_service::TodoContextOmission::TimedOut;
                     true
                 } else {
-                    match todo_service::configure_turn_tracking(&db.conn, Some(&emitter), cid, requested_tracking, lineage_epoch).await {
+                    let tracking = if dispatched_room_turn { Ok(Some(true)) } else {
+                        todo_service::configure_turn_tracking(&db.conn, Some(&emitter), cid, requested_tracking, lineage_epoch).await
+                    };
+                    match tracking {
                         Ok(Some(enabled)) => {
+                            if enabled && previous == PreviousTurn::Failed {
+                                omission = todo_service::TodoContextOmission::PreviousTurnFailed;
+                            }
+                            let mut reference_only = false;
                             if enabled && previous == PreviousTurn::Ready {
                                 match todo_service::build_turn_injection(&db.conn, cid, turn_key.clone(), first_prompt_title.clone(), user_prompt_preview.clone()).await {
-                                    Ok(Some((suffix, prepared))) if prepared.lineage_epoch == lineage_epoch => {
+                                    Ok(Some((suffix, mut prepared))) if prepared.lineage_epoch == lineage_epoch
+                                        && (!group_prompt || prepared.subgoal_ref_map.is_some()) => {
                                         append_todo_sync(&mut internal_suffix, &suffix);
-                                        meta = Some(prepared);
+                                        reference_only = prepared.reference_only;
+                                        prepared.web_data_dir = self.todo_web_data_dir(&emitter, web_data_dir);
+                                        if !reference_only { meta = Some(prepared); }
                                     }
-                                    Ok(_) => {}
-                                    Err(error) => tracing::warn!(conversation_id = cid, %error, "TODO injection preparation failed"),
+                                    Ok(_) => { omission = todo_service::TodoContextOmission::ContextUnavailable; }
+                                    Err(error) => {
+                                        omission = todo_service::TodoContextOmission::ContextUnavailable;
+                                        tracing::warn!(conversation_id = cid, %error, "TODO injection preparation failed");
+                                    }
                                 }
                             }
-                            true
+                            !reference_only && (!group_prompt || meta.is_some() || omission == todo_service::TodoContextOmission::PreviousTurnFailed)
                         }
                         Ok(None) => false,
                         Err(error) => {
@@ -3050,7 +3198,7 @@ impl ConnectionManager {
                 if eligible {
                     pending_todo_turn = Some(PendingTodoCompletion {
                         queue: self.todo_turns.clone(), db: db.conn.clone(), emitter: emitter.clone(),
-                        conversation_id: cid, lineage_epoch, turn_key, meta,
+                        conversation_id: cid, lineage_epoch, turn_key, meta, omission,
                     });
                 }
             } else if let Err(error) = lineage {
@@ -3091,6 +3239,7 @@ impl ConnectionManager {
                 group_prompt,
                 workspace_lease,
                 hold_token.as_deref(),
+                todo_dispatch,
             )
             .await
         {
@@ -8989,6 +9138,7 @@ mod tests {
                     Some(internal.into()),
                     None,
                     std::path::Path::new("."),
+                    false,
                 )
                 .await
                 .unwrap()
@@ -9095,6 +9245,7 @@ mod tests {
                 None,
                 Some(source()),
                 &path,
+                false,
             )
             .await;
         assert!(wrong.is_err());
@@ -9135,6 +9286,7 @@ mod tests {
                     context.map(str::to_owned),
                     group_chat,
                     &path,
+                    false,
                 )
                 .await
                 .expect_err(token);
@@ -9169,6 +9321,7 @@ mod tests {
                 Some("Private roster".into()),
                 Some(source()),
                 &path,
+                false,
             )
         };
         assert_eq!(send().await.unwrap(), Some(cid));
@@ -9211,6 +9364,7 @@ mod tests {
                 None,
                 Some(source()),
                 &path,
+                false,
             )
             .await
             .unwrap_err();
@@ -9265,6 +9419,7 @@ mod tests {
             None,
             None,
             &path,
+            false,
         )
         .await
         .unwrap();
@@ -9327,6 +9482,7 @@ mod tests {
                 None,
                 None,
                 std::path::Path::new("."),
+                false,
             )
             .await
             .unwrap()
@@ -9365,8 +9521,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn todo_continuation_rejected_as_busy_keeps_the_original_tracking_target() {
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+        use crate::models::todo::LinkConversationGoalRequest;
+
+        let db = fresh_in_memory_db().await;
+        let data = tempfile::tempdir().unwrap();
+        let folder = seed_folder(&db, data.path().to_str().unwrap()).await;
+        let cid = seed_conversation(&db, folder, AgentType::Codex).await;
+        let goal = todo_service::create_goal(
+            &db, data.path(), serde_json::from_value(serde_json::json!({ "title": "Current goal" })).unwrap(),
+        ).await.unwrap();
+        todo_service::link_conversation_goal(&db.conn, LinkConversationGoalRequest {
+            conversation_id: cid, goal_id: goal.id.clone(), set_active: Some(true),
+        }, None).await.unwrap();
+        let manager = ConnectionManager::new();
+        let conn = "busy-todo-continuation";
+        let mut commands = insert_live_connection(&manager, conn, AgentType::Codex, Some(data.path().to_owned())).await;
+        let state = manager.get_state(conn).await.unwrap();
+        {
+            let mut state = state.write().await;
+            state.conversation_id = Some(cid);
+            state.turn_in_flight = true;
+        }
+
+        let error = manager.send_todo_continuation_prompt(
+            &db, conn, folder, cid, "Continue revising".into(), "dispatch".into(), None,
+        ).await.unwrap_err();
+        assert!(matches!(error, AcpError::TurnInProgress));
+        assert!(commands.try_recv().is_err());
+        let context = todo_service::get_conversation_context(&db.conn, cid).await.unwrap();
+        assert_eq!(context.active_goal_id.as_deref(), Some(goal.id.as_str()));
+    }
+
+    #[tokio::test]
     async fn ordinary_todo_context_times_out_without_losing_late_previous_commit() {
-        use crate::db::entities::todo_conversation_state;
+        use crate::db::entities::{todo_conversation_state, todo_conversation_turn_receipt};
         use crate::db::test_helpers;
         use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 
@@ -9391,6 +9581,7 @@ mod tests {
                 None,
                 None,
                 std::path::Path::new(path),
+                false,
             )
         };
         let complete = |text: &'static str, stop_reason: &'static str| {
@@ -9436,6 +9627,11 @@ mod tests {
         assert_eq!(ctx.recent_events.len(), 1);
         assert_eq!(ctx.recent_events[0].turn_key, "optimistic-first");
         assert_eq!(ctx.linked_goals[0].title, "Late goal");
+        todo_service::mark_conversation_turn_skipped(&db.conn, cid, "optimistic-second", 1).await.unwrap();
+        let omitted = todo_conversation_turn_receipt::Entity::find_by_id((cid, "optimistic-second".to_owned()))
+            .one(&db.conn).await.unwrap().unwrap();
+        assert_eq!((omitted.outcome.as_deref(), omitted.reason.as_deref()), (Some("timeout"), Some("context_wait_500ms")));
+        assert!(omitted.subgoal_map_json.is_none());
         assert_eq!(send(Some(cid), "optimistic-third").await.unwrap(), Some(cid));
         assert!(matches!(commands.try_recv().unwrap(), ConnectionCommand::Prompt { internal_suffix, .. }
             if internal_suffix.iter().any(|block| matches!(block, PromptInputBlock::Text { text } if text.contains("Late goal")))));
@@ -9484,6 +9680,7 @@ mod tests {
                     None,
                     None,
                     std::path::Path::new("."),
+                    false,
                 )
                 .await
                 .unwrap();
@@ -9548,6 +9745,7 @@ mod tests {
                 None,
                 None,
                 std::path::Path::new("."),
+                false,
             )
             .await;
         assert!(matches!(send, Err(AcpError::ProcessExited)));
@@ -10410,6 +10608,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         );
         let res = tokio::time::timeout(std::time::Duration::from_millis(50), fut).await;
         assert!(
@@ -10459,6 +10658,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             )
             .await;
         assert!(matches!(other, Err(AcpError::TurnInProgress)));
@@ -10473,6 +10673,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
                 None,
             )
@@ -10490,6 +10691,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -10536,6 +10738,7 @@ mod tests {
                 None,
                 None,
                 std::path::Path::new("."),
+                false,
             )
             .await
             .expect_err("no rewind, no send");
@@ -12537,6 +12740,7 @@ mod tests {
             PendingTodoCompletion {
                 queue: mgr.todo_turns.clone(), db: db.conn.clone(), emitter: EventEmitter::Noop,
                 conversation_id: cid, lineage_epoch: 1, turn_key: turn_key.into(), meta,
+                omission: todo_service::TodoContextOmission::TrackingDisabled,
             }.enqueue(Some(r#"<codeg-todo>{"relation":"create_goal","ops":[{"op":"create_goal","title":"Stale"}]}</codeg-todo>"#.into()));
         }
 

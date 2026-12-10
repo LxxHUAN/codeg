@@ -5,7 +5,7 @@ import {
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { isRegularTodoCandidate } from "@/components/todo/todo-eligibility"
+import { isTodoDraftEligible } from "@/components/todo/todo-eligibility"
 import {
   Download,
   FileCode,
@@ -377,15 +377,9 @@ const ConversationTabView = memo(function ConversationTabView({
     number | null
   >(null)
   const dbConversationId = conversationId ?? createdConversationId
-  const todoSummary = useAppWorkspaceStore((state) =>
-    dbConversationId != null
-      ? state.conversations.find((item) => item.id === dbConversationId)
-      : undefined
-  )
-  const isTodoEligible = isRegularTodoCandidate(dbConversationId, todoSummary)
   const todo = useConversationTodo({
     conversationId: dbConversationId,
-    enabled: isTodoEligible,
+    enabled: dbConversationId == null && isTodoDraftEligible(),
   })
   const { bindDraftConversation, finalizeDraftOptOut, getTrackingRequest } =
     todo
@@ -2547,6 +2541,9 @@ const ConversationTabView = memo(function ConversationTabView({
       <ActivityLiveProvider value={activityLive}>
         <MessageListView
           conversationId={effectiveConversationId}
+          todoMessageConversationId={
+            todo.canAddMessage ? dbConversationId : null
+          }
           imageRoot={workingDirForConnection ?? null}
           agentType={selectedAgent}
           availableCommands={connectionCommands}

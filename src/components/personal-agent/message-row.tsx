@@ -29,6 +29,7 @@
  */
 
 import { createContext, useContext, useRef, useState } from "react"
+import { AddMessageToTodo } from "@/components/todo/add-message-to-todo"
 
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { cn } from "@/lib/utils"
@@ -73,6 +74,10 @@ export const MessageEnterContext = createContext(false)
 /** The row the list's latest jump went to (a new object each jump): a card
  *  that draws it folded away unfolds, so the jump lands on it. */
 export const JumpRowContext = createContext<{ id: number } | null>(null)
+
+export const PersonalTodoMessageContext = createContext<{
+  assistantId: number | null
+} | null>(null)
 
 /** The class that makes what came in rise into place, or none. */
 export function useEnterClass(): string | false {
@@ -166,6 +171,7 @@ export function MessageRow({
   // What of the bubble was selected when its menu opened, to copy, and
   // where, to show it selected while the menu is open.
   const [selection, setSelection] = useState("")
+  const todo = useContext(PersonalTodoMessageContext)
   const selectedRange = useRef<Range | null>(null)
   // The selection as a right button's press found it, before the press
   // could change it.
@@ -308,6 +314,15 @@ export function MessageRow({
         </ContextMenu>
       ) : (
         frame
+      )}
+      {todo && actions?.todoMessage && actions.text?.trim() && (
+        <AddMessageToTodo
+          className="mt-1 text-muted-foreground"
+          request={{
+            assistantId: todo.assistantId,
+            personalRowId: actions.rowId,
+          }}
+        />
       )}
       {below}
       {actions ? (

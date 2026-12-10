@@ -41,6 +41,7 @@ import type {
   UpdateGroupChatRoomRequest,
 } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
+import { clearGroupChatFocus, peekGroupChatFocus } from "@/lib/workbench-focus"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { CreateGroupDialog } from "./create-group-dialog"
 import { getGroupChatScope } from "./group-chat-submissions"
@@ -86,7 +87,9 @@ function GroupChatPageContent() {
   const scope = getGroupChatScope(getTransport())
   const { deletingRooms, rebindRequests } = scope
   const [rooms, setRooms] = useState<GroupChatRoom[]>([])
-  const [selected, setSelected] = useState("")
+  const [requestedFocus] = useState(peekGroupChatFocus)
+  const [selected, setSelected] = useState(requestedFocus?.roomId ?? "")
+  useEffect(() => clearGroupChatFocus(requestedFocus), [requestedFocus])
   const [deleting, setDeleting] = useState<GroupChatRoom | null>(null)
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState("")

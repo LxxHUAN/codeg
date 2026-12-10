@@ -352,7 +352,7 @@ pub async fn undo_conversation_turn_event(
         for id in changes.deleted {
             emit_goal_changed_sync_for_conversations(emitter, &id, "goal_deleted", &[cid]);
         }
-        spawn_markdown(db, changes.restored, emitter);
+        spawn_markdown(db, changes.restored, emitter, None);
         emit(
             emitter,
             cid,

@@ -108,7 +108,8 @@ pub const MANAGED_SECTIONS: &[ManagedSection] = &[
         live_path: |_| crate::paths::codeg_pets_root(),
     },
     ManagedSection {
-        // The legacy room registry and app-owned Wiki trees live here. Project
+        // The legacy room registry, app-owned Wiki trees and folderless room
+        // workspaces live here. Project
         // and custom Wikis are only referenced by the registry and stay outside.
         id: GROUP_CHATS_SECTION,
         kind: SectionKind::Dir,
@@ -232,8 +233,18 @@ fn excludes_group_chat_entry(rel: &Path) -> bool {
         return true;
     };
     if let Some(second) = parts.next() {
+        let content_root = match second {
+            Normal(name) if name == "collab" => true,
+            Normal(name) if name == "workspaces" => match parts.next() {
+                Some(Normal(id)) => id.to_str().is_some_and(|id| {
+                    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }),
+                _ => false,
+            },
+            _ => false,
+        };
         return first.to_string_lossy().starts_with('.')
-            || !matches!(second, Normal(name) if name == "collab")
+            || !content_root
             || parts.as_path().as_os_str().is_empty()
             || parts.any(|part| {
                 let Normal(name) = part else {

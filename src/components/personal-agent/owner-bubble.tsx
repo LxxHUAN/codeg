@@ -191,7 +191,12 @@ export function OwnerBubble({ item }: { item: OwnerItem }) {
       side="end"
       gap={item.gap}
       tail={tail}
-      actions={{ rowId: row.id, text: row.body || null, at: row.created_at }}
+      actions={{
+        rowId: row.id,
+        text: row.body || null,
+        at: row.created_at,
+        todoMessage: true,
+      }}
       aside={unread ? <UnreadMark /> : null}
       below={
         stateLine || hits.length > 0 ? (

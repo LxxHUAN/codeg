@@ -870,11 +870,16 @@ impl TaskEngine {
 
     /// Manual start: claim todo → queued, then pump the folder.
     pub async fn start(self: &Arc<Self>, task_id: i32) -> Result<(), String> {
+        self.start_scoped(task_id, false).await
+    }
+
+    pub(crate) async fn start_scoped(self: &Arc<Self>, task_id: i32, web: bool) -> Result<(), String> {
         let task = work_task_service::get_model(&self.db.conn, task_id)
             .await
             .map_err(|e| e.to_string())?;
         self.preflight_folder(task.folder_id).await?;
-        match work_task_service::claim_for_run(&self.db.conn, task_id, WorkTaskStatus::Todo, "user")
+        let actor = if web { "web" } else { "user" };
+        match work_task_service::claim_for_run(&self.db.conn, task_id, WorkTaskStatus::Todo, actor)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -890,7 +895,8 @@ impl TaskEngine {
     /// "Start all": claim every todo of the folder, then pump. With no folder
     /// selected this is the global sweep — every folder that holds todos, each
     /// on its own preflight (an invalid folder is skipped, not fatal).
-    pub async fn start_all(self: &Arc<Self>, folder_id: Option<i32>) -> Result<u32, String> {
+    pub async fn start_all(self: &Arc<Self>, folder_id: Option<i32>, web: bool) -> Result<u32, String> {
+        let actor = if web { "web" } else { "user" };
         let folder_ids = match folder_id {
             Some(id) => vec![id],
             None => work_task_service::folders_with_todos(&self.db.conn)
@@ -919,7 +925,7 @@ impl TaskEngine {
                     &self.db.conn,
                     id,
                     WorkTaskStatus::Todo,
-                    "user",
+                    actor,
                 )
                 .await
                     .map_err(|e| e.to_string())?
@@ -2012,6 +2018,16 @@ impl TaskEngine {
             return Ok(());
         }
         self.emit_upsert(task_id);
+        let dispatch_web = match crate::db::service::todo_service::dispatch::bind_work_task_conversation(
+            &self.db.conn, &self.emitter, &task, conversation_id,
+        ).await {
+            Ok(tracked) => tracked,
+            Err(error) => {
+                self.forget_connection(&conn_id).await;
+                let _ = self.manager.disconnect(&conn_id).await;
+                return Err(error.to_string());
+            }
+        };
         // A task an assistant dispatched: that assistant answers its
         // questions and plan approvals for the owner, so the windows hold
         // back their notification of those (personal agent 7.3.1).
@@ -2022,15 +2038,14 @@ impl TaskEngine {
         let prompt_head = prompt_head(&blocks);
         match self
             .manager
-            .send_prompt_linked_with_message_id(
+            .send_work_task_prompt(
                 &self.db,
                 &conn_id,
                 blocks,
-                Some(wt.folder_id),
-                Some(conversation_id),
-                None,
-                None,
-                Some(false),
+                wt.folder_id,
+                conversation_id,
+                dispatch_web.is_some(),
+                dispatch_web.filter(|web| *web).map(|_| self.data_dir.clone()),
             )
             .await
         {
@@ -10108,6 +10123,10 @@ mod tests {
             source_meta: None,
             delivery: None,
             personal_agent_dispatch_id: None,
+            goal_id: None,
+            subgoal_id: None,
+            goal_title_snapshot: None,
+            todo_dispatch_id: None,
             writeback_drafts: None,
             created_at: now,
             updated_at: now,

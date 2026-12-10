@@ -16,6 +16,7 @@ import {
   todoUpdateGoal,
 } from "@/lib/api"
 import type { TodoConversationTurnEventItem, TodoGoalDetail } from "@/lib/types"
+import { TodoSuggestionList } from "./todo-suggestions"
 import {
   announceTodoChanged,
   todoRelationKey,
@@ -141,6 +142,11 @@ export function TodoTurnCard({
         </button>
       )}
       <p className="whitespace-pre-wrap">{ev.summary}</p>
+      {!!ev.omittedCount && (
+        <p className="text-muted-foreground">
+          {t("omittedContextItems", { count: ev.omittedCount })}
+        </p>
+      )}
       {!!ev.ops.length && (
         <ul className="list-inside list-disc text-muted-foreground">
           {ev.ops.map((op, i) => (
@@ -237,17 +243,20 @@ export function TodoTriageView({
   hasMoreEvents,
   loadingEvents,
   onLoadMore,
+  showSuggestions = false,
   ...actions
 }: EventActions & {
   hasMoreEvents: boolean
   loadingEvents: boolean
   onLoadMore: () => void
+  showSuggestions?: boolean
   events: TodoConversationTurnEventItem[]
   reviewed: Record<string, string>
 }) {
   const t = useTranslations("Todo")
   return (
     <div className="min-h-0 flex-1 overflow-auto">
+      {showSuggestions && <TodoSuggestionList className="p-3" />}
       {(["pending", "reviewed"] as const).map((section) => {
         const items = events.filter(
           (ev) => isPendingTurn(ev, reviewed) === (section === "pending")

@@ -31,6 +31,10 @@ const mock = vi.hoisted(() => ({
   stop: vi.fn(),
   legacy: vi.fn(),
   session: vi.fn(),
+  roomTodoPolicy: vi.fn(),
+  listTodoSuggestions: vi.fn(),
+  resolveTodoSuggestion: vi.fn(),
+  addTodoMessage: vi.fn(),
   events: new Map<string, Set<(event: unknown) => void>>(),
   ready: new Set<() => void>(),
 }))
@@ -52,6 +56,10 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   groupChatStopRound: mock.stop,
   groupChatReadLegacyHistory: mock.legacy,
   groupChatReadMessageSession: mock.session,
+  todoGetRoomPolicy: mock.roomTodoPolicy,
+  todoListSuggestions: mock.listTodoSuggestions,
+  todoResolveSuggestion: mock.resolveTodoSuggestion,
+  todoAddMessage: mock.addTodoMessage,
 }))
 
 vi.mock("@/lib/platform", async (importOriginal) => ({
@@ -241,6 +249,8 @@ beforeEach(() => {
   mock.searchFiles.mockResolvedValue([])
   mock.legacy.mockResolvedValue(null)
   mock.session.mockResolvedValue(null)
+  mock.roomTodoPolicy.mockResolvedValue({ enabled: false })
+  mock.listTodoSuggestions.mockResolvedValue([])
   clearMessageInputDraft("group-chat:engineering")
   clearMessageInputDraft("group-chat:design")
 })
@@ -249,6 +259,67 @@ afterEach(() => {
   cleanup()
   vi.useRealTimers()
   vi.restoreAllMocks()
+})
+
+it("exposes TODO actions and saved suggestions only on the published group message", async () => {
+  const suggestion = {
+    id: "suggestion-1",
+    conversationId: firstMessage.sourceConversationId,
+    turnKey: firstMessage.sourceTurnKey,
+    roomId: room.id,
+    memberId: firstMessage.memberId,
+    goalId: "goal-1",
+    relation: "continue",
+    summary: "Add a test",
+    status: "pending",
+    createdAt: firstMessage.createdAt,
+    resolvedAt: null,
+  }
+  mock.roomTodoPolicy.mockResolvedValue({
+    enabled: true,
+    canAddMessage: true,
+    canTrack: false,
+  })
+  mock.listMessages.mockResolvedValue(page({ controlState: run }))
+  mock.resolveTodoSuggestion.mockResolvedValue({
+    ...suggestion,
+    status: "adopted",
+  })
+  mock.addTodoMessage.mockResolvedValue({ id: "goal-2" })
+  renderPage()
+  await waitFor(() => expect(mock.listTodoSuggestions).toHaveBeenCalled())
+  preview("1", "Working", "reviewer", run.runId)
+  expect(screen.getByText("Working")).toBeVisible()
+  expect(
+    screen.queryByRole("button", { name: messages.Todo.addMessage })
+  ).not.toBeInTheDocument()
+
+  mock.listTodoSuggestions.mockResolvedValue([suggestion])
+  mock.listMessages.mockResolvedValue(
+    page({
+      items: [firstMessage],
+      controlState: run,
+      nextAfterSeq: "1",
+      lastPublicSeq: "1",
+    })
+  )
+  pushTimeline()
+  expect(await screen.findByText(messages.Todo.suggestionPending)).toBeVisible()
+  fireEvent.click(
+    screen.getByRole("button", { name: messages.Todo.suggestionAdopt })
+  )
+  expect(await screen.findByText(messages.Todo.suggestionAdopted)).toBeVisible()
+  expect(mock.resolveTodoSuggestion).toHaveBeenCalledWith("suggestion-1", true)
+  fireEvent.click(
+    screen.getByRole("button", { name: messages.Todo.addMessage })
+  )
+  expect(
+    await screen.findByRole("button", { name: messages.Todo.messageAdded })
+  ).toBeDisabled()
+  expect(mock.addTodoMessage).toHaveBeenCalledWith({
+    roomId: room.id,
+    messageId: firstMessage.messageId,
+  })
 })
 
 it("sends a selected member ID and replaces the pending bubble with the matching public message", async () => {

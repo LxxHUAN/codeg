@@ -24,6 +24,7 @@ import { CompletedTurnContent } from "./completed-turn-content"
 import { ContextCompactionCard } from "./context-compaction-card"
 import { CollapsibleUserMessage } from "./collapsible-user-message"
 import { CollapsibleSystemMessage } from "./collapsible-system-message"
+import { AddMessageToTodo } from "@/components/todo/add-message-to-todo"
 import { ContentPartsRenderer } from "./content-parts-renderer"
 import {
   contextCompactionPayload,
@@ -160,6 +161,8 @@ const emptySelectionCheck = () => null
 
 interface MessageListViewProps {
   conversationId: number
+  /** The owning transcript enables this action from the saved TODO policy. */
+  todoMessageConversationId?: number | null
   /** A caller-authorized, immutable transcript kept outside the live store. */
   snapshot?: DbConversationDetail
   /** This transcript's working directory, including new-chat drafts. */
@@ -1461,6 +1464,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   editable = false,
   editDisabled = false,
   readOnly = false,
+  todoConversationId,
 }: {
   group: ResolvedMessageGroup
   dimmed?: boolean
@@ -1489,6 +1493,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   /** A turn is in flight: the edit button greys out. */
   editDisabled?: boolean
   readOnly?: boolean
+  todoConversationId?: number | null
 }) {
   // A message the user has just sent rises into the thread. Decided once, as
   // it mounts on its way (`dimmed`): the virtual list bringing a stored one
@@ -1522,6 +1527,12 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   const editTurn =
     group.role === "user" && sourceTurns?.length ? sourceTurns[0] : null
   const canEdit = !!onEditUserTurn && editable && !dimmed && editTurn !== null
+  const todoText =
+    todoConversationId != null && !dimmed && !readOnly
+      ? group.role === "user"
+        ? askedTextOf(group)
+        : replyText.trim()
+      : null
 
   return (
     // Dimmed while the message is on its way (not yet stored); it brightens
@@ -1582,6 +1593,13 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
         {group.role === "user" && group.resources.length > 0 ? (
           <UserResourceLinks resources={group.resources} className="self-end" />
         ) : null}
+        {todoConversationId != null && todoText && !editing && (
+          <AddMessageToTodo
+            key={todoConversationId}
+            className={group.role === "user" ? "self-end" : "self-start"}
+            request={{ conversationId: todoConversationId, text: todoText }}
+          />
+        )}
       </Message>
       {checks && replyText ? (
         <CheckMarks text={replyText} askedOf={askedOf} />
@@ -1734,6 +1752,7 @@ const AutoScrollOnSend = memo(function AutoScrollOnSend({
 
 export function MessageListView({
   conversationId,
+  todoMessageConversationId,
   snapshot,
   imageRoot,
   agentType,
@@ -2146,6 +2165,7 @@ export function MessageListView({
                 }
                 editDisabled={forkBusy}
                 readOnly={snapshot != null}
+                todoConversationId={todoMessageConversationId}
               />
             </div>
           )
@@ -2184,6 +2204,7 @@ export function MessageListView({
       onEditUserTurn,
       firstUserTurnId,
       snapshot,
+      todoMessageConversationId,
     ]
   )
 

@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use base64::Engine;
 use crate::db::error::DbError;
 use crate::models::todo::{TodoAttachmentInfo, TodoAttachmentPreview, TodoAttachmentTreeNode, TodoGoalDetail};
+use crate::todo_sync::strip_internal_todo_comments;
 
 const COPY_FILES: usize = 200;
 const COPY_BYTES: u64 = 100 * 1024 * 1024;
@@ -135,14 +136,23 @@ pub fn read_preview(root: &Path, relative: Option<&str>) -> Result<TodoAttachmen
 pub fn build_goal_markdown(goal: &TodoGoalDetail) -> String {
     let mut front = serde_json::Map::new();
     for (key, value) in [
-        ("title", serde_json::json!(goal.title)), ("status", serde_json::json!(goal.status)),
-        ("priority", serde_json::json!(goal.priority)), ("project", serde_json::json!(goal.folder_name)),
-        ("due_date", serde_json::json!(goal.due_date)), ("pinned", serde_json::json!(goal.pinned)),
-        ("tags", serde_json::json!(goal.tags)), ("updated_at", serde_json::json!(goal.updated_at)),
+        ("title", serde_json::json!(strip_internal_todo_comments(&goal.title))),
+        ("status", serde_json::json!(strip_internal_todo_comments(&goal.status))),
+        ("priority", serde_json::json!(strip_internal_todo_comments(&goal.priority))),
+        ("project", serde_json::json!(goal.folder_name.as_deref().map(strip_internal_todo_comments))),
+        ("due_date", serde_json::json!(goal.due_date.as_deref().map(strip_internal_todo_comments))),
+        ("pinned", serde_json::json!(goal.pinned)),
+        ("tags", serde_json::json!(goal.tags.iter().map(|tag| strip_internal_todo_comments(tag)).collect::<Vec<_>>())),
+        ("updated_at", serde_json::json!(goal.updated_at)),
     ] { front.insert(key.into(), value); }
     let yaml = serde_yaml::to_string(&front).unwrap_or_default();
-    let attachments = goal.attachments.iter().map(|a| format!("- [{}]({})", a.display_name, active_path(a).display())).collect::<Vec<_>>().join("\n");
-    format!("---\n{yaml}---\n\n## 目标描述\n\n{}\n\n## 小目标清单\n\n{}\n\n## 关联资料\n\n{}\n", goal.description_md, goal.subgoals_md, attachments)
+    let attachments = goal.attachments.iter().map(|a| format!("- [{}]({})",
+        strip_internal_todo_comments(&a.display_name),
+        strip_internal_todo_comments(&active_path(a).to_string_lossy()),
+    )).collect::<Vec<_>>().join("\n");
+    let description = strip_internal_todo_comments(&goal.description_md);
+    let subgoals = strip_internal_todo_comments(&goal.subgoals_md);
+    format!("---\n{yaml}---\n\n## 目标描述\n\n{description}\n\n## 小目标清单\n\n{subgoals}\n\n## 关联资料\n\n{attachments}\n")
 }
 
 pub struct ParsedTodoMarkdown {
@@ -158,7 +168,7 @@ pub struct ParsedTodoMarkdown {
 }
 
 pub fn parse_goal_markdown(raw: &str) -> Result<ParsedTodoMarkdown, DbError> {
-    let normalized = raw.replace("\r\n", "\n");
+    let normalized = strip_internal_todo_comments(raw).replace("\r\n", "\n");
     let raw = normalized.as_str();
     let (front, body) = if let Some(rest) = raw.strip_prefix("---\n") {
         if let Some((yaml, body)) = rest.split_once("\n---\n") {

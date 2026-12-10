@@ -14,8 +14,10 @@ import { clearPendingTodoChromeActions } from "@/components/todo/todo-chrome-act
 import { getActiveRemoteConnectionId } from "@/lib/transport"
 import {
   clearAutomationsFocus,
+  clearGroupChatFocus,
   clearTasksFocus,
   peekAutomationsFocus,
+  peekGroupChatFocus,
   peekTasksFocus,
 } from "@/lib/workbench-focus"
 import { useWorkbenchRouteStore } from "@/stores/workbench-route-store"
@@ -129,6 +131,7 @@ export function WorkbenchRouteProvider({ children }: { children: ReactNode }) {
   const setRoute = useCallback((id: WorkbenchRouteId) => {
     // A route can be left before its chunk arrives and consumes the hand-off.
     if (id !== "automations") clearAutomationsFocus(peekAutomationsFocus())
+    if (id !== "groupChat") clearGroupChatFocus(peekGroupChatFocus())
     if (id !== "tasks") clearTasksFocus(peekTasksFocus())
     if (id !== "todo") clearPendingTodoChromeActions()
     setRouteId(id)

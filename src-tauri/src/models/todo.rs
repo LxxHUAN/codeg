@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub mod dispatch;
+
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
@@ -16,11 +18,13 @@ pub struct TodoGoalDetail {
     pub title: String,
     pub description_md: String,
     pub subgoals_md: String,
+    #[serde(default)] pub subgoals: Vec<TodoSubgoalIdentity>,
     pub status: String,
     #[serde(default)] pub origin: String,
     #[serde(default)] pub locked_fields: Vec<String>,
     #[serde(default)] pub rev: i32,
     #[serde(default)] pub write_version: i64,
+    #[serde(default)] pub write_version_decimal: String,
     #[serde(default)] pub linked_conversation_ids: Vec<i32>,
     pub priority: String,
     pub folder_id: Option<i32>,
@@ -36,6 +40,13 @@ pub struct TodoGoalDetail {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub attachments: Vec<TodoAttachmentInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoSubgoalIdentity {
+    pub id: String,
+    pub ordinal: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +114,7 @@ pub struct UpdateTodoGoalRequest {
     pub title: Option<String>,
     pub description_md: Option<String>,
     pub subgoals_md: Option<String>,
+    pub subgoal_identities: Option<Vec<TodoSubgoalIdentity>>,
     pub status: Option<String>,
     pub priority: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -173,6 +185,7 @@ pub struct TodoConversationTurnEventItem {
     pub summary: String,
     pub ops: Vec<TodoTurnOpSummary>,
     pub skipped_locked: Vec<String>,
+    #[serde(default)] pub omitted_count: i32,
     pub reverted_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -186,6 +199,121 @@ pub struct TodoConversationContext {
     pub active_goal_id: Option<String>,
     pub linked_goals: Vec<TodoGoalSummary>,
     pub recent_events: Vec<TodoConversationTurnEventItem>,
+    #[serde(default)]
+    pub policy: TodoConversationPolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoTrackingPolicy {
+    Inherit,
+    Track,
+    #[default]
+    Off,
+}
+
+impl TodoTrackingPolicy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Track => "track",
+            Self::Off => "off",
+        }
+    }
+
+    pub(crate) fn from_tracking(tracking: bool) -> Self {
+        if tracking { Self::Track } else { Self::Off }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoPolicyEffect {
+    Sync,
+    Suggest,
+    Reference,
+    #[default]
+    Off,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoConversationPolicy {
+    pub enabled: bool,
+    pub mode: TodoTrackingPolicy,
+    pub origin: String,
+    pub owner_folder_id: Option<i32>,
+    pub owner_source: crate::db::service::todo_ownership::TodoOwnerSource,
+    pub active_goal_id: Option<String>,
+    pub effect: TodoPolicyEffect,
+    pub can_track: bool,
+    pub can_add_message: bool,
+}
+
+impl Default for TodoConversationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: TodoTrackingPolicy::Off,
+            origin: "default".into(),
+            owner_folder_id: None,
+            owner_source: crate::db::service::todo_ownership::TodoOwnerSource::UnassignedBucket,
+            active_goal_id: None,
+            effect: TodoPolicyEffect::Off,
+            can_track: false,
+            can_add_message: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TodoPolicyV2Settings {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetTodoRoomPolicyRequest {
+    pub room_id: String,
+    pub mode: TodoTrackingPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_double_option")]
+    pub goal_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoSuggestion {
+    pub id: String,
+    pub conversation_id: i32,
+    pub room_id: String,
+    pub member_id: String,
+    pub turn_key: String,
+    pub goal_id: Option<String>,
+    pub relation: String,
+    pub summary: String,
+    pub status: String,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssignTodoGoalsRequest {
+    pub goal_ids: Vec<String>,
+    pub folder_id: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddTodoMessageRequest {
+    pub conversation_id: Option<i32>,
+    pub room_id: Option<String>,
+    pub message_id: Option<String>,
+    pub assistant_id: Option<i32>,
+    pub personal_row_id: Option<i32>,
+    pub title: Option<String>,
+    pub text: Option<String>,
+    pub folder_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +397,10 @@ pub struct ImportTodoMarkdownRequest {
     pub markdown: String,
     pub folder_id: Option<i32>,
     pub md_sync_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_write_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

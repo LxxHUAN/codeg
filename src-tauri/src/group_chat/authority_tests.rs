@@ -11,6 +11,39 @@ use crate::{
 use sea_orm::PaginatorTrait;
 
 #[tokio::test]
+async fn todo_group_chat_rehomes_empty_legacy_workspace_and_preserves_existing_files() {
+    for has_files in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let db = fresh_in_memory_db().await;
+        let mut legacy = test_prompt_room(data.path(), None, None);
+        let old = create_group_chat_conversation_core(
+            &db.conn, data.path(), AgentType::Codex, None, &legacy.id,
+        ).await.unwrap();
+        let document = Path::new(&old.folder.path).join("draft.md");
+        if has_files { fs::write(&document, "keep").unwrap(); }
+        legacy.conversation_id = Some(old.conversation_id);
+        save_rooms(&rooms_dir(data.path(), false).unwrap(), &[legacy.clone()]).unwrap();
+        ensure(&db.conn, data.path()).await.unwrap();
+        let room = room(&db.conn, &legacy.id).await.unwrap();
+        let binding = open_member(&db.conn, data.path(), &room, &room.lead).await.unwrap();
+        assert_eq!(binding.conversation_id, old.conversation_id);
+        let folder = folder::Entity::find_by_id(old.folder_id).one(&db.conn).await.unwrap().unwrap();
+        if has_files {
+            assert_eq!(folder.path, old.folder.path);
+            assert_eq!(fs::read_to_string(document).unwrap(), "keep");
+            assert_eq!(crate::commands::conversations::gc_orphan_chat_dirs_core_with_threshold(
+                &db.conn, data.path(), std::time::Duration::ZERO,
+            ).await.unwrap(), 0);
+        } else {
+            assert_ne!(folder.path, old.folder.path);
+            let relative = PathBuf::from("group-chats").join(&room.id).join("workspaces");
+            assert!(Path::new(&folder.path).parent().unwrap().ends_with(relative));
+            assert!(Path::new(&folder.path).is_dir());
+        }
+    }
+}
+
+#[tokio::test]
 async fn cutover_uses_sqlite_after_the_projection_is_replaced() {
     let data = tempfile::tempdir().unwrap();
     let db = fresh_in_memory_db().await;

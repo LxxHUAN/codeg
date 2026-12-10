@@ -12,7 +12,7 @@ use crate::db::entities::conversation::ConversationStatus;
 use crate::db::error::{sqlite_extended_code, DbError};
 use crate::db::service::{
     conversation_service,
-    todo_service::{self, CommittedTodoTurn},
+    todo_service::{self, CommittedTodoTurn, TodoContextOmission},
 };
 use crate::todo_sync::PendingTodoTurnMeta;
 use crate::web::event_bridge::{emit_with_state_gated, EventEmitter};
@@ -43,6 +43,7 @@ pub(crate) struct PendingTodoCompletion {
     pub(crate) lineage_epoch: i64,
     pub(crate) turn_key: String,
     pub(crate) meta: Option<PendingTodoTurnMeta>,
+    pub(crate) omission: TodoContextOmission,
 }
 
 impl std::fmt::Debug for PendingTodoCompletion {
@@ -65,6 +66,7 @@ impl PendingTodoCompletion {
             lineage_epoch,
             turn_key,
             meta,
+            omission,
         } = self;
         queue.enqueue(conversation_id, async move {
             let outcome = retry_db_write(|| async {
@@ -76,8 +78,13 @@ impl PendingTodoCompletion {
                     )
                     .await
                 } else {
-                    todo_service::mark_conversation_turn_skipped(&db, conversation_id, &turn_key, lineage_epoch)
-                        .await?;
+                    if omission == TodoContextOmission::TrackingDisabled {
+                        todo_service::mark_conversation_turn_skipped(&db, conversation_id, &turn_key, lineage_epoch).await?;
+                    } else {
+                        todo_service::mark_conversation_turn_omitted(
+                            &db, conversation_id, &turn_key, lineage_epoch, omission, true,
+                        ).await?;
+                    }
                     Ok(None)
                 }
             })
@@ -86,6 +93,11 @@ impl PendingTodoCompletion {
                 Ok(committed) => Some((db, emitter, committed)),
                 Err(error) => {
                     tracing::warn!(conversation_id, %turn_key, %error, "TODO turn DB sync failed");
+                    if let Some(meta) = &meta {
+                        if let Err(error) = retry_db_write(|| todo_service::mark_conversation_turn_failed(&db, meta)).await {
+                            tracing::warn!(conversation_id, %turn_key, %error, "TODO failure receipt write failed");
+                        }
+                    }
                     todo_service::emit_turn_sync_status(
                         &emitter,
                         conversation_id,
@@ -103,7 +115,12 @@ impl TodoTurnQueue {
         self.tails.lock().unwrap().contains_key(&cid)
     }
 
-    pub(crate) fn requested_tracking(&self, cid: i32, lineage_epoch: i64, request: Option<bool>) -> Option<bool> {
+    pub(crate) fn requested_tracking(
+        &self,
+        cid: i32,
+        lineage_epoch: i64,
+        request: Option<bool>,
+    ) -> Option<bool> {
         let mut enables = self.deferred_enables.lock().unwrap();
         let key = (cid, lineage_epoch);
         if request == Some(false) {
@@ -147,7 +164,8 @@ impl TodoTurnQueue {
                 return Ok(false);
             }
             let enabled =
-                todo_service::configure_turn_tracking(&txn, None, cid, Some(true), lineage_epoch).await?;
+                todo_service::configure_turn_tracking(&txn, None, cid, Some(true), lineage_epoch)
+                    .await?;
             txn.commit().await?;
             Ok(enabled == Some(true))
         })
@@ -258,6 +276,27 @@ fn retryable(error: &DbError) -> bool {
         DbError::TodoVersionConflict(_) => true,
         _ => false,
     }
+}
+
+/// Record the missed context as soon as the SQLite writer permits, even when
+/// the agent cancels or disconnects before there is a normal completion.
+pub(crate) async fn persist_context_timeout(
+    db: &DatabaseConnection,
+    conversation_id: i32,
+    turn_key: &str,
+    lineage_epoch: i64,
+) -> Result<(), DbError> {
+    retry_db_write(|| {
+        todo_service::mark_conversation_turn_omitted(
+            db,
+            conversation_id,
+            turn_key,
+            lineage_epoch,
+            TodoContextOmission::TimedOut,
+            false,
+        )
+    })
+    .await
 }
 
 /// A timed-out send can reach the agent while the previous TODO task owns
@@ -387,11 +426,7 @@ mod tests {
             conversation_id: cid,
             lineage_epoch: 1,
             turn_key: key.into(),
-            first_prompt_title: None,
-            user_prompt_preview: None,
-            goal_ref_map: HashMap::new(),
-            subgoal_ref_map: HashMap::new(),
-            subgoal_title_map: HashMap::new(),
+            ..Default::default()
         };
         let first = meta("first");
         let none = r#"<codeg-todo>{"relation":"none","ops":[]}</codeg-todo>"#;

@@ -65,6 +65,10 @@ pub fn queued_merge(pending_merge: Option<&str>) -> Option<WorkTaskQueuedMerge> 
 fn to_info(m: work_task::Model) -> WorkTaskInfo {
     WorkTaskInfo {
         id: m.id,
+        goal_id: m.goal_id,
+        subgoal_id: m.subgoal_id,
+        goal_title_snapshot: m.goal_title_snapshot,
+        todo_dispatch_id: m.todo_dispatch_id,
         folder_id: m.folder_id,
         title: m.title,
         config: serde_json::from_str(&m.config).unwrap_or(serde_json::Value::Null),
@@ -777,7 +781,7 @@ pub async fn create(
     conn: &DatabaseConnection,
     draft: WorkTaskDraft,
 ) -> Result<WorkTaskInfo, DbError> {
-    match create_inner(conn, draft, None).await? {
+    match create_inner(conn, draft, CreationOrigin::User).await? {
         Made::Task(t) => Ok(*t),
         // Not a dispatch's: nothing to hook up, nothing to refuse it.
         Made::Bind(_) => Err(DbError::Validation("no dispatch to hook the task up to".into())),
@@ -805,12 +809,38 @@ pub async fn create_for_personal_agent(
     draft: WorkTaskDraft,
     dispatch_id: i32,
 ) -> Result<CreateForDispatch, DbError> {
-    match create_inner(conn, draft, Some(dispatch_id)).await? {
+    match create_inner(conn, draft, CreationOrigin::PersonalAgent(dispatch_id)).await? {
         Made::Task(t) => Ok(CreateForDispatch::Created(t)),
         Made::Bind(crate::db::service::personal_agent_service::Bind::Already(t)) => {
             Ok(CreateForDispatch::Already(t))
         }
         Made::Bind(_) => Ok(CreateForDispatch::Stopped),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WorkTaskTodoLink<'a> {
+    pub dispatch_id: &'a str,
+    pub goal_id: &'a str,
+    pub subgoal_id: Option<&'a str>,
+    pub goal_title_snapshot: &'a str,
+}
+
+#[derive(Clone, Copy)]
+enum CreationOrigin<'a> {
+    User,
+    PersonalAgent(i32),
+    Todo(WorkTaskTodoLink<'a>),
+}
+
+pub(crate) async fn create_for_todo_dispatch(
+    conn: &DatabaseConnection,
+    draft: WorkTaskDraft,
+    link: WorkTaskTodoLink<'_>,
+) -> Result<WorkTaskInfo, DbError> {
+    match create_inner(conn, draft, CreationOrigin::Todo(link)).await? {
+        Made::Task(task) => Ok(*task),
+        Made::Bind(_) => Err(DbError::Validation("Invalid TODO work-task source".into())),
     }
 }
 
@@ -823,11 +853,13 @@ enum Made {
 async fn create_inner(
     conn: &DatabaseConnection,
     draft: WorkTaskDraft,
-    dispatch_id: Option<i32>,
+    origin: CreationOrigin<'_>,
 ) -> Result<Made, DbError> {
-    // A dispatched task was written by the personal agent, not typed by the
-    // user; the timeline says so.
-    let actor = if dispatch_id.is_some() { "agent" } else { "user" };
+    let (actor, payload) = match origin {
+        CreationOrigin::User => ("user", None),
+        CreationOrigin::PersonalAgent(id) => ("agent", Some(serde_json::json!({ "personal_agent_dispatch": id }))),
+        CreationOrigin::Todo(link) => ("user", Some(serde_json::json!({ "todo_dispatch_id": link.dispatch_id }))),
+    };
     validate_draft(&draft)?;
     // The target folder must exist, be live, and be a project root (a task
     // bound to a worktree folder would nest worktrees at launch).
@@ -836,7 +868,9 @@ async fn create_inner(
         .await?
         .filter(|f| f.deleted_at.is_none())
         .ok_or_else(|| DbError::NotFound(format!("folder {}", draft.folder_id)))?;
-    if folder.parent_id.is_some() {
+    if folder.parent_id.is_some()
+        || matches!(origin, CreationOrigin::Todo(_)) && folder.kind != folder::FolderKind::Regular
+    {
         return Err(DbError::Validation(
             "tasks must target a project folder, not a worktree".into(),
         ));
@@ -857,16 +891,17 @@ async fn create_inner(
         .unwrap_or(0);
 
     let txn = conn.begin().await?;
-    let row =
-        insert_todo_row(&txn, &draft, config_str, max_order, now, None, dispatch_id).await?;
-    let payload = dispatch_id.map(|id| serde_json::json!({ "personal_agent_dispatch": id }));
+    let row = insert_todo_row(&txn, &draft, config_str, max_order, now, None, origin).await?;
     record_event(&txn, row.id, "created", actor, payload).await?;
-    if let Some(d) = dispatch_id {
+    if let CreationOrigin::PersonalAgent(d) = origin {
         let bind = crate::db::service::personal_agent_service::bind_work_task_in(&txn, d, row.id).await?;
         if bind != crate::db::service::personal_agent_service::Bind::Bound {
             txn.rollback().await?;
             return Ok(Made::Bind(bind));
         }
+    }
+    if let CreationOrigin::Todo(link) = origin {
+        super::todo_service::dispatch::record_work_task_in(&txn, link.dispatch_id, row.id).await?;
     }
     txn.commit().await?;
     Ok(Made::Task(Box::new(to_info(row))))
@@ -917,7 +952,7 @@ pub async fn create_on_pull_for_personal_agent(
         max_order,
         now,
         Some(&source),
-        Some(dispatch_id),
+        CreationOrigin::PersonalAgent(dispatch_id),
     )
     .await?;
     if let Some(existing) = other_active_with_same_source(&txn, row.id, &source.key).await? {
@@ -1047,7 +1082,7 @@ pub async fn create_from_forge_by(
     let txn = conn.begin().await?;
     // FIRST statement: the write. See the doc comment — this is load-bearing.
     let row =
-        insert_todo_row(&txn, &draft, config_str, max_order, now, Some(&source), None).await?;
+        insert_todo_row(&txn, &draft, config_str, max_order, now, Some(&source), CreationOrigin::User).await?;
     if !force {
         let keys: Vec<String> = source.keys().cloned().collect();
         let conflicts = other_active_for_keys(&txn, row.id, &keys).await?;
@@ -1286,8 +1321,13 @@ async fn insert_todo_row<C: ConnectionTrait>(
     max_order: i32,
     now: chrono::DateTime<Utc>,
     source: Option<&crate::models::WorkTaskSource>,
-    dispatch_id: Option<i32>,
+    origin: CreationOrigin<'_>,
 ) -> Result<work_task::Model, DbError> {
+    let (personal_agent_dispatch_id, todo) = match origin {
+        CreationOrigin::PersonalAgent(id) => (Some(id), None),
+        CreationOrigin::Todo(link) => (None, Some(link)),
+        CreationOrigin::User => (None, None),
+    };
     let source_meta = source
         .map(|s| {
             serde_json::to_string(&s.meta)
@@ -1328,7 +1368,11 @@ async fn insert_todo_row<C: ConnectionTrait>(
         source_key: Set(source.map(|s| s.key.clone())),
         source_meta: Set(source_meta),
         delivery: Set(None),
-        personal_agent_dispatch_id: Set(dispatch_id),
+        personal_agent_dispatch_id: Set(personal_agent_dispatch_id),
+        goal_id: Set(todo.map(|link| link.goal_id.to_owned())),
+        subgoal_id: Set(todo.and_then(|link| link.subgoal_id.map(str::to_owned))),
+        goal_title_snapshot: Set(todo.map(|link| link.goal_title_snapshot.to_owned())),
+        todo_dispatch_id: Set(todo.map(|link| link.dispatch_id.to_owned())),
         writeback_drafts: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
@@ -1846,6 +1890,14 @@ async fn claim_inner(
             .await?;
     }
     let run_seq = claimed.run_seq;
+    let actor = if actor == "web" {
+        if let Some(id) = claimed.todo_dispatch_id.as_deref() {
+            super::todo_service::dispatch::record_work_task_web_source(&txn, id).await?;
+        }
+        "user"
+    } else {
+        actor
+    };
     // The instruction lands before the status change, so a newest-first scan
     // that stops at the first user action never has to reason about ordering
     // within this transaction.

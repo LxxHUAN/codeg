@@ -1429,6 +1429,16 @@ pub async fn personal_agent_send_core(
     .await
 }
 
+pub(crate) async fn personal_agent_send_todo_core(
+    bot_id: i32,
+    dispatch_id: uuid::Uuid,
+    text: String,
+    web: bool,
+) -> Result<TimelineRow, AppCommandError> {
+    let engine = engine(Some(bot_id)).await?;
+    on_own_task(async move { engine.send_todo_dispatch(dispatch_id, text, web).await.map_err(refused) }).await
+}
+
 /// The owner pressed a button on one of the assistant's cards that acts
 /// without a message (9.2): the card keeps it.
 pub async fn personal_agent_card_act_core(

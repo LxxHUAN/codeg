@@ -13,6 +13,7 @@ import {
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
+import type { TodoSubgoalIdentity } from "@/lib/types"
 import { TodoTextInput, TodoTextarea } from "./todo-field"
 import {
   computeSubgoalBlockKeys,
@@ -20,6 +21,7 @@ import {
   getDescendantStats,
   insertChildSubgoal,
   parseSubgoalsMd,
+  resolveTodoSubgoalBlocks,
   serializeSubgoalsMd,
   type SubgoalBlock,
 } from "./todo-markdown"
@@ -59,7 +61,7 @@ function SubgoalRow({
   onSplit: () => void
   onIndent: (delta: number) => void
   onDelete: () => void
-  onDispatch: () => void
+  onDispatch?: () => void
 }) {
   const t = useTranslations("Todo")
   const stats = getDescendantStats(blocks, idx)
@@ -152,9 +154,11 @@ function SubgoalRow({
           <button
             type="button"
             aria-label={t("dispatchSubgoal")}
+            className="disabled:opacity-40"
+            disabled={onDispatch == null}
             onClick={(e) => {
               e.stopPropagation()
-              onDispatch()
+              onDispatch?.()
             }}
           >
             <Send className="size-3" />
@@ -199,18 +203,27 @@ export function TodoSubgoalsSection({
   onSave,
   onDirtyChange,
   onDispatch,
+  identities,
+  dispatchRequiresIdentity = false,
 }: {
   goalId: string
   md: string
-  onSave: (md: string) => void | Promise<void | boolean>
+  onSave: (
+    md: string,
+    identities?: TodoSubgoalIdentity[]
+  ) => void | Promise<void | boolean>
   onDirtyChange?: (dirty: boolean) => void
-  onDispatch: (idx: number) => void
+  onDispatch: (idx: number, id?: string) => void
+  identities?: TodoSubgoalIdentity[]
+  dispatchRequiresIdentity?: boolean
 }) {
   const t = useTranslations("Todo")
   const editor = useTranslations("AcpAgentSettings.multiAgent")
   const style = useTranslations("AppearanceSettings.customStyle")
   const files = useTranslations("Folder.fileWorkspace")
-  const [blocks, setBlocks] = useState(() => parseRows(md))
+  const [blocks, setBlocks] = useState<
+    (ReturnType<typeof parseRows>[number] & { subgoalId?: string })[]
+  >(() => parseRows(md))
   const [source, setSource] = useState(md)
   const [prevMd, setPrevMd] = useState(md)
   const draftKey = `codeg:todo:raw-draft:${goalId}`
@@ -222,7 +235,10 @@ export function TodoSubgoalsSection({
     }
   })
   const [visualSaving, setVisualSaving] = useState(false)
-  const queue = useRef({ running: false, latest: null as string | null })
+  const queue = useRef<{
+    running: boolean
+    latest: { markdown: string; identities: TodoSubgoalIdentity[] } | null
+  }>({ running: false, latest: null })
   const [saving, setSaving] = useState(false)
   const dirty = draft !== null && draft !== source
   const editDraft = useCallback(
@@ -265,24 +281,35 @@ export function TodoSubgoalsSection({
   const [quick, setQuick] = useState("")
   const insertion = useRef(0)
   const progress = useMemo(() => countSubgoalBlocksProgress(blocks), [blocks])
-  const saveLatest = async (value: string) => {
+  const idsByBlock = useMemo(
+    () => resolveTodoSubgoalBlocks(blocks, identities ?? []),
+    [blocks, identities]
+  )
+  const canUseIds = !visualSaving && !saving && !dirty && source === md
+  const saveLatest = async (
+    markdown: string,
+    identities: TodoSubgoalIdentity[]
+  ) => {
     const pending = queue.current
-    pending.latest = value
+    pending.latest = { markdown, identities }
     if (pending.running) return
     pending.running = true
     setVisualSaving(true)
     let persisted = md
     try {
       while (pending.latest !== null) {
-        const next: string = pending.latest
+        const next = pending.latest
         pending.latest = null
         try {
-          if ((await onSave(next)) !== false) persisted = next
+          const saved = await (next.identities.length
+            ? onSave(next.markdown, next.identities)
+            : onSave(next.markdown))
+          if (saved !== false) persisted = next.markdown
         } catch (error) {
           toast.error(String(error))
         }
-        if (pending.latest === null && persisted !== next) {
-          editDraft(next)
+        if (pending.latest === null && persisted !== next.markdown) {
+          editDraft(next.markdown)
           setSource(persisted)
           setBlocks(parseRows(persisted))
         }
@@ -293,14 +320,23 @@ export function TodoSubgoalsSection({
     }
   }
   const save = (
-    next: (SubgoalBlock & { rowKey?: string; mountKey?: string })[]
+    next: (SubgoalBlock & {
+      rowKey?: string
+      mountKey?: string
+      subgoalId?: string
+    })[]
   ) => {
     const keys = computeSubgoalBlockKeys(next)
+    const savedIds = canUseIds
+      ? new Map(blocks.map((block, i) => [block.mountKey, idsByBlock.get(i)]))
+      : null
     const rows = next.map((b, i) => ({
       ...b,
       rowKey: keys[i],
       // Preserve the mounted title input through debounced renames.
       mountKey: b.mountKey ?? `new-${++insertion.current}:${keys[i]}`,
+      subgoalId:
+        savedIds && b.mountKey ? savedIds.get(b.mountKey) : b.subgoalId,
     }))
     if (expandedKey !== null) {
       const idx = next.findIndex((b) => b.rowKey === expandedKey)
@@ -309,7 +345,13 @@ export function TodoSubgoalsSection({
     const value = serializeSubgoalsMd(rows)
     setBlocks(rows)
     setSource(value)
-    void saveLatest(value)
+    let ordinal = 0
+    const retained = rows.flatMap((row) => {
+      if (row.kind !== "task") return []
+      const index = ordinal++
+      return row.subgoalId ? [{ id: row.subgoalId, ordinal: index }] : []
+    })
+    void saveLatest(value, retained)
     return rows
   }
   const applySource = async () => {
@@ -378,7 +420,11 @@ export function TodoSubgoalsSection({
               }
               save(blocks.filter((_, i) => i < idx || i >= end))
             }}
-            onDispatch={() => onDispatch(idx)}
+            onDispatch={
+              !dispatchRequiresIdentity || (canUseIds && idsByBlock.has(idx))
+                ? () => onDispatch(idx, idsByBlock.get(idx))
+                : undefined
+            }
           />
         ) : b.kind === "heading" ? (
           <div

@@ -32,7 +32,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// **4** — Stage 9 added migrations before the previous last migration.
 /// The unchanged `latest_migration` cannot tell a v3 reader to refuse the DB.
-pub const BACKUP_FORMAT_VERSION: u32 = 4;
+///
+/// **5** — Stage 10 again adds migrations before the last migration, so a
+/// v4 reader must reject the archive even when it knows `latest_migration`.
+pub const BACKUP_FORMAT_VERSION: u32 = 5;
 
 /// Magic discriminator stored in every manifest so a stray ZIP can't be
 /// mistaken for a codeg backup.

@@ -283,13 +283,17 @@ pub async fn work_task_create_core(
     draft: WorkTaskDraft,
 ) -> Result<WorkTaskInfo, DbError> {
     let info = work_task_service::create(&db.conn, draft).await?;
+    announce_created_task(emitter, &info);
+    Ok(info)
+}
+
+pub(crate) fn announce_created_task(emitter: &EventEmitter, info: &WorkTaskInfo) {
     emit_event(
         emitter,
         WORK_TASK_CHANGED_EVENT,
         WorkTaskChange::Upsert { id: info.id },
     );
     nudge_pump(info.folder_id);
-    Ok(info)
 }
 
 pub async fn work_task_update_core(
@@ -491,14 +495,14 @@ pub async fn work_task_reorder_core(
     Ok(())
 }
 
-pub async fn work_task_start_core(id: i32) -> Result<(), DbError> {
-    engine()?.start(id).await.map_err(DbError::Validation)
+pub async fn work_task_start_core(id: i32, web: bool) -> Result<(), DbError> {
+    engine()?.start_scoped(id, web).await.map_err(DbError::Validation)
 }
 
 /// `folder_id: None` = the global sweep — every folder holding todos.
-pub async fn work_task_start_all_core(folder_id: Option<i32>) -> Result<u32, DbError> {
+pub async fn work_task_start_all_core(folder_id: Option<i32>, web: bool) -> Result<u32, DbError> {
     engine()?
-        .start_all(folder_id)
+        .start_all(folder_id, web)
         .await
         .map_err(DbError::Validation)
 }
@@ -1161,13 +1165,13 @@ pub async fn work_task_delete(
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn work_task_start(id: i32) -> Result<(), DbError> {
-    work_task_start_core(id).await
+    work_task_start_core(id, false).await
 }
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn work_task_start_all(folder_id: Option<i32>) -> Result<u32, DbError> {
-    work_task_start_all_core(folder_id).await
+    work_task_start_all_core(folder_id, false).await
 }
 
 #[cfg(feature = "tauri-runtime")]

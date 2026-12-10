@@ -1,5 +1,5 @@
 use chrono::Utc;
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait,
     IntoActiveModel, QueryFilter, QueryOrder, Set, Statement,
@@ -15,6 +15,17 @@ use crate::models::{FolderDetail, FolderHistoryEntry};
 /// Theme color sentinel stored in the DB. The frontend leaves the folder group
 /// unscoped so it inherits the app-wide appearance theme color.
 pub const DEFAULT_FOLDER_COLOR: &str = "inherit";
+
+/// Hold SQLite's writer slot while checking a scratch path and recording or
+/// deleting a reference to it. All runtimes sharing the database use this gate.
+pub(crate) async fn begin_chat_dir_write(
+    db: &DatabaseConnection,
+) -> Result<DatabaseTransaction, DbError> {
+    let tx = db.begin().await?;
+    tx.execute_unprepared("UPDATE folder SET id = id WHERE 0")
+        .await?;
+    Ok(tx)
+}
 
 /// The position a newly created folder should take: after everything already in
 /// the sidebar.
@@ -611,7 +622,7 @@ pub async fn remove_folder(conn: &DatabaseConnection, path: &str) -> Result<(), 
 /// already retired (and revives it, see [`revive_chat_folder`]). Returns
 /// whether the folder was retired.
 pub async fn retire_folder_if_unused(
-    conn: &DatabaseConnection,
+    conn: &impl ConnectionTrait,
     folder_id: i32,
 ) -> Result<bool, DbError> {
     use crate::db::entities::conversation;

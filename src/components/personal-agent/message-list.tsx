@@ -66,6 +66,9 @@ import { JsonRenderScope } from "@/components/ai-elements/json-render-pre"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { rowsKeptNearEnd } from "@/components/message/virtualized-message-thread"
 import { ScrollToLatestButton } from "@/components/ai-elements/message-thread"
+import { TodoGoalReference } from "@/components/todo/todo-goal-reference"
+import { useConversationTodo } from "@/components/todo/use-conversation-todo"
+import { useTodoPolicyRelease } from "@/components/todo/use-todo-policy-release"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
@@ -102,6 +105,7 @@ import {
 import {
   JumpRowContext,
   MessageEnterContext,
+  PersonalTodoMessageContext,
   useEnterClass,
 } from "./message-row"
 import { OwnerBubble } from "./owner-bubble"
@@ -773,6 +777,21 @@ export function MessageList({
     snapshot,
     dispatchById,
   } = usePersonalAgent()
+  const todoConversationId = snapshot?.status.segment?.conversation_id ?? null
+  const todo = useConversationTodo({
+    conversationId: todoConversationId,
+    enabled: false,
+  })
+  const { release } = useTodoPolicyRelease()
+  const canAddTodo =
+    !scope.readOnly &&
+    (todoConversationId != null
+      ? todo.canAddMessage
+      : release?.enabled === true)
+  const todoMessageScope = useMemo(
+    () => (canAddTodo ? { assistantId: botId } : null),
+    [botId, canAddTodo]
+  )
   const reduced = useReducedMotion()
   // A glide down when the chat view moves (as a conversation's does).
   const motion = useChatMotion()
@@ -1599,6 +1618,7 @@ export function MessageList({
 
   return (
     <>
+      <TodoGoalReference context={todo.context} />
       <div ref={frameRef} className="relative flex min-h-0 flex-1 flex-col">
         <Pill
           shown={pillShown && shown}
@@ -1698,23 +1718,25 @@ export function MessageList({
               </div>
             ) : null}
             {scrollReady && drawn.length > 0 ? (
-              <JumpRowContext.Provider value={jumpRow}>
-                <Virtualizer
-                  // Each assistant's list measured afresh.
-                  key={String(botId)}
-                  ref={listRef}
-                  as={ListContainer}
-                  scrollRef={scrollRef}
-                  bufferSize={BUFFER_PX}
-                  startMargin={olderHeight}
-                  shift={shift}
-                  keepMounted={keepMounted}
-                  onScroll={updateKept}
-                  data={drawn}
-                >
-                  {renderRow}
-                </Virtualizer>
-              </JumpRowContext.Provider>
+              <PersonalTodoMessageContext.Provider value={todoMessageScope}>
+                <JumpRowContext.Provider value={jumpRow}>
+                  <Virtualizer
+                    // Each assistant's list measured afresh.
+                    key={String(botId)}
+                    ref={listRef}
+                    as={ListContainer}
+                    scrollRef={scrollRef}
+                    bufferSize={BUFFER_PX}
+                    startMargin={olderHeight}
+                    shift={shift}
+                    keepMounted={keepMounted}
+                    onScroll={updateKept}
+                    data={drawn}
+                  >
+                    {renderRow}
+                  </Virtualizer>
+                </JumpRowContext.Provider>
+              </PersonalTodoMessageContext.Provider>
             ) : null}
             {items.length === 0 ? (
               <p className="py-16 text-center text-sm text-muted-foreground">

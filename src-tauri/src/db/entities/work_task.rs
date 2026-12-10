@@ -156,6 +156,11 @@ pub struct Model {
     /// create/update DTO paths. Such a task lands as the board's settings
     /// say, like any other.
     pub personal_agent_dispatch_id: Option<i32>,
+    /// Durable TODO provenance. Goals and subgoals may be deleted independently.
+    pub goal_id: Option<String>,
+    pub subgoal_id: Option<String>,
+    pub goal_title_snapshot: Option<String>,
+    pub todo_dispatch_id: Option<String>,
     /// JSON `{"<item number>": "<markdown>"}` — the reply drafted for each
     /// thread a forge-sourced task handles: written by the agent through
     /// `task_complete` (sanitized on the way in), editable by the user while

@@ -7,6 +7,7 @@ use crate::acp::types::ToolApprovalInfo;
 use crate::app_error::AppCommandError;
 use crate::db::entities::conversation;
 use crate::db::entities::folder::FolderKind;
+use crate::db::error::DbError;
 use crate::db::service::{
     agent_setting_service, conversation_service, folder_service, import_service, tab_service,
     tool_approval_service,
@@ -2786,9 +2787,11 @@ pub struct CreateChatDirResult {
 pub fn create_chat_dir_core(data_dir: &std::path::Path) -> Result<String, AppCommandError> {
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let unique = uuid::Uuid::new_v4().simple().to_string();
-    let dir = data_dir.join("chat-sessions").join(date).join(unique);
-    std::fs::create_dir_all(&dir).map_err(AppCommandError::io)?;
-    Ok(dir.to_string_lossy().to_string())
+    let relative = std::path::Path::new("chat-sessions").join(date).join(unique);
+    std::fs::create_dir_all(data_dir).map_err(AppCommandError::io)?;
+    let root = data_dir.canonicalize().map_err(AppCommandError::io)?;
+    crate::group_chat::checked_dir(&root, &relative, true)?;
+    Ok(data_dir.join(relative).to_string_lossy().into_owned())
 }
 
 /// How long a scratch dir must have sat untouched before the GC may reclaim it.
@@ -2806,7 +2809,51 @@ const CHAT_SCRATCH_STALE: std::time::Duration = std::time::Duration::from_secs(1
 fn chat_dir_key(path: &std::path::Path) -> Option<(String, String)> {
     let uuid = path.file_name()?.to_string_lossy().to_string();
     let date = path.parent()?.file_name()?.to_string_lossy().to_string();
+    // Scratch date and UUID components are ASCII, including on Windows.
+    #[cfg(windows)]
+    let (date, uuid) = (date.to_ascii_lowercase(), uuid.to_ascii_lowercase());
     Some((date, uuid))
+}
+
+async fn chat_dir_references(
+    conn: &impl sea_orm::ConnectionTrait,
+) -> Result<HashSet<(String, String)>, AppCommandError> {
+    use sea_orm::{DbBackend, Statement};
+
+    let rows = conn.query_all(Statement::from_string(DbBackend::Sqlite,
+        "WITH linked_conversation(id) AS (
+             SELECT conversation_id FROM todo_goal_conversation
+             UNION SELECT conversation_id FROM todo_dispatch_receipt WHERE conversation_id IS NOT NULL
+             UNION SELECT c.id FROM conversation c JOIN group_chat_room_state r
+                 ON r.room_id = c.group_room_id WHERE r.lifecycle IN ('active','rebinding','deleting')
+         )
+         SELECT path FROM folder WHERE (kind = 'chat' AND deleted_at IS NULL)
+            OR id IN (SELECT folder_id FROM todo_goal WHERE folder_id IS NOT NULL)
+            OR id IN (SELECT owner_folder_id FROM todo_conversation_state WHERE owner_folder_id IS NOT NULL)
+            OR id IN (SELECT folder_id FROM todo_dispatch WHERE folder_id IS NOT NULL)
+            OR id IN (SELECT folder_id FROM group_chat_room_state WHERE lifecycle IN ('active','rebinding','deleting'))
+            OR id IN (SELECT c.folder_id FROM conversation c JOIN linked_conversation l ON l.id = c.id)
+         UNION SELECT origin_cwd FROM conversation WHERE origin_cwd IS NOT NULL AND (
+             deleted_at IS NULL OR id IN (SELECT id FROM linked_conversation))
+         UNION SELECT workspace_path FROM group_chat_room_state WHERE workspace_path IS NOT NULL
+             AND lifecycle IN ('active','rebinding','deleting')
+         UNION SELECT wiki_workspace_path FROM group_chat_room_state WHERE wiki_workspace_path IS NOT NULL
+             AND lifecycle IN ('active','rebinding','deleting')
+         UNION SELECT md_sync_path FROM todo_goal WHERE md_sync_path IS NOT NULL
+         UNION SELECT original_path FROM todo_attachment
+         UNION SELECT stored_path FROM todo_attachment WHERE stored_path IS NOT NULL"
+    )).await.map_err(DbError::from)?;
+    let mut keys = HashSet::new();
+    for row in rows {
+        let path: String = row.try_get("", "path").map_err(DbError::from)?;
+        // An attachment or Markdown path may be nested in the workspace.
+        let path = std::path::Path::new(&path);
+        keys.extend(path.ancestors().filter_map(chat_dir_key));
+        if let Ok(resolved) = crate::group_chat::normalized_existing_prefix(path) {
+            keys.extend(resolved.ancestors().filter_map(chat_dir_key));
+        }
+    }
+    Ok(keys)
 }
 
 /// Reclaim orphaned chat scratch directories under
@@ -2847,10 +2894,8 @@ pub(crate) async fn gc_orphan_chat_dirs_core_with_threshold(
     // `(<date>, <uuid>)` tail (see `chat_dir_key`) rather than the full path
     // string. This survives a data_dir spelled differently across runs (e.g. a
     // symlinked vs canonical `CODEG_DATA_DIR` pointing at the same storage),
-    // which a full-string compare would miss — misclassifying the live dir as an
-    // orphan and deleting it. We deliberately do NOT canonicalize (it fails on
-    // missing paths and could itself alias two distinct dirs); keying by the tail
-    // makes the worst case a missed deletion (a leak), never data loss.
+    // which a full-string compare would miss. Keep both the stored path and its
+    // resolved prefix so references to symlinks and their targets both survive.
     //
     // Also kept: every dir a live conversation remembers as its `origin_cwd`. A
     // chat conversation moved into a project leaves its hidden folder behind
@@ -2858,19 +2903,11 @@ pub(crate) async fn gc_orphan_chat_dirs_core_with_threshold(
     // chat — is still in that scratch dir; it goes when the conversation does.
     // Same tail matching, so an unrelated `origin_cwd` (a removed worktree) can
     // only ever cause a missed deletion.
-    let mut live: HashSet<(String, String)> = folder_service::list_live_chat_folder_paths(conn)
-        .await
-        .map_err(AppCommandError::from)?
-        .iter()
-        .filter_map(|p| chat_dir_key(std::path::Path::new(p)))
-        .collect();
-    live.extend(
-        conversation_service::list_live_origin_cwds(conn)
-            .await
-            .map_err(AppCommandError::from)?
-            .iter()
-            .filter_map(|p| chat_dir_key(std::path::Path::new(p))),
-    );
+    let live = chat_dir_references(conn).await?;
+    let canonical_root = root.canonicalize().map_err(AppCommandError::io)?;
+    if canonical_root != data_dir.canonicalize().map_err(AppCommandError::io)?.join("chat-sessions") {
+        return Ok(0);
+    }
 
     let now = std::time::SystemTime::now();
     let mut removed = 0usize;
@@ -2888,13 +2925,10 @@ pub(crate) async fn gc_orphan_chat_dirs_core_with_threshold(
 
     for date_entry in date_dirs.filter_map(Result::ok) {
         let date_path = date_entry.path();
-        if !date_path.is_dir() {
+        if !date_entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !date_path.canonicalize().is_ok_and(|path| path.parent() == Some(canonical_root.as_path())) {
             continue;
         }
-        let date_key = match date_path.file_name() {
-            Some(name) => name.to_string_lossy().to_string(),
-            None => continue,
-        };
         let uuid_dirs = match std::fs::read_dir(&date_path) {
             Ok(rd) => rd,
             Err(err) => {
@@ -2907,13 +2941,15 @@ pub(crate) async fn gc_orphan_chat_dirs_core_with_threshold(
         };
         for uuid_entry in uuid_dirs.filter_map(Result::ok) {
             let uuid_path = uuid_entry.path();
-            if !uuid_path.is_dir() {
+            if !uuid_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             // Match by the layout-invariant `(<date>, <uuid>)` tail, not the full
             // path — see the `live` set above.
-            let uuid_key = uuid_entry.file_name().to_string_lossy().to_string();
-            if live.contains(&(date_key.clone(), uuid_key)) {
+            let Some(key) = chat_dir_key(&uuid_path) else {
+                continue;
+            };
+            if live.contains(&key) {
                 continue;
             }
             // Old enough to reclaim? Unknown age (mtime unreadable / in the
@@ -2930,6 +2966,17 @@ pub(crate) async fn gc_orphan_chat_dirs_core_with_threshold(
             if !stale_enough {
                 continue;
             }
+            if !uuid_path.canonicalize().is_ok_and(|path| {
+                path.parent().and_then(std::path::Path::parent) == Some(canonical_root.as_path())
+                    && chat_dir_key(&path).as_ref() == Some(&key)
+            }) {
+                continue;
+            }
+            // Serialize deletion with linkage writes from peer runtimes.
+            let tx = crate::db::service::folder_service::begin_chat_dir_write(conn).await?;
+            if chat_dir_references(&tx).await?.contains(&key) {
+                continue;
+            }
             match std::fs::remove_dir_all(&uuid_path) {
                 Ok(()) => removed += 1,
                 Err(err) => tracing::error!(
@@ -2937,6 +2984,7 @@ pub(crate) async fn gc_orphan_chat_dirs_core_with_threshold(
                     uuid_path.display()
                 ),
             }
+            tx.commit().await.map_err(DbError::from)?;
         }
         // Best-effort: drop the date bucket if it is now empty (`remove_dir` only
         // succeeds on an empty dir, so this never touches a bucket with survivors).
@@ -5012,6 +5060,31 @@ mod tests {
     // The GC walks the real `chat-sessions` tree under a tempdir; the in-memory
     // DB only supplies the live-chat-folder path set (matching the chat tests
     // above). `Duration::ZERO` forces "always stale" so removal is deterministic.
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn todo_chat_gc_keeps_scratch_referenced_with_a_different_windows_case() {
+        let db = fresh_in_memory_db().await;
+        let data = tempfile::tempdir().unwrap();
+        let scratch = data.path().join("chat-sessions").join("2026-12-10")
+            .join("abcdef00000040008000000000000000");
+        let alias = scratch.with_file_name("ABCDEF00000040008000000000000000");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let markdown = scratch.join("goal.md");
+        std::fs::write(&markdown, "keep").unwrap();
+        let orphan = create_chat_dir_core(data.path()).unwrap();
+        crate::db::service::todo_service::create_goal(
+            &db, data.path(), serde_json::from_value(serde_json::json!({
+                "title": "Scratch reference", "mdSyncPath": alias.join("goal.md"),
+            })).unwrap(),
+        ).await.unwrap();
+
+        assert_eq!(gc_orphan_chat_dirs_core_with_threshold(
+            &db.conn, data.path(), std::time::Duration::ZERO,
+        ).await.unwrap(), 1);
+        assert_eq!(std::fs::read(markdown).unwrap(), b"keep");
+        assert!(!std::path::Path::new(&orphan).exists());
+    }
 
     #[tokio::test]
     async fn gc_removes_pre_send_orphan_scratch_dir() {

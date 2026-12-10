@@ -13,6 +13,11 @@ import { useTranslations } from "next-intl"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { MessageListView } from "@/components/message/message-list-view"
 import { SubAgentSessionDialog } from "@/components/message/sub-agent-session-dialog"
+import { AddMessageToTodo } from "@/components/todo/add-message-to-todo"
+import {
+  TodoSuggestionCard,
+  useTodoSuggestions,
+} from "@/components/todo/todo-suggestions"
 import { Button } from "@/components/ui/button"
 import { createMessageTurnAdapter } from "@/lib/adapters/ai-elements-adapter"
 import {
@@ -30,6 +35,7 @@ import type {
   GroupChatMessage,
   GroupChatPreview,
   GroupChatRoom,
+  TodoSuggestion,
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { RoundChainStrip } from "./round-chain-strip"
@@ -87,6 +93,9 @@ type TimelineRow = {
 
 export const GroupChatTimeline = memo(function GroupChatTimeline({
   room,
+  todoEnabled,
+  canAddTodo,
+  lastPublicSeq,
   items,
   deliveries,
   legacy,
@@ -98,6 +107,9 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   onSelectWikiFile,
 }: {
   room: GroupChatRoom
+  todoEnabled?: boolean
+  canAddTodo?: boolean
+  lastPublicSeq?: string
   items: readonly GroupChatMessage[]
   deliveries: readonly GroupChatDeliveryReceipt[]
   legacy: GroupChatLegacyHistoryRef | null
@@ -109,6 +121,21 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   onSelectWikiFile: (path: string) => void
 }) {
   const t = useTranslations()
+  const { items: suggestions, onResolved } = useTodoSuggestions(
+    todoEnabled === true,
+    { roomId: room.id },
+    lastPublicSeq
+  )
+  const suggestionBySource = useMemo(
+    () =>
+      new Map(
+        suggestions.map((item) => [
+          JSON.stringify([item.conversationId, item.turnKey]),
+          item,
+        ])
+      ),
+    [suggestions]
+  )
   const [previews, setPreviews] = useState(EMPTY_PREVIEWS)
   const [previousView, setPreviousView] = useState({
     cacheKey,
@@ -251,51 +278,63 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   }, [items])
   // One keyed sibling list lets a persisted row take over the existing DOM
   // node even when the new position comes from the server's sequence order.
-  const publicRows = useMemo(
-    () =>
-      entries.map((group) => {
-        const first = group[0]
-        if (group.length > 1) {
-          return (
-            <details
-              key={messageKey(first)}
-              className={cn(
-                "rounded-lg border border-dashed bg-muted/20",
-                selected != null &&
-                  selected === first.memberId &&
-                  "ring-2 ring-primary/60"
-              )}
-            >
-              <summary className="cursor-pointer px-3 py-2 text-xs text-muted-foreground">
-                {first.senderSnapshot.name} ·{" "}
-                {t("GroupChat.progressCount", { count: group.length })}
-              </summary>
-              <div className="space-y-2 px-2 pb-2">
-                {group.map((message) => (
-                  <MessageBubble
-                    key={messageKey(message)}
-                    message={message}
-                    room={room}
-                    selected={selected}
-                    onOpenSession={openSession}
-                  />
-                ))}
-              </div>
-            </details>
-          )
+  const publicRows = useMemo(() => {
+    const renderMessage = (message: GroupChatMessage) => (
+      <MessageBubble
+        key={messageKey(message)}
+        message={message}
+        room={room}
+        selected={selected}
+        onOpenSession={openSession}
+        canAddTodo={canAddTodo}
+        suggestion={
+          messageTurnKey(message) == null
+            ? undefined
+            : suggestionBySource.get(
+                JSON.stringify([
+                  message.sourceConversationId,
+                  message.sourceTurnKey,
+                ])
+              )
         }
+        onResolveSuggestion={onResolved}
+      />
+    )
+    return entries.map((group) => {
+      const first = group[0]
+      if (group.length > 1) {
         return (
-          <MessageBubble
+          <details
             key={messageKey(first)}
-            message={first}
-            room={room}
-            selected={selected}
-            onOpenSession={openSession}
-          />
+            className={cn(
+              "rounded-lg border border-dashed bg-muted/20",
+              selected != null &&
+                selected === first.memberId &&
+                "ring-2 ring-primary/60"
+            )}
+          >
+            <summary className="cursor-pointer px-3 py-2 text-xs text-muted-foreground">
+              {first.senderSnapshot.name} ·{" "}
+              {t("GroupChat.progressCount", { count: group.length })}
+            </summary>
+            <div className="space-y-2 px-2 pb-2">
+              {group.map(renderMessage)}
+            </div>
+          </details>
         )
-      }),
-    [entries, openSession, room, selected, t]
-  )
+      }
+      return renderMessage(first)
+    })
+  }, [
+    canAddTodo,
+    entries,
+    onResolved,
+    openSession,
+    room,
+    selected,
+    suggestionBySource,
+    t,
+  ])
   const rows = [...publicRows]
   if (!privateRound) {
     for (const [key, preview] of previews) {
@@ -386,10 +425,16 @@ const MessageBubble = memo(function MessageBubble({
   room,
   selected,
   onOpenSession,
+  canAddTodo,
+  suggestion,
+  onResolveSuggestion,
 }: TimelineRow & {
   room: GroupChatRoom
   selected: string | null
   onOpenSession: (message: GroupChatMessage) => void
+  canAddTodo?: boolean
+  suggestion?: TodoSuggestion
+  onResolveSuggestion?: (suggestion: TodoSuggestion) => void
 }) {
   const t = useTranslations("GroupChat")
   const article = useRef<HTMLElement>(null)
@@ -483,6 +528,23 @@ const MessageBubble = memo(function MessageBubble({
           {body}
         </MessageResponse>
       )}
+      {message?.visibility === "public" &&
+        suggestion &&
+        onResolveSuggestion && (
+          <TodoSuggestionCard
+            suggestion={suggestion}
+            onResolved={onResolveSuggestion}
+          />
+        )}
+      {canAddTodo &&
+        message?.visibility === "public" &&
+        message.bodyMd.trim() && (
+          <AddMessageToTodo
+            key={message.messageId}
+            className="mt-1"
+            request={{ roomId: room.id, messageId: message.messageId }}
+          />
+        )}
       {pending && (
         <p
           role="status"

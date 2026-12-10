@@ -36,5 +36,6 @@ pub mod tab_service;
 pub mod thread_binding_service;
 pub mod token_usage_service;
 pub mod todo_service;
+pub mod todo_ownership;
 pub mod tool_approval_service;
 pub mod work_task_service;

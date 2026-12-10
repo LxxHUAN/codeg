@@ -79,6 +79,9 @@ mod m20261202_000006_delegation_workspace_lease;
 mod m20261202_000007_delegation_followup;
 mod m20261202_000008_group_chat_sqlite_authority;
 mod m20261202_000009_group_chat_post_grants;
+mod m20261202_000010_todo_policy_suggestion;
+mod m20261202_000011_todo_subgoal_receipt;
+mod m20261202_000012_todo_dispatch_work_task_link;
 mod m20261208_000001_group_chat_delete_scope;
 mod m20261209_000001_group_chat_delivery_confirmation;
 pub struct Migrator;
@@ -166,6 +169,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000007_delegation_followup::Migration),
             Box::new(m20261202_000008_group_chat_sqlite_authority::Migration),
             Box::new(m20261202_000009_group_chat_post_grants::Migration),
+            Box::new(m20261202_000010_todo_policy_suggestion::Migration),
+            Box::new(m20261202_000011_todo_subgoal_receipt::Migration),
+            Box::new(m20261202_000012_todo_dispatch_work_task_link::Migration),
             Box::new(m20261208_000001_group_chat_delete_scope::Migration),
             Box::new(m20261209_000001_group_chat_delivery_confirmation::Migration),
         ]

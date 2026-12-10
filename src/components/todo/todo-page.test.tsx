@@ -25,6 +25,8 @@ import {
   todoUpdateGoal,
   todoUndoConversationTurnEvent,
   todoRebindConversationTurnEvent,
+  todoGetPolicyV2,
+  todoAssignGoals,
 } from "@/lib/api"
 import type {
   TodoGoalDetail,
@@ -45,6 +47,10 @@ vi.mock("@/lib/api", () => ({
   todoUpdateGoal: vi.fn(),
   todoUndoConversationTurnEvent: vi.fn(),
   todoRebindConversationTurnEvent: vi.fn(),
+  todoGetPolicyV2: vi.fn(),
+  todoListDispatches: vi.fn(async () => []),
+  todoListSuggestions: vi.fn(async () => []),
+  todoAssignGoals: vi.fn(),
 }))
 const { subscribe, onTransportReconnect } = vi.hoisted(() => ({
   subscribe: vi
@@ -63,9 +69,16 @@ vi.mock("@/lib/platform", () => ({
   subscribe,
   onTransportReconnect,
 }))
+vi.mock("@/contexts/tab-context", () => ({
+  useTabActions: () => ({ openTab: vi.fn() }),
+}))
 vi.mock("./todo-dispatch-dialog", () => ({ TodoDispatchDialog: () => null }))
+const workspaceFolders = vi.hoisted(
+  () => [] as { id: number; name: string; kind: string }[]
+)
 vi.mock("@/stores/app-workspace-store", () => ({
-  useAppWorkspaceStore: () => [],
+  useAppWorkspaceStore: (select: (state: unknown) => unknown) =>
+    select({ allFolders: workspaceFolders }),
 }))
 const [first, second] = ["First", "Second"].map<TodoGoalDetail>((title) => ({
   id: title,
@@ -95,6 +108,8 @@ beforeEach(() => {
   sessionStorage.clear()
   vi.mocked(todoListGoals).mockResolvedValue([first, second])
   vi.mocked(todoListTurnEvents).mockResolvedValue([])
+  vi.mocked(todoGetPolicyV2).mockResolvedValue({ enabled: false })
+  workspaceFolders.length = 0
 })
 
 function mount() {
@@ -104,6 +119,45 @@ function mount() {
     </NextIntlClientProvider>
   )
 }
+
+it("reminds about older unassigned goals and assigns the selected batch to a regular project", async () => {
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString()
+  const before = [
+    { ...first, createdAt: old },
+    { ...second, folderId: 8 },
+  ]
+  workspaceFolders.push(
+    { id: 7, name: "Engineering", kind: "regular" },
+    { id: 8, name: "Chat scratch", kind: "chat" }
+  )
+  vi.mocked(todoListGoals).mockResolvedValue(before)
+  vi.mocked(todoGetPolicyV2).mockResolvedValue({ enabled: true })
+  vi.mocked(todoAssignGoals).mockResolvedValue(
+    before.map((goal) => ({ ...goal, folderId: 7, folderName: "Engineering" }))
+  )
+  mount()
+
+  fireEvent.click(await screen.findByRole("button", { name: /^待归属/ }))
+  expect(await screen.findByText("超过 24 小时未归属（1 项）")).toBeVisible()
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: messages.Todo.selectVisibleGoals })
+  )
+  const projects = screen.getByRole("combobox", {
+    name: messages.Todo.targetFolder,
+  })
+  expect(
+    within(projects).queryByRole("option", { name: "Chat scratch" })
+  ).not.toBeInTheDocument()
+  fireEvent.change(projects, { target: { value: "7" } })
+  fireEvent.click(screen.getByRole("button", { name: "批量归属（2 项）" }))
+  await waitFor(() =>
+    expect(todoAssignGoals).toHaveBeenCalledWith({
+      goalIds: [first.id, second.id],
+      folderId: 7,
+    })
+  )
+  expect(await screen.findByText(messages.Todo.noGoals)).toBeVisible()
+})
 
 it.each(["newGoal", "import"] as const)(
   "handles a cold chrome %s click when the TODO page mounts",
@@ -675,12 +729,13 @@ it("renders the lower revision with a higher write version after undo", async ()
   mount()
   await screen.findByDisplayValue("Edited")
   expect(screen.getByDisplayValue("Superseded")).toBeVisible()
+  const undo = await screen.findByRole("button", {
+    name: messages.Todo.sessionUndoTurn,
+  })
   vi.mocked(todoListGoals).mockResolvedValue([
     { ...first, rev: 1, writeVersion: 5 },
   ])
-  await user.click(
-    screen.getByRole("button", { name: messages.Todo.sessionUndoTurn })
-  )
+  await user.click(undo)
   expect(await screen.findByDisplayValue(first.title)).toBeVisible()
   expect(screen.getByDisplayValue("First task")).toBeVisible()
   vi.mocked(todoUpdateGoal).mockResolvedValue({

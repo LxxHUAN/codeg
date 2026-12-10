@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use chrono::Utc;
-use sea_orm::{sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, TransactionTrait};
+use sea_orm::{sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, TransactionTrait};
 
 use crate::db::entities::{folder, todo_attachment as attachment, todo_goal as goal, todo_goal_conversation as link};
 use crate::db::error::{sqlite_extended_code, DbError};
@@ -12,6 +12,10 @@ use crate::models::todo::*;
 use crate::todo_fs;
 use crate::web::event_bridge::EventEmitter;
 mod markdown;
+pub(crate) mod dispatch;
+pub(crate) mod policy;
+pub(crate) mod suggestion;
+pub(crate) mod subgoals;
 pub(crate) use markdown::sync_markdown_now;
 pub mod sync;
 pub use sync::*;
@@ -32,6 +36,7 @@ fn validate_goal(title: &str, status: &str, priority: &str, due: Option<&str>) -
 async fn goal_details<C: ConnectionTrait>(db: &C, rows: Vec<goal::Model>) -> Result<Vec<TodoGoalDetail>, DbError> {
     if rows.is_empty() { return Ok(Vec::new()); }
     let goal_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let mut subgoal_ids = subgoals::active_for_goals(db, &rows).await?;
     let mut linked = sync::conversation_ids_by_goal(db, &goal_ids).await?;
     let folder_ids: HashSet<_> = rows.iter().filter_map(|r| r.folder_id).collect();
     let folders = if folder_ids.is_empty() { HashMap::new() } else {
@@ -49,11 +54,14 @@ async fn goal_details<C: ConnectionTrait>(db: &C, rows: Vec<goal::Model>) -> Res
     Ok(rows.into_iter().map(|row| {
         let attachments = by_goal.remove(&row.id).unwrap_or_default();
         let linked_conversation_ids = linked.remove(&row.id).unwrap_or_default();
+        let subgoals = subgoal_ids.remove(&row.id).unwrap_or_default();
         let folder_name = row.folder_id.and_then(|id| folders.get(&id).cloned());
         TodoGoalDetail {
             id: row.id, title: row.title, description_md: row.description_md, subgoals_md: row.subgoals_md,
+            subgoals,
             status: row.status, origin: row.origin, locked_fields: sync::parse_locked_fields(&row.locked_fields_json), rev: row.rev, linked_conversation_ids,
             write_version: row.write_version,
+            write_version_decimal: row.write_version.to_string(),
             priority: row.priority, folder_id: row.folder_id, folder_name,
             color: row.color, due_date: row.due_date, pinned: row.pinned,
             tags: serde_json::from_str(&row.tags_json).unwrap_or_default(), md_sync_enabled: row.md_sync_enabled,
@@ -84,20 +92,15 @@ fn attachment_with_exists(row: attachment::Model, exists: bool) -> TodoAttachmen
 
 // shortcut: goals list is unpaginated; add cursor pagination if >500 goals
 pub async fn list_goals(db: &AppDatabase, query: Option<TodoGoalListQuery>) -> Result<Vec<TodoGoalDetail>, DbError> {
-    let txn = db.conn.begin().await?;
     let mut goals = goal::Entity::find();
     if let Some(cid) = query.and_then(|q| q.conversation_id) {
-        let linked_ids = link::Entity::find()
-            .filter(link::Column::ConversationId.eq(cid))
-            .all(&txn).await?.into_iter().map(|link| link.goal_id).collect::<Vec<_>>();
-        if linked_ids.is_empty() { return Ok(Vec::new()); }
-        goals = goals.filter(goal::Column::Id.is_in(linked_ids));
+        let linked = link::Entity::find().select_only().column(link::Column::GoalId)
+            .filter(link::Column::ConversationId.eq(cid)).into_query();
+        goals = goals.filter(goal::Column::Id.in_subquery(linked));
     }
-    let rows = goals.order_by_desc(goal::Column::Pinned)
-        .order_by_asc(goal::Column::SortOrder).order_by_desc(goal::Column::CreatedAt).all(&txn).await?;
-    let details = goal_details(&txn, rows).await?;
-    txn.commit().await?;
-    Ok(details)
+    let ordered = goals.order_by_desc(goal::Column::Pinned)
+        .order_by_asc(goal::Column::SortOrder).order_by_desc(goal::Column::CreatedAt);
+    read_goal_snapshots(&db.conn, ordered).await
 }
 
 pub async fn get_goal(db: &AppDatabase, id: &str) -> Result<TodoGoalDetail, DbError> {
@@ -105,10 +108,26 @@ pub async fn get_goal(db: &AppDatabase, id: &str) -> Result<TodoGoalDetail, DbEr
 }
 
 async fn get_goal_snapshot(db: &DatabaseConnection, id: &str) -> Result<TodoGoalDetail, DbError> {
-    let txn = db.begin().await?;
-    let detail = read_goal(&txn, id).await?;
-    txn.commit().await?;
-    Ok(detail)
+    read_goal_snapshots(db, goal::Entity::find_by_id(id)).await?.pop()
+        .ok_or_else(|| DbError::NotFound(format!("TODO goal {id}")))
+}
+
+async fn read_goal_snapshots(db: &DatabaseConnection, goals: Select<goal::Entity>) -> Result<Vec<TodoGoalDetail>, DbError> {
+    let read = |goals: Select<goal::Entity>, lock: bool| async move {
+        let txn = db.begin().await?;
+        if lock {
+            // Another connection committed while this read lazily built an
+            // index. Refresh the goal under the writer before retrying.
+            txn.execute_unprepared("UPDATE todo_subgoal SET ordinal = ordinal WHERE 0").await?;
+        }
+        let details = goal_details(&txn, goals.all(&txn).await?).await?;
+        txn.commit().await?;
+        Ok(details)
+    };
+    match read(goals.clone(), false).await {
+        Err(DbError::Database(error)) if sqlite_extended_code(&error) == Some(517) => read(goals, true).await,
+        result => result,
+    }
 }
 
 async fn read_goal<C: ConnectionTrait>(db: &C, id: &str) -> Result<TodoGoalDetail, DbError> {
@@ -138,7 +157,12 @@ fn goal_write_error(error: DbErr, id: &str) -> DbError {
     }
 }
 
-async fn save_goal<C: ConnectionTrait>(db: &C, id: &str, version: i64, mut row: goal::ActiveModel) -> Result<(), DbError> {
+async fn save_goal<C: ConnectionTrait>(db: &C, id: &str, version: i64, row: goal::ActiveModel) -> Result<(), DbError> {
+    save_goal_with_subgoals(db, id, version, row, subgoals::Source::Stored).await
+}
+
+async fn save_goal_with_subgoals<C: ConnectionTrait>(db: &C, id: &str, version: i64, mut row: goal::ActiveModel, source: subgoals::Source<'_>) -> Result<(), DbError> {
+    let changed_subgoals = match &row.subgoals_md { Set(value) => Some(value.clone()), _ => None };
     row.write_version = Set(version + 1);
     let write = goal::Entity::update_many().set(row)
         .filter(goal::Column::Id.eq(id))
@@ -147,10 +171,17 @@ async fn save_goal<C: ConnectionTrait>(db: &C, id: &str, version: i64, mut row: 
     if write.rows_affected == 0 {
         return Err(DbError::TodoVersionConflict(id.into()));
     }
+    if let Some(markdown) = changed_subgoals {
+        subgoals::reconcile(db, id, &markdown, source).await?;
+    }
     Ok(())
 }
 
 pub async fn create_goal(db: &AppDatabase, _data_dir: &Path, req: CreateTodoGoalRequest) -> Result<TodoGoalDetail, DbError> {
+    create_goal_with_subgoals(db, req, subgoals::Source::Stored).await
+}
+
+async fn create_goal_with_subgoals(db: &AppDatabase, req: CreateTodoGoalRequest, source: subgoals::Source<'_>) -> Result<TodoGoalDetail, DbError> {
     if let Some(path) = req.md_sync_path.as_deref() { todo_fs::validate_markdown_sync_path(Path::new(path))?; }
     let status = req.status.unwrap_or_else(|| "active".into());
     let priority = req.priority.unwrap_or_else(|| "medium".into());
@@ -158,7 +189,8 @@ pub async fn create_goal(db: &AppDatabase, _data_dir: &Path, req: CreateTodoGoal
     if let Some(id) = req.folder_id { if folder::Entity::find_by_id(id).one(&db.conn).await?.is_none() { return Err(DbError::NotFound(format!("folder {id}"))); } }
     let now = Utc::now();
     let id = uuid::Uuid::new_v4().to_string();
-    goal::ActiveModel {
+    let txn = db.conn.begin().await?;
+    let row = goal::ActiveModel {
         id: Set(id.clone()), title: Set(req.title), description_md: Set(req.description_md),
         subgoals_md: Set(req.subgoals_md), status: Set(status), origin: Set("user".into()), locked_fields_json: Set("[]".into()), rev: Set(1), priority: Set(priority),
         write_version: Set(1),
@@ -167,16 +199,33 @@ pub async fn create_goal(db: &AppDatabase, _data_dir: &Path, req: CreateTodoGoal
         tags_json: Set(serde_json::to_string(&req.tags).map_err(|e| DbError::Validation(e.to_string()))?),
         md_sync_enabled: Set(req.md_sync_enabled), md_sync_path: Set(req.md_sync_path), md_last_synced_at: Set(None),
         sort_order: Set(req.sort_order), created_at: Set(now), updated_at: Set(now),
-    }.insert(&db.conn).await?;
-    markdown::publish_best_effort(&db.conn, &id, None).await;
+    }.insert(&txn).await?;
+    subgoals::reconcile(&txn, &id, &row.subgoals_md, source).await?;
+    txn.commit().await?;
+    markdown::publish_best_effort(&db.conn, &id, None, None).await;
     get_goal(db, &id).await
 }
 
 pub(crate) async fn update_goal(db: &AppDatabase, id: &str, req: UpdateTodoGoalRequest, emitter: Option<&EventEmitter>, validate_path: Option<MarkdownPathValidator<'_>>) -> Result<TodoGoalDetail, DbError> {
+    update_goal_with_subgoals(db, id, req, emitter, validate_path, subgoals::Source::Stored).await
+}
+
+async fn update_goal_with_subgoals(db: &AppDatabase, id: &str, req: UpdateTodoGoalRequest, emitter: Option<&EventEmitter>, validate_path: Option<MarkdownPathValidator<'_>>, source: subgoals::Source<'_>) -> Result<TodoGoalDetail, DbError> {
     let writer = markdown::lock_goal(id).await;
     let txn = db.conn.begin().await?;
     let old = require_goal(&txn, id).await?;
     require_version(id, old.write_version, req.expected_version)?;
+    let identities = req.subgoal_identities.as_deref();
+    let source = match identities {
+        Some(identities) if source == subgoals::Source::Stored
+            && req.subgoals_md.is_some() && req.expected_version.is_some() =>
+            subgoals::Source::Visual(identities),
+        Some(_) => return Err(DbError::Validation("Subgoal identities require a versioned visual checklist update".into())),
+        None => source,
+    };
+    if source == subgoals::Source::ExternalMarkdown {
+        subgoals::active_identities(&txn, id, &old.subgoals_md).await?;
+    }
     let enabled = req.md_sync_enabled.unwrap_or(old.md_sync_enabled);
     let path = match &req.md_sync_path {
         Some(path) => path.as_deref(),
@@ -223,12 +272,14 @@ pub(crate) async fn update_goal(db: &AppDatabase, id: &str, req: UpdateTodoGoalR
     if let Some(v) = req.md_sync_path { row.md_sync_path = Set(v); }
     if let Some(v) = req.sort_order { row.sort_order = Set(v); }
     row.updated_at = Set(Utc::now());
-    save_goal(&txn, id, version, row).await?;
+    save_goal_with_subgoals(&txn, id, version, row, source).await?;
     let mut updated = read_goal(&txn, id).await?;
     txn.commit().await.map_err(|error| goal_write_error(error, id))?;
     drop(writer);
-    if let Some(published) = markdown::publish_snapshot_best_effort(&db.conn, &updated, emitter).await {
-        updated.md_last_synced_at = Some(published);
+    if source != subgoals::Source::ExternalMarkdown {
+        if let Some(published) = markdown::publish_snapshot_best_effort(&db.conn, &updated, emitter, None).await {
+            updated.md_last_synced_at = Some(published);
+        }
     }
     Ok(updated)
 }
@@ -301,6 +352,11 @@ pub async fn add_attachment_paths(db: &AppDatabase, data_dir: &Path, goal_id: &s
     let _writer = markdown::lock_goal(goal_id).await;
     require_goal(&db.conn, goal_id).await?;
     if !["ref", "copy"].contains(&req.storage_mode.as_str()) { return Err(DbError::Validation("Invalid storageMode".into())); }
+    let ref_tx = if req.storage_mode == "ref" {
+        Some(super::folder_service::begin_chat_dir_write(&db.conn).await?)
+    } else {
+        None
+    };
     let mut copies = AttachmentCopies::default();
     let mut prepared = Vec::new();
     for raw in req.paths {
@@ -327,7 +383,10 @@ pub async fn add_attachment_paths(db: &AppDatabase, data_dir: &Path, goal_id: &s
             include_in_dispatch: Set(true), created_at: Set(now), updated_at: Set(now),
         });
     }
-    let txn = db.conn.begin().await?;
+    let txn = match ref_tx {
+        Some(tx) => tx,
+        None => db.conn.begin().await?,
+    };
     let mut output = Vec::new();
     for row in prepared {
         bump_goal_for_attachment(&txn, goal_id, None).await?;
@@ -386,7 +445,11 @@ pub async fn upload_attachment_files(db: &AppDatabase, data_dir: &Path, goal_id:
 pub async fn update_attachment(db: &AppDatabase, data_dir: &Path, id: &str, req: UpdateTodoAttachmentRequest) -> Result<TodoAttachmentInfo, DbError> {
     let goal_id = get_attachment_goal_id(db, id).await?;
     let _writer = markdown::lock_goal(&goal_id).await;
-    let txn = db.conn.begin().await?;
+    let txn = if req.storage_mode.as_deref() == Some("ref") {
+        super::folder_service::begin_chat_dir_write(&db.conn).await?
+    } else {
+        db.conn.begin().await?
+    };
     let old = require_attachment(&txn, id).await?;
     if req.expected_version.is_some() {
         let goal = require_goal(&txn, &goal_id).await?;
@@ -458,16 +521,26 @@ pub async fn export_markdown(db: &AppDatabase, id: &str) -> Result<String, DbErr
     Ok(todo_fs::build_goal_markdown(&get_goal(db, id).await?))
 }
 
-pub async fn import_markdown(db: &AppDatabase, data_dir: &Path, req: ImportTodoMarkdownRequest) -> Result<TodoGoalDetail, DbError> {
+pub async fn import_markdown(db: &AppDatabase, _data_dir: &Path, req: ImportTodoMarkdownRequest) -> Result<TodoGoalDetail, DbError> {
     if let Some(path) = req.md_sync_path.as_deref() { todo_fs::validate_markdown_sync_path(Path::new(path))?; }
     let parsed = todo_fs::parse_goal_markdown(&req.markdown)?;
-    create_goal(db, data_dir, CreateTodoGoalRequest {
+    if let Some(id) = req.goal_id {
+        let expected_version = req.expected_write_version.ok_or_else(|| DbError::Validation("expectedWriteVersion is required when importing into an existing TODO goal".into()))?;
+        return update_goal_with_subgoals(db, &id, UpdateTodoGoalRequest {
+            title: Some(parsed.title), description_md: Some(parsed.description_md), subgoals_md: Some(parsed.subgoals_md),
+            status: parsed.status, priority: parsed.priority, folder_id: req.folder_id.map(Some),
+            due_date: Some(parsed.due_date), pinned: Some(parsed.pinned), tags: Some(parsed.tags),
+            md_sync_enabled: req.md_sync_path.as_ref().map(|_| true), md_sync_path: req.md_sync_path.map(Some),
+            expected_version: Some(expected_version), ..Default::default()
+        }, None, None, subgoals::Source::ExternalMarkdown).await;
+    }
+    create_goal_with_subgoals(db, CreateTodoGoalRequest {
         title: parsed.title, description_md: parsed.description_md, subgoals_md: parsed.subgoals_md,
         status: parsed.status, priority: parsed.priority, folder_id: req.folder_id,
         color: None, due_date: parsed.due_date, pinned: parsed.pinned, tags: parsed.tags,
         md_sync_enabled: req.md_sync_path.is_some(),
         md_sync_path: req.md_sync_path, sort_order: 0,
-    }).await
+    }, subgoals::Source::ExternalMarkdown).await
 }
 
 #[cfg(test)]
@@ -481,6 +554,107 @@ mod tests {
             status: None, priority: None, folder_id: None, color: None, due_date: None,
             pinned: false, tags: vec![], md_sync_enabled: false, md_sync_path: None, sort_order: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_subgoals_backfill_once_and_keep_ids_after_reordering() {
+        let db = fresh_in_memory_db().await;
+        let base = create_goal(&db, Path::new("."), draft("Legacy checklist")).await.unwrap();
+        // Simulate a database upgraded from before goal writes maintained the index.
+        goal::Entity::update_many().filter(goal::Column::Id.eq(&base.id))
+            .col_expr(goal::Column::SubgoalsMd, Expr::value("- [ ] Alpha\n  - [x] Child\n- [ ] Beta"))
+            .exec(&db.conn).await.unwrap();
+
+        let first = get_goal(&db, &base.id).await.unwrap();
+        assert_eq!(first.subgoals.iter().map(|task| task.ordinal).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(list_goals(&db, None).await.unwrap()[0].subgoals, first.subgoals);
+        assert_eq!(first.write_version, base.write_version);
+
+        let moved = update_goal(&db, &base.id, UpdateTodoGoalRequest {
+            subgoals_md: Some("- [ ] Beta\n- [ ] Alpha\n  - [ ] Child".into()),
+            expected_version: Some(first.write_version), ..Default::default()
+        }, None, None).await.unwrap();
+        assert_eq!(moved.subgoals.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(), vec![
+            first.subgoals[2].id.as_str(), first.subgoals[0].id.as_str(), first.subgoals[1].id.as_str(),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn external_markdown_reuses_unique_ids_and_audits_ambiguous_replacement() {
+        use sea_orm::{DbBackend, Statement};
+
+        let db = fresh_in_memory_db().await;
+        let base = create_goal(&db, Path::new("."), CreateTodoGoalRequest {
+            description_md: "Visible<!-- codeg:goal-private -->".into(),
+            subgoals_md: "- [ ] Alpha <!-- codeg:alpha-private -->\n- [ ] Beta".into(),
+            ..draft("External checklist")
+        }).await.unwrap();
+        let exported = export_markdown(&db, &base.id).await.unwrap();
+        assert!(exported.contains("Visible"));
+        assert!(!exported.contains("<!--"));
+        assert!(!base.subgoals.iter().any(|task| exported.contains(&task.id)));
+
+        let import = |subgoals: &str, version| ImportTodoMarkdownRequest {
+            markdown: format!("# External checklist\n\n## 小目标清单\n\n{subgoals}"),
+            folder_id: None, md_sync_path: None, goal_id: Some(base.id.clone()), expected_write_version: Some(version),
+        };
+        let moved = import_markdown(&db, Path::new("."), import("- [x] Beta\n- [ ] Alpha", base.write_version)).await.unwrap();
+        assert_eq!(moved.id, base.id);
+        assert_eq!(moved.subgoals[0].id, base.subgoals[1].id);
+        assert_eq!(moved.subgoals[1].id, base.subgoals[0].id);
+
+        let ambiguous = "- [ ] Alpha\n  > first half\n- [ ] Alpha\n  > second half\n- [x] Beta";
+        let replaced = import_markdown(&db, Path::new("."), import(ambiguous, moved.write_version)).await.unwrap();
+        assert!(replaced.subgoals.iter().all(|new| base.subgoals.iter().all(|old| old.id != new.id)));
+        let repeated = import_markdown(&db, Path::new("."), import(ambiguous, replaced.write_version)).await.unwrap();
+        assert_eq!(repeated.subgoals, replaced.subgoals);
+        let audit = db.conn.query_all(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "SELECT reason, detail_json FROM todo_subgoal_reconcile_audit WHERE goal_id = ?", [base.id.clone().into()],
+        )).await.unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].try_get::<String>("", "reason").unwrap(), "external_identity_ambiguous");
+        let detail: serde_json::Value = serde_json::from_str(&audit[0].try_get::<String>("", "detail_json").unwrap()).unwrap();
+        assert!(detail["retiredIds"].as_array().unwrap().iter().any(|id| id == &base.subgoals[0].id));
+    }
+
+    #[tokio::test]
+    async fn todo_external_equal_size_split_and_merge_retires_ambiguous_ids() {
+        let db = fresh_in_memory_db().await;
+        let base = create_goal(&db, Path::new("."), CreateTodoGoalRequest {
+            subgoals_md: "### Changes\n- [ ] A\n- [ ] B\n- [ ] C\n### Stable\n- [ ] D".into(),
+            ..draft("Balanced split and merge")
+        }).await.unwrap();
+        let imported = import_markdown(&db, Path::new("."), ImportTodoMarkdownRequest {
+            markdown: "# Balanced split and merge\n\n## 小目标清单\n\n### Changes\n- [ ] A\n- [ ] A-2\n- [ ] B\n### Stable\n- [ ] D".into(),
+            folder_id: None, md_sync_path: None, goal_id: Some(base.id.clone()),
+            expected_write_version: Some(base.write_version),
+        }).await.unwrap();
+        assert!(imported.subgoals[..3].iter().all(|new| base.subgoals.iter().all(|old| new.id != old.id)));
+        assert_eq!(imported.subgoals[3], base.subgoals[3]);
+        let audit = db.conn.query_one(sea_orm::Statement::from_sql_and_values(sea_orm::DbBackend::Sqlite,
+            "SELECT detail_json FROM todo_subgoal_reconcile_audit WHERE goal_id = ? AND reason = 'external_identity_ambiguous'",
+            [base.id.into()],
+        )).await.unwrap().unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&audit.try_get::<String>("", "detail_json").unwrap()).unwrap();
+        assert_eq!(detail["allocated"].as_array().unwrap().len(), 3);
+        assert_eq!(detail["retiredIds"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn todo_visual_rename_preserves_the_selected_id_at_the_expected_version() {
+        let db = fresh_in_memory_db().await;
+        let base = create_goal(&db, Path::new("."), CreateTodoGoalRequest {
+            subgoals_md: "- [ ] A\n- [ ] B".into(), ..draft("Rename")
+        }).await.unwrap();
+        let req = UpdateTodoGoalRequest {
+            subgoals_md: Some("- [ ] Renamed\n- [ ] B".into()),
+            subgoal_identities: Some(base.subgoals.clone()),
+            expected_version: Some(base.write_version),
+            ..Default::default()
+        };
+        let renamed = update_goal(&db, &base.id, req.clone(), None, None).await.unwrap();
+        assert_eq!(renamed.subgoals, base.subgoals);
+        assert!(matches!(update_goal(&db, &base.id, req, None, None).await, Err(DbError::TodoVersionConflict(_))));
     }
 
     #[tokio::test]
@@ -558,14 +732,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let markdown = "---\r\ntitle: Windows goal\r\npriority: p1\r\n---\r\n\r\n## 目标描述\r\n\r\nWindows body\r\n";
         let imported = import_markdown(&db, dir.path(), ImportTodoMarkdownRequest {
-            markdown: markdown.into(), folder_id: None, md_sync_path: None,
+            markdown: markdown.into(), folder_id: None, md_sync_path: None, goal_id: None, expected_write_version: None,
         }).await.unwrap();
         assert_eq!(imported.title, "Windows goal");
         assert_eq!(imported.priority, "p1");
         assert_eq!(imported.description_md, "Windows body");
         let exported = export_markdown(&db, &imported.id).await.unwrap();
         let reimported = import_markdown(&db, dir.path(), ImportTodoMarkdownRequest {
-            markdown: exported, folder_id: None, md_sync_path: None,
+            markdown: exported, folder_id: None, md_sync_path: None, goal_id: None, expected_write_version: None,
         }).await.unwrap();
         assert_eq!(reimported.title, imported.title);
         assert_eq!(reimported.description_md, imported.description_md);
@@ -719,7 +893,7 @@ mod tests {
         let markdown = std::fs::read_to_string(&path).unwrap();
         assert!(markdown.contains("  > detail\n  - [x] second\n    - [ ] third"));
         let imported = import_markdown(&db, dir.path(), ImportTodoMarkdownRequest {
-            markdown, folder_id: None, md_sync_path: None,
+            markdown, folder_id: None, md_sync_path: None, goal_id: None, expected_write_version: None,
         }).await.unwrap();
         assert_eq!(imported.subgoals_md, goal.subgoals_md);
         assert_eq!(imported.description_md, goal.description_md);

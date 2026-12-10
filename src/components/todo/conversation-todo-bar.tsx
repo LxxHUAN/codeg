@@ -235,6 +235,11 @@ export function ConversationTodoBar({
                 )}
               </div>
               <p className="mt-1">{event.summary}</p>
+              {!!event.omittedCount && (
+                <p className="mt-1 text-muted-foreground">
+                  {t("omittedContextItems", { count: event.omittedCount })}
+                </p>
+              )}
               {event.ops.length > 0 && (
                 <ul className="mt-1 list-inside list-disc text-muted-foreground">
                   {event.ops.map((op, index) => (

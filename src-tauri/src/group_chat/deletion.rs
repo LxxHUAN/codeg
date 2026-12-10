@@ -285,7 +285,7 @@ async fn finish_delete(runtime: &GroupChatRuntime, id: &str) -> Result<(), AppCo
                 canvas::cleanup_canvas_for_deleted_conversation(emitter, conn, cid, Some(id))
                     .await?;
                 if let Some(scratch) = scratch {
-                    cleanup_scratch(conn, data_dir.clone(), scratch).await?;
+                    cleanup_scratch(conn, data_dir.clone(), id, scratch).await?;
                 }
             }
             Cleanup::InternalWiki => {
@@ -327,13 +327,26 @@ async fn finish_delete(runtime: &GroupChatRuntime, id: &str) -> Result<(), AppCo
 pub(super) fn remove_internal_wiki(dir: &Path, id: &str) -> Result<(), DbError> {
     let _parent = guard_directory(dir)?;
     let relative = single_component(id)?;
-    let path = match checked_dir(dir, &relative, false) {
-        // A replaced or linked leaf is no longer the room's managed Wiki.
-        Err(DbError::Validation(_)) => None,
+    let room = match checked_dir(dir, &relative, false) {
+        Err(DbError::Validation(_)) => return Ok(()),
         path => missing(path)?,
     };
-    if let Some(path) = path {
-        missing(fs::remove_dir_all(path))?;
+    let Some(room) = room else { return Ok(()); };
+    let empty = {
+        let _room = guard_directory(&room)?;
+        match checked_dir(&room, Path::new("collab"), false) {
+            Ok(wiki) => { missing(fs::remove_dir_all(wiki))?; }
+            Err(DbError::Validation(_)) => return Ok(()),
+            result => { missing(result)?; }
+        }
+        fs::read_dir(&room)?.next().is_none()
+    };
+    if empty {
+        match fs::remove_dir(&room) {
+            Ok(()) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -516,14 +529,16 @@ async fn begin_delete(
 async fn cleanup_scratch(
     conn: &DatabaseConnection,
     data_dir: PathBuf,
+    room_id: &str,
     scratch: GroupChatScratchCleanup,
 ) -> Result<(), AppCommandError> {
     use sea_orm::Condition;
 
     // Match the frozen folder id and path. Another session may still use the
     // scratch directory (including as origin_cwd after a move).
+    let tx = authority::writer(conn).await?;
     let folder = folder::Entity::find_by_id(scratch.folder_id)
-        .one(conn)
+        .one(&tx)
         .await
         .map_err(DbError::from)?;
     if !folder.is_some_and(|row| row.kind == FolderKind::Chat && row.path == scratch.path) {
@@ -536,23 +551,36 @@ async fn cleanup_scratch(
                 .add(conversation::Column::FolderId.eq(scratch.folder_id))
                 .add(conversation::Column::OriginCwd.eq(&scratch.path)),
         )
-        .one(conn)
+        .one(&tx)
         .await
         .map_err(DbError::from)?;
     if in_use.is_some() {
         return Ok(());
     }
+    let linked_to_todo = tx.query_one(Statement::from_sql_and_values(DbBackend::Sqlite,
+        "SELECT 1 FROM folder f WHERE f.id = ? AND (
+            EXISTS (SELECT 1 FROM todo_goal WHERE folder_id = f.id)
+            OR EXISTS (SELECT 1 FROM todo_conversation_state WHERE owner_folder_id = f.id)
+            OR EXISTS (SELECT 1 FROM todo_dispatch WHERE folder_id = f.id)
+            OR EXISTS (SELECT 1 FROM conversation c WHERE (c.folder_id = f.id OR c.origin_cwd = f.path)
+                AND (EXISTS (SELECT 1 FROM todo_goal_conversation l WHERE l.conversation_id = c.id)
+                     OR EXISTS (SELECT 1 FROM todo_dispatch_receipt r WHERE r.conversation_id = c.id))))",
+        [scratch.folder_id.into()],
+    )).await.map_err(DbError::from)?.is_some();
+    if linked_to_todo { return Ok(()); }
     let path = scratch.path;
-    let gone = run_blocking(move || remove_empty_scratch(&data_dir, Path::new(&path))).await?;
+    let room_id = room_id.to_owned();
+    let gone = run_blocking(move || remove_empty_scratch(&data_dir, &room_id, Path::new(&path))).await?;
     // A nonempty scratch still has user or agent files. Keep its hidden folder
     // registered so the ordinary recursive orphan sweep does not remove it.
     if gone {
-        folder_service::retire_folder_if_unused(conn, scratch.folder_id).await?;
+        folder_service::retire_folder_if_unused(&tx, scratch.folder_id).await?;
     }
+    tx.commit().await.map_err(DbError::from)?;
     Ok(())
 }
 
-fn remove_empty_scratch(data_dir: &Path, path: &Path) -> Result<bool, DbError> {
+fn remove_empty_scratch(data_dir: &Path, room_id: &str, path: &Path) -> Result<bool, DbError> {
     let root = data_dir.canonicalize()?;
     let canonical_wire = simplify_verbatim_path(&root);
     let Ok(relative) = path
@@ -568,11 +596,16 @@ fn remove_empty_scratch(data_dir: &Path, path: &Path) -> Result<bool, DbError> {
     else {
         return Ok(false);
     };
-    let ["chat-sessions", date, id] = parts.as_slice() else {
-        return Ok(false);
+    let owned = match parts.as_slice() {
+        ["chat-sessions", date, id] => {
+            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok() && Uuid::parse_str(id).is_ok()
+        }
+        ["group-chats", owner, "workspaces", id] => {
+            *owner == room_id && id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }
+        _ => false,
     };
-    if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() || Uuid::parse_str(id).is_err()
-    {
+    if !owned {
         return Ok(false);
     }
     let Some(path) = missing(checked_dir(&root, relative, false))? else {
@@ -1002,6 +1035,7 @@ mod tests {
                 None,
                 None,
                 &data,
+                false,
             )
         };
         let (_, _, lease) = begin_delete(&db.conn, &data, &room.id, false)
@@ -1231,6 +1265,70 @@ mod tests {
         .await
         .unwrap();
         assert_ne!(fresh.conversation_id, cid);
+    }
+
+    #[tokio::test]
+    async fn group_chat_delete_internal_wiki_preserves_workspace_and_ref_attachment() {
+        use crate::db::service::todo_service;
+        use crate::models::todo::{AddTodoAttachmentPathsRequest, CreateTodoGoalRequest};
+
+        let data = tempfile::tempdir().unwrap();
+        let db = fresh_in_memory_db().await;
+        let room = test_prompt_room(data.path(), None, None);
+        let binding = ensure_group_chat_binding(
+            db.conn.clone(),
+            EventEmitter::Noop,
+            data.path().to_owned(),
+            room.id.clone(),
+        )
+        .await
+        .unwrap();
+        let workspace = Path::new(&binding.working_dir);
+        let wiki = Path::new(&room.collab_dir);
+        assert!(workspace.starts_with(wiki.parent().unwrap().join("workspaces")));
+        let output = workspace.join("agent-output.txt");
+        fs::write(&output, "keep this attachment").unwrap();
+        let goal = todo_service::create_goal(
+            &db,
+            data.path(),
+            serde_json::from_value::<CreateTodoGoalRequest>(serde_json::json!({
+                "title": "Retain workspace output"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let attachments = todo_service::add_attachment_paths(
+            &db,
+            data.path(),
+            &goal.id,
+            AddTodoAttachmentPathsRequest {
+                paths: vec![output.to_string_lossy().into_owned()],
+                storage_mode: "ref".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attachments.len(), 1);
+
+        delete_room_with_cleanup(
+            db.conn.clone(),
+            EventEmitter::Noop,
+            ConnectionManager::new(),
+            data.path().to_owned(),
+            room.id,
+        )
+        .await
+        .unwrap();
+
+        assert!(!wiki.exists());
+        assert_eq!(fs::read(output).unwrap(), b"keep this attachment");
+        assert_eq!(
+            todo_service::get_attachment_goal_id(&db, &attachments[0].id)
+                .await
+                .unwrap(),
+            goal.id,
+        );
     }
 
     #[tokio::test]

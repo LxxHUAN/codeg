@@ -43,6 +43,7 @@ export interface MessageActionsSpec {
   durationMs?: number | null
   /** The reply the turn in flight writes: it can be stopped from here. */
   live?: boolean
+  todoMessage?: boolean
   /** `false`: nothing to quote (text that is no row of its own). */
   quote?: boolean
   /** Rows the message draws parts of its own for, each marked

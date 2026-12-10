@@ -18,6 +18,7 @@ use crate::db::{error::DbError, AppDatabase};
 use crate::models::todo::{SyncTodoMarkdownRequest, TodoGoalDetail};
 use crate::todo_fs;
 use crate::web::event_bridge::EventEmitter;
+use crate::web::handlers::todo::ensure_web_path_allowed;
 
 type GoalLocks = HashMap<String, Weak<AsyncMutex<()>>>;
 static GOAL_WRITERS: LazyLock<Mutex<GoalLocks>> = LazyLock::new(Mutex::default);
@@ -60,6 +61,7 @@ async fn publish_prepared(
     snapshot: &TodoGoalDetail,
     path: &str,
     file: tempfile::NamedTempFile,
+    web_path: Option<(&Path, &Path)>,
 ) -> Result<Option<DateTime<Utc>>, DbError> {
     let _writer = lock_goal(&snapshot.id).await;
     let txn = publication_transaction(db).await?;
@@ -75,7 +77,16 @@ async fn publish_prepared(
         txn.rollback().await?;
         return Err(DbError::TodoVersionConflict(snapshot.id.clone()));
     }
-    file.persist(path).map_err(|error| error.error)?;
+    let destination = if let Some((data_dir, prepared_path)) = web_path {
+        let authorized = ensure_web_path_allowed(&txn, data_dir, Path::new(path)).await?;
+        if authorized != prepared_path {
+            return Err(DbError::Validation("Markdown destination changed before publication".into()));
+        }
+        authorized
+    } else {
+        PathBuf::from(path)
+    };
+    file.persist(destination).map_err(|error| error.error)?;
     // The version belongs to the content/configuration mutation. Publishing
     // that exact version only records its successful write to disk.
     let mut row: goal::ActiveModel = live.into();
@@ -89,6 +100,7 @@ async fn publish_prepared(
 async fn publish(
     db: &DatabaseConnection,
     snapshot: &TodoGoalDetail,
+    web_data_dir: Option<&Path>,
 ) -> Result<Option<(i64, DateTime<Utc>)>, DbError> {
     let Some(path) = snapshot
         .md_sync_path
@@ -101,8 +113,12 @@ async fn publish(
     // An attachment or link write also advances the version. Refresh the
     // content when this invalidates a prepared file for the same destination.
     for attempt in 0..3 {
-        let file = prepare(&candidate, PathBuf::from(path)).await?;
-        match publish_prepared(db, &candidate, path, file).await {
+        let destination = match web_data_dir {
+            Some(data_dir) => ensure_web_path_allowed(db, data_dir, Path::new(path)).await?,
+            None => PathBuf::from(path),
+        };
+        let file = prepare(&candidate, destination.clone()).await?;
+        match publish_prepared(db, &candidate, path, file, web_data_dir.map(|dir| (dir, destination.as_path()))).await {
             Err(DbError::TodoVersionConflict(_)) if attempt < 2 => {
                 let next = match get_goal_snapshot(db, &snapshot.id).await {
                     Ok(value) => value,
@@ -124,10 +140,11 @@ pub(super) async fn publish_best_effort(
     db: &DatabaseConnection,
     id: &str,
     emitter: Option<&EventEmitter>,
+    web_data_dir: Option<&Path>,
 ) {
     match get_goal_snapshot(db, id).await {
         Ok(snapshot) => {
-            publish_snapshot_best_effort(db, &snapshot, emitter).await;
+            publish_snapshot_best_effort(db, &snapshot, emitter, web_data_dir).await;
         }
         Err(DbError::NotFound(_)) => {}
         Err(error) => {
@@ -141,9 +158,10 @@ pub(super) async fn publish_snapshot_best_effort(
     db: &DatabaseConnection,
     snapshot: &TodoGoalDetail,
     emitter: Option<&EventEmitter>,
+    web_data_dir: Option<&Path>,
 ) -> Option<DateTime<Utc>> {
     let id = &snapshot.id;
-    match publish(db, snapshot).await {
+    match publish(db, snapshot, web_data_dir).await {
         Ok(Some((version, published))) => {
             notify(db, id, "markdown_synced", emitter).await;
             (version == snapshot.write_version).then_some(published)
@@ -236,7 +254,7 @@ mod tests {
                     let file = prepare(&snapshot, old_path).await.unwrap();
                     ready.send(()).unwrap();
                     released.await.unwrap();
-                    publish_prepared(&db, &snapshot, &old, file).await.unwrap()
+                    publish_prepared(&db, &snapshot, &old, file, None).await.unwrap()
                 }
             });
             prepared.await.unwrap();
@@ -295,7 +313,7 @@ mod tests {
         sea_orm::ActiveModelTrait::update(row, &db.conn)
             .await
             .unwrap();
-        assert!(publish(&db.conn, &snapshot).await.unwrap().is_some());
+        assert!(publish(&db.conn, &snapshot, None).await.unwrap().is_some());
         let published = get_goal_snapshot(&db.conn, &initial.id).await.unwrap();
         assert!(published.md_last_synced_at.is_some());
         assert_eq!(published.write_version, snapshot.write_version);
@@ -349,7 +367,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (version, published) = publish(&db.conn, &older).await.unwrap().unwrap();
+        let (version, published) = publish(&db.conn, &older, None).await.unwrap().unwrap();
         assert_eq!(version, older.write_version + 1);
         assert!(std::fs::read_to_string(path)
             .unwrap()

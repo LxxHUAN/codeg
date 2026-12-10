@@ -1033,15 +1033,21 @@ impl SessionState {
 
     fn finish_todo_turn(&mut self, stop_reason: &str) {
         let pending = self.pending_todo_turn.take();
-        if std::mem::take(&mut self.group_prompt_in_flight)
-            || stop_reason != "end_turn"
-            || self.status != ConnectionStatus::Prompting
-        {
+        let group_prompt = std::mem::take(&mut self.group_prompt_in_flight);
+        if stop_reason != "end_turn" || self.status != ConnectionStatus::Prompting {
             return;
         }
         let Some(pending) = pending else {
             return;
         };
+        // Only an authorized timeline send can freeze v2 context for a room.
+        if group_prompt
+            && pending.meta.as_ref().and_then(|meta| meta.subgoal_ref_map.as_ref()).is_none()
+            && !(pending.meta.is_none()
+                && pending.omission == crate::db::service::todo_service::TodoContextOmission::TimedOut)
+        {
+            return;
+        }
         if Some(pending.conversation_id) != self.conversation_id {
             tracing::warn!(pending_conversation_id = pending.conversation_id, "Discarded stale TODO turn metadata");
             return;
@@ -3480,6 +3486,36 @@ mod tests {
             "win-test".to_string(),
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn group_chat_todo_timeout_finishes_with_a_receipt_without_metadata() {
+        use crate::acp::todo_turn_queue::{PendingTodoCompletion, PreviousTurn, TodoTurnQueue};
+        use crate::db::entities::todo_conversation_turn_receipt as receipt;
+        use crate::db::service::todo_service::TodoContextOmission;
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+        use crate::web::event_bridge::EventEmitter;
+        use sea_orm::EntityTrait;
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/room-todo-timeout").await;
+        let cid = seed_conversation(&db, folder, AgentType::Codex).await;
+        let queue = std::sync::Arc::new(TodoTurnQueue::default());
+        let mut state = fresh_state();
+        state.status = ConnectionStatus::Prompting;
+        state.conversation_id = Some(cid);
+        state.group_prompt_in_flight = true;
+        state.pending_todo_turn = Some(PendingTodoCompletion {
+            queue: queue.clone(), db: db.conn.clone(), emitter: EventEmitter::Noop,
+            conversation_id: cid, lineage_epoch: 1, turn_key: "authorized-timeout".into(),
+            meta: None, omission: TodoContextOmission::TimedOut,
+        });
+        state.finish_todo_turn("end_turn");
+        assert_eq!(queue.wait_for_previous(cid, std::time::Duration::from_secs(3)).await, PreviousTurn::Ready);
+        let row = receipt::Entity::find_by_id((cid, "authorized-timeout".to_owned()))
+            .one(&db.conn).await.unwrap().unwrap();
+        assert_eq!(row.outcome.as_deref(), Some("timeout"));
+        assert_eq!(row.reason.as_deref(), Some("context_wait_500ms"));
     }
 
     /// `ConversationLinked` must forget the live-title skip-cache.

@@ -44,10 +44,58 @@ pub async fn todo_list_turn_events(db: tauri::State<'_, AppDatabase>, query: Opt
 pub async fn todo_list_goals(db: tauri::State<'_, AppDatabase>, query: Option<TodoGoalListQuery>) -> Result<Vec<TodoGoalDetail>, DbError> { service::list_goals(&db, query).await }
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
-pub async fn todo_get_conversation_context(db: tauri::State<'_, AppDatabase>, conversation_id: i32) -> Result<TodoConversationContext, DbError> { service::get_conversation_context(&db.conn, conversation_id).await }
+pub async fn todo_get_conversation_context(db: tauri::State<'_, AppDatabase>, conversation_id: i32) -> Result<TodoConversationContext, AppCommandError> { Ok(service::get_conversation_context(&db.conn, conversation_id).await?) }
+
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
-pub async fn todo_update_conversation_state(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: UpdateConversationTodoStateRequest) -> Result<TodoConversationContext, DbError> { service::update_conversation_state(&db.conn, request, Some(&EventEmitter::from_app(&app))).await }
+pub async fn todo_get_policy_v2(db: tauri::State<'_, AppDatabase>) -> Result<TodoPolicyV2Settings, AppCommandError> {
+    Ok(TodoPolicyV2Settings { enabled: service::policy::enabled(&db.conn).await? })
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_set_policy_v2(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, enabled: bool) -> Result<TodoPolicyV2Settings, AppCommandError> {
+    Ok(service::policy::set_enabled(&db.conn, &EventEmitter::from_app(&app), enabled).await?)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_get_room_policy(db: tauri::State<'_, AppDatabase>, room_id: String) -> Result<TodoConversationPolicy, AppCommandError> {
+    Ok(service::policy::get_room_policy(&db.conn, &room_id).await?)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_set_room_policy(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: SetTodoRoomPolicyRequest) -> Result<TodoConversationPolicy, AppCommandError> {
+    Ok(service::policy::set_room_policy(&db.conn, &EventEmitter::from_app(&app), request).await?)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_list_suggestions(db: tauri::State<'_, AppDatabase>, goal_id: Option<String>, room_id: Option<String>) -> Result<Vec<TodoSuggestion>, AppCommandError> {
+    Ok(service::suggestion::list(&db.conn, goal_id.as_deref(), room_id.as_deref()).await?)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_resolve_suggestion(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, id: String, adopt: bool) -> Result<TodoSuggestion, AppCommandError> {
+    Ok(service::resolve_suggestion(&db.conn, &EventEmitter::from_app(&app), &id, adopt, None).await?)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_assign_goals(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: AssignTodoGoalsRequest) -> Result<Vec<TodoGoalDetail>, AppCommandError> {
+    Ok(service::policy::assign_goals(&db, &EventEmitter::from_app(&app), request).await?)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_add_message(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: AddTodoMessageRequest) -> Result<TodoGoalDetail, AppCommandError> {
+    Ok(service::policy::add_message(&db, &EventEmitter::from_app(&app), request).await?)
+}
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_update_conversation_state(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: UpdateConversationTodoStateRequest) -> Result<TodoConversationContext, AppCommandError> { Ok(service::update_conversation_state(&db.conn, request, Some(&EventEmitter::from_app(&app))).await?) }
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 pub async fn todo_link_conversation_goal(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: LinkConversationGoalRequest) -> Result<TodoConversationContext, AppCommandError> { Ok(service::link_conversation_goal(&db.conn, request, Some(&EventEmitter::from_app(&app))).await?) }
@@ -110,4 +158,49 @@ pub async fn todo_sync_markdown_now(db: tauri::State<'_, AppDatabase>, app: taur
     let result = service::sync_markdown_now(&db, &id, request, None).await?;
     service::emit_goal_changed_sync(&db, Some(&EventEmitter::from_app(&app)), &id, "manual_goal_change").await;
     Ok(result)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_dispatch(
+    db: tauri::State<'_, AppDatabase>,
+    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
+    app: tauri::AppHandle,
+    request: crate::models::todo::dispatch::TodoDispatchRequest,
+) -> Result<crate::models::todo::dispatch::TodoDispatchReceipt, AppCommandError> {
+    service::dispatch::submit(crate::group_chat::room_run::GroupChatRuntime {
+        conn: db.conn.clone(),
+        emitter: EventEmitter::from_app(&app),
+        manager: manager.clone_ref(),
+        data_dir: data_dir(&app)?,
+        web: false,
+    }, request).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_get_dispatch(
+    db: tauri::State<'_, AppDatabase>,
+    dispatch_id: String,
+) -> Result<crate::models::todo::dispatch::TodoDispatchReceipt, AppCommandError> {
+    service::dispatch::get_dispatch(&db.conn, &dispatch_id).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_list_dispatches(
+    db: tauri::State<'_, AppDatabase>,
+    goal_id: String,
+) -> Result<Vec<crate::models::todo::dispatch::TodoDispatchReceipt>, AppCommandError> {
+    service::dispatch::list_dispatches(&db.conn, &goal_id).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_reopen_goal(
+    db: tauri::State<'_, AppDatabase>,
+    app: tauri::AppHandle,
+    request: crate::models::todo::dispatch::TodoReopenGoalRequest,
+) -> Result<TodoGoalDetail, AppCommandError> {
+    service::dispatch::reopen_goal(&db, &EventEmitter::from_app(&app), request, None).await
 }

@@ -474,7 +474,7 @@ mod tests {
     async fn backup_then_stage_then_apply_roundtrip() {
         use super::super::restore::{
             apply_pending_restore_with_paths, stage_restore_core, RestoreApplied,
-            PENDING_MARKER_V4,
+            PENDING_MARKER_V5,
         };
 
         let src_dir = tempfile::tempdir().unwrap();
@@ -514,7 +514,7 @@ mod tests {
         .await
         .unwrap();
         assert!(PathBuf::from(&staged.staging_dir).join("db/codeg.db").exists());
-        assert!(restore_dir.path().join(PENDING_MARKER_V4).is_file());
+        assert!(restore_dir.path().join(PENDING_MARKER_V5).is_file());
 
         // Apply on "startup" → live DB carries the two seeded folders. Inject
         // temp section roots so the test never touches ~/.codeg.
@@ -524,7 +524,7 @@ mod tests {
         assert!(matches!(applied, RestoreApplied::Applied { .. }));
         let db_name = crate::db::database_file_name();
         assert_eq!(count_folders(&restore_dir.path().join(db_name)).await, 2);
-        assert!(!restore_dir.path().join(PENDING_MARKER_V4).exists());
+        assert!(!restore_dir.path().join(PENDING_MARKER_V5).exists());
     }
 
     #[tokio::test]
@@ -1011,14 +1011,13 @@ mod tests {
     }
 
     #[test]
-    fn stage_nine_backups_exceed_the_baseline_format_with_the_same_latest_migration() {
+    fn stage_ten_backups_are_rejected_by_stage_nine_before_restore() {
         let known = "m20261209_000001_group_chat_delivery_confirmation";
-        let stage_nine = manifest_with_migration(&latest_migration_name(), BACKUP_FORMAT_VERSION);
-        assert_eq!(stage_nine.format_version, 4);
-        // The previous reader accepts up to v3, even for its own latest
-        // migration name. v4 must be rejected before it can stage the database.
-        assert!(stage_nine.format_version > 3);
-        for version in 1..=3 {
+        let stage_ten = manifest_with_migration(&latest_migration_name(), BACKUP_FORMAT_VERSION);
+        assert_eq!(stage_ten.latest_migration, known);
+        // Stage 9 rejects formats greater than 4 before staging the database.
+        assert!(stage_ten.format_version > 4);
+        for version in 1..=4 {
             assert_eq!(
                 evaluate_compat(&manifest_with_migration(known, version)),
                 (true, None)

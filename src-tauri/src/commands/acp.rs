@@ -12895,6 +12895,7 @@ pub async fn acp_prompt(
             internal_context,
             group_chat,
             &data_dir,
+            false,
         )
         .await?;
     // A person typed this in a codeg window: a dispatch they write in is

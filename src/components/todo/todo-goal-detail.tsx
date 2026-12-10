@@ -18,6 +18,7 @@ import {
   todoGetGoal,
   todoDeleteGoal,
   todoExportMarkdown,
+  todoImportMarkdown,
   todoSyncMarkdownNow,
   todoUpdateGoal,
 } from "@/lib/api"
@@ -45,6 +46,8 @@ import { TodoTextInput, TodoTextarea } from "./todo-field"
 import { TodoSubgoalsSection } from "./todo-subgoals-section"
 import { TodoAttachmentsSection } from "./todo-attachments-section"
 import { TodoDispatchDialog } from "./todo-dispatch-dialog"
+import { TodoDispatchHistory } from "./todo-dispatch-history"
+import { TodoSuggestionList } from "./todo-suggestions"
 
 import { TodoPriorityIcon } from "./todo-icons"
 import { TodoTurnCard } from "./todo-triage-view"
@@ -72,6 +75,7 @@ export function TodoGoalDetail({
   onSelect,
   onRefresh,
   eventsVersion,
+  policyEnabled = false,
 }: {
   goal: TodoGoalDetail
   goals: TodoGoalDetail[]
@@ -81,6 +85,7 @@ export function TodoGoalDetail({
   onSelect: (id: string) => void
   onRefresh: () => Promise<void>
   eventsVersion: number
+  policyEnabled?: boolean
   folders: Pick<FolderDetail, "id" | "name">[]
   onChanged: (goal: TodoGoalDetail) => void
   onDeleted: (id: string) => void
@@ -91,12 +96,17 @@ export function TodoGoalDetail({
   const [preview, setPreview] = useState(false)
   const [dispatch, setDispatch] = useState(false)
   const [dispatchIndex, setDispatchIndex] = useState<number | null>(null)
+  const [dispatchSubgoalId, setDispatchSubgoalId] = useState<string | null>(
+    null
+  )
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [tag, setTag] = useState("")
   const [events, setEvents] = useState<TodoConversationTurnEventItem[]>([])
   const backend = getActiveTransportGeneration()
   const live = () => backend === getActiveTransportGeneration()
   const ownChecklist = useRef<{ from: number; to: number } | null>(null)
+  const markdownFile = useRef<HTMLInputElement>(null)
+  const [importing, setImporting] = useState(false)
   useEffect(() => {
     let active = true
     void todoListTurnEvents({ goalId: goal.id, limit: 20 })
@@ -161,6 +171,41 @@ export function TodoGoalDetail({
       if (live()) onChanged(next)
     } catch (error) {
       toast.error(String(error))
+    }
+  }
+
+  const reimportMarkdown = async (file: File) => {
+    const expectedWriteVersion = goal.writeVersion
+    if (
+      !live() ||
+      expectedWriteVersion == null ||
+      !Number.isSafeInteger(expectedWriteVersion)
+    )
+      return
+    setImporting(true)
+    try {
+      const markdown = await file.text()
+      if (!live()) return
+      const updated = await todoImportMarkdown({
+        markdown,
+        goalId: goal.id,
+        expectedWriteVersion,
+        folderId: null,
+        mdSyncPath: null,
+      })
+      if (!live()) return
+      onChanged(updated)
+      announceTodoChanged({ source: "todo-page", goal: updated })
+    } catch (error) {
+      if (!live()) return
+      toast.error(
+        isTodoVersionConflict(error)
+          ? t("goalWriteConflict")
+          : toErrorMessage(error)
+      )
+      void refresh()
+    } finally {
+      if (live()) setImporting(false)
     }
   }
   const exportMd = async () => {
@@ -275,10 +320,19 @@ export function TodoGoalDetail({
               key={goal.id}
               goalId={goal.id}
               md={goal.subgoalsMd}
-              onSave={(subgoalsMd) => update({ subgoalsMd })}
+              identities={goal.subgoals}
+              dispatchRequiresIdentity={policyEnabled}
+              onSave={(subgoalsMd, subgoalIdentities) =>
+                update({
+                  subgoalsMd,
+                  ...(Number.isSafeInteger(goal.writeVersion) &&
+                    subgoalIdentities?.length && { subgoalIdentities }),
+                })
+              }
               onDirtyChange={onDirtyChange}
-              onDispatch={(idx) => {
+              onDispatch={(idx, subgoalId) => {
                 setDispatchIndex(idx)
+                setDispatchSubgoalId(subgoalId ?? null)
                 setDispatch(true)
               }}
             />
@@ -288,6 +342,8 @@ export function TodoGoalDetail({
               attachments={goal.attachments}
               onChanged={() => void refresh()}
             />
+            {policyEnabled && <TodoSuggestionList goalId={goal.id} />}
+            {policyEnabled && <TodoDispatchHistory goalId={goal.id} />}
             <section>
               <h3 className="border-b pb-2 text-sm font-semibold">
                 {t("activity")}
@@ -309,6 +365,7 @@ export function TodoGoalDetail({
                 size="sm"
                 onClick={() => {
                   setDispatchIndex(null)
+                  setDispatchSubgoalId(null)
                   setDispatch(true)
                 }}
               >
@@ -494,6 +551,31 @@ export function TodoGoalDetail({
                 >
                   {t("syncNow")}
                 </Button>
+                {policyEnabled && (
+                  <>
+                    <input
+                      ref={markdownFile}
+                      type="file"
+                      hidden
+                      accept=".md,.markdown,text/markdown"
+                      onChange={(event) => {
+                        const file = event.currentTarget.files?.[0]
+                        event.currentTarget.value = ""
+                        if (file) void reimportMarkdown(file)
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={
+                        importing || !Number.isSafeInteger(goal.writeVersion)
+                      }
+                      onClick={() => markdownFile.current?.click()}
+                    >
+                      {t("reimportMarkdown")}
+                    </Button>
+                  </>
+                )}
               </div>
               {goal.mdLastSyncedAt && (
                 <p className="text-xs text-muted-foreground">
@@ -537,8 +619,15 @@ export function TodoGoalDetail({
         <TodoDispatchDialog
           goal={goal}
           subgoalIndex={dispatchIndex}
+          subgoalId={dispatchSubgoalId}
+          policyEnabled={policyEnabled}
           open={dispatch}
           onOpenChange={setDispatch}
+          onGoalChanged={(updated) => {
+            onChanged(updated)
+            announceTodoChanged({ goal: updated, source: "todo-page" })
+          }}
+          onRefreshGoal={refresh}
         />
         <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
           <DialogContent>

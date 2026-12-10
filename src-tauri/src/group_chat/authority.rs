@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use super::*;
 use crate::{
     acp::execution_identity::ExecutionIdentity,
-    commands::conversations::create_chat_dir_core,
     db::{
         entities::{
             app_metadata, folder, group_chat_room_state as states, room_member_session as members,
@@ -689,6 +688,64 @@ async fn reuse_member(
     }
 }
 
+async fn promote_empty_legacy_workspace(
+    conn: &DatabaseConnection,
+    data_dir: &Path,
+    room: &GroupChatRoom,
+    row: &conversation::Model,
+    folder: &folder::Model,
+) -> Result<(), AppCommandError> {
+    if room.folder_id.is_some() || row.external_id.is_some() || row.message_count != 0
+        || folder.kind != folder::FolderKind::Chat
+    {
+        return Ok(());
+    }
+    let tx = writer(conn).await?;
+    let current = active_room(&tx, &room.id).await?;
+    binding::check_binding_rev(&current, room.binding_rev)?;
+    let eligible = tx.query_one(sql(
+        "SELECT 1 FROM conversation c JOIN folder f ON f.id = c.folder_id
+         WHERE c.id = ? AND c.group_room_id = ? AND c.external_id IS NULL AND c.message_count = 0
+           AND c.deleted_at IS NULL AND f.path = ? AND f.kind = 'chat'
+           AND NOT EXISTS (SELECT 1 FROM conversation shared WHERE shared.folder_id = f.id AND shared.id <> c.id)
+           AND NOT EXISTS (SELECT 1 FROM opened_tab WHERE conversation_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM room_run WHERE room_id = c.group_room_id
+               AND state IN ('active','collecting','stopping'))",
+        [row.id.into(), room.id.as_str().into(), folder.path.as_str().into()],
+    )).await.map_err(DbError::from)?.is_some();
+    if !eligible {
+        return Ok(());
+    }
+
+    let old = PathBuf::from(&folder.path);
+    let data_dir = data_dir.to_owned();
+    let room_id = room.id.clone();
+    let replacement = run_blocking(move || {
+        let root = data_dir.canonicalize()?.join("chat-sessions");
+        let Some(path) = missing(old.canonicalize())? else { return Ok(None); };
+        let Ok(relative) = path.strip_prefix(&root) else { return Ok(None); };
+        let components: Vec<_> = relative.components().collect();
+        let [Component::Normal(date), Component::Normal(id)] = components.as_slice() else { return Ok(None); };
+        if !date.to_str().is_some_and(|name| chrono::NaiveDate::parse_from_str(name, "%Y-%m-%d").is_ok())
+            || !id.to_str().is_some_and(|name| Uuid::try_parse(name).is_ok())
+            || is_link(&fs::symlink_metadata(&old)?)
+            || fs::read_dir(&path)?.next().is_some()
+        {
+            return Ok(None);
+        }
+        stage_room_workspace(&data_dir, &room_id).map(Some)
+    }).await?;
+    if let Some(path) = replacement {
+        let mut updated: folder::ActiveModel = folder.clone().into();
+        updated.path = Set(path);
+        updated.updated_at = Set(Utc::now());
+        updated.update(&tx).await.map_err(DbError::from)?;
+        touch_room(&tx, &room.id).await?;
+    }
+    tx.commit().await.map_err(DbError::from)?;
+    Ok(())
+}
+
 pub(crate) async fn open_member(
     conn: &DatabaseConnection,
     data_dir: &Path,
@@ -707,6 +764,7 @@ pub(crate) async fn open_member(
             .map_err(DbError::from)?
             .ok_or_else(|| command_error(DbError::GroupChatSessionChanged))?;
         admission::check_working_dir(conn, &room, folder.id, Path::new(&folder.path)).await?;
+        promote_empty_legacy_workspace(conn, data_dir, &room, &row, &folder).await?;
         return Ok(binding);
     }
     let title = if room.lead.id == member.id {
@@ -728,11 +786,8 @@ pub(crate) async fn open_member(
             (Some(folder), None, branch)
         } else {
             let data_dir = data_dir.to_owned();
-            let scratch = run_blocking(move || {
-                create_chat_dir_core(&data_dir)
-                    .map_err(|error| DbError::Io(io::Error::other(error.to_string())))
-            })
-            .await?;
+            let room_id = room.id.clone();
+            let scratch = run_blocking(move || stage_room_workspace(&data_dir, &room_id)).await?;
             (None, Some(scratch), None)
         };
     let result = async {

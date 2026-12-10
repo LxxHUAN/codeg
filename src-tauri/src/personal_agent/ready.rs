@@ -19,16 +19,19 @@ use std::path::{Path, PathBuf};
 
 use super::workdir;
 use crate::db::entities::personal_agent::{self as agent_entity, BotKind};
+use crate::db::error::DbError;
 use crate::db::service::personal_agent_service as svc;
 use crate::db::AppDatabase;
+use crate::group_chat::checked_dir;
 use crate::models::personal_agent::PersonalAgentChange;
 use crate::models::system::AppLocale;
 use crate::web::event_bridge::EventEmitter;
+use crate::web::handlers::todo::ensure_web_path_allowed;
 
 /// The lock a worker's directory is made under, across processes:
 /// `personal-agent-bots/<uid>.lock`.
-fn lock_path(data_dir: &Path, uid: &str) -> PathBuf {
-    data_dir.join(workdir::BOTS_DIR).join(format!("{uid}.lock"))
+fn lock_path(bots: &Path, uid: &str) -> PathBuf {
+    bots.join(format!("{uid}.lock"))
 }
 
 /// The prefix of the directories one is built in before it is renamed into
@@ -37,8 +40,8 @@ fn staging_prefix(uid: &str) -> String {
     format!("{uid}.staging-")
 }
 
-async fn lock(data_dir: &Path, uid: &str) -> Result<std::fs::File, String> {
-    let path = lock_path(data_dir, uid);
+async fn lock(bots: &Path, uid: &str) -> Result<std::fs::File, String> {
+    let path = lock_path(bots, uid);
     tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -81,6 +84,15 @@ pub async fn ensure_worker_ready(
     data_dir: &Path,
     bot: i32,
 ) -> Result<(), String> {
+    ensure_worker_ready_scoped(db, data_dir, bot, false).await
+}
+
+pub(super) async fn ensure_worker_ready_scoped(
+    db: &AppDatabase,
+    data_dir: &Path,
+    bot: i32,
+    web: bool,
+) -> Result<(), String> {
     let Some(row) = svc::get_bot(&db.conn, bot).await.map_err(|e| e.to_string())? else {
         return Ok(());
     };
@@ -92,18 +104,33 @@ pub async fn ensure_worker_ready(
     };
     // One at a time for this assistant, whichever process: a directory
     // being built is never taken for a leftover.
-    let _held = lock(data_dir, &uid).await?;
+    let bots = if web {
+        if Path::new(&uid).file_name() != Some(std::ffi::OsStr::new(&uid)) {
+            return Err("Invalid worker directory name".into());
+        }
+        let root = data_dir.canonicalize().map_err(|e| e.to_string())?;
+        checked_dir(&root, Path::new(workdir::BOTS_DIR), true).map_err(|e| e.to_string())?
+    } else {
+        data_dir.join(workdir::BOTS_DIR)
+    };
+    let _held = lock(&bots, &uid).await?;
     let Some(row) = svc::get_bot(&db.conn, bot).await.map_err(|e| e.to_string())? else {
         return Ok(());
     };
     if row.workdir_ready {
         return Ok(());
     }
-    if let Some(custom) = row.workdir.as_deref().filter(|w| !w.trim().is_empty()) {
+    let workdir = workdir::workdir_of_bot(data_dir, &row);
+    if row.workdir.as_deref().is_some_and(|w| !w.trim().is_empty()) {
         // A directory the owner picked was made when they picked it (a move
         // makes this one first, so this is only a defence): the persona it
         // came with goes into it before it is marked made.
-        let custom = Path::new(custom);
+        let custom = if web {
+            ensure_web_path_allowed(&db.conn, data_dir, &workdir).await.map_err(|e| e.to_string())?
+        } else {
+            workdir
+        };
+        let custom = custom.as_path();
         if let (Some(persona), true) = (row.seed_persona.as_deref(), workdir::is_workdir(custom)) {
             let soul = super::templates::worker_soul(locale_now(db).await, Some(persona));
             workdir::write_file(custom, workdir::SOUL_FILE, &soul).map_err(|e| e.to_string())?;
@@ -115,18 +142,30 @@ pub async fn ensure_worker_ready(
             .map(|_| ())
             .map_err(|e| e.to_string());
     }
-    let bots = data_dir.join(workdir::BOTS_DIR);
-    let dir = bots.join(&uid);
+    let dir = if web {
+        match checked_dir(&bots, Path::new(&uid), false) {
+            Ok(dir) => dir,
+            Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => bots.join(&uid),
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        workdir
+    };
     // What a build cut short left: this lock's own, by its name.
     if let Ok(entries) = std::fs::read_dir(&bots) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&staging_prefix(&uid)) {
+            if e.file_name().to_string_lossy().starts_with(&staging_prefix(&uid))
+                && (!web || checked_dir(&bots, Path::new(&e.file_name()), false).is_ok())
+            {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
     }
     let locale = locale_now(db).await;
     if dir.exists() && !whole(&dir).await {
+        if web {
+            checked_dir(&bots, Path::new(&uid), false).map_err(|e| e.to_string())?;
+        }
         // Renamed into place but never whole, or something else's: nothing
         // has run in it (a worker not made yet starts no session), so it
         // is made anew.

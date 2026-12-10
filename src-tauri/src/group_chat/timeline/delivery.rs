@@ -208,6 +208,7 @@ async fn reconcile_delivery(
     ledger: &DelegationLedger,
     receipt: &receipts::Model,
 ) -> Result<(), AppCommandError> {
+    use crate::db::service::todo_service::dispatch;
     if receipt.status == "queued" || !pending_delivery(receipt) {
         return Ok(());
     }
@@ -278,16 +279,22 @@ async fn reconcile_delivery(
         .map_err(db)?
         .rows_affected()
         != 0;
-    if changed {
+    let dispatch_changed = if changed {
         if let Some(binding) = &proven_binding {
             advance_cursor(&tx, receipt, binding).await?;
         }
         room_run::bump(&tx, &receipt.room_id).await?;
         room_run::settle_if_drained(&tx, &receipt.room_id, Some(&receipt.run_id)).await?;
-    }
+        dispatch::record_room_outcome_in(&tx, receipt, status, Some(reason), proven_binding.is_some()).await?
+    } else {
+        false
+    };
     tx.commit().await.map_err(db)?;
     if changed {
         notify(&runtime.emitter, &receipt.room_id);
+    }
+    if dispatch_changed {
+        dispatch::emit_room_outcome(runtime, receipt).await;
     }
     Ok(())
 }
@@ -453,6 +460,7 @@ async fn set_outcome(
     status: &str,
     reason: Option<&str>,
 ) -> Result<(), AppCommandError> {
+    use crate::db::service::todo_service::dispatch;
     let tx = room_run::begin_write(&runtime.conn, &d.room_id).await?;
     let (status, reason) = if status == "queued" {
         let room = state(&tx, &d.room_id).await?;
@@ -484,13 +492,18 @@ async fn set_outcome(
         .map_err(db)?
         .rows_affected()
         != 0;
+    let mut dispatch_changed = false;
     if changed {
+        dispatch_changed = dispatch::record_room_outcome_in(&tx, d, status, reason, false).await?;
         room_run::bump(&tx, &d.room_id).await?;
         room_run::settle_if_drained(&tx, &d.room_id, Some(&d.run_id)).await?;
     }
     tx.commit().await.map_err(db)?;
     if changed {
         notify(&runtime.emitter, &d.room_id);
+    }
+    if dispatch_changed {
+        dispatch::emit_room_outcome(runtime, d).await;
     }
     Ok(())
 }
@@ -510,13 +523,24 @@ async fn drive(runtime: &GroupChatRuntime, mut d: receipts::Model) -> Result<(),
     let Some(speaker) = member(&room, &d.target_member_id) else {
         return set_outcome(runtime, &d, "rejected", Some("member_removed")).await;
     };
-    let mut binding =
+    let pinned = d.request_id.starts_with("todo-dispatch:") && d.binding_id.is_some();
+    let mut binding = if pinned {
+        let row = members::Entity::find_by_id(d.binding_id.as_deref().unwrap())
+            .one(&runtime.conn).await.map_err(db)?;
+        match row.filter(|row| row.retired_at.is_none() && row.ownership == "owned"
+            && row.room_id == d.room_id && row.member_id == d.target_member_id
+            && Some(row.session_epoch) == d.session_epoch) {
+            Some(row) => row,
+            None => return set_outcome(runtime, &d, "not_sent", Some("group_chat_session_changed")).await,
+        }
+    } else {
         match authority::open_member(&runtime.conn, &runtime.data_dir, &room, speaker).await {
             Ok(binding) => binding,
             Err(error) => {
                 return set_outcome(runtime, &d, "not_sent", error_code(&error).as_deref()).await
             }
-        };
+        }
+    };
     let unknown = receipts::Entity::find()
         .filter(receipts::Column::BindingId.eq(&binding.binding_id))
         .filter(receipts::Column::Status.eq("delivery_unknown"))
@@ -525,6 +549,9 @@ async fn drive(runtime: &GroupChatRuntime, mut d: receipts::Model) -> Result<(),
         .await
         .map_err(db)?;
     if let Some(previous) = unknown {
+        if pinned {
+            return set_outcome(runtime, &d, "not_sent", Some("delivery_unknown")).await;
+        }
         // Do not replay the uncertain request. A proven-dead execution can
         // start a new session epoch with public history and a handoff digest.
         let still_leased = match previous.lease_ref {
@@ -933,6 +960,7 @@ async fn launch(
                 room_source: None,
                 room_run: None,
             },
+            (runtime.web || d.request_hash.starts_with("web:")).then(|| runtime.data_dir.clone()),
         )
         .await
         .map_err(acp_error)?;
@@ -1153,19 +1181,26 @@ async fn mark_unconfirmed(
     runtime: &GroupChatRuntime,
     d: &receipts::Model,
 ) -> Result<(), AppCommandError> {
+    use crate::db::service::todo_service::dispatch;
     let tx = room_run::begin_write(&runtime.conn, &d.room_id).await?;
     let changed = tx.execute(sql(
         "UPDATE room_delivery_receipt SET status='delivery_unknown', reason_code='ack_timeout', updated_at=?
          WHERE receipt_id=? AND attempt_epoch=? AND status='sending'",
         [now().into(), d.receipt_id.as_str().into(), d.attempt_epoch.into()],
     )).await.map_err(db)?.rows_affected() != 0;
-    if changed {
+    let dispatch_changed = if changed {
         room_run::bump(&tx, &d.room_id).await?;
-    }
+        dispatch::record_room_outcome_in(&tx, d, "delivery_unknown", Some("ack_timeout"), false).await?
+    } else {
+        false
+    };
     tx.commit().await.map_err(db)?;
     if changed {
         crate::acp::delegation::listener::notify_tools_changed();
         notify(&runtime.emitter, &d.room_id);
+    }
+    if dispatch_changed {
+        dispatch::emit_room_outcome(runtime, d).await;
     }
     Ok(())
 }
@@ -1399,7 +1434,7 @@ impl DeliveryHook {
             *clock = Some((instant, seq));
             seq
         };
-        let text = text();
+        let text = crate::todo_sync::strip_codeg_todo_blocks(&text());
         if text.is_empty() {
             return;
         }
@@ -1532,7 +1567,8 @@ impl DeliveryHook {
                 "Group chat completion is missing its captured reply",
             ));
         }
-        let body = body.unwrap_or_default();
+        let body = crate::todo_sync::strip_codeg_todo_blocks(body.unwrap_or_default());
+        let body = body.as_str();
         let room_state = state(&tx, &self.room_id).await?;
         let binding_valid = tx
             .query_one(sql(
@@ -1616,10 +1652,18 @@ impl DeliveryHook {
             [status.into(), reason_code.into(), now().into(), confirmed.then(now).into(),
              self.id.as_str().into(), self.attempt.into()],
         )).await.map_err(db)?;
+        let dispatch_changed = if after_blind_deadline { false } else {
+            crate::db::service::todo_service::dispatch::record_room_outcome_in(
+                &tx, &d, status, reason_code, confirmed,
+            ).await?
+        };
         room_run::bump(&tx, &self.room_id).await?;
         room_run::settle_if_drained(&tx, &self.room_id, Some(&self.run_id)).await?;
         tx.commit().await.map_err(db)?;
         notify(&self.runtime.emitter, &self.room_id);
+        if dispatch_changed {
+            crate::db::service::todo_service::dispatch::emit_room_outcome(&self.runtime, &d).await;
+        }
         Ok(())
     }
 }
@@ -1675,6 +1719,7 @@ impl PromptReceiptSink for DeliveryHook {
     }
 
     async fn received(&self, _op_id: &str, via: ReceiptVia) {
+        use crate::db::service::todo_service::dispatch;
         if via == ReceiptVia::PromptRejected {
             self.finish("wire_rejected", None).await;
             return;
@@ -1689,13 +1734,13 @@ impl PromptReceiptSink for DeliveryHook {
                 .await
                 .map_err(db)?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if d.attempt_epoch != self.attempt
                 || !(d.status == "sending"
                     || d.status == "delivery_unknown" && pending_delivery(&d))
             {
-                return Ok(false);
+                return Ok(None);
             }
             advance_cursor(&tx, &d, &self.binding).await?;
             tx.execute(sql(
@@ -1704,16 +1749,20 @@ impl PromptReceiptSink for DeliveryHook {
                  WHERE receipt_id=? AND attempt_epoch=?",
                 [now().into(), now().into(), self.id.as_str().into(), self.attempt.into()],
             )).await.map_err(db)?;
+            let dispatch_changed = dispatch::record_room_outcome_in(&tx, &d, "running", None, true).await?;
             room_run::bump(&tx, &self.room_id).await?;
             tx.commit().await.map_err(db)?;
-            Ok::<_, AppCommandError>(true)
+            Ok::<_, AppCommandError>(Some((d, dispatch_changed)))
         };
         match apply.await {
-            Ok(true) => {
+            Ok(Some((d, dispatch_changed))) => {
                 crate::acp::delegation::listener::notify_tools_changed();
                 notify(&self.runtime.emitter, &self.room_id);
+                if dispatch_changed {
+                    dispatch::emit_room_outcome(&self.runtime, &d).await;
+                }
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(receipt_id = %self.id, %error, "Group chat delivery confirmation was not saved")
             }

@@ -2282,6 +2282,14 @@ pub fn build_router_with_srn(
         .route("/todo_list_goals", post(handlers::todo::todo_list_goals))
         .route("/todo_list_turn_events", post(handlers::todo::todo_list_turn_events))
         .route("/todo_get_conversation_context", post(handlers::todo::todo_get_conversation_context))
+        .route("/todo_get_policy_v2", post(handlers::todo::todo_get_policy_v2))
+        .route("/todo_set_policy_v2", post(handlers::todo::todo_set_policy_v2))
+        .route("/todo_get_room_policy", post(handlers::todo::todo_get_room_policy))
+        .route("/todo_set_room_policy", post(handlers::todo::todo_set_room_policy))
+        .route("/todo_list_suggestions", post(handlers::todo::todo_list_suggestions))
+        .route("/todo_resolve_suggestion", post(handlers::todo::todo_resolve_suggestion))
+        .route("/todo_assign_goals", post(handlers::todo::todo_assign_goals))
+        .route("/todo_add_message", post(handlers::todo::todo_add_message))
         .route("/todo_update_conversation_state", post(handlers::todo::todo_update_conversation_state))
         .route("/todo_link_conversation_goal", post(handlers::todo::todo_link_conversation_goal))
         .route("/todo_unlink_conversation_goal", post(handlers::todo::todo_unlink_conversation_goal))
@@ -2291,6 +2299,10 @@ pub fn build_router_with_srn(
         .route("/todo_create_goal", post(handlers::todo::todo_create_goal))
         .route("/todo_update_goal", post(handlers::todo::todo_update_goal))
         .route("/todo_delete_goal", post(handlers::todo::todo_delete_goal))
+        .route("/todo_dispatch", post(handlers::todo::todo_dispatch))
+        .route("/todo_get_dispatch", post(handlers::todo::todo_get_dispatch))
+        .route("/todo_list_dispatches", post(handlers::todo::todo_list_dispatches))
+        .route("/todo_reopen_goal", post(handlers::todo::todo_reopen_goal))
         .route(
             "/todo_add_attachment_paths",
             post(handlers::todo::todo_add_attachment_paths),

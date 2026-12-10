@@ -111,6 +111,7 @@ async fn handle_ws_connection(
         sink,
         stream,
         global_rx,
+        Some(app),
         &shutdown_signal,
         mpsc::channel(OUTBOUND_CAPACITY),
         |id, connection, seq| async move {
@@ -127,6 +128,7 @@ async fn drive_connection<W, R, F>(
     mut sink: W,
     mut stream: R,
     global_rx: broadcast::Receiver<WebEvent>,
+    app: Option<&AppState>,
     shutdown_signal: &ShutdownSignal,
     (outbound_tx, outbound_rx): Outbound,
     attach: impl Fn(String, String, Option<u64>) -> F,
@@ -182,7 +184,7 @@ async fn drive_connection<W, R, F>(
                         &mut stream, cleanup_rx, &outbound_tx, &cleanup_tx,
                         &mut subscriptions, &mut next_epoch, &attach,
                     ) => {}
-                    _ = write_frames(&mut sink, outbound_rx, global_rx) => {}
+                    _ = write_frames(&mut sink, outbound_rx, global_rx, app) => {}
                 }
             } => false,
         }
@@ -229,6 +231,7 @@ async fn write_frames(
     sink: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
     mut outbound_rx: mpsc::Receiver<ServerMsg>,
     mut global_rx: broadcast::Receiver<WebEvent>,
+    app: Option<&AppState>,
 ) {
     // Throttles the per-connection global-firehose lag WARN so a slow client
     // reading behind a steady side-channel stream can't trickle near-duplicate
@@ -265,6 +268,9 @@ async fn write_frames(
             result = global_rx.recv() => {
                 match result {
                     Ok(event) => {
+                        if !can_forward_event(app, &event).await {
+                            continue;
+                        }
                         if let Ok(msg) = serde_json::to_string(&event) {
                             if sink.send(Message::Text(msg.into())).await.is_err() {
                                 break;
@@ -290,6 +296,28 @@ async fn write_frames(
         }
         tokio::task::yield_now().await;
     }
+}
+
+async fn can_forward_event(app: Option<&AppState>, event: &WebEvent) -> bool {
+    use crate::db::service::todo_service::suggestion::CHANGED_EVENT;
+    use crate::group_chat::{room_run::GroupChatRuntime, timeline};
+
+    if !matches!(event.channel.as_str(), CHANGED_EVENT | "todo://conversation-sync") {
+        return true;
+    }
+    let Some(app) = app else { return false };
+    let Some(cid) = event.payload.get("conversationId")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|id| i32::try_from(id).ok()) else { return false };
+    if event.channel == CHANGED_EVENT {
+        let Some(room) = event.payload.get("roomId").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        if timeline::authorized_room(&GroupChatRuntime::for_web(app), room).await.is_err() {
+            return false;
+        }
+    }
+    timeline::authorize_web_conversation(app, cid).await.is_ok()
 }
 
 async fn read_commands<F: Future<Output = AttachResult>>(
@@ -439,6 +467,7 @@ mod tests {
                 self,
                 stream,
                 self.global.subscribe(),
+                None,
                 &self.shutdown,
                 (tx.clone(), rx),
                 source(events),
