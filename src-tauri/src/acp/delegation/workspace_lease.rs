@@ -32,7 +32,7 @@ pub(super) const FOREGROUND: &str = "foreground";
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ParallelMode {
+pub enum ParallelMode {
     #[default]
     Auto,
     Serial,
@@ -50,10 +50,12 @@ impl ParallelMode {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub(crate) struct ParallelPolicy {
+#[serde(default, rename_all = "camelCase")]
+pub struct ParallelPolicy {
     pub mode: ParallelMode,
+    #[serde(alias = "max_parallel")]
     pub max_parallel: u32,
+    #[serde(alias = "allow_same_agent")]
     pub allow_same_agent: bool,
 }
 

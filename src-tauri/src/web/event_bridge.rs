@@ -697,9 +697,12 @@ where
 {
     let (envelope_arc, stream, evicted, turn_file_jobs, changed_room) = {
         let mut s = state.write().await;
-        let Some(payload) = build(&mut s) else {
+        let Some(mut payload) = build(&mut s) else {
             return false;
         };
+        if s.group_chat_binding_rev.is_some() {
+            redact_group_chat_event(&mut s.group_chat_grant_deltas, &mut payload);
+        }
         let private = s.group_chat_activity.as_ref()
             .and_then(|receipt| receipt.sink.timeline_hook())
             .is_some_and(|delivery| !delivery.allows_public_events());
@@ -850,6 +853,38 @@ where
         );
     }
     true
+}
+
+fn redact_group_chat_event(
+    deltas: &mut [crate::group_chat::timeline::GrantDeltaRedactor; 2],
+    payload: &mut AcpEvent,
+) {
+    use crate::group_chat::timeline::{redact_grant_values, redact_turn_grants};
+
+    let text = |value: &mut String| {
+        if let std::borrow::Cow::Owned(safe) = redact_turn_grants(value) {
+            *value = safe;
+        }
+    };
+    match payload {
+        AcpEvent::ContentDelta { text: delta, .. } => deltas[0].redact(delta),
+        AcpEvent::Thinking { text: delta, .. } => deltas[1].redact(delta),
+        AcpEvent::TurnComplete { .. } | AcpEvent::Error { terminal: true, .. } => {
+            *deltas = Default::default();
+        }
+        AcpEvent::PermissionRequest { tool_call, .. } => redact_grant_values(tool_call),
+        AcpEvent::ClaudeSdkMessage { message, .. } => redact_grant_values(message),
+        AcpEvent::ToolCall { content, raw_input, raw_output, locations, meta, .. }
+        | AcpEvent::ToolCallUpdate { content, raw_input, raw_output, locations, meta, .. } => {
+            for value in [content, raw_input, raw_output].into_iter().flatten() {
+                text(value);
+            }
+            for value in [locations, meta].into_iter().flatten() {
+                redact_grant_values(value);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The global side-channel telling every client a session's request was

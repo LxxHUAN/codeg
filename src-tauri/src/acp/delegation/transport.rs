@@ -156,6 +156,78 @@ pub struct BrokerResumeTaskRequest {
     pub external_handle: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerFollowupTaskRequest {
+    pub token: String,
+    pub previous_task_id: String,
+    pub task: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_handle: Option<String>,
+}
+
+/// Stable wire fields across Phase B and C. Missing capability fields are off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ToolCapabilities {
+    pub followup: bool,
+    pub group_chat: GroupChatToolCapabilities,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GroupChatToolCapabilities {
+    pub post: bool,
+    pub mention_member_ids: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerToolCapabilitiesRequest {
+    pub token: String,
+    /// Long-lived subscription when set, one snapshot otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<ToolCapabilities>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroupChatPostInput {
+    pub post_id: String,
+    pub kind: String,
+    pub body_md: String,
+    pub reply_to_seq: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_mentions")]
+    pub mention_member_ids: Option<Vec<String>>,
+    #[serde(rename = "_turnGrant")]
+    pub turn_grant: String,
+}
+
+fn present_mentions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Ok(Some(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default()))
+}
+
+impl std::fmt::Debug for GroupChatPostInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupChatPostInput")
+            .field("kind", &self.kind)
+            .field("body_bytes", &self.body_md.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BrokerGroupChatPostRequest {
+    pub token: String,
+    pub input: GroupChatPostInput,
+}
+
+impl std::fmt::Debug for BrokerGroupChatPostRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerGroupChatPostRequest").field("input", &self.input).finish_non_exhaustive()
+    }
+}
+
 /// Pull the pending live-feedback notes for the parent session. Backs the
 /// `check_user_feedback` MCP tool. Authenticated by the same per-launch
 /// `token`; the listener resolves the parent connection from it and scopes the
@@ -477,6 +549,10 @@ pub enum BrokerMessage {
     Status(BrokerStatusRequest),
     CancelTask(BrokerCancelTaskRequest),
     ResumeTask(BrokerResumeTaskRequest),
+    ContinueTask(BrokerFollowupTaskRequest),
+    RetryTask(BrokerFollowupTaskRequest),
+    ToolCapabilities(BrokerToolCapabilitiesRequest),
+    GroupChatPost(BrokerGroupChatPostRequest),
     Feedback(BrokerFeedbackRequest),
     CommitFeedback(BrokerCommitFeedbackRequest),
     Ask(BrokerAskRequest),
@@ -581,6 +657,29 @@ const LIVENESS_CHECKS: LivenessChecks = LivenessChecks {
 /// timeout (30 minutes for Claude Code).
 async fn message_round_trip(socket_path: &str, msg: &BrokerMessage) -> io::Result<BrokerResponse> {
     round_trip_checking_liveness(socket_path, msg, LIVENESS_CHECKS).await
+}
+
+pub async fn client_followup_task_round_trip(
+    socket_path: &str,
+    req: BrokerFollowupTaskRequest,
+    retry: bool,
+) -> io::Result<BrokerResponse> {
+    let message = if retry { BrokerMessage::RetryTask(req) } else { BrokerMessage::ContinueTask(req) };
+    message_round_trip(socket_path, &message).await
+}
+
+pub async fn client_tool_capabilities_round_trip(
+    socket_path: &str,
+    req: BrokerToolCapabilitiesRequest,
+) -> io::Result<BrokerResponse> {
+    raw_round_trip(socket_path, &BrokerMessage::ToolCapabilities(req)).await
+}
+
+pub async fn client_group_chat_post_round_trip(
+    socket_path: &str,
+    req: BrokerGroupChatPostRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::GroupChatPost(req)).await
 }
 
 async fn round_trip_checking_liveness(

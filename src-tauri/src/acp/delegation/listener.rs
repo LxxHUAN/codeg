@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,12 +39,15 @@ use crate::acp::delegation::transport::{
     BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSessionRequest,
     BrokerStatusRequest, BrokerSubmitResultRequest, BrokerTaskCompleteRequest,
     BrokerTaskProgressRequest,
+    BrokerFollowupTaskRequest, BrokerGroupChatPostRequest, BrokerToolCapabilitiesRequest,
+    GroupChatPostInput, GroupChatToolCapabilities, ToolCapabilities,
 };
 use crate::acp::delegation::assistants::assistant_not_found_message;
 use crate::acp::delegation::types::{
     delegation_target_from_args, DelegationRequest, DelegationTarget, DelegationTargetError,
-    DelegationTaskReport, ResumeDelegationRequest, TaskStatus,
+    DelegationTaskReport, FollowupKind, ResumeDelegationRequest, TaskStatus,
 };
+use crate::app_error::AppCommandError;
 use crate::acp::feedback::{PendingFeedback, SessionFeedbackAccess};
 use crate::acp::question::{QuestionOutcome, SessionQuestionAccess};
 #[cfg(unix)]
@@ -59,6 +63,13 @@ use serde_json::Value;
 /// keeps running past this; the LLM simply re-issues the wait. An explicit
 /// `wait_ms = 0` opts out of the ceiling and blocks until the task is terminal.
 const STATUS_WAIT_MAX_MS: u64 = 60_000;
+
+static TOOLS_CHANGED: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+pub(crate) fn notify_tools_changed() {
+    TOOLS_CHANGED.send_replace(());
+}
 
 
 /// The bound-but-not-yet-served socket handed from [`DelegationListener::bind`]
@@ -79,6 +90,18 @@ pub type BoundSocket = tokio::net::windows::named_pipe::NamedPipeServer;
 #[async_trait]
 pub trait ParentSessionLookup: Send + Sync {
     async fn current_conversation_id(&self, parent_connection_id: &str) -> Option<i32>;
+
+    async fn group_chat_tools(&self, _parent_connection_id: &str) -> GroupChatToolCapabilities {
+        GroupChatToolCapabilities::default()
+    }
+
+    async fn group_chat_post(
+        &self,
+        _parent_connection_id: &str,
+        _input: GroupChatPostInput,
+    ) -> Result<Value, AppCommandError> {
+        Err(AppCommandError::permission_denied("No authorized group chat turn"))
+    }
 
     async fn current_delegation_turn(
         &self,
@@ -105,29 +128,50 @@ pub struct TokenEntry {
     pub agent_hosts_tools: bool,
 }
 
+struct RegisteredToken {
+    entry: TokenEntry,
+    group_chat: bool,
+}
+
 #[derive(Default)]
 pub struct TokenRegistry {
-    inner: RwLock<HashMap<String, TokenEntry>>,
+    inner: RwLock<HashMap<String, RegisteredToken>>,
 }
 
 impl TokenRegistry {
     pub async fn register(&self, token: String, entry: TokenEntry) {
-        self.inner.write().await.insert(token, entry);
+        self.register_with_group_chat(token, entry, false).await;
+    }
+
+    pub(crate) async fn register_with_group_chat(&self, token: String, entry: TokenEntry, group_chat: bool) {
+        self.inner.write().await.insert(token, RegisteredToken { entry, group_chat });
     }
 
     pub async fn revoke(&self, token: &str) {
         self.inner.write().await.remove(token);
+        notify_tools_changed();
     }
 
     pub async fn lookup(&self, token: &str) -> Option<TokenEntry> {
-        self.inner.read().await.get(token).cloned()
+        self.inner.read().await.get(token).map(|registered| registered.entry.clone())
+    }
+
+    async fn lookup_for_tools(&self, token: &str) -> Option<(TokenEntry, bool)> {
+        let tokens = self.inner.read().await;
+        let registered = tokens.get(token)?;
+        Some((registered.entry.clone(), registered.group_chat))
+    }
+
+    pub(crate) async fn group_chat_allowed(&self, token: &str) -> bool {
+        self.inner.read().await.get(token).is_some_and(|record| record.group_chat)
     }
 
     /// Drop every token whose `parent_connection_id` matches. Used on parent
     /// connection teardown so a leaked token can't be reused.
     pub async fn revoke_by_parent(&self, parent_connection_id: &str) {
         let mut map = self.inner.write().await;
-        map.retain(|_, entry| entry.parent_connection_id != parent_connection_id);
+        map.retain(|_, registered| registered.entry.parent_connection_id != parent_connection_id);
+        notify_tools_changed();
     }
 
     /// How many companions are currently reachable, and across how many
@@ -140,7 +184,7 @@ impl TokenRegistry {
         let map = self.inner.read().await;
         let parents: std::collections::HashSet<&str> = map
             .values()
-            .map(|entry| entry.parent_connection_id.as_str())
+            .map(|registered| registered.entry.parent_connection_id.as_str())
             .collect();
         TokenStats {
             companions: map.len(),
@@ -493,6 +537,30 @@ impl DelegationListener {
             }
             BrokerMessage::CancelTask(req) => report_response(self.process_cancel_task(req).await)?,
             BrokerMessage::ResumeTask(req) => report_response(self.process_resume_task(req).await)?,
+            BrokerMessage::ContinueTask(req) => {
+                self.process_followup_task(req, FollowupKind::Continue).await?
+            }
+            BrokerMessage::RetryTask(req) => {
+                self.process_followup_task(req, FollowupKind::Retry).await?
+            }
+            BrokerMessage::ToolCapabilities(req) => {
+                let snapshot = self.tool_capabilities(req);
+                let mut probe = [0u8; 1];
+                let caps = tokio::select! {
+                    caps = snapshot => caps,
+                    _ = conn.read(&mut probe) => return Ok(()),
+                };
+                BrokerResponse { outcome: serde_json::json!(caps) }
+            }
+            BrokerMessage::GroupChatPost(req) => BrokerResponse {
+                outcome: match self.process_group_chat_post(req).await {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        let http_status = crate::web::handlers::error::status_for_app_error_code(error.code);
+                        serde_json::json!({ "error": error, "httpStatus": http_status.as_u16() })
+                    }
+                }
+            },
             BrokerMessage::Feedback(req) => {
                 // at-least-once delivery: READ pending notes (no mutation),
                 // WRITE the response, and COMMIT them delivered ONLY on a
@@ -858,6 +926,9 @@ impl DelegationListener {
         let Some(entry) = self.tokens.lookup(&req.token).await else {
             return unknown_report(&req.task_id);
         };
+        if entry.agent_hosts_tools {
+            return report_failed("permission_denied", "Delegation is disabled for this connection");
+        }
         // Same call-time identity restoration as `process_status` /
         // `process_cancel_task`: like cancel, the resume result is free-form
         // report text with no stable prefix for the completion-time sniff, so
@@ -899,6 +970,68 @@ impl DelegationListener {
                 turn.key.is_some().then_some(&turn),
             )
             .await
+    }
+
+    async fn process_followup_task(
+        &self,
+        req: BrokerFollowupTaskRequest,
+        kind: FollowupKind,
+    ) -> std::io::Result<BrokerResponse> {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return followup_response(unknown_report(&req.previous_task_id), None);
+        };
+        if entry.agent_hosts_tools {
+            return followup_response(
+                report_failed("permission_denied", "Delegation is disabled for this connection"),
+                None,
+            );
+        }
+        let Some(turn) = self.parent_lookup.current_delegation_turn(&entry.parent_connection_id).await else {
+            return followup_response(cancel("parent has no active conversation"), None);
+        };
+        // The report may be an idempotent replay of an older task. Label
+        // this invocation with the current turn, even when the task ID repeats.
+        let turn_key = turn.key.clone();
+        let report = self.broker.followup_delegation(
+            &entry.parent_connection_id, turn, req.previous_task_id, req.task, req.request_id, kind, req.external_handle,
+        ).await;
+        followup_response(report, turn_key.as_deref())
+    }
+
+    async fn tool_capabilities(&self, req: BrokerToolCapabilitiesRequest) -> ToolCapabilities {
+        let mut changes = TOOLS_CHANGED.subscribe();
+        let snapshot = || async {
+            let (entry, group_chat) = self.tokens.lookup_for_tools(&req.token).await?;
+            let mut caps = ToolCapabilities::default();
+            if let Some(ledger) = self.broker.ledger() {
+                let (enabled, followup, _) = crate::commands::delegation::delegation_features(&ledger.conn)
+                    .await.unwrap_or_default();
+                caps.followup = !entry.agent_hosts_tools && enabled == Some(true) && followup;
+            }
+            if group_chat {
+                caps.group_chat = self.parent_lookup.group_chat_tools(&entry.parent_connection_id).await;
+            }
+            Some(caps)
+        };
+        // A bounded wait also refreshes persisted changes from another host.
+        let mut caps = snapshot().await;
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            while req.known.is_some() && req.known == caps {
+                if changes.changed().await.is_err() { break; }
+                caps = snapshot().await;
+            }
+        }).await;
+        if req.known.is_some() && req.known == caps {
+            caps = snapshot().await;
+        }
+        caps.unwrap_or(ToolCapabilities { revoked: true, ..Default::default() })
+    }
+
+    async fn process_group_chat_post(&self, req: BrokerGroupChatPostRequest) -> Result<Value, AppCommandError> {
+        let (entry, _) = self.tokens.lookup_for_tools(&req.token).await
+            .filter(|(_, allowed)| *allowed)
+            .ok_or_else(|| AppCommandError::permission_denied("No authorized group chat turn"))?;
+        self.parent_lookup.group_chat_post(&entry.parent_connection_id, req.input).await
     }
 
     /// Validate the token and resolve the `check_user_feedback` target: the
@@ -1330,6 +1463,9 @@ impl DelegationListener {
         if entry.parent_connection_id != req.parent_connection_id {
             return cancel("token does not match parent connection");
         }
+        if entry.agent_hosts_tools {
+            return report_failed("permission_denied", "Delegation is disabled for this connection");
+        }
 
         // 2. Resolve the parent's current conversation. Without one the
         //    broker can't link the child row to the parent.
@@ -1434,6 +1570,17 @@ fn report_response(report: DelegationTaskReport) -> std::io::Result<BrokerRespon
             std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
         })?,
     })
+}
+
+fn followup_response(report: DelegationTaskReport, turn_key: Option<&str>) -> std::io::Result<BrokerResponse> {
+    let mut response = report_response(report)?;
+    if let Some(turn_key) = turn_key.filter(|_| response.outcome["task_id"].is_string()) {
+        response.outcome["turnKey"] = turn_key.into();
+    }
+    if response.outcome["error_code"] == "idempotency_conflict" {
+        response.outcome["httpStatus"] = 409.into();
+    }
+    Ok(response)
 }
 
 /// Serialize a batch of [`DelegationTaskReport`]s into a `{ "tasks": [..] }`
@@ -2989,6 +3136,49 @@ mod tests {
         let resp: BrokerResponse = read_frame(&mut client).await.unwrap();
         server_task.await.unwrap();
         assert_eq!(resp.outcome["status"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn tool_capability_subscription_reports_revocation_even_when_tools_were_already_off() {
+        let tokens = Arc::new(TokenRegistry::default());
+        tokens
+            .register(
+                "subscriber".into(),
+                TokenEntry {
+                    agent_hosts_tools: false,
+                    parent_connection_id: "p1".into(),
+                    working_dir: PathBuf::from("/tmp"),
+                },
+            )
+            .await;
+        let listener = make_listener(
+            make_broker(Arc::new(MockSpawner::new())).await,
+            tokens.clone(),
+            Some(1),
+        );
+        let (mut client, mut server) = duplex(8 * 1024);
+        let server_task = tokio::spawn(async move {
+            listener.serve_one(&mut server).await.unwrap();
+        });
+        write_frame(
+            &mut client,
+            &BrokerMessage::ToolCapabilities(BrokerToolCapabilitiesRequest {
+                token: "subscriber".into(),
+                known: Some(ToolCapabilities::default()),
+            }),
+        )
+        .await
+        .unwrap();
+        tokens.revoke("subscriber").await;
+        let response: BrokerResponse = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut client),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.outcome["revoked"], true);
+        server_task.await.unwrap();
     }
 
     #[tokio::test]

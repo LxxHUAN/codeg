@@ -600,6 +600,7 @@ async fn change(
     update(&tx, run, &outbox).await?;
     tx.commit().await.map_err(database)?;
     if changed {
+        crate::acp::delegation::listener::notify_tools_changed();
         notify(&runtime.emitter, &room_id);
     }
     Ok(receipt)

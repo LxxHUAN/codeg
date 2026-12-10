@@ -12,6 +12,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { useConnection } from "@/hooks/use-connection"
+import { useDelegationFeatureDrift } from "@/hooks/use-delegation-feature-drift"
+import { isConnectionBusy } from "@/lib/connection-teardown"
 import { cn } from "@/lib/utils"
 
 /**
@@ -37,10 +39,14 @@ import { cn } from "@/lib/utils"
  */
 export function SessionConfigStaleBanner({
   contextKey,
+  visible = true,
 }: {
   contextKey: string
+  visible?: boolean
 }) {
   const t = useTranslations("Folder.chat.configStale")
+  const tParallel = useTranslations("DelegationParallel")
+  const connection = useConnection(contextKey)
   const {
     configStale,
     configStaleKind,
@@ -50,24 +56,45 @@ export function SessionConfigStaleBanner({
     status,
     reapplyConfig,
     dismissConfigStale,
-  } = useConnection(contextKey)
+  } = connection
   // Our own "reconnect in flight" flag. Kept distinct from the connection's
   // `connecting` status because `reapplyConfig` briefly disconnects first.
   const [reconnecting, setReconnecting] = useState(false)
+  const [dismissed, setDismissed] = useState<string | null>(null)
+  const drift = useDelegationFeatureDrift(
+    visible &&
+      !isViewer &&
+      !isDelegationChild &&
+      (status === "connected" || status === "prompting")
+      ? connection.connectionId
+      : null
+  )
+  const featureKey = drift && JSON.stringify([connection.connectionId, drift])
+  const featureStale = featureKey !== null && featureKey !== dismissed
 
   // Owners only: viewers and delegation children don't own the backend process,
   // so "reconnect to apply" isn't theirs to do.
-  if (!configStale || configStaleDismissed || isViewer || isDelegationChild)
+  if (
+    (!featureStale && (!configStale || configStaleDismissed)) ||
+    isViewer ||
+    isDelegationChild
+  )
     return null
 
-  const turnInFlight = status === "prompting"
+  const turnInFlight = featureStale
+    ? isConnectionBusy(connection)
+    : status === "prompting"
   // Spinner while our reconnect is in flight OR the connection is
   // (re)establishing — `connecting` covers the reconnect `reapplyConfig` fires.
   const busy = reconnecting || status === "connecting"
-  const actionDisabled = turnInFlight || busy
+  const actionDisabled =
+    turnInFlight ||
+    busy ||
+    (featureStale && (status !== "connected" || !connection.sessionId))
 
-  const title =
-    configStaleKind === "model_provider"
+  const title = featureStale
+    ? tParallel("reconnect")
+    : configStaleKind === "model_provider"
       ? t("modelProviderTitle")
       : t("agentConfigTitle")
 
@@ -75,8 +102,9 @@ export function SessionConfigStaleBanner({
     if (actionDisabled) return
     setReconnecting(true)
     try {
-      const reconnected = await reapplyConfig()
+      const reconnected = await reapplyConfig(featureStale)
       if (reconnected) toast.success(t("applied"))
+      else if (featureStale) toast.info(tParallel("idleReconnect"))
       // else: no-op (connection vanished mid-click, viewer/child) — say nothing.
     } catch {
       // Nothing to add here: a failed reconnect is published by `connect()`
@@ -98,7 +126,7 @@ export function SessionConfigStaleBanner({
           <div className="min-w-0 leading-snug">
             <span className="font-medium">{title}</span>{" "}
             <span className="text-amber-700/80 dark:text-amber-300/80">
-              {t("description")}
+              {featureStale ? tParallel("idleReconnect") : t("description")}
             </span>
           </div>
         </div>
@@ -134,7 +162,9 @@ export function SessionConfigStaleBanner({
             size="icon"
             variant="ghost"
             className="h-6 w-6 shrink-0 text-amber-700/70 hover:bg-amber-500/20 hover:text-amber-800 dark:text-amber-300/70 dark:hover:text-amber-200"
-            onClick={dismissConfigStale}
+            onClick={() =>
+              featureStale ? setDismissed(featureKey) : dismissConfigStale()
+            }
             aria-label={t("dismiss")}
           >
             <X className="h-3.5 w-3.5" />

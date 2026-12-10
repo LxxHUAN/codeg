@@ -159,7 +159,7 @@ export interface UseConnectionReturn {
   /** Restart the session (disconnect + resume same sessionId) so it picks up
    *  current agent/model settings. Returns `true` if it actually restarted,
    *  `false` on a no-op (viewer / delegation child / no connection). */
-  reapplyConfig: () => Promise<boolean>
+  reapplyConfig: (onlyIfIdle?: boolean) => Promise<boolean>
   /** Dismiss the stale banner for the current drift without restarting. */
   dismissConfigStale: () => void
   sendPrompt: (
@@ -439,7 +439,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   )
 
   const reapplyConfig = useCallback(
-    () => actions.reapplyConfig(contextKey),
+    (onlyIfIdle?: boolean) => actions.reapplyConfig(contextKey, onlyIfIdle),
     [actions, contextKey]
   )
 

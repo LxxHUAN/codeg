@@ -37,6 +37,7 @@ import type {
 import { randomUUID } from "@/lib/utils"
 import { CollabWikiPanel } from "./collab-wiki-panel"
 import { GroupChatComposer } from "./group-chat-composer"
+import { GroupChatDelegationReconnect } from "./group-chat-delegation-reconnect"
 import { localizeGroupChatBindingError } from "./group-chat-binding-errors"
 import { GroupChatMemberPrompts } from "./group-chat-member-prompts"
 import {
@@ -544,6 +545,16 @@ export function GroupChatWorkspace({
                       )?.name ?? receipt.targetMemberId,
                   }
                 )}
+                {receipt.reasonCode === "session_busy" &&
+                  roster.some(
+                    (member) =>
+                      member.id === receipt.targetMemberId &&
+                      member.agentType === "codex"
+                  ) &&
+                  " " +
+                    t(
+                      "Folder.chat.acpConnections.backendErrors.sessionLoadBusyCodex"
+                    )}
               </li>
             ))}
           </ul>
@@ -569,8 +580,22 @@ export function GroupChatWorkspace({
             </Button>
           </div>
         )}
+        {room.conversationId != null &&
+          !blindPrivate &&
+          !deleting &&
+          !rebinding && (
+            <GroupChatDelegationReconnect
+              key={cacheKey}
+              conversationId={room.conversationId}
+              agentType={room.lead.agentType}
+              busy={disabled}
+            />
+          )}
         <GroupChatComposer
           room={room}
+          onChooseWorkspace={
+            deleting || rebinding ? undefined : () => setProjectFolderOpen(true)
+          }
           ref={input}
           draftKey={key}
           selectedMemberIds={selectedMemberIds}

@@ -2721,7 +2721,7 @@ const ConversationTabView = memo(function ConversationTabView({
       getSentHistory={getSentHistory}
       topBanner={
         <>
-          <SessionConfigStaleBanner contextKey={tabId} />
+          <SessionConfigStaleBanner contextKey={tabId} visible={isVisible} />
           {selectedAgent === "workbuddy" && (
             <WorkBuddyConnectionBanner contextKey={tabId} />
           )}

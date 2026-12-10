@@ -2666,6 +2666,14 @@ impl PersonalAgentEngine {
         reason: SegmentReason,
         previous: Option<&segment_entity::Model>,
     ) -> Result<segment_entity::Model, String> {
+        let handoff_sources = match previous {
+            Some(segment) => {
+                super::history::delegation_handoff_sources(&self.db.conn, segment.id, self.bot().await)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            None => Vec::new(),
+        };
         let snapshot = serde_json::to_string(config).map_err(|e| e.to_string())?;
         let seg = svc::create_segment(
             &self.db.conn,
@@ -2696,6 +2704,7 @@ impl PersonalAgentEngine {
                 "agent_type": config.agent_type,
                 "agent": config.label_snapshot.agent,
                 "previous_agent": previous_agent,
+                "handoff_sources": handoff_sources,
                 "options": config.label_snapshot.options,
             }),
         )
@@ -4074,7 +4083,7 @@ impl PersonalAgentEngine {
         )
         .await
         .unwrap_or_default();
-        let recent: Vec<RecentLine> = recent_rows
+        let mut recent: Vec<RecentLine> = recent_rows
             .into_iter()
             // The messages this very delivery carries are in it already.
             .filter(|r| !(r.kind == TimelineKind::Owner && r.status == Some(OwnerStatus::Queued)))
@@ -4105,6 +4114,11 @@ impl PersonalAgentEngine {
                 },
             })
             .collect();
+        if seg.seq > 1 {
+            if let Some(line) = super::history::segment_handoff_line(&self.db.conn, seg.id).await {
+                recent.insert(0, line);
+            }
+        }
         // What it works with when it does a thing itself, in words.
         let own_work = self.work_snapshot().await.ok().map(|w| work_words(&w));
         let previous = svc::list_segments(&self.db.conn, self.bot().await)

@@ -10,16 +10,14 @@
  * recognise a third-party MCP server.
  */
 
+import { delegationLaunchToolName } from "@/lib/adapters/tool-kind-classifier"
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
 import { parseBackgroundLaunch } from "@/lib/background-task"
 import { CODEX_SCRIPT_TOOL_NAME } from "@/lib/codex-code-mode"
 import { isCodegMcpWorkbenchTool } from "@/lib/codeg-mcp-tool"
 import { COLLAB_AGENT_TOOL_NAME } from "@/lib/collab-tool"
 import { isContextCompactionMeta } from "@/lib/context-compaction"
-import {
-  isCodeModeDelegationCall,
-  isDelegateToAgentToolName,
-} from "@/lib/delegation-card"
+import { isCodeModeDelegationCall } from "@/lib/delegation-card"
 import {
   extractAnnouncedSessionId,
   isShellSessionToolName,
@@ -163,7 +161,7 @@ export function toolStepKind(part: AdaptedToolCallPart): ToolStepKind {
     case "skill":
       return "skill"
   }
-  if (isDelegateToAgentToolName(name)) {
+  if (delegationLaunchToolName(name)) {
     return part.toolCallId ? "delegation" : "generic"
   }
   if (name === "resume_delegation") {

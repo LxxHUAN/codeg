@@ -1930,6 +1930,9 @@ pub struct ConnectionInfo {
     pub id: String,
     pub agent_type: crate::models::agent::AgentType,
     pub status: ConnectionStatus,
+    pub connection_features_rev: Option<String>,
+    pub delegation_enabled: bool,
+    pub delegation_tools_supported: bool,
 }
 
 /// The live connection currently bound to a conversation, returned by

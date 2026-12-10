@@ -21,11 +21,16 @@ use std::path::PathBuf;
 #[cfg(any(test, feature = "tauri-runtime"))]
 use std::sync::Arc;
 
-use sea_orm::DatabaseConnection;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::acp::delegation::broker::{DelegationBroker, DelegationConfig};
 use crate::acp::delegation::types::AgentDelegationDefaults;
+use crate::acp::delegation::workspace_lease::{
+    ParallelPolicy, PARALLEL_MODE_KEY, PARALLEL_POLICY_KEY,
+};
 use crate::app_error::AppCommandError;
 use crate::db::service::app_metadata_service;
 use crate::models::AgentType;
@@ -39,6 +44,8 @@ pub const KEY_DELEGATION_DEPTH: &str = "delegation.depth_limit";
 pub const KEY_DELEGATION_AGENT_DEFAULTS: &str = "delegation.agent_defaults";
 /// Per-parent completed-result cache budget, in MB. `0` = unlimited.
 pub const KEY_DELEGATION_COMPLETED_CACHE_MB: &str = "delegation.completed_cache_max_mb";
+pub(crate) const FOLLOWUP_TOOLS_KEY: &str = "delegation_followup_tools";
+const DESIRED_FEATURES_REV_KEY: &str = "delegation.desired_features_rev";
 
 pub const DEPTH_MIN: u32 = 1;
 pub const DEPTH_MAX: u32 = 8;
@@ -114,6 +121,85 @@ impl DelegationSettings {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationPreferences {
+    #[serde(flatten)]
+    settings: DelegationSettings,
+    parallel_mode_enabled: bool,
+    parallel_policy: ParallelPolicy,
+    followup_tools_enabled: bool,
+    desired_features_rev: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DelegationSettingsPatch {
+    pub enabled: Option<bool>,
+    depth_limit: Option<u32>,
+    agent_defaults: Option<BTreeMap<AgentType, AgentDelegationDefaults>>,
+    completed_cache_max_mb: Option<u32>,
+    #[serde(rename = "parallelModeEnabled")]
+    parallel_mode_enabled: Option<bool>,
+    #[serde(rename = "parallelPolicy")]
+    parallel_policy: Option<ParallelPolicy>,
+    #[serde(rename = "followupToolsEnabled")]
+    followup_tools_enabled: Option<bool>,
+}
+
+pub(crate) async fn delegation_features(
+    conn: &impl ConnectionTrait,
+) -> Result<(Option<bool>, bool, u64), AppCommandError> {
+    use crate::db::entities::app_metadata::{Column, Entity};
+    let rows = Entity::find()
+        .filter(Column::Key.is_in([
+            KEY_DELEGATION_ENABLED,
+            FOLLOWUP_TOOLS_KEY,
+            DESIRED_FEATURES_REV_KEY,
+        ]))
+        .filter(Column::DeletedAt.is_null())
+        .all(conn)
+        .await
+        .map_err(crate::db::error::DbError::from)?;
+    let mut enabled = None;
+    let mut followup = false;
+    let mut rev = 0;
+    for row in rows {
+        match row.key.as_str() {
+            KEY_DELEGATION_ENABLED => enabled = Some(row.value == "true"),
+            FOLLOWUP_TOOLS_KEY => followup = row.value == "true",
+            DESIRED_FEATURES_REV_KEY => rev = row.value.parse().unwrap_or_default(),
+            _ => {}
+        }
+    }
+    Ok((enabled, followup, rev))
+}
+
+pub async fn load_delegation_preferences(conn: &DatabaseConnection) -> DelegationPreferences {
+    let (enabled, followup_tools_enabled, rev) =
+        delegation_features(conn).await.unwrap_or_default();
+    let parallel_mode_enabled = app_metadata_service::get_value(conn, PARALLEL_MODE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true");
+    let parallel_policy = app_metadata_service::get_value(conn, PARALLEL_POLICY_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut settings = load_delegation_settings(conn).await;
+    settings.enabled = enabled.unwrap_or_default();
+    DelegationPreferences {
+        settings,
+        parallel_mode_enabled,
+        parallel_policy,
+        followup_tools_enabled,
+        desired_features_rev: rev.to_string(),
+    }
+}
+
 /// Read all persisted keys from `app_metadata`, falling back to defaults
 /// for any missing or malformed value. Never errors hard — corrupt
 /// persistence is treated as "no preference yet."
@@ -179,57 +265,114 @@ pub async fn set_delegation_enabled_core(
     emitter: &EventEmitter,
     enabled: bool,
 ) -> Result<DelegationSettings, AppCommandError> {
-    let _guard = DELEGATION_WRITE_LOCK.lock().await;
-    app_metadata_service::upsert_value(conn, KEY_DELEGATION_ENABLED, &enabled.to_string())
-        .await
-        .map_err(AppCommandError::from)?;
-    let settings = load_delegation_settings(conn).await;
-    broker.set_config(settings.clone().into_broker_config()).await;
-    emit_event(emitter, DELEGATION_SETTINGS_CHANGED_EVENT, &settings);
-    Ok(settings)
+    let patch = DelegationSettingsPatch {
+        enabled: Some(enabled),
+        ..Default::default()
+    };
+    Ok(patch_delegation_settings(conn, broker, emitter, patch)
+        .await?
+        .settings)
 }
 
 /// Persist + apply. Used by both the Tauri command and the HTTP handler so
 /// the clamp / re-apply chain is in exactly one place.
+#[cfg(test)]
 pub async fn set_delegation_settings_core(
     conn: &DatabaseConnection,
     broker: &DelegationBroker,
     emitter: &EventEmitter,
     desired: DelegationSettings,
 ) -> Result<DelegationSettings, AppCommandError> {
+    let patch = DelegationSettingsPatch {
+        enabled: Some(desired.enabled),
+        depth_limit: Some(desired.depth_limit),
+        agent_defaults: Some(desired.agent_defaults),
+        completed_cache_max_mb: Some(desired.completed_cache_max_mb),
+        ..Default::default()
+    };
+    Ok(patch_delegation_settings(conn, broker, emitter, patch)
+        .await?
+        .settings)
+}
+
+pub async fn patch_delegation_settings(
+    conn: &DatabaseConnection,
+    broker: &DelegationBroker,
+    emitter: &EventEmitter,
+    patch: DelegationSettingsPatch,
+) -> Result<DelegationPreferences, AppCommandError> {
     let _guard = DELEGATION_WRITE_LOCK.lock().await;
-    let clamped = desired.clamped();
-    app_metadata_service::upsert_value(conn, KEY_DELEGATION_ENABLED, &clamped.enabled.to_string())
-        .await
-        .map_err(AppCommandError::from)?;
-    app_metadata_service::upsert_value(
-        conn,
-        KEY_DELEGATION_DEPTH,
-        &clamped.depth_limit.to_string(),
+    let to_db_error =
+        |error: sea_orm::DbErr| AppCommandError::from(crate::db::error::DbError::from(error));
+    let tx = conn.begin().await.map_err(to_db_error)?;
+    // Take the writer slot before comparing revisions across Desktop and Web.
+    tx.execute_unprepared(
+        "UPDATE app_metadata SET value=value WHERE key='delegation.desired_features_rev'",
     )
     .await
-    .map_err(AppCommandError::from)?;
-    app_metadata_service::upsert_value(
-        conn,
-        KEY_DELEGATION_COMPLETED_CACHE_MB,
-        &clamped.completed_cache_max_mb.to_string(),
-    )
-    .await
-    .map_err(AppCommandError::from)?;
-    // Whole-blob replace semantics: save mirrors what the UI sent. Empty map
-    // serializes to "{}" — still write it so a user can clear all overrides
-    // back to the agent defaults.
-    let agent_defaults_json = serde_json::to_string(&clamped.agent_defaults).map_err(|e| {
-        AppCommandError::configuration_invalid(format!("serialize agent_defaults: {e}"))
-    })?;
-    app_metadata_service::upsert_value(conn, KEY_DELEGATION_AGENT_DEFAULTS, &agent_defaults_json)
-        .await
-        .map_err(AppCommandError::from)?;
+    .map_err(to_db_error)?;
+    let (enabled, followup, rev) = delegation_features(&tx).await?;
+    let feature_changed = patch
+        .enabled
+        .is_some_and(|value| enabled.unwrap_or_default() != value)
+        || patch
+            .followup_tools_enabled
+            .is_some_and(|value| followup != value);
+    let defaults = patch
+        .agent_defaults
+        .map(|mut defaults| {
+            defaults.retain(|_, value| !value.is_empty());
+            serde_json::to_string(&defaults)
+        })
+        .transpose()
+        .map_err(|e| AppCommandError::configuration_invalid(e.to_string()))?;
+    let parallel_policy = patch
+        .parallel_policy
+        .map(|mut policy| {
+            policy.max_parallel = policy.max_parallel.clamp(1, 8);
+            serde_json::to_string(&policy)
+        })
+        .transpose()
+        .map_err(|e| AppCommandError::configuration_invalid(e.to_string()))?;
+    for (key, value) in [
+        (KEY_DELEGATION_ENABLED, patch.enabled.map(|v| v.to_string())),
+        (
+            KEY_DELEGATION_DEPTH,
+            patch
+                .depth_limit
+                .map(|v| v.clamp(DEPTH_MIN, DEPTH_MAX).to_string()),
+        ),
+        (KEY_DELEGATION_AGENT_DEFAULTS, defaults),
+        (
+            KEY_DELEGATION_COMPLETED_CACHE_MB,
+            patch.completed_cache_max_mb.map(|v| v.to_string()),
+        ),
+        (
+            PARALLEL_MODE_KEY,
+            patch.parallel_mode_enabled.map(|v| v.to_string()),
+        ),
+        (PARALLEL_POLICY_KEY, parallel_policy),
+        (
+            FOLLOWUP_TOOLS_KEY,
+            patch.followup_tools_enabled.map(|v| v.to_string()),
+        ),
+        (
+            DESIRED_FEATURES_REV_KEY,
+            feature_changed.then(|| rev.saturating_add(1).to_string()),
+        ),
+    ] {
+        if let Some(value) = value {
+            app_metadata_service::upsert_value(&tx, key, &value).await?;
+        }
+    }
+    tx.commit().await.map_err(to_db_error)?;
+    let saved = load_delegation_preferences(conn).await;
     broker
-        .set_config(clamped.clone().into_broker_config())
+        .set_config(saved.settings.clone().into_broker_config())
         .await;
-    emit_event(emitter, DELEGATION_SETTINGS_CHANGED_EVENT, &clamped);
-    Ok(clamped)
+    crate::acp::delegation::listener::notify_tools_changed();
+    emit_event(emitter, DELEGATION_SETTINGS_CHANGED_EVENT, &saved);
+    Ok(saved)
 }
 
 // -------- Tauri commands -----------------------------------------------------
@@ -237,10 +380,10 @@ pub async fn set_delegation_settings_core(
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn get_delegation_settings(
     #[cfg(feature = "tauri-runtime")] db: tauri::State<'_, crate::db::AppDatabase>,
-) -> Result<DelegationSettings, AppCommandError> {
+) -> Result<DelegationPreferences, AppCommandError> {
     #[cfg(feature = "tauri-runtime")]
     {
-        Ok(load_delegation_settings(&db.conn).await)
+        Ok(load_delegation_preferences(&db.conn).await)
     }
     #[cfg(not(feature = "tauri-runtime"))]
     {
@@ -254,14 +397,14 @@ pub async fn set_delegation_settings(
     #[cfg(feature = "tauri-runtime")] app: tauri::AppHandle,
     #[cfg(feature = "tauri-runtime")] db: tauri::State<'_, crate::db::AppDatabase>,
     #[cfg(feature = "tauri-runtime")] broker: tauri::State<'_, Arc<DelegationBroker>>,
-    settings: DelegationSettings,
-) -> Result<DelegationSettings, AppCommandError> {
+    settings: DelegationSettingsPatch,
+) -> Result<DelegationPreferences, AppCommandError> {
     #[cfg(feature = "tauri-runtime")]
     {
         // `app.emit` fans out to every window, so the status-bar popover's
         // switch converges with this save.
         let emitter = EventEmitter::from_app(&app);
-        set_delegation_settings_core(&db.conn, broker.inner(), &emitter, settings).await
+        patch_delegation_settings(&db.conn, broker.inner(), &emitter, settings).await
     }
     #[cfg(not(feature = "tauri-runtime"))]
     {
@@ -310,6 +453,54 @@ mod tests {
         let settings = load_delegation_settings(&db.conn).await;
         assert!(!settings.enabled);
         assert_eq!(settings.depth_limit, 1);
+    }
+
+    #[tokio::test]
+    async fn partial_parallel_save_preserves_tool_revision_and_peer_uses_authority() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let broker = make_broker();
+        let peer =
+            make_broker().with_ledger(crate::acp::delegation::ledger::DelegationLedger::new(
+                db.conn.clone(),
+                dir.path().to_path_buf(),
+            ));
+        let original = load_delegation_preferences(&db.conn).await;
+        assert!(!original.parallel_mode_enabled);
+        assert!(!original.followup_tools_enabled);
+        assert_eq!(original.parallel_policy.max_parallel, 2);
+        assert_eq!(original.desired_features_rev, "0");
+        assert!(!peer.config_snapshot().await.enabled);
+        set_delegation_enabled_core(&db.conn, &broker, &EventEmitter::Noop, true)
+            .await
+            .unwrap();
+        assert!(peer.config_snapshot().await.enabled);
+        let saved = patch_delegation_settings(
+            &db.conn,
+            &broker,
+            &EventEmitter::Noop,
+            serde_json::from_value(serde_json::json!({
+                "parallelModeEnabled": true,
+                "parallelPolicy": { "mode": "parallel", "maxParallel": 99, "allowSameAgent": true },
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(saved.parallel_mode_enabled);
+        assert_eq!(saved.parallel_policy.max_parallel, 8);
+        assert_eq!(saved.desired_features_rev, "1");
+        assert!(saved.settings.enabled);
+        set_delegation_enabled_core(&db.conn, &broker, &EventEmitter::Noop, false)
+            .await
+            .unwrap();
+        assert!(!peer.config_snapshot().await.enabled);
+        assert_eq!(
+            load_delegation_preferences(&db.conn)
+                .await
+                .desired_features_rev,
+            "2"
+        );
     }
 
     #[tokio::test]

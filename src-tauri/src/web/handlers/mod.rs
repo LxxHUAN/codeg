@@ -18,7 +18,7 @@ pub mod conversation_tags;
 pub mod conversations;
 pub mod custom_skills;
 pub mod delegation;
-mod error;
+pub(crate) mod error;
 pub mod event_metrics;
 pub mod experts;
 pub mod feedback;

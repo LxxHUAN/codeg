@@ -152,6 +152,54 @@ async fn switching_the_brain_marks_the_open_segment_for_replacement() {
 }
 
 #[tokio::test]
+async fn delegation_handoff_keeps_the_old_dispatch_turn_and_excludes_unrelated_sessions() {
+    use crate::db::entities::delegation_task;
+    use crate::db::test_helpers::{seed_conversation, seed_folder};
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (engine, _tmp) = configured().await;
+    let db = &engine.db;
+    let bot = engine.bot().await;
+    let segment = svc::create_segment(&db.conn, bot, "codex", "{}".into(), SegmentReason::First)
+        .await.unwrap();
+    let folder = seed_folder(db, "/delegation-handoff").await;
+    let work = seed_conversation(db, folder, AgentType::Codex).await;
+    let unrelated = seed_conversation(db, folder, AgentType::Codex).await;
+    let dispatch = session_dispatch(&engine, DispatchState::Running, "source").await;
+    svc::update_dispatch(&db.conn, dispatch, None, DispatchWrite {
+        conversation_id: Some(work),
+        ..Default::default()
+    }).await.unwrap();
+    let mut card = svc::NewRow::new(TimelineKind::Dispatch, "handoff test");
+    card.dispatch_id = Some(dispatch);
+    card.segment_id = Some(segment.id);
+    svc::insert_row(&db.conn, bot, card).await.unwrap();
+    for (id, conversation_id) in [("mine", work), ("other", unrelated)] {
+        let now = chrono::Utc::now().to_rfc3339();
+        delegation_task::ActiveModel {
+            task_id: Set(id.into()),
+            parent_conversation_id: Set(conversation_id),
+            parent_turn_key: Set("connection:turn:5".into()),
+            parent_tool_use_id: Set(Some("call".into())),
+            agent_type: Set("codex".into()),
+            root_task_id: Set(id.into()),
+            status: Set("completed".into()),
+            created_at: Set(now.clone()),
+            updated_at: Set(now),
+            ..Default::default()
+        }.insert(&db.conn).await.unwrap();
+    }
+    let sources = super::history::delegation_handoff_sources(&db.conn, segment.id, bot)
+        .await.unwrap();
+    assert_eq!(sources, vec![serde_json::json!({
+        "conversation_id": work, "turn_key": "connection:turn:5", "task_id": "mine",
+        "tool_use_id": "call", "agent_type": "codex"
+    })]);
+    assert!(super::history::delegation_handoff_sources(&db.conn, segment.id, bot + 1)
+        .await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_interrupted_delivery_offers_its_messages_again_and_puts_events_back_once() {
     let (engine, _tmp) = configured().await;
     let config = serde_json::to_string(&brain(AgentType::ClaudeCode)).unwrap();

@@ -714,6 +714,19 @@ describe("normalizeToolName collapses delegate_to_agent across hosts", () => {
       "delegate_to_agent"
     )
   })
+
+  it.each(["continue_delegation", "retry_delegation"])(
+    "preserves the %s identity in history and live calls with task_id input",
+    (tool) => {
+      expect(normalizeToolName(`codeg-mcp/${tool}`)).toBe(tool)
+      expect(
+        inferLiveToolName({
+          title: `mcp__codeg-mcp__${tool}`,
+          rawInput: JSON.stringify({ task_id: "old" }),
+        })
+      ).toBe(tool)
+    }
+  )
 })
 
 describe("codex view_image", () => {

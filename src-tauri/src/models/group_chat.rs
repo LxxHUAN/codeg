@@ -193,6 +193,8 @@ pub struct GroupChatTimelineMessage {
     pub artifact_ref: Option<String>,
     pub task_id: Option<String>,
     pub client_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<String>,
     pub created_at: String,
     pub published_at: Option<String>,
 }

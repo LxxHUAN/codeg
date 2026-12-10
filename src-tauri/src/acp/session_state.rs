@@ -310,6 +310,8 @@ pub struct SessionState {
     /// Keep the room send lease visible to other processes while a group
     /// turn's reported child or background work still uses the old cwd.
     pub(crate) group_chat_activity: Option<crate::acp::prompt_receipt::PromptReceipt>,
+    pub(crate) delegation_post_grant: Option<Arc<crate::group_chat::timeline::DelegationPostGrant>>,
+    pub(crate) group_chat_grant_deltas: [crate::group_chat::timeline::GrantDeltaRedactor; 2],
     /// Highest completed turn inspected by the running transcript watcher.
     pub(crate) group_chat_background_scan: Option<u64>,
 
@@ -672,6 +674,9 @@ pub struct SessionState {
     /// would just be told to route through something it cannot call. Backend-only
     /// and fixed for the connection's lifetime.
     pub delegation_enabled: bool,
+    pub connection_features_rev: Option<String>,
+    pub delegation_tools_supported: bool,
+    pub(crate) strict_delegation_load: bool,
 
     /// Whether the `check_user_feedback` MCP tool was exposed to THIS agent at
     /// launch (the `feedback` feature was on when its companion was injected).
@@ -888,6 +893,10 @@ pub struct SessionState {
     /// serialized: backend-internal, like `turn_in_flight`.
     pub agent_initiated_turn: bool,
 
+    /// The idle-release gate has removed or committed to removing this
+    /// connection. Set under the same state write lock as an autonomous start.
+    pub(crate) idle_release_claimed: bool,
+
     /// How many `TurnComplete`s this connection has applied — the turn's
     /// IDENTITY, paired with `turn_in_flight`. `turn_in_flight` alone only says
     /// "some turn is running"; a caller that admitted itself against turn N and
@@ -1077,6 +1086,8 @@ impl SessionState {
             pending_todo_turn: None,
             group_prompt_in_flight: false,
             group_chat_activity: None,
+            delegation_post_grant: None,
+            group_chat_grant_deltas: Default::default(),
             group_chat_background_scan: None,
             pending_question: None,
             pending_plan_approval: None,
@@ -1129,6 +1140,9 @@ impl SessionState {
             recent_events: RecentEventsBuffer::new(),
             delegation_token: None,
             delegation_enabled: false,
+            connection_features_rev: None,
+            delegation_tools_supported: false,
+            strict_delegation_load: false,
             feedback_tool_available: false,
             result_tool_available: false,
             antigravity_answered_interactions: BTreeSet::new(),
@@ -1154,6 +1168,7 @@ impl SessionState {
             pending_user_message_started_at: None,
             turn_in_flight: false,
             agent_initiated_turn: false,
+            idle_release_claimed: false,
             turns_completed: 0,
             turn_file_jobs: Vec::new(),
             last_turn_ended_abnormally: false,
@@ -2362,7 +2377,7 @@ impl SessionState {
     /// (a late frame of the turn before), which no client rendered, and would
     /// otherwise open this turn's snapshot and its captured result.
     pub fn begin_agent_initiated_turn(&mut self) -> bool {
-        if self.turn_in_flight {
+        if self.turn_in_flight || self.idle_release_claimed {
             return false;
         }
         self.agent_initiated_turn = true;

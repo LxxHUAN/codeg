@@ -1,8 +1,8 @@
+import { delegationLaunchToolName } from "@/lib/adapters/tool-kind-classifier"
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
 import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
 import {
   isCodeModeDelegationCall,
-  isDelegateToAgentToolName,
   parseDelegationMeta,
 } from "@/lib/delegation-card"
 import { normalizeSlashPath } from "@/lib/file-path-display"
@@ -125,7 +125,7 @@ function outlineTurnSubAgents(
     // so the call is known by its input, not its name (as in the window).
     const name = normalizeToolName(block.tool_name)
     if (
-      !isDelegateToAgentToolName(name) &&
+      !delegationLaunchToolName(name) &&
       !isCodeModeDelegationCall(name, block.input_preview)
     ) {
       continue

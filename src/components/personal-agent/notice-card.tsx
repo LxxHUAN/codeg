@@ -41,7 +41,7 @@
  * which can be run again.
  */
 
-import { useRef, useState } from "react"
+import { useCallback, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   ArrowLeftRight,
@@ -65,7 +65,13 @@ import {
 import { SyncedSpinner } from "@/components/ui/synced-spinner"
 import { Button } from "@/components/ui/button"
 import { useBotId, usePersonalAgent } from "@/contexts/personal-agent-context"
-import { personalAgentNoticeAct } from "@/lib/api"
+import { getFolderConversation, personalAgentNoticeAct } from "@/lib/api"
+import {
+  handoffSources,
+  selectDelegationHandoffTurn,
+  type DelegationHandoffSource,
+} from "@/lib/delegation-card"
+import { SubAgentSessionDialog } from "@/components/message/sub-agent-session-dialog"
 import { isBotTab, type PersonalAgentPage } from "@/lib/personal-agent-open"
 import type {
   BotFace,
@@ -273,6 +279,7 @@ function RosterFace({ botId, size = 24 }: { botId: number; size?: number }) {
 const QUOTED = "border-s-2 border-border ps-3"
 
 export function NoticeCard({ item }: { item: NoticeItem }) {
+  if (item.row.kind === "marker") return <DelegationHandoffCard item={item} />
   const kind = str(item.row.data, "notice")
   if (kind === "proposal" || kind === "uncertain") {
     return <ActionCard item={item} uncertain={kind === "uncertain"} />
@@ -319,6 +326,62 @@ export function NoticeCard({ item }: { item: NoticeItem }) {
   if (kind === "plan") return <PlanCard item={item} />
   if (kind === "check") return <CheckCard item={item} />
   return null
+}
+
+function DelegationHandoffCard({ item }: { item: NoticeItem }) {
+  const t = useTranslations("DelegationParallel")
+  const [source, setSource] = useState<DelegationHandoffSource | null>(null)
+  const sources = handoffSources(item.row.data)
+  const load = useCallback(async () => {
+    if (!source) return null
+    const detail = await getFolderConversation(source.conversation_id)
+    const snapshot = selectDelegationHandoffTurn(detail, source)
+    if (!snapshot) throw new Error(t("missingTurn"))
+    return snapshot
+  }, [source, t])
+  if (!sources.length) return null
+  const title = t("handoff")
+  return (
+    <MessageRow
+      rowId={item.row.id}
+      side="start"
+      gap={item.gap}
+      tail={item.tail}
+      roomy
+      actions={{ rowId: item.row.id, text: title, at: item.row.created_at }}
+    >
+      <CardMessage head={<strong>{title}</strong>}>
+        {sources.map((link) => (
+          <Button
+            key={link.task_id}
+            variant="ghost"
+            size="xs"
+            onClick={() => setSource(link)}
+          >
+            {t("openTurn", { task: link.task_id })}
+          </Button>
+        ))}
+      </CardMessage>
+      {source && (
+        <SubAgentSessionDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setSource(null)
+          }}
+          childConversationId={source.conversation_id}
+          childConnectionId={null}
+          loadSnapshot={load}
+          identity={{
+            agentType:
+              typeof source.agent_type === "string" ? source.agent_type : null,
+            assistantId: null,
+            assistantName: null,
+            botUid: null,
+          }}
+        />
+      )}
+    </MessageRow>
+  )
 }
 
 type Choice =

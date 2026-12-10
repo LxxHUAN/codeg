@@ -474,6 +474,7 @@ async fn workspace_lease_allows_one_child_of_the_foreground_parent() {
         .unwrap();
     let req = request(f.first, "parent", &repo, "first-child");
     let child = new_task(reserve(&f.ledger, &req, "parent:turn:0", WorkspaceAccess::Writable).await);
+    child.mark_running(f.second, Some("child:turn:0".into())).await.unwrap();
     let sibling = request(f.first, "parent", &repo, "sibling");
     let error = reserve(&f.ledger, &sibling, "parent:turn:0", WorkspaceAccess::Writable)
         .await
@@ -510,9 +511,10 @@ async fn workspace_lease_allows_one_child_of_the_foreground_parent() {
         .await
         .unwrap();
     let row = f.ledger.get(&child.id).await.unwrap().unwrap();
+    let host_tools = crate::acp::host_tools_policy::HostToolsPolicy::Agent;
     let error = f
         .ledger
-        .resume(&row, None, None, repo.clone(), WorkspaceAccess::Writable)
+        .resume(&row, None, None, repo.clone(), WorkspaceAccess::Writable, host_tools)
         .await
         .err()
         .unwrap();
@@ -524,11 +526,14 @@ async fn workspace_lease_allows_one_child_of_the_foreground_parent() {
     };
     let resumed = f
         .ledger
-        .resume(&row, Some(&turn), None, repo, WorkspaceAccess::Writable)
+        .resume(&row, Some(&turn), None, repo, WorkspaceAccess::Writable, host_tools)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(resumed.id, child.id);
+    let row = f.ledger.get(&resumed.id).await.unwrap().unwrap();
+    let spec: serde_json::Value = serde_json::from_str(row.task_spec_json.as_deref().unwrap()).unwrap();
+    assert_eq!(spec["attempt_host_tools_policies"]["2"], "agent");
     next.finish().await;
 }
 

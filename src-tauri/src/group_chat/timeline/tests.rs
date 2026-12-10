@@ -11,9 +11,14 @@ use tokio::sync::{mpsc, RwLock};
 pub(super) async fn fixture() -> (tempfile::TempDir, DatabaseConnection, GroupChatRoom) {
     let data = tempfile::tempdir().unwrap();
     let db = crate::db::test_helpers::fresh_in_memory_db().await;
-    let legacy = crate::group_chat::test_prompt_room(data.path(), None, None);
-    authority::ensure(&db.conn, data.path()).await.unwrap();
-    let mut room = authority::room(&db.conn, &legacy.id).await.unwrap();
+    let room = fixture_room(data.path(), &db.conn).await;
+    (data, db.conn, room)
+}
+
+pub(super) async fn fixture_room(data: &Path, db: &DatabaseConnection) -> GroupChatRoom {
+    let legacy = crate::group_chat::test_prompt_room(data, None, None);
+    authority::ensure(db, data).await.unwrap();
+    let mut room = authority::room(db, &legacy.id).await.unwrap();
     room.mode = GroupChatMode::Group;
     room.members = ["a", "b"]
         .into_iter()
@@ -24,7 +29,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, DatabaseConnection, GroupCh
             member
         })
         .collect();
-    let tx = room_run::begin_write(&db.conn, &room.id).await.unwrap();
+    let tx = room_run::begin_write(db, &room.id).await.unwrap();
     tx.execute(sql(
         "UPDATE group_chat_room_state SET config_json=? WHERE room_id=?",
         [
@@ -35,7 +40,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, DatabaseConnection, GroupCh
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    (data, db.conn, room)
+    room
 }
 
 pub(super) fn request(room: &GroupChatRoom, client: &str, blind: bool) -> GroupChatSendRequest {
@@ -178,6 +183,7 @@ async fn group_chat_timeline_blind_publication_and_cancel_share_sqlite_visibilit
                 task: None,
                 reply: Some(1),
                 key: json!(["final", index, "turn"]).to_string(),
+                proactive_hash: None,
                 after_blind_deadline: false,
             }
         )
@@ -252,6 +258,7 @@ async fn group_chat_timeline_blind_publication_and_cancel_share_sqlite_visibilit
             task: None,
             reply: Some(4),
             key: json!(["final", binding.conversation_id, "other"]).to_string(),
+            proactive_hash: None,
             after_blind_deadline: false,
         }
     )

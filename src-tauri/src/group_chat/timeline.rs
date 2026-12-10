@@ -284,6 +284,16 @@ fn message(m: messages::Model) -> GroupChatTimelineMessage {
     } else {
         None
     };
+    let post_id = if m.sender_kind == "member" {
+        serde_json::from_str::<(String, String, String)>(&m.idempotency_key)
+            .ok()
+            .filter(|(origin, sender, _)| {
+                origin == "mcp" && m.member_id.as_ref() == Some(sender)
+            })
+            .map(|(_, _, id)| id)
+    } else {
+        None
+    };
     GroupChatTimelineMessage {
         message_id: m.message_id,
         room_id: m.room_id,
@@ -305,6 +315,7 @@ fn message(m: messages::Model) -> GroupChatTimelineMessage {
         artifact_ref: m.artifact_ref,
         task_id: m.task_id,
         client_message_id,
+        post_id,
         created_at: m.created_at,
         published_at: m.published_at,
     }
@@ -314,6 +325,8 @@ fn delivery_query(room_id: &str, run_id: &str) -> sea_orm::Select<receipts::Enti
     receipts::Entity::find()
         .filter(receipts::Column::RoomId.eq(room_id))
         .filter(receipts::Column::RunId.eq(run_id))
+        // Delegation receipts authorize posts. The broker owns their turns.
+        .filter(receipts::Column::Origin.ne("delegation"))
 }
 
 pub(crate) async fn get_deliveries(
@@ -393,11 +406,13 @@ async fn attach_blocking_prompts(
             || snapshot.pending_plan_approval.is_some()
         {
             delivery.connection_id = Some(connection_id);
-            delivery.blocking_prompts = Some(json!({
+            let mut prompts = json!({
                 "pending_permission": snapshot.pending_permission,
                 "pending_question": snapshot.pending_question,
                 "pending_plan_approval": snapshot.pending_plan_approval,
-            }));
+            });
+            redact_grant_values(&mut prompts);
+            delivery.blocking_prompts = Some(prompts);
         }
     }
     Ok(())
@@ -924,17 +939,26 @@ pub(super) async fn remaining(
     room: &str,
     run: &str,
 ) -> Result<u64, AppCommandError> {
+    remaining_finals(conn, room, run, None).await
+}
+
+async fn remaining_finals(
+    conn: &impl ConnectionTrait,
+    room: &str,
+    run: &str,
+    member: Option<&str>,
+) -> Result<u64, AppCommandError> {
     let row = conn
         .query_one(sql(
             "SELECT COUNT(*) AS pending FROM room_delivery_receipt d
-         WHERE d.room_id=? AND d.run_id=? AND (
+         WHERE d.room_id=? AND d.run_id=? AND (? IS NULL OR d.target_member_id=?) AND (
              d.status IN ('queued','reserved','sending','running')
              OR (d.status='delivery_unknown' AND d.reason_code IN ('ack_timeout','response_unconfirmed'))
              OR (d.reason_code IS NOT 'blind_deadline' AND EXISTS (
                  SELECT 1 FROM delegation_workspace_lease l
                  WHERE l.lease_id=d.lease_ref AND l.released_at IS NULL))
          )",
-            [room.into(), run.into()],
+            [room.into(), run.into(), member.into(), member.into()],
         ))
         .await
         .map_err(db)?
@@ -979,6 +1003,7 @@ struct MemberPost<'a> {
     task: Option<&'a str>,
     reply: Option<i64>,
     key: String,
+    proactive_hash: Option<&'a str>,
     after_blind_deadline: bool,
 }
 
@@ -1012,15 +1037,19 @@ async fn insert_post(
         .count(tx)
         .await
         .map_err(db)?;
-    // Protect final replies from earlier delegated posts consuming their slots.
-    let outstanding = if post.task.is_some() {
-        remaining(tx, &post.room.id, &post.run.run_id).await?
+    // Reserve the final replies of admitted turns before allocating a mid-turn post.
+    let provisional = post.task.is_some() || post.proactive_hash.is_some();
+    let (outstanding, member_outstanding) = if provisional {
+        (
+            remaining(tx, &post.room.id, &post.run.run_id).await?,
+            remaining_finals(tx, &post.room.id, &post.run.run_id, Some(&post.speaker.id)).await?,
+        )
     } else {
-        0
+        (0, 0)
     };
     let limit = if count + outstanding >= post.run.max_posts as u64 {
         Some(("round_post_cap", AppErrorCode::RoomBudgetExhausted))
-    } else if per_member >= post.run.max_posts_per_member as u64 {
+    } else if per_member + member_outstanding >= post.run.max_posts_per_member as u64 {
         Some(("member_post_cap", AppErrorCode::RateLimited))
     } else {
         None
@@ -1044,7 +1073,7 @@ async fn insert_post(
         (Some(next_seq(tx, &post.room.id).await?), "public")
     };
     let ts = now();
-    let body = post.body;
+    let body = redact_turn_grants(post.body);
     messages::ActiveModel {
         message_id: Set(Uuid::new_v4().to_string()),
         room_id: Set(post.room.id.clone()),
@@ -1059,12 +1088,16 @@ async fn insert_post(
         ),
         agent_type: Set(Some(post.speaker.agent_type.clone())),
         kind: Set(post.kind.into()),
-        body_md: Set(body.into()),
+        body_md: Set(body.into_owned()),
         source_conversation_id: Set(post.source),
         source_turn_key: Set(post.turn.map(str::to_owned)),
         task_id: Set(post.task.map(str::to_owned)),
         reply_to_seq: Set(post.reply),
-        request_hash: Set(digest(&body)),
+        request_hash: Set(
+            post.proactive_hash
+                .map(str::to_owned)
+                .unwrap_or_else(|| digest(&post.body)),
+        ),
         idempotency_key: Set(post.key),
         created_at: Set(ts.clone()),
         published_at: Set((!private).then_some(ts)),
@@ -1176,6 +1209,19 @@ pub(crate) async fn finish_delegation(
     tx: &DatabaseTransaction,
     task: &delegation_task::Model,
 ) -> Result<Option<DelegationRoomPost>, AppCommandError> {
+    if task.room_id.is_some() {
+        tx.execute(sql(
+            "UPDATE room_delivery_receipt SET status=?, updated_at=?
+             WHERE receipt_id=? AND origin='delegation' AND status='running'",
+            [
+                task.status.as_str().into(),
+                now().into(),
+                delegation_post_receipt_id(&task.task_id, task.attempt_epoch).into(),
+            ],
+        ))
+        .await
+        .map_err(db)?;
+    }
     let (Some(room_id), Some(run_id), Some(body)) = (
         task.room_id.as_deref(),
         task.run_id.as_deref(),
@@ -1207,30 +1253,9 @@ pub(crate) async fn finish_delegation(
         return Ok(None);
     }
     let room = authority::room(tx, room_id).await?;
-    let origin = delivery_query(room_id, run_id)
-        .filter(receipts::Column::Origin.eq("lead"))
-        .one(tx)
-        .await
-        .map_err(db)?;
-    let Some(origin) = origin else {
+    let Some(origin) = delegation_origin(tx, &room, &run, task.parent_conversation_id).await? else {
         return Ok(None);
     };
-    if origin.binding_rev != anchor.binding_rev
-        || !members::Entity::find()
-            .filter(members::Column::RoomId.eq(room_id))
-            .filter(members::Column::MemberId.eq(&room.lead.id))
-            .filter(members::Column::ConversationId.eq(task.parent_conversation_id))
-            .filter(members::Column::RetiredAt.is_null())
-            .one(tx)
-            .await
-            .map_err(db)?
-            .is_some()
-    {
-        return Ok(None);
-    }
-    if room.mode == GroupChatMode::Team {
-        return Ok(None);
-    }
     let Some(speaker) = delegation_speaker(&room, run.round_no, task) else {
         tracing::info!(
             room_id,
@@ -1242,6 +1267,11 @@ pub(crate) async fn finish_delegation(
         );
         return Ok(None);
     };
+    if let (Some(child_id), Some(turn_key)) = (task.child_conversation_id, &task.child_turn_key) {
+        if delivery::post::same_turn_mcp_post(tx, room_id, &speaker.id, child_id, turn_key, body).await? {
+            return Ok(Some(DelegationRoomPost::Posted));
+        }
+    }
     let result = insert_post(
         tx,
         MemberPost {
@@ -1255,6 +1285,7 @@ pub(crate) async fn finish_delegation(
             task: Some(&task.task_id),
             reply: origin.trigger_seq,
             key: json!(["delegation", task.task_id]).to_string(),
+            proactive_hash: None,
             after_blind_deadline: false,
         },
     )
@@ -1263,6 +1294,39 @@ pub(crate) async fn finish_delegation(
         room_run::bump(tx, room_id).await?;
     }
     Ok(result)
+}
+
+fn delegation_post_receipt_id(task_id: &str, attempt: i64) -> String {
+    format!("delegation-post:{task_id}:{attempt}")
+}
+
+async fn delegation_origin(
+    conn: &impl ConnectionTrait,
+    room: &GroupChatRoom,
+    run: &runs::Model,
+    parent_id: i32,
+) -> Result<Option<receipts::Model>, AppCommandError> {
+    if room.mode != GroupChatMode::Group {
+        return Ok(None);
+    }
+    let origin = delivery_query(&room.id, &run.run_id)
+        .filter(receipts::Column::Origin.eq("lead"))
+        .filter(receipts::Column::BindingRev.eq(room.binding_rev))
+        .one(conn)
+        .await
+        .map_err(db)?;
+    if origin.is_none() {
+        return Ok(None);
+    }
+    let lead = members::Entity::find()
+        .filter(members::Column::RoomId.eq(&room.id))
+        .filter(members::Column::MemberId.eq(&room.lead.id))
+        .filter(members::Column::ConversationId.eq(parent_id))
+        .filter(members::Column::RetiredAt.is_null())
+        .one(conn)
+        .await
+        .map_err(db)?;
+    Ok(origin.filter(|_| lead.is_some()))
 }
 
 async fn authorize_transcript(
@@ -1439,6 +1503,7 @@ pub(crate) async fn read_legacy(
         })
         .unwrap_or(parsed.turns.len());
     parsed.turns.truncate(cutoff);
+    redact_grant_turns(&mut parsed.turns);
     summary.external_id = Some(eid);
     summary.message_count = crate::parsers::message_turn_count(&parsed.turns);
     Ok(Some(DbConversationDetail {
@@ -1525,12 +1590,13 @@ pub(crate) async fn read_message_session(
         .map_err(db)?
         .ok_or_else(|| AppCommandError::not_found("Group chat session not found"))?;
     authorize_transcript(&runtime, &source).await?;
-    let (detail, _) =
+    let (mut detail, _) =
         crate::commands::conversations::get_folder_conversation_core(&runtime.conn, cid).await?;
     unchanged(&authorized, &active(&runtime.conn, &room_id).await?)?;
     if visible_source(&runtime.conn, &room_id, &message_id).await? != Some(cid) {
         return Err(AppCommandError::not_found("Group chat session not found"));
     }
+    redact_grant_turns(&mut detail.turns);
     Ok(Some(detail))
 }
 
@@ -1604,6 +1670,10 @@ pub(crate) async fn delegation_body_private(
 }
 
 pub(crate) use delivery::{resume, DeliveryHook};
+pub(crate) use delivery::post::{
+    redact_grant_turns, redact_grant_values, redact_turn_grants, DelegationPostGrant,
+    GrantDeltaRedactor,
+};
 
 #[cfg(test)]
 mod tests;

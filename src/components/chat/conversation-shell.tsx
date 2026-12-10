@@ -25,6 +25,7 @@ import type {
 } from "@/contexts/acp-connections-context"
 import type { QueuedMessage } from "@/hooks/use-message-queue"
 import { ChatInput } from "@/components/chat/chat-input"
+import { ConversationWorktreeScope } from "@/components/chat/composer/worktree-action-context"
 import { ChatWidthHandles } from "@/components/chat/chat-width-handles"
 import { chatGutterStyle } from "@/lib/chat-content-width"
 import { cn } from "@/lib/utils"
@@ -162,7 +163,15 @@ interface ConversationShellProps {
   resizableWidth?: boolean
 }
 
-export function ConversationShell({
+export function ConversationShell(props: ConversationShellProps) {
+  return (
+    <ConversationWorktreeScope>
+      <ConversationShellBody {...props} />
+    </ConversationWorktreeScope>
+  )
+}
+
+function ConversationShellBody({
   composerExtraLeft,
   todoBanner,
   status,

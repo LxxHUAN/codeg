@@ -1,11 +1,16 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{atomic::AtomicU32, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
 use sea_orm::ColumnTrait;
+
+pub(super) mod post;
 
 use super::*;
 use crate::{
@@ -649,6 +654,7 @@ async fn launch(
             .clone()
             .ok_or_else(|| invalid("Group chat turn key missing"))?,
         preview_clock: Mutex::new(None),
+        posts_closed: AtomicBool::new(false),
         last_activity_at: Mutex::new(None),
         pending_final: Mutex::new(None),
         lease: Mutex::new(None),
@@ -896,7 +902,12 @@ async fn launch(
     }
     let owner = ExecutionIdentity::capture(std::process::id())?
         .ok_or_else(|| AppCommandError::io_error("Could not identify the host process"))?;
+    let allow_posts =
+        hook.preview_allowed && runtime.manager.group_chat_post_supported(&conn).await;
     let tx = hook.fence("reserved").await?;
+    if allow_posts {
+        hook.grant_post(&tx, &mut suffix).await?;
+    }
     tx.execute(sql(
         "UPDATE room_delivery_receipt SET context_from_seq=?, context_through_seq=? WHERE receipt_id=?",
         [binding.last_seen_seq.into(), through.into(), d.receipt_id.as_str().into()],
@@ -1153,6 +1164,7 @@ async fn mark_unconfirmed(
     }
     tx.commit().await.map_err(db)?;
     if changed {
+        crate::acp::delegation::listener::notify_tools_changed();
         notify(&runtime.emitter, &d.room_id);
     }
     Ok(())
@@ -1289,6 +1301,7 @@ pub(crate) struct DeliveryHook {
     web_visible: bool,
     pub(crate) turn_key: String,
     preview_clock: Mutex<Option<(Instant, u64)>>,
+    posts_closed: AtomicBool,
     last_activity_at: Mutex<Option<tokio::time::Instant>>,
     pending_final: Mutex<Option<Arc<CapturedFinal>>>,
     lease: Mutex<Option<ForegroundLease>>,
@@ -1395,7 +1408,7 @@ impl DeliveryHook {
             "group-chat://preview",
             json!({
                 "roomId": self.room_id, "runId": self.run_id, "memberId": self.binding.member_id,
-                "turnKey": self.turn_key, "chunkSeq": chunk_seq.to_string(), "bodyMd": truncate_utf8(&text, MAX_PREVIEW_BYTES),
+                "turnKey": self.turn_key, "chunkSeq": chunk_seq.to_string(), "bodyMd": truncate_utf8(&redact_turn_grants(&text), MAX_PREVIEW_BYTES),
             }),
             self.web_visible,
         );
@@ -1450,6 +1463,9 @@ impl DeliveryHook {
     }
 
     pub(crate) async fn finish(&self, reason: &str, body: Option<&str>) -> bool {
+        if !self.posts_closed.swap(true, Ordering::AcqRel) {
+            crate::acp::delegation::listener::notify_tools_changed();
+        }
         match self
             .persist_final_with_retry(reason, body, &[50, 100, 200, 400, 800, 1500])
             .await
@@ -1557,7 +1573,12 @@ impl DeliveryHook {
         if confirmed {
             advance_cursor(&tx, &d, &self.binding).await?;
         }
-        if complete {
+        if complete
+            && !post::same_turn_mcp_post(
+                &tx, &self.room_id, &self.binding.member_id, self.binding.conversation_id,
+                &self.turn_key, body,
+            ).await?
+        {
             let room = authority::room(&tx, &self.room_id).await?;
             if let Some(speaker) = member(&room, &self.binding.member_id) {
                 insert_post(
@@ -1578,6 +1599,7 @@ impl DeliveryHook {
                         reply: d.trigger_seq,
                         key: json!(["final", self.binding.conversation_id, self.turn_key])
                             .to_string(),
+                        proactive_hash: None,
                         after_blind_deadline,
                     },
                 )
@@ -1641,6 +1663,7 @@ impl PromptReceiptSink for DeliveryHook {
             )).await.map_err(db)?;
             room_run::bump(&tx, &self.room_id).await?;
             tx.commit().await.map_err(db)?;
+            crate::acp::delegation::listener::notify_tools_changed();
             notify(&self.runtime.emitter, &self.room_id);
             Ok::<_, AppCommandError>(())
         };
@@ -1686,7 +1709,10 @@ impl PromptReceiptSink for DeliveryHook {
             Ok::<_, AppCommandError>(true)
         };
         match apply.await {
-            Ok(true) => notify(&self.runtime.emitter, &self.room_id),
+            Ok(true) => {
+                crate::acp::delegation::listener::notify_tools_changed();
+                notify(&self.runtime.emitter, &self.room_id);
+            }
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!(receipt_id = %self.id, %error, "Group chat delivery confirmation was not saved")
@@ -1827,6 +1853,7 @@ mod tests {
             web_visible: false,
             turn_key: reserved.turn_key.clone().unwrap(),
             preview_clock: Mutex::new(None),
+            posts_closed: AtomicBool::new(false),
             last_activity_at: Mutex::new(None),
             pending_final: Mutex::new(None),
             lease: Mutex::new(None),

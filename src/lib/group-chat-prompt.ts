@@ -3,6 +3,7 @@ import type {
   AdaptedMessage,
   AdaptedToolCallPart,
 } from "@/lib/adapters/ai-elements-adapter"
+import { delegationLaunchToolName } from "@/lib/adapters/tool-kind-classifier"
 import { parseCodegMcpToolCall } from "@/lib/codeg-mcp-tool"
 import { getAgentLabel } from "@/lib/custom-agents"
 import {
@@ -587,7 +588,7 @@ function createRoundProjection(room: ProjectionRoom) {
           recordDelegation(part, taskId)
         }
       } else if (
-        name === "delegate_to_agent" ||
+        delegationLaunchToolName(name) ||
         isCodeModeDelegationCall(name, part.input) ||
         parseDelegationMeta(part.meta) !== null
       ) {

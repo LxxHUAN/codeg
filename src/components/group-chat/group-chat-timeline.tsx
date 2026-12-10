@@ -50,6 +50,7 @@ function turnKey(memberId: string, sourceTurnKey: string) {
 
 function messageTurnKey(message: GroupChatMessage) {
   return message.memberId &&
+    !message.postId &&
     message.sourceTurnKey &&
     (message.kind === "chat" || message.kind === "summary")
     ? turnKey(message.memberId, message.sourceTurnKey)
@@ -72,6 +73,7 @@ function canGroupProgress(previous: GroupChatMessage, next: GroupChatMessage) {
     previous.memberId != null &&
     previous.memberId === next.memberId &&
     previous.runId === next.runId &&
+    previous.roundNo === next.roundNo &&
     elapsed >= 0 &&
     elapsed <= PROGRESS_WINDOW_MS
   )

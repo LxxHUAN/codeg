@@ -6960,6 +6960,9 @@ export interface ConnectionInfo {
   id: string
   agent_type: AgentType
   status: ConnectionStatus
+  connection_features_rev?: string | null
+  delegation_enabled?: boolean
+  delegation_tools_supported?: boolean
 }
 
 // Live connection bound to a conversation, returned by
@@ -9647,6 +9650,8 @@ export interface GroupChatSendResult {
 
 export interface GroupChatMessage {
   messageId: string
+  /** Member-authored MCP post; the turn's final projection has no postId. */
+  postId?: string | null
   roomId: string
   runId: string
   roundNo: string

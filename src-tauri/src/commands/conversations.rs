@@ -367,7 +367,7 @@ pub async fn get_conversation_core(
     }
     let session = conversation_id.clone();
     let env = agent_setting_service::load_agent_env(conn, agent_type).await;
-    let detail = tokio::task::spawn_blocking(move || -> Result<ConversationDetail, AppCommandError> {
+    let mut detail = tokio::task::spawn_blocking(move || -> Result<ConversationDetail, AppCommandError> {
         build_agent_parser(agent_type, &env)
             .get_conversation(&conversation_id)
             .map_err(parse_error_to_app_error)
@@ -381,6 +381,7 @@ pub async fn get_conversation_core(
         || crate::group_chat::timeline::native_session_read_blocked(conn, agent_type, &detail.summary.id).await? {
         return Err(AppCommandError::not_found("Conversation not found"));
     }
+    crate::group_chat::timeline::redact_grant_turns(&mut detail.turns);
     Ok(detail)
 }
 
@@ -1492,6 +1493,53 @@ fn inject_delegation_meta(turns: &mut [MessageTurn], children: &[DbConversationS
     }
 }
 
+/// A replay can report the same task id in several rounds. Stamp the
+/// reservation's own call with its saved turn key before the client selects it.
+async fn inject_delegation_turn_keys(
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+    turns: &mut [MessageTurn],
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    if !turns.iter().flat_map(|turn| &turn.blocks).any(|block| {
+        matches!(block, ContentBlock::ToolUse { tool_use_id: Some(_), .. })
+    }) {
+        return Ok(());
+    }
+    let calls = conn
+        .query_all(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT parent_tool_use_id, MIN(parent_turn_key) AS turn_key FROM delegation_task
+             WHERE parent_conversation_id=? AND parent_tool_use_id IS NOT NULL
+             GROUP BY parent_tool_use_id HAVING COUNT(DISTINCT parent_turn_key)=1",
+            [conversation_id.into()],
+        ))
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String>("", "parent_tool_use_id")?,
+                row.try_get::<String>("", "turn_key")?,
+            ))
+        })
+        .collect::<Result<HashMap<_, _>, sea_orm::DbErr>>()?;
+    if calls.is_empty() {
+        return Ok(());
+    }
+    for block in turns.iter_mut().flat_map(|turn| &mut turn.blocks) {
+        if let ContentBlock::ToolUse { tool_use_id: Some(call), meta, .. } = block {
+            if let Some(key) = calls.get(call) {
+                let value = meta.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("codeg.delegation.turnKey".into(), key.as_str().into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Where a tool call's approval record rides on its `ToolUse` block, beside
 /// whatever metadata the agent or [`inject_delegation_meta`] put there.
 const APPROVAL_META_KEY: &str = "codeg.approval";
@@ -1747,6 +1795,7 @@ pub(crate) async fn get_folder_conversation_with_text(
         .await
         .unwrap_or_default();
     inject_delegation_meta(&mut turns, &children);
+    let _ = inject_delegation_turn_keys(conn, conversation_id, &mut turns).await;
     // Same best-effort contract: a failed read costs the approval chips, never
     // the detail load.
     let approvals = tool_approval_service::list_by_conversation(conn, conversation_id)
@@ -1757,6 +1806,7 @@ pub(crate) async fn get_folder_conversation_with_text(
         return Err(AppCommandError::not_found("Conversation not found"));
     }
 
+    crate::group_chat::timeline::redact_grant_turns(&mut turns);
     Ok((
         DbConversationDetail {
             summary,
@@ -3689,6 +3739,39 @@ mod tests {
             ContentBlock::ToolUse { meta, .. } => meta.as_ref(),
             _ => None,
         })
+    }
+
+    #[tokio::test]
+    async fn delegation_handoff_stamps_only_the_call_in_the_saved_parent_turn() {
+        use crate::db::{entities::delegation_task, test_helpers};
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder = test_helpers::seed_folder(&db, "/delegation-anchor").await;
+        let parent = test_helpers::seed_conversation(&db, folder, AgentType::Codex).await;
+        let stamp = chrono::Utc::now().to_rfc3339();
+        delegation_task::ActiveModel {
+            task_id: Set("task-a".into()),
+            parent_conversation_id: Set(parent),
+            parent_turn_key: Set("old:turn:7".into()),
+            parent_tool_use_id: Set(Some("original".into())),
+            agent_type: Set("codex".into()),
+            root_task_id: Set("task-a".into()),
+            status: Set("completed".into()),
+            created_at: Set(stamp.clone()),
+            updated_at: Set(stamp),
+            ..Default::default()
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        let mut turns = [
+            tool_use_turn(Some("original"), "continue_delegation"),
+            tool_use_turn(Some("replay"), "continue_delegation"),
+        ];
+        inject_delegation_turn_keys(&db.conn, parent, &mut turns).await.unwrap();
+        assert_eq!(first_block_meta(&turns[0]).unwrap()["codeg.delegation.turnKey"], "old:turn:7");
+        assert!(first_block_meta(&turns[1]).is_none());
     }
 
     // ──────────────────────────────────────────────────────────────────────

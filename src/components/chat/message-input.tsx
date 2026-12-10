@@ -150,6 +150,8 @@ import type { Editor, JSONContent } from "@tiptap/core"
 import { useReferenceSearch } from "@/components/chat/composer/use-reference-search"
 import { useComposerMentionLabels } from "@/components/chat/composer/use-composer-mention-labels"
 import { ComposerAddMenu } from "@/components/chat/composer/composer-add-menu"
+import { DelegationParallelControl } from "@/components/chat/composer/delegation-parallel-control"
+import { useConversationWorktreeAction } from "@/components/chat/composer/worktree-action-context"
 import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
 import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
 import { useComposerShortcuts } from "@/components/chat/composer/use-composer-shortcuts"
@@ -428,6 +430,8 @@ export function MessageInput({
     ? t("promptSuggestion", { suggestion: offeredSuggestion })
     : resolvedPlaceholder
   const editorRef = useRef<RichComposerHandle>(null)
+  const localWorktreeRef = useRef<(() => void) | null>(null)
+  const openWorktreeRef = useConversationWorktreeAction() ?? localWorktreeRef
   // Prompt-history navigation. `historyRef` is seeded from `getSentHistory`
   // lazily, the first time the user steps into history, so a session that never
   // uses it pays nothing.
@@ -2267,6 +2271,9 @@ export function MessageInput({
                     onAddFeedback={onAddFeedback}
                     feedbackAddDisabled={feedbackAddDisabled}
                   />
+                  <DelegationParallelControl
+                    openWorktreeRef={openWorktreeRef}
+                  />
                   {hasAnySelector && (
                     <SessionSettingsPicker
                       agentType={agentType ?? null}
@@ -2406,6 +2413,7 @@ export function MessageInput({
                 so it mirrors with the row in RTL. */}
             <div className="flex min-w-0 items-center gap-1 ps-1">
               <ConversationFolderBranchPicker
+                openWorktreeRef={openWorktreeRef}
                 tabId={attachmentTabId}
                 override={folderPickerOverride}
               />

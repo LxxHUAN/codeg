@@ -76,7 +76,9 @@ mod m20261202_000003_group_chat_room_run;
 mod m20261202_000004_group_chat_binding_recovery;
 mod m20261202_000005_todo_lineage_undo;
 mod m20261202_000006_delegation_workspace_lease;
+mod m20261202_000007_delegation_followup;
 mod m20261202_000008_group_chat_sqlite_authority;
+mod m20261202_000009_group_chat_post_grants;
 mod m20261208_000001_group_chat_delete_scope;
 mod m20261209_000001_group_chat_delivery_confirmation;
 pub struct Migrator;
@@ -161,7 +163,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000004_group_chat_binding_recovery::Migration),
             Box::new(m20261202_000005_todo_lineage_undo::Migration),
             Box::new(m20261202_000006_delegation_workspace_lease::Migration),
+            Box::new(m20261202_000007_delegation_followup::Migration),
             Box::new(m20261202_000008_group_chat_sqlite_authority::Migration),
+            Box::new(m20261202_000009_group_chat_post_grants::Migration),
             Box::new(m20261208_000001_group_chat_delete_scope::Migration),
             Box::new(m20261209_000001_group_chat_delivery_confirmation::Migration),
         ]
@@ -192,6 +196,16 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
+    }
+
+    #[tokio::test]
+    async fn delegation_followup_migration_reruns_and_preserves_attempts() {
+        super::m20261202_000007_delegation_followup::tests::reruns_and_preserves_attempts().await;
+    }
+
+    #[tokio::test]
+    async fn group_chat_post_grants_migration_reruns_and_revokes_old_attempts() {
+        super::m20261202_000009_group_chat_post_grants::tests::reruns_and_revokes_old_attempts().await;
     }
 
     #[tokio::test]

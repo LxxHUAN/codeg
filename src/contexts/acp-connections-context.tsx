@@ -3954,7 +3954,7 @@ export interface AcpActionsValue {
    * it was a no-op (no connection, or a viewer / delegation child that doesn't
    * own the backend process) — callers gate their "applied" confirmation on it.
    */
-  reapplyConfig(contextKey: string): Promise<boolean>
+  reapplyConfig(contextKey: string, onlyIfIdle?: boolean): Promise<boolean>
   /**
    * User-driven reconnect for the composer's connection-status popover, usable
    * in ANY state — unlike `reapplyConfig`, which only restarts a live owner.
@@ -6953,6 +6953,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               // `kimi web`, another codeg), which lets go 3 s after it goes
               // idle; the same advice holds.
               case "session_busy":
+                if (nc?.agentType === "codex")
+                  return t("backendErrors.sessionLoadBusyCodex")
                 return t("backendErrors.sessionLoadBusy", {
                   agent: agentLabel,
                 })
@@ -8594,6 +8596,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           : acpDisconnect(conn.connectionId)
       ).catch((error: unknown) => {
         if (isConnectionGoneError(error)) return
+        if (onlyIfIdle) return false
         console.warn("[Acp] backend teardown failed, releasing locally:", error)
         tornDown = false
       })
@@ -8636,22 +8639,34 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   )
 
   const reapplyConfig = useCallback(
-    async (contextKey: string): Promise<boolean> => {
+    async (contextKey: string, onlyIfIdle = false): Promise<boolean> => {
       const conn = storeRef.current.connections.get(contextKey)
       // Viewers / delegation children don't own the backend process — restarting
       // would kill another client's (or the broker's) agent. The banner hides
       // its restart button for them, but guard here too. Return false so the
       // caller doesn't show a false "applied" confirmation on this no-op.
       if (!conn || conn.isViewer || conn.isDelegationChild) return false
+      if (
+        onlyIfIdle &&
+        (conn.status !== "connected" ||
+          !conn.sessionId ||
+          isConnectionBusy(conn))
+      )
+        return false
       // Capture identity BEFORE teardown. `sessionId` is what makes the new
       // process resume this conversation (session/load) rather than start fresh.
       const { agentType, workingDir, sessionId } = conn
-      const tornDown = await disconnect(contextKey)
+      const conversationId = onlyIfIdle
+        ? lastConnectParamsRef.current.get(contextKey)?.conversationId
+        : undefined
+      const tornDown = await disconnect(contextKey, onlyIfIdle)
+      if (onlyIfIdle && !tornDown) return false
       await connect(
         contextKey,
         agentType,
         workingDir ?? undefined,
-        sessionId ?? undefined
+        sessionId ?? undefined,
+        conversationId
       )
       // Reconnect regardless — the user is left with a working connection
       // either way — but an unconfirmed teardown means the old process may

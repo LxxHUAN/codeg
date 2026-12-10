@@ -101,6 +101,13 @@ impl HostToolsPolicy {
         matches!(self, Self::Default)
     }
 
+    pub(crate) fn snapshot_key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Agent => HOST_TOOLS_AGENT,
+        }
+    }
+
     /// One-line summary for the connection log.
     pub fn describe(self) -> &'static str {
         match self {

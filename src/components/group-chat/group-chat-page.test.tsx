@@ -337,6 +337,49 @@ it("keeps the newest preview and replaces it on the original bubble when its fin
   expect(screen.queryByText("Late stream")).toBeNull()
 })
 
+it("keeps a member's proactive chat and handoff alongside the unfinished final reply", async () => {
+  renderPage()
+  await waitFor(() => expect(screen.getByRole("textbox")).toBeEnabled())
+  preview("1", "Still working")
+  const original = screen.getByText("Still working").closest("article")
+  const posts = [
+    { ...firstMessage, postId: "p1", bodyMd: "Question for the group" },
+    {
+      ...firstMessage,
+      postId: "p2",
+      messageId: "second",
+      seq: "2",
+      kind: "handoff",
+      bodyMd: "Review the draft",
+    },
+  ]
+  mock.listMessages.mockResolvedValue(
+    page({
+      items: posts,
+      nextAfterSeq: "2",
+      lastPublicSeq: "2",
+      controlState: run,
+    })
+  )
+  pushTimeline()
+  expect(await screen.findByText("Review the draft")).toBeVisible()
+  expect(screen.getByText("Question for the group")).toBeVisible()
+  expect(screen.getByText("Still working").closest("article")).toBe(original)
+  mock.listMessages.mockResolvedValue(
+    page({
+      items: [{ ...firstMessage, messageId: "last", seq: "3" }],
+      nextAfterSeq: "3",
+      lastPublicSeq: "3",
+      controlState: run,
+    })
+  )
+  pushTimeline()
+  expect(
+    (await screen.findByText("Recorded response")).closest("article")
+  ).toBe(original)
+  expect(screen.getByText("Question for the group")).toBeVisible()
+})
+
 it.each([
   "failed",
   "canceled",

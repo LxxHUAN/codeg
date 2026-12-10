@@ -12,6 +12,8 @@ import {
 import { useTranslations } from "next-intl"
 import { AtSign, X } from "lucide-react"
 import { referenceToMarkdown } from "@/components/chat/composer/reference-text"
+import { DelegationParallelControl } from "@/components/chat/composer/delegation-parallel-control"
+import { resolveEffectiveSinglePolicy } from "@/lib/group-chat-prompt"
 import { fileToSuggestion } from "@/components/chat/composer/suggestion/adapters"
 import type { MentionRenderState } from "@/components/chat/composer/suggestion/mention-suggestion"
 import {
@@ -83,6 +85,7 @@ export function GroupChatComposer({
   blind,
   onBlindChange,
   canContinue,
+  onChooseWorkspace,
   onDraftChange,
   send,
 }: {
@@ -96,6 +99,7 @@ export function GroupChatComposer({
   blind: boolean
   onBlindChange: (checked: boolean) => void
   canContinue: boolean
+  onChooseWorkspace?: () => void
   onDraftChange: (draft: GroupChatDraft) => void
   send: (draft: GroupChatDraft, continueRound: boolean) => Promise<void>
 }) {
@@ -426,6 +430,13 @@ export function GroupChatComposer({
                 event.currentTarget.form?.requestSubmit()
             }
           }}
+        />
+        <DelegationParallelControl
+          singleOutput={
+            room.mode === "team" &&
+            resolveEffectiveSinglePolicy(room) === "in_session"
+          }
+          onChooseWorkspace={onChooseWorkspace}
         />
         <Button disabled={disabled || hasRemovedMember} type="submit">
           {t("LiveFeedback.send")}

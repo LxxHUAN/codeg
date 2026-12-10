@@ -2398,6 +2398,54 @@ describe("AcpConnectionsProvider disconnect teardown confirmation", () => {
     expect(h.store!.getConnection(TAB)).toBeUndefined()
   })
 
+  it("respects a backend busy refusal at the feature reconnect boundary and resumes the same conversation once idle", async () => {
+    await connectOwner()
+    const handlers = latestAttachHandlers()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "session_started",
+      session_id: "sess-1",
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
+    })
+    h.acpConnect.mockClear()
+    await act(async () => {
+      expect(await h.actions!.reapplyConfig(TAB, true)).toBe(false)
+    })
+    expect(h.acpDisconnect).not.toHaveBeenCalled()
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "connected",
+    })
+    h.acpDisconnect.mockResolvedValueOnce(false)
+    await act(async () => {
+      expect(await h.actions!.reapplyConfig(TAB, true)).toBe(false)
+    })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("spawned-conn")
+    expect(h.acpConnect).not.toHaveBeenCalled()
+    h.acpDisconnect.mockResolvedValueOnce(true)
+    h.acpConnect.mockResolvedValueOnce("new-conn")
+    await act(async () => {
+      expect(await h.actions!.reapplyConfig(TAB, true)).toBe(true)
+    })
+    expect(h.acpConnect).toHaveBeenCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "sess-1",
+      undefined,
+      {},
+      42
+    )
+  })
+
   it("reports an unconfirmed teardown, and reapplyConfig stops claiming success", async () => {
     await connectOwner()
     // reapplyConfig resumes off the LIVE entry's session, which the backend

@@ -77,6 +77,11 @@ use crate::acp::delegation::transport::{
     BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply, MAX_SESSION_MESSAGES,
 };
 use crate::acp::delegation::assistants::{roster_for_schema, AssistantRosterEntry};
+use crate::acp::delegation::transport::{
+    client_followup_task_round_trip, client_group_chat_post_round_trip, client_tool_capabilities_round_trip,
+    BrokerFollowupTaskRequest, BrokerGroupChatPostRequest, BrokerToolCapabilitiesRequest,
+    GroupChatPostInput, ToolCapabilities,
+};
 use crate::acp::question_protocol::parse_questions;
 use crate::models::AutomationAction;
 
@@ -164,6 +169,8 @@ pub fn err(id: Value, code: i64, message: impl Into<String>) -> JsonRpcResponse 
 #[derive(Debug, Clone, Copy)]
 pub struct CompanionFeatures {
     pub delegation: bool,
+    pub followup: bool,
+    pub group_chat: bool,
     pub feedback: bool,
     pub ask: bool,
     pub sessions: bool,
@@ -234,6 +241,8 @@ impl CompanionFeatures {
         let Some(s) = raw else {
             return Self {
                 delegation: true,
+                followup: false,
+                group_chat: false,
                 feedback: false,
                 ask: false,
                 sessions: false,
@@ -251,6 +260,8 @@ impl CompanionFeatures {
         };
         let mut f = Self {
             delegation: false,
+            followup: false,
+            group_chat: false,
             feedback: false,
             ask: false,
             sessions: false,
@@ -268,6 +279,8 @@ impl CompanionFeatures {
         for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
             match tok {
                 "delegation" => f.delegation = true,
+                "delegation_followup" => f.followup = true,
+                "group_chat" => f.group_chat = true,
                 "feedback" => f.feedback = true,
                 "ask" => f.ask = true,
                 "sessions" => f.sessions = true,
@@ -372,6 +385,8 @@ impl CompanionFeatures {
             | "get_delegation_status"
             | "cancel_delegation"
             | "resume_delegation" => self.delegation,
+            "continue_delegation" | "retry_delegation" => self.delegation && self.followup,
+            "group_chat_post" => self.group_chat,
             _ => false,
         }
     }
@@ -408,6 +423,64 @@ pub struct CompanionContext {
     /// The schema `submit_result` takes, asked of the parent once (see
     /// [`ResultSchemaProbe`]).
     pub result_schema: ResultSchemaProbe,
+}
+
+impl CompanionContext {
+    pub fn has_negotiated_tools(&self) -> bool {
+        self.features.group_chat || (self.features.delegation && self.features.followup)
+    }
+
+    pub async fn tool_capabilities(&self, known: Option<ToolCapabilities>) -> Option<ToolCapabilities> {
+        if !self.has_negotiated_tools() {
+            return None;
+        }
+        let request = BrokerToolCapabilitiesRequest { token: self.token.clone(), known };
+        let wait = if known.is_some() { Duration::from_secs(35) } else { Duration::from_millis(650) };
+        let response = tokio::time::timeout(wait, client_tool_capabilities_round_trip(&self.socket_path, request))
+            .await.ok()?.ok()?;
+        serde_json::from_value(response.outcome).ok()
+    }
+}
+
+/// Watch negotiated tools until the transport closes or the listener revokes
+/// this token. Revocation invalidates the last list even when it was empty.
+pub async fn watch_tool_changes<S, Snapshot, N, Notify>(mut snapshot: S, mut notify: N)
+where
+    S: FnMut(ToolCapabilities) -> Snapshot,
+    Snapshot: std::future::Future<Output = Option<ToolCapabilities>>,
+    N: FnMut() -> Notify,
+    Notify: std::future::Future<Output = bool>,
+{
+    let mut known = ToolCapabilities::default();
+    loop {
+        let result = snapshot(known).await;
+        let next = result.unwrap_or_default();
+        if next.revoked || known != next {
+            if !notify().await || next.revoked {
+                return;
+            }
+            known = next;
+        }
+        if result.is_none() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+}
+
+fn filter_negotiated_tools(tools: &mut Vec<Value>, caps: ToolCapabilities) {
+    tools.retain_mut(|tool| match tool["name"].as_str() {
+        Some("continue_delegation" | "retry_delegation") => caps.followup,
+        Some("group_chat_post") if !caps.group_chat.post => false,
+        Some("group_chat_post") => {
+            if !caps.group_chat.mention_member_ids {
+                if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
+                    properties.remove("mentionMemberIds");
+                }
+            }
+            true
+        }
+        _ => true,
+    });
 }
 
 /// Upper bound on asking the parent for `submit_result`'s schema.
@@ -667,6 +740,8 @@ pub enum LineAction {
     /// Asynchronous tools/call — the binary should spawn the round-trip
     /// task and only write a response if the future returns `Some`.
     Spawn(SpawnedCall),
+    /// The client can now receive server notifications.
+    Initialized,
     /// Notification or duplicate active request. Nothing to emit on stdout.
     Silent,
 }
@@ -720,6 +795,9 @@ pub async fn dispatch_line(
     // Notifications carry no id — no response goes out. Cancellation is
     // the only notification we act on.
     if req.id.is_none() {
+        if req.method == "notifications/initialized" {
+            return LineAction::Initialized;
+        }
         if req.method == "notifications/cancelled" {
             handle_cancel_notification(ctx, &inflight, &req.params).await;
         }
@@ -740,7 +818,7 @@ pub async fn dispatch_line(
                     "name": "codeg-mcp",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": { "listChanged": true } },
             }),
         )),
         "tools/list" => {
@@ -771,6 +849,9 @@ pub async fn dispatch_line(
                 ),
                 None => all,
             };
+            if let Some(list) = tools.as_array_mut() {
+                filter_negotiated_tools(list, ctx.tool_capabilities(None).await.unwrap_or_default());
+            }
             if ctx.features.personal_agent {
                 offer_for_on_ask(&mut tools);
             }
@@ -1207,6 +1288,9 @@ async fn build_tools_call_spawn(
             register_and_spawn(inflight, id, None, round_trip, render_task_report).await
         }
         "resume_delegation" => {
+            if arguments.get("task").is_some() {
+                return LineAction::Respond(err(id, -32602, "resume_delegation does not accept task text"));
+            }
             let task_id = match arguments.get("task_id").and_then(|v| v.as_str()) {
                 Some(s) if !s.is_empty() => s.to_string(),
                 _ => {
@@ -1246,6 +1330,37 @@ async fn build_tools_call_spawn(
                 render_task_report,
             )
             .await
+        }
+        "continue_delegation" | "retry_delegation" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Arguments {
+                previous_task_id: String,
+                task: String,
+                request_id: String,
+            }
+            let Ok(input) = serde_json::from_value::<Arguments>(arguments) else {
+                return LineAction::Respond(err(id, -32602, "Expected previous_task_id, task and request_id"));
+            };
+            let external_handle = uuid::Uuid::new_v4().to_string();
+            let req = BrokerFollowupTaskRequest {
+                token: ctx.token,
+                previous_task_id: input.previous_task_id,
+                task: input.task,
+                request_id: input.request_id,
+                external_handle: Some(external_handle.clone()),
+            };
+            let retry = name == "retry_delegation";
+            let round_trip = Box::pin(async move { client_followup_task_round_trip(&socket, req, retry).await });
+            register_and_spawn(inflight, id, Some(external_handle), round_trip, render_task_report).await
+        }
+        "group_chat_post" => {
+            let Ok(input) = serde_json::from_value::<GroupChatPostInput>(arguments) else {
+                return LineAction::Respond(err(id, -32602, "Invalid group_chat_post arguments"));
+            };
+            let req = BrokerGroupChatPostRequest { token: ctx.token, input };
+            let round_trip = Box::pin(async move { client_group_chat_post_round_trip(&socket, req).await });
+            register_and_spawn(inflight, id, None, round_trip, render_group_chat_post).await
         }
         "check_user_feedback" => {
             let req = BrokerFeedbackRequest {
@@ -4795,7 +4910,7 @@ pub fn render_task_report(report: &Value) -> Value {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
     };
-    let text = if status == "completed" {
+    let mut text = if status == "completed" {
         // Prefer the result text; fall back to `message` so the DB-fallback note
         // ("Result no longer cached; open child session N…") for an evicted
         // result isn't rendered as empty content.
@@ -4809,6 +4924,10 @@ pub fn render_task_report(report: &Value) -> Value {
             .unwrap_or("")
             .to_string()
     };
+    if let (Some(task_id), Some(turn_key)) = (report_str("task_id"), report_str("turnKey")) {
+        // Some adapters keep only the text when persisting the tool result.
+        text.insert_str(0, &format!("task_id={task_id} turnKey={turn_key}\n"));
+    }
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
@@ -4816,8 +4935,100 @@ pub fn render_task_report(report: &Value) -> Value {
     })
 }
 
+fn render_group_chat_post(receipt: &Value) -> Value {
+    let rejected = receipt.get("error").is_some() || receipt["delivery"]["status"] == "rejected";
+    json!({
+        "content": [{ "type": "text", "text": receipt.to_string() }],
+        "structuredContent": receipt,
+        "isError": rejected,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn revoked_tool_subscription_notifies_once_and_returns() {
+        use super::{watch_tool_changes, ToolCapabilities};
+        use std::future::ready;
+
+        let mut requests = 0;
+        let mut notifications = 0;
+        watch_tool_changes(
+            |known| {
+                requests += 1;
+                assert_eq!(requests, 1);
+                assert_eq!(known, ToolCapabilities::default());
+                ready(Some(ToolCapabilities {
+                    revoked: true,
+                    ..Default::default()
+                }))
+            },
+            || {
+                notifications += 1;
+                ready(true)
+            },
+        )
+        .await;
+        assert_eq!((requests, notifications), (1, 1));
+    }
+
+    #[test]
+    fn followup_tool_report_keeps_the_invocation_turn_key_in_text_and_structure() {
+        let report = serde_json::json!({
+            "task_id": "repeat", "status": "completed", "text": "Reviewed",
+            "turnKey": "conn:turn:3"
+        });
+        let result = super::render_task_report(&report);
+        assert_eq!(result["structuredContent"]["turnKey"], "conn:turn:3");
+        assert_eq!(result["content"][0]["text"], "task_id=repeat turnKey=conn:turn:3\nReviewed");
+    }
+
+    #[test]
+    fn embedded_tool_schema_contract() {
+        let schema: Value = serde_json::from_str(TOOL_SCHEMA_JSON).unwrap();
+        insta::assert_json_snapshot!("tool_schema", schema);
+    }
+
+    #[test]
+    fn negotiated_tools_fail_closed_and_can_expose_phase_c_members() {
+        let schema: Vec<Value> = serde_json::from_str(TOOL_SCHEMA_JSON).unwrap();
+        let mut tools = schema.clone();
+        filter_negotiated_tools(&mut tools, ToolCapabilities::default());
+        assert!(tools.iter().all(|tool| !matches!(tool["name"].as_str(),
+            Some("group_chat_post" | "continue_delegation" | "retry_delegation"))));
+        for mentions in [false, true] {
+            let mut tools = schema.clone();
+            let caps = ToolCapabilities {
+                revoked: false,
+                followup: true,
+                group_chat: super::super::transport::GroupChatToolCapabilities {
+                    post: true,
+                    mention_member_ids: mentions,
+                },
+            };
+            filter_negotiated_tools(&mut tools, caps);
+            let post = tools.iter().find(|tool| tool["name"] == "group_chat_post").unwrap();
+            assert_eq!(post["inputSchema"]["properties"].get("mentionMemberIds").is_some(), mentions);
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_replacement_task_text() {
+        let action = dispatch_for_test(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resume_delegation","arguments":{"task_id":"existing","task":"replacement"}}}"#).await;
+        assert_eq!(unwrap_respond(action).error.unwrap().code, -32602);
+    }
+
+    #[test]
+    fn group_post_keeps_body_receipt_on_mention_refusal() {
+        let receipt = json!({
+            "body": { "messageId": "message-a", "seq": "17" },
+            "delivery": { "status": "rejected", "code": "mention_disabled", "httpStatus": 422 },
+        });
+        let rendered = render_group_chat_post(&receipt);
+        assert_eq!(rendered["isError"], true);
+        assert_eq!(rendered["structuredContent"], receipt);
+    }
+
     #[test]
     fn thread_replies_are_read_leniently() {
         let args = serde_json::json!({
@@ -4848,6 +5059,8 @@ mod tests {
         // keep seeing exactly the three delegation tools.
         ctx_with(CompanionFeatures {
             delegation: true,
+            followup: false,
+            group_chat: false,
             feedback: false,
             ask: false,
             sessions: false,
@@ -4890,6 +5103,7 @@ mod tests {
             LineAction::Respond(r) => r,
             LineAction::Spawn(_) => panic!("expected Respond, got Spawn"),
             LineAction::Silent => panic!("expected Respond, got Silent"),
+            LineAction::Initialized => panic!("expected Respond, got Initialized"),
         }
     }
 
@@ -4900,6 +5114,7 @@ mod tests {
         let result = resp.result.unwrap();
         assert_eq!(result["protocolVersion"], "2024-11-05");
         assert_eq!(result["serverInfo"]["name"], "codeg-mcp");
+        assert_eq!(result["capabilities"]["tools"]["listChanged"], true);
     }
 
     #[tokio::test]
@@ -5106,7 +5321,7 @@ mod tests {
     async fn notifications_initialized_produces_no_response() {
         let line = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         let action = dispatch_for_test(line).await;
-        assert!(matches!(action, LineAction::Silent));
+        assert!(matches!(action, LineAction::Initialized));
     }
 
     #[tokio::test]
@@ -5685,6 +5900,8 @@ mod tests {
 
     const FEEDBACK_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
+        followup: false,
+        group_chat: false,
         feedback: true,
         ask: false,
         sessions: false,
@@ -5701,6 +5918,8 @@ mod tests {
     };
     const BOTH: CompanionFeatures = CompanionFeatures {
         delegation: true,
+        followup: false,
+        group_chat: false,
         feedback: true,
         ask: false,
         sessions: false,
@@ -5717,6 +5936,8 @@ mod tests {
     };
     const ASK_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
+        followup: false,
+        group_chat: false,
         feedback: false,
         ask: true,
         sessions: false,
@@ -5733,6 +5954,8 @@ mod tests {
     };
     const SESSIONS_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
+        followup: false,
+        group_chat: false,
         feedback: false,
         ask: false,
         sessions: true,
@@ -6225,6 +6448,8 @@ mod tests {
 
     const AUTOMATIONS_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
+        followup: false,
+        group_chat: false,
         feedback: false,
         ask: false,
         sessions: false,
@@ -6241,6 +6466,8 @@ mod tests {
     };
     const TASKBOARD_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
+        followup: false,
+        group_chat: false,
         feedback: false,
         ask: false,
         sessions: false,
@@ -6277,6 +6504,8 @@ mod tests {
 
     const PERSONAL_AGENT_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
+        followup: false,
+        group_chat: false,
         feedback: false,
         ask: false,
         sessions: false,
@@ -7264,6 +7493,8 @@ mod tests {
 
     const BROWSER_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
+        followup: false,
+        group_chat: false,
         feedback: false,
         ask: false,
         sessions: false,

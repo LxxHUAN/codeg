@@ -6918,7 +6918,17 @@ export async function listProviderModels(
 
 // ─── Delegation settings ───────────────────────────────────────────────
 
+export interface DelegationParallelPolicy {
+  mode: "auto" | "serial" | "parallel"
+  maxParallel: number
+  allowSameAgent: boolean
+}
+
 export interface DelegationSettings {
+  parallelModeEnabled?: boolean
+  parallelPolicy?: DelegationParallelPolicy
+  followupToolsEnabled?: boolean
+  desiredFeaturesRev?: string
   enabled: boolean
   depth_limit: number
   /** Per-parent byte budget (in MB) for the broker's in-memory cache of
@@ -6934,7 +6944,7 @@ export async function getDelegationSettings(): Promise<DelegationSettings> {
 }
 
 export async function setDelegationSettings(
-  settings: DelegationSettings
+  settings: Partial<DelegationSettings>
 ): Promise<DelegationSettings> {
   return getTransport().call("set_delegation_settings", { settings })
 }

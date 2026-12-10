@@ -101,6 +101,13 @@ impl ResumedSpawn {
 /// and DB; the mock returns immediately.
 #[async_trait]
 pub trait ConnectionSpawner: Send + Sync {
+    async fn host_tools_policy(
+        &self,
+        _agent_type: AgentType,
+    ) -> Result<crate::acp::host_tools_policy::HostToolsPolicy, crate::app_error::AppCommandError> {
+        Ok(crate::acp::host_tools_policy::HostToolsPolicy::Default)
+    }
+
     /// Spawn a fresh child ACP connection of `agent_type` in `working_dir`.
     /// Delegation children are always brand-new sessions (no resume), but the
     /// broker may inject per-agent defaults configured in

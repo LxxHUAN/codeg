@@ -658,10 +658,14 @@ pub struct ParentTurn {
     pub(crate) room: Option<DelegationRoom>,
 }
 
+#[derive(Clone)]
 pub(super) struct ParentExecution {
     pub id: String,
     pub epoch: i64,
 }
+
+mod followup;
+pub(super) use followup::{Followup, FollowupWindow};
 
 pub(crate) struct DelegationLedger {
     pub conn: DatabaseConnection,
@@ -688,6 +692,7 @@ pub struct DelegationAttempt {
     pub(super) workspace_path: PathBuf,
     pub(super) dispatch: Option<DispatchReceipt>,
     parent_execution: Option<ParentExecution>,
+    pub(crate) expected_host_tools: Option<crate::acp::host_tools_policy::HostToolsPolicy>,
     execution: OnceLock<DelegationExecution>,
     setup_canceled: OnceLock<Arc<Mutex<bool>>>,
     child_conversation: OnceLock<i32>,
@@ -710,12 +715,41 @@ impl std::fmt::Debug for DelegationAttempt {
 }
 
 impl DelegationAttempt {
+    // A handoff loads the source without sending a turn, reaps that process,
+    // and then starts the clean window. Each process has its own release
+    // proof while both share the durable reservation and cancellation fence.
+    pub(super) async fn source_probe(&self) -> Result<Arc<DelegationAttempt>, AppCommandError> {
+        let row = self.ledger.get(&self.id).await.map_err(db_error)?
+            .filter(|row| row.status == "reserved" && row.attempt_epoch == self.epoch
+                && row.owner_instance.as_deref() == Some(&self.ledger.owner_id) && row.stop_reason.is_none())
+            .ok_or_else(|| AppCommandError::invalid_input("The handoff reservation is no longer active"))?;
+        let probe = self.ledger.attempt(
+            row, self.parent_execution.clone(), self.workspace_path.clone(),
+            self.expected_host_tools,
+        );
+        if let Some(cancel) = self.spawn_canceled() { probe.bind_setup_cancel(cancel); }
+        Ok(probe)
+    }
     pub(super) fn bind_setup_cancel(&self, canceled: Arc<Mutex<bool>>) {
         let _ = self.setup_canceled.set(canceled);
     }
 
     pub(crate) fn spawn_canceled(&self) -> Option<Arc<Mutex<bool>>> {
         self.setup_canceled.get().cloned()
+    }
+
+    pub(crate) async fn group_chat_post_grant(
+        &self,
+        emitter: crate::web::event_bridge::EventEmitter,
+    ) -> Result<Option<Arc<crate::group_chat::timeline::DelegationPostGrant>>, AppCommandError> {
+        if self.room.is_none() {
+            return Ok(None);
+        }
+        let task = self.ledger.get(&self.id).await.map_err(db_error)?;
+        let Some(task) = task.filter(|row| row.attempt_epoch == self.epoch && is_active(row)) else {
+            return Ok(None);
+        };
+        crate::group_chat::timeline::DelegationPostGrant::prepare(&self.ledger.conn, emitter, &task).await
     }
 
     pub(crate) fn register_execution(
@@ -782,7 +816,8 @@ impl DelegationAttempt {
                 sea_orm::sea_query::Expr::value(encoded),
             );
         } else {
-            update = update.filter(task::Column::StopReason.is_null());
+            update = update.filter(task::Column::StopReason.is_null())
+                .col_expr(task::Column::ExecutionIdentityJson, sea_orm::sea_query::Expr::value(None::<String>));
         }
         let written = update.exec(&tx).await.map_err(db_error)?;
         if written.rows_affected != 1 {
@@ -1022,6 +1057,7 @@ struct StoredResult {
     truncated: bool,
     started_at: Option<String>,
     finished_at: Option<String>,
+    resume_failure_code: String,
 }
 
 impl Terminal {
@@ -1078,7 +1114,7 @@ impl Terminal {
         }
     }
 
-    pub fn interrupted(row: &task::Model) -> Self {
+    pub fn interrupted(row: &task::Model, failure: &DelegationOutcome) -> Self {
         Self {
             status: TaskStatus::Canceled,
             stop_reason: row
@@ -1100,6 +1136,10 @@ impl Terminal {
                 truncated: row.truncated,
                 started_at: row.started_at.clone(),
                 finished_at: row.finished_at.clone(),
+                resume_failure_code: match failure {
+                    DelegationOutcome::Err { code, .. } => code.clone(),
+                    DelegationOutcome::Ok(_) => unreachable!("an interrupted setup has a failure"),
+                },
             }),
         }
     }
@@ -1277,13 +1317,30 @@ impl DelegationLedger {
                  WHERE d.room_id=? AND d.run_id=? AND b.conversation_id=? AND d.origin <> 'lead' LIMIT 1",
                 [room_id.into(), current.run_id.as_str().into(), parent_conversation_id.into()],
             )).await.map_err(db_error)?.is_some();
-            if is_direct {
+            let roster = authorize_room(conn, room_id).await?;
+            let member_binding = conn.query_one(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT 1 FROM room_member_session WHERE room_id=? AND conversation_id=?
+                 AND member_id<>? AND retired_at IS NULL LIMIT 1",
+                [room_id.into(), parent_conversation_id.into(), roster.lead.id.into()],
+            )).await.map_err(db_error)?.is_some();
+            if is_direct || member_binding {
                 return Err(AppCommandError::new(AppErrorCode::MentionDisabled, "Direct group chat turns cannot delegate to other members"));
             }
             return Ok((Some(current.clone()), None));
         }
         if parent.kind != conversation::ConversationKind::Delegate {
             return Ok((None, None));
+        }
+        // A continuation keeps the conversation's immutable original audit link.
+        // Its active claim identifies the actual parent of a nested delegation.
+        if let Some(row) = task::Entity::find().from_raw_sql(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "SELECT t.* FROM delegation_child_claim c JOIN delegation_task t
+             ON t.task_id=c.task_id AND t.attempt_epoch=c.attempt_epoch
+             WHERE c.child_conversation_id=? AND t.child_conversation_id=c.child_conversation_id
+               AND t.status='running' AND t.released_at IS NULL",
+            [parent_conversation_id.into()])).one(conn).await.map_err(db_error)? {
+            return Ok((DelegationRoom::from_row(&row), Some(row)));
         }
         let old_task_id = parent.delegation_call_id.as_deref();
         if let Some(task_id) = old_task_id {
@@ -1819,7 +1876,7 @@ impl DelegationLedger {
                 }
                 return Ok(None);
             }
-        } else if active_lease.is_some() && current.started_at.is_some() {
+        } else if current.status == "running" || current.started_at.is_some() && active_lease.is_some() {
             return Ok(None);
         }
         if is_active(&current) {
@@ -1834,6 +1891,7 @@ impl DelegationLedger {
         self.get(&current.task_id).await.map_err(db_error)
     }
 
+    #[cfg(test)]
     pub(super) async fn reserve(
         self: &Arc<Self>,
         id: String,
@@ -1841,6 +1899,20 @@ impl DelegationLedger {
         turn: Option<&ParentTurn>,
         parent_execution: Option<ParentExecution>,
         access: WorkspaceAccess,
+    ) -> Result<Reservation, AppCommandError> {
+        self.reserve_with_followup(id, req, turn, parent_execution, access, None, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reserve_with_followup(
+        self: &Arc<Self>,
+        id: String,
+        req: &DelegationRequest,
+        turn: Option<&ParentTurn>,
+        parent_execution: Option<ParentExecution>,
+        access: WorkspaceAccess,
+        followup: Option<&Followup>,
+        launch: Option<(&serde_json::Value, crate::acp::host_tools_policy::HostToolsPolicy)>,
     ) -> Result<Reservation, AppCommandError> {
         let turn_key = turn
             .filter(|turn| turn.conversation_id == req.parent_conversation_id)
@@ -1873,11 +1945,17 @@ impl DelegationLedger {
         if access != WorkspaceAccess::Writable {
             task_spec["declared_read_only"] = true.into();
         }
+        let original_hash_input = task_spec.to_string();
+        if let Some((options, host_tools)) = launch {
+            task_spec["launch_options"] = options.clone();
+            task_spec["attempt_host_tools_policies"] =
+                serde_json::json!({ "1": host_tools.snapshot_key() });
+        }
         let task_spec_json = task_spec.to_string();
-        let request_id = req.external_handle.clone();
+        let request_id = followup.map(|f| f.request_id.clone()).or_else(|| req.external_handle.clone());
         let request_hash = request_id
             .as_ref()
-            .map(|_| format!("{:x}", Sha256::digest(task_spec_json.as_bytes())));
+            .map(|_| followup.map_or_else(|| format!("{:x}", Sha256::digest(original_hash_input.as_bytes())), |f| f.request_hash.clone()));
         let (_workspace_gate, _room_gate) = self
             .lock_workspace_and_room(
                 room.as_ref().map(|room| room.room_id.as_str()),
@@ -1885,6 +1963,7 @@ impl DelegationLedger {
             )
             .await?;
         let tx = workspace_lease::begin_write(&self.conn).await?;
+        followup::require_enabled(&tx, followup.is_some()).await?;
         let (latest_room, parent_task) = self
             .parent_scope(&tx, req.parent_conversation_id, current_room)
             .await?;
@@ -1902,7 +1981,13 @@ impl DelegationLedger {
                 .await
                 .map_err(db_error)?
             {
-                if row.request_hash == request_hash && row.parent_turn_key == turn_key {
+                let same_scope = if followup.is_some() {
+                    DelegationRoom::from_row(&row) == latest_room
+                        && row.parent_task_id.as_deref() == parent_task.as_ref().map(|p| p.task_id.as_str())
+                } else {
+                    row.parent_turn_key == turn_key
+                };
+                if row.request_hash == request_hash && same_scope {
                     tx.commit().await.map_err(db_error)?;
                     return Ok(Reservation::Existing(Box::new(row)));
                 }
@@ -1928,7 +2013,7 @@ impl DelegationLedger {
         } else {
             None
         };
-        let root_task_id = parent_task
+        let mut root_task_id = parent_task
             .as_ref()
             .map_or_else(|| id.clone(), |parent| parent.root_task_id.clone());
         let parent_task_id = parent_task.map(|parent| parent.task_id);
@@ -1942,6 +2027,16 @@ impl DelegationLedger {
             .await?;
         let policy = AdmissionPolicy::load(&tx).await?;
         let workspace = workspace?;
+        let auth_scope = serde_json::json!({
+            "parent_conversation_id": req.parent_conversation_id,
+            "room_id": room.as_ref().map(|room| &room.room_id),
+            "run_id": room.as_ref().map(|room| &room.run_id),
+            "member_id": member_id,
+        }).to_string();
+        if let Some(followup) = followup {
+            followup.authorize(&tx, req, &workspace, room.as_ref(), parent_task_id.as_deref(), &auth_scope).await?;
+            root_task_id.clone_from(&followup.source.root_task_id);
+        }
         let dispatch = policy.receipt(access, &id);
         let expected_holder_id = parent_foreground_holder_id(req.parent_conversation_id, turn_key);
         workspace
@@ -1983,6 +2078,9 @@ impl DelegationLedger {
             generation: Set(room.as_ref().map(|room| room.generation)),
             workspace_key: Set(Some(workspace.key().to_owned())),
             root_task_id: Set(root_task_id),
+            relation: Set(followup.map_or("start", |f| f.kind.relation()).into()),
+            previous_task_id: Set(followup.map(|f| f.source.task_id.clone())),
+            retry_of: Set(followup.filter(|f| f.kind == super::types::FollowupKind::Retry).map(|f| f.source.task_id.clone())),
             status: Set("reserved".into()),
             request_id: Set(request_id),
             request_hash: Set(request_hash),
@@ -1990,15 +2088,7 @@ impl DelegationLedger {
             updated_at: Set(now.clone()),
             parent_scope_id: Set(Some(scope.to_owned())),
             task_spec_json: Set(Some(task_spec_json)),
-            auth_scope_json: Set(Some(
-                serde_json::json!({
-                    "parent_conversation_id": req.parent_conversation_id,
-                    "room_id": room.as_ref().map(|room| &room.room_id),
-                    "run_id": room.as_ref().map(|room| &room.run_id),
-                    "member_id": member_id,
-                })
-                .to_string(),
-            )),
+            auth_scope_json: Set(Some(auth_scope)),
             parent_task_id: Set(parent_task_id),
             owner_instance: Set(Some(self.owner_id.clone())),
             requested_mode: Set(Some(dispatch.requested_mode.clone())),
@@ -2009,6 +2099,11 @@ impl DelegationLedger {
         .insert(&tx)
         .await
         .map_err(db_error)?;
+        if let Some(followup) = followup {
+            if let Some(child_id) = followup.window.source_child() {
+                followup::claim_child(&tx, child_id, &id, row.attempt_epoch).await?;
+            }
+        }
         self.insert_workspace(&tx, &workspace, &id, access, &now)
             .await?;
         tx.commit().await.map_err(db_error)?;
@@ -2017,6 +2112,7 @@ impl DelegationLedger {
             row,
             parent_execution,
             workspace.path,
+            launch.map(|(_, policy)| policy),
         )))
     }
 
@@ -2027,17 +2123,26 @@ impl DelegationLedger {
         parent_execution: Option<ParentExecution>,
         working_dir: PathBuf,
         access: WorkspaceAccess,
+        host_tools: crate::acp::host_tools_policy::HostToolsPolicy,
     ) -> Result<Option<Arc<DelegationAttempt>>, AppCommandError> {
         self.ensure_owner()?;
         let room = DelegationRoom::from_row(row);
         let room_id = room.as_ref().map(|room| room.room_id.as_str());
         let wiki = self.workspace_wiki(room_id).await?;
         let workspace = Workspace::resolve(working_dir, wiki.clone()).await?;
+        if row.workspace_key.as_deref().is_some_and(|key| key != workspace.key()) {
+            return Err(AppCommandError::permission_denied("The interrupted child's workspace changed"));
+        }
         self.reconcile_admission(&workspace, Some(row.parent_conversation_id), access)
             .await?;
         let (_workspace_gate, _room_gate) =
             self.lock_workspace_and_room(room_id, wiki.as_deref()).await?;
         let tx = workspace_lease::begin_write(&self.conn).await?;
+        followup::require_enabled(&tx, false).await?;
+        let (current_room, parent_task) = self.parent_scope(&tx, row.parent_conversation_id, turn.and_then(|t| t.room.as_ref())).await?;
+        if current_room != room || row.parent_task_id.as_deref() != parent_task.as_ref().map(|parent| parent.task_id.as_str()) {
+            return Err(AppCommandError::permission_denied("The original delegation scope has changed"));
+        }
         if let Some(room) = &room {
             room.require_active(&tx).await?;
         }
@@ -2077,7 +2182,11 @@ impl DelegationLedger {
                result_bytes = NULL, truncated = 0, result_progress_json = NULL,
                started_at = NULL, finished_at = NULL, released_at = NULL,
                execution_identity_json = NULL, updated_at = ?, workspace_key = ?,
-               requested_mode = ?, effective_mode = ?, downgrade_reason = ?
+                requested_mode = ?, effective_mode = ?, downgrade_reason = ?,
+                task_spec_json = json_patch(
+                    CASE WHEN json_valid(task_spec_json) THEN task_spec_json ELSE '{}' END,
+                    json_object('attempt_host_tools_policies', json_object(?, ?))
+                )
              WHERE task_id = ? AND attempt_epoch = ? AND status = 'canceled'
                AND released_at IS NOT NULL
                AND error_code = 'canceled' AND result_state <> 'legacy_missing' RETURNING *",
@@ -2088,6 +2197,8 @@ impl DelegationLedger {
                 dispatch.requested_mode.into(),
                 dispatch.effective_mode.into(),
                 dispatch.reason.into(),
+                 (row.attempt_epoch + 1).to_string().into(),
+                 host_tools.snapshot_key().into(),
                 row.task_id.clone().into(),
                 row.attempt_epoch.into(),
             ],
@@ -2098,6 +2209,8 @@ impl DelegationLedger {
             .await
             .map_err(db_error)?;
         if let Some(row) = &row {
+            let child = row.child_conversation_id.ok_or_else(|| AppCommandError::invalid_input("The interrupted delegation has no child conversation"))?;
+            followup::claim_child(&tx, child, &row.task_id, row.attempt_epoch).await?;
             // Resume revives the same task. Reacquire a slot and workspace
             // fence without charging the new-task budget again.
             self.insert_workspace(&tx, &workspace, &row.task_id, access, &now)
@@ -2108,7 +2221,7 @@ impl DelegationLedger {
             if let Some(dispatch) = dispatch_receipt(&row) {
                 dispatch.log_downgrade(workspace.key());
             }
-            self.attempt(row, parent_execution, workspace.path)
+            self.attempt(row, parent_execution, workspace.path, Some(host_tools))
         }))
     }
 
@@ -2117,6 +2230,7 @@ impl DelegationLedger {
         row: task::Model,
         parent_execution: Option<ParentExecution>,
         workspace_path: PathBuf,
+        expected_host_tools: Option<crate::acp::host_tools_policy::HostToolsPolicy>,
     ) -> Arc<DelegationAttempt> {
         Arc::new(DelegationAttempt {
             ledger: self.clone(),
@@ -2124,6 +2238,7 @@ impl DelegationLedger {
             dispatch: dispatch_receipt(&row),
             workspace_path,
             parent_execution,
+            expected_host_tools,
             id: row.task_id,
             epoch: row.attempt_epoch,
             execution: OnceLock::new(),
@@ -2214,6 +2329,16 @@ impl DelegationLedger {
             .one(&transaction)
             .await?;
         if let Some(row) = &mut finished {
+            if let Some(previous) = &outcome.restored {
+                // The task keeps the old, resumable result. The new epoch records
+                // its actual setup failure, with no child turn delivered.
+                transaction.execute(Statement::from_sql_and_values(DbBackend::Sqlite,
+                    "UPDATE delegation_attempt SET status=?, child_turn_key=NULL, error_code=?, started_at=NULL, finished_at=?
+                     WHERE task_id=? AND attempt_epoch=?",
+                    [if previous.resume_failure_code == "canceled" { "canceled" } else { "failed" }.into(),
+                     previous.resume_failure_code.as_str().into(), row.updated_at.as_str().into(),
+                     task_id.into(), epoch.into()])).await?;
+            }
             if let Some(room_post) = crate::group_chat::timeline::finish_delegation(&transaction, row)
                 .await
                 .map_err(|error| DbErr::Custom(error.to_string()))?
@@ -2231,6 +2356,9 @@ impl DelegationLedger {
             }
         }
         transaction.commit().await?;
+        if finished.as_ref().is_some_and(|row| row.room_id.is_some()) {
+            super::listener::notify_tools_changed();
+        }
         Ok(finished)
     }
 

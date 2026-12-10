@@ -1,5 +1,10 @@
 import { fireEvent, render, screen, within } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
+import { useImperativeHandle } from "react"
+import {
+  ConversationWorktreeScope,
+  useConversationWorktreeAction,
+} from "@/components/chat/composer/worktree-action-context"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
@@ -122,7 +127,7 @@ function delegation(
     state?: Extract<AdaptedContentPart, { type: "tool-call" }>["state"]
     meta?: Record<string, unknown> | null
   } = {}
-): AdaptedContentPart {
+): AdaptedToolCallPart {
   return {
     type: "tool-call",
     toolCallId: props.id ?? "pt-1",
@@ -171,6 +176,120 @@ beforeEach(() => {
 })
 
 describe("delegation row: who and how it stands", () => {
+  it.each([
+    ["continue_delegation", "use_isolated_worktree", /choose New worktree/i],
+    ["retry_delegation", "use_isolated_clone_or_queue", /separate clone/i],
+    ["continue_delegation", "wait_for_release", /shared Wiki to finish/i],
+  ])(
+    "routes the %s refusal with %s from the tool result",
+    (tool, suggestion, hint) => {
+      const message = `Workspace is busy ${JSON.stringify({
+        code: "workspace_lease_conflict",
+        retryable: true,
+        data: { suggestion },
+      })}`
+      const part = {
+        ...delegation({ state: "output-error", meta: { adapter: "test" } }),
+        toolName: `mcp__codeg-mcp__${tool}`,
+        errorText: suggestion === "wait_for_release" ? message : undefined,
+        output: JSON.stringify({
+          isError: true,
+          content: [{ type: "text", text: message }],
+          ...(tool === "retry_delegation" && {
+            structuredContent: {
+              status: "failed",
+              error_code: "workspace_lease_conflict",
+              message,
+            },
+          }),
+        }),
+      } satisfies AdaptedContentPart
+      renderRow(part)
+      fireEvent.click(screen.getByText("Another task holds the workspace."))
+      expect(screen.getByText(hint)).toBeInTheDocument()
+    }
+  )
+
+  it("opens the current composer's worktree dialog from a lease refusal and lets the owner wait", async () => {
+    const openWorktree = vi.fn()
+    function ComposerAction() {
+      const ref = useConversationWorktreeAction()
+      useImperativeHandle(ref, () => openWorktree)
+      return null
+    }
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <ConversationWorktreeScope>
+          <ComposerAction />
+          <ContentPartsRenderer
+            parts={[
+              delegation({
+                meta: {
+                  "codeg.delegation.admission": {
+                    error: {
+                      code: "workspace_lease_conflict",
+                      data: { suggestion: "use_isolated_worktree" },
+                    },
+                  },
+                },
+              }),
+            ]}
+            role="assistant"
+          />
+        </ConversationWorktreeScope>
+      </NextIntlClientProvider>
+    )
+    const reason = screen.getByText("Another task holds the workspace.")
+    fireEvent.click(reason)
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Run in an isolated worktree",
+      })
+    )
+    expect(openWorktree).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole("button", { name: "Wait" }))
+    expect(reason.closest("details")).not.toHaveAttribute("open")
+  })
+
+  it.each([
+    ["use_isolated_clone_or_queue", /Use a separate clone/i],
+    ["wait_for_release", /shared Wiki to finish/i],
+    [undefined, /^Wait for the current task to finish, then try again\.$/i],
+  ])("shows the %s guidance without a worktree action", (suggestion, hint) => {
+    const openWorktree = vi.fn()
+    function ComposerAction() {
+      const ref = useConversationWorktreeAction()
+      useImperativeHandle(ref, () => openWorktree)
+      return null
+    }
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <ConversationWorktreeScope>
+          <ComposerAction />
+          <ContentPartsRenderer
+            parts={[
+              delegation({
+                meta: {
+                  "codeg.delegation.admission": {
+                    error: {
+                      code: "workspace_lease_conflict",
+                      data: { suggestion },
+                    },
+                  },
+                },
+              }),
+            ]}
+            role="assistant"
+          />
+        </ConversationWorktreeScope>
+      </NextIntlClientProvider>
+    )
+    fireEvent.click(screen.getByText("Another task holds the workspace."))
+    expect(screen.getByText(hint)).toBeVisible()
+    expect(screen.queryByRole("button", { name: /worktree/i })).toBeNull()
+    expect(openWorktree).not.toHaveBeenCalled()
+  })
+
   it("falls back to a plain row for a call with nothing to read", () => {
     renderRow(delegation())
     expect(

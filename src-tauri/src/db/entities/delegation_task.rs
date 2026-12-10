@@ -21,6 +21,8 @@ pub struct Model {
     pub previous_task_id: Option<String>,
     pub retry_of: Option<String>,
     pub retry_hops_used: i64,
+    pub retry_hops: i64,
+    pub child_transcript_tip: Option<String>,
     pub request_id: Option<String>,
     pub request_hash: Option<String>,
     pub attempt_epoch: i64,

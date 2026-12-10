@@ -1285,6 +1285,7 @@ impl ConnectionManager {
         // is None (fresh sessions can't dedup — by design — since the
         // agent assigns the id).
         let session_id_for_log = session_id.clone();
+        let delegated_load = seed.delegation.is_some() && session_id.is_some();
         let dedup_lock = if let Some(sid) = session_id.as_deref() {
             let key = SpawnDedupKey {
                 agent_type,
@@ -1391,7 +1392,7 @@ impl ConnectionManager {
         // latencies and tune `CODEG_ACP_SPAWN_HANDSHAKE_TIMEOUT_SECS`.
         // WorkBuddy can reuse an in-flight resume by its requested session ID.
         // The caller can attach while the model catalog or worker is still loading.
-        if dedup_lock.is_some() && agent_type != AgentType::WorkBuddy {
+        if dedup_lock.is_some() && (agent_type != AgentType::WorkBuddy || delegated_load) {
             let timeout = self.spawn_handshake_timeout;
             let (outcome, elapsed) = wait_for_session_started(session_started_rx, timeout).await;
             tracing::info!(
@@ -1517,7 +1518,10 @@ impl ConnectionManager {
                     // mutex on it.
                     continue;
                 };
-                if state.status != ConnectionStatus::Connected {
+                if state.status != ConnectionStatus::Connected
+                    || state.agent_initiated_turn
+                    || state.goal_active
+                {
                     continue;
                 }
                 if teardown_blocker(&state, now, |child| connections.contains_key(child)).is_some()
@@ -1734,7 +1738,7 @@ impl ConnectionManager {
         conn_id: &str,
         mut blocks: Vec<PromptInputBlock>,
         user_message: Option<(String, Vec<crate::acp::UserMessageBlock>)>,
-        internal_suffix: Vec<PromptInputBlock>,
+        mut internal_suffix: Vec<PromptInputBlock>,
         reply_token: Option<String>,
         mut receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
         pending_todo_turn: Option<PendingTodoCompletion>,
@@ -1817,15 +1821,31 @@ impl ConnectionManager {
                     receipt.room_run = Some(source.begin(emitter, execution, Some(child_pid), group).await?);
                 }
             }
+            if !receipt.as_ref().is_some_and(|r| r.sink.holds_delegation_workspace_lease()) {
+                if let Some(broker) = self.delegation_broker() {
+                    let child = state_arc.read().await.conversation_id;
+                    if let Some(child) = child {
+                        broker.check_foreground_child(child).await?;
+                    }
+                }
+            }
+            let mut post_granted = false;
             let delegation_guard = match &receipt {
                 Some(receipt) => {
-                    let child_turn = {
+                    let (child_turn, grant) = {
                         let state = state_arc.read().await;
-                        state.conversation_id.map(|id| {
-                            (id, format!("{conn_id}:turn:{}", state.turns_completed))
-                        })
+                        (
+                            state.conversation_id.map(|id| {
+                                (id, format!("{conn_id}:turn:{}", state.turns_completed))
+                            }),
+                            state.delegation_post_grant.clone().filter(|grant| grant.task_id == receipt.op_id),
+                        )
                     };
-                    Some(receipt.sink.delegation_handoff(child_turn).await?)
+                    let guard = receipt.sink.delegation_handoff(child_turn.clone()).await?;
+                    if let (Some(grant), Some((child_id, turn_key))) = (grant, child_turn) {
+                        post_granted = grant.grant_post(child_id, &turn_key, &mut internal_suffix).await?;
+                    }
+                    Some(guard)
                 }
                 None => None,
             };
@@ -1873,6 +1893,9 @@ impl ConnectionManager {
                 group_prompt,
                 workspace_lease: workspace_lease.take(),
             });
+            if post_granted {
+                crate::acp::delegation::listener::notify_tools_changed();
+            }
             drop(delegation_guard);
             if let Some(run) = room_run {
                 run.watch(self.clone_ref(), conn_id.to_owned());
@@ -2312,6 +2335,16 @@ impl ConnectionManager {
         self.connections.lock().await.get(conn_id)
             .map(|conn| conn.child_pid.clone())
             .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))
+    }
+
+    pub(crate) async fn group_chat_post_supported(&self, conn_id: &str) -> bool {
+        let Some(injection) = self.delegation_injection.get() else { return false };
+        let Some(state) = self.get_state(conn_id).await else { return false };
+        let token = state.read().await.delegation_token.clone();
+        match token {
+            Some(token) => injection.tokens.group_chat_allowed(&token).await,
+            None => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4201,8 +4234,15 @@ impl ConnectionManager {
             // readers take it in the same order, so an observer can never see
             // the connection in neither place.
             let mut connections = self.connections.lock().await;
+            let mut idle_prompt_guard = None;
             if let (Some(deadline), Some(conn)) = (idle_before, connections.get(conn_id)) {
-                let Ok(state) = conn.state.try_read() else {
+                // Prompt preparation can hold this gate before setting
+                // turn_in_flight. Keep it through the connection removal.
+                let Ok(guard) = conn.prompt_lock.clone().try_lock_owned() else {
+                    return Ok(false);
+                };
+                idle_prompt_guard = Some(guard);
+                let Ok(mut state) = conn.state.try_write() else {
                     return Ok(false);
                 };
                 // Closing an unclaimed tab may still cancel an unused handshake.
@@ -4210,6 +4250,8 @@ impl ConnectionManager {
                 // its original inactivity deadline below.
                 if state.status == ConnectionStatus::Prompting
                     || state.turn_in_flight
+                    || state.agent_initiated_turn
+                    || state.goal_active
                     || state.last_activity_at > deadline
                     || teardown_blocker(&state, chrono::Utc::now(), |id| {
                         connections.contains_key(id)
@@ -4218,8 +4260,12 @@ impl ConnectionManager {
                 {
                     return Ok(false);
                 }
+                // Even a loop holding its own state Arc can no longer claim
+                // an autonomous turn once this decision has won the lock.
+                state.idle_release_claimed = true;
             }
             let removed = connections.remove(conn_id);
+            drop(idle_prompt_guard);
             if let Some(conn) = &removed {
                 self.park_draining(conn).await;
             }
@@ -4838,10 +4884,14 @@ impl ConnectionManager {
 
         let mut result = Vec::with_capacity(entries.len());
         for (id, agent_type, state) in entries {
+            let state = state.read().await;
             result.push(ConnectionInfo {
                 id,
                 agent_type,
-                status: state.read().await.status.clone(),
+                status: state.status.clone(),
+                connection_features_rev: state.connection_features_rev.clone(),
+                delegation_enabled: state.delegation_enabled,
+                delegation_tools_supported: state.delegation_tools_supported,
             });
         }
         result
@@ -6238,7 +6288,10 @@ impl ConnectionManager {
             ) {
                 continue;
             }
-            if s.turn_in_flight || s.status == ConnectionStatus::Prompting {
+            if s.turn_in_flight
+                || s.agent_initiated_turn
+                || s.status == ConnectionStatus::Prompting
+            {
                 return Some(ConnectionBusy::Turn);
             }
             if let Some(reason) = teardown_blocker(&s, now, |child| live.contains(child)) {
@@ -6525,6 +6578,22 @@ pub struct ConnectionManagerSpawner {
 
 #[async_trait::async_trait]
 impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpawner {
+    async fn host_tools_policy(
+        &self,
+        agent_type: AgentType,
+    ) -> Result<crate::acp::host_tools_policy::HostToolsPolicy, crate::app_error::AppCommandError> {
+        let runtime_env = crate::commands::acp::build_runtime_env_for_agent(
+            &self.db,
+            agent_type,
+            None,
+            self.data_dir.as_path(),
+            true,
+        )
+        .await
+        .map_err(|error| crate::app_error::AppCommandError::task_execution_failed(error.to_string()))?;
+        Ok(crate::acp::host_tools_policy::HostToolsPolicy::from_env(&runtime_env))
+    }
+
     async fn spawn(
         &self,
         parent_connection_id: &str,
@@ -6721,6 +6790,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         // of a session a person is driving. `reused` is the dedup's own
         // verdict, so a connection appearing just before the spawn cannot slip
         // past it.
+        let strict_load = attempt.is_some();
         let outcome = self
             .manager
             .spawn_agent_seeded(
@@ -6739,6 +6809,23 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
             )
             .await
             .map_err(|e| delegation_spawner_error(e, SpawnerError::Spawn))?;
+        if strict_load && !outcome.reused {
+            let loaded = if let Some(state) = self.manager.get_state(&outcome.connection_id).await {
+                let state = state.read().await;
+                state.external_id.as_deref() == Some(external_session_id)
+                    && state.status == ConnectionStatus::Connected && !state.turn_in_flight
+            } else {
+                false
+            };
+            if !loaded {
+                // The attempt owns this freshly spawned process. The broker's
+                // release fence waits for its exit before releasing the claim.
+                return Err(SpawnerError::Admission(crate::app_error::AppCommandError::new(
+                    crate::app_error::AppErrorCode::SessionBusy,
+                    "The adapter did not load the original child session into an idle connection",
+                )));
+            }
+        }
         if !outcome.reused {
             self.manager
                 .inherit_cli_run_tag(parent_connection_id, &outcome.connection_id)
@@ -6844,12 +6931,83 @@ pub struct ConnectionManagerParentLookup {
     pub manager: Arc<ConnectionManager>,
 }
 
+enum ActiveGroupChatReceipt {
+    Delivery(crate::acp::prompt_receipt::PromptReceipt),
+    Delegation {
+        grant: Arc<crate::group_chat::timeline::DelegationPostGrant>,
+        child_id: i32,
+        turn_key: String,
+    },
+}
+
+impl ConnectionManagerParentLookup {
+    async fn active_group_chat_receipt(
+        &self,
+        conn_id: &str,
+    ) -> Option<ActiveGroupChatReceipt> {
+        let state = self.manager.get_state(conn_id).await?;
+        let state = state.read().await;
+        if !state.turn_in_flight {
+            return None;
+        }
+        if let Some(receipt) = &state.group_chat_activity {
+            if receipt.sink.timeline_hook().is_some_and(|hook| hook.matches_connection(&state)) {
+                return Some(ActiveGroupChatReceipt::Delivery(receipt.clone()));
+            }
+        }
+        Some(ActiveGroupChatReceipt::Delegation {
+            grant: state.delegation_post_grant.clone()?,
+            child_id: state.conversation_id?,
+            turn_key: format!("{conn_id}:turn:{}", state.turns_completed),
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::acp::delegation::listener::ParentSessionLookup for ConnectionManagerParentLookup {
     async fn current_conversation_id(&self, parent_connection_id: &str) -> Option<i32> {
         let state = self.manager.get_state(parent_connection_id).await?;
         let snapshot = state.read().await;
         snapshot.conversation_id
+    }
+
+    async fn group_chat_tools(
+        &self,
+        parent_connection_id: &str,
+    ) -> crate::acp::delegation::transport::GroupChatToolCapabilities {
+        let post = match self.active_group_chat_receipt(parent_connection_id).await {
+            None => false,
+            Some(ActiveGroupChatReceipt::Delivery(receipt)) => match receipt.sink.timeline_hook() {
+                Some(hook) => hook.post_capability().await.unwrap_or_default(),
+                None => false,
+            },
+            Some(ActiveGroupChatReceipt::Delegation { grant, child_id, turn_key }) => {
+                grant.post_capability(child_id, &turn_key).await.unwrap_or_default()
+            }
+        };
+        crate::acp::delegation::transport::GroupChatToolCapabilities {
+            post,
+            mention_member_ids: false,
+        }
+    }
+
+    async fn group_chat_post(
+        &self,
+        parent_connection_id: &str,
+        input: crate::acp::delegation::transport::GroupChatPostInput,
+    ) -> Result<serde_json::Value, crate::app_error::AppCommandError> {
+        match self.active_group_chat_receipt(parent_connection_id).await {
+            Some(ActiveGroupChatReceipt::Delivery(receipt)) => {
+                if let Some(hook) = receipt.sink.timeline_hook() {
+                    return hook.post(input).await;
+                }
+            }
+            Some(ActiveGroupChatReceipt::Delegation { grant, child_id, turn_key }) => {
+                return grant.post(child_id, &turn_key, input).await;
+            }
+            None => {}
+        }
+        Err(crate::app_error::AppCommandError::permission_denied("No authorized group chat turn"))
     }
 
     async fn current_delegation_turn(
@@ -6859,6 +7017,9 @@ impl crate::acp::delegation::listener::ParentSessionLookup for ConnectionManager
         use crate::acp::delegation::ledger::{DelegationRoom, ParentTurn};
         let state = self.manager.get_state(parent_connection_id).await?;
         let snapshot = state.read().await;
+        if !snapshot.delegation_enabled {
+            return None;
+        }
         let key = (snapshot.turn_in_flight || snapshot.agent_initiated_turn)
             .then(|| format!("{parent_connection_id}:turn:{}", snapshot.turns_completed));
         let room = snapshot.group_chat_activity.as_ref()
@@ -11742,6 +11903,40 @@ mod tests {
         let opening = mgr.get_state("opening").await.unwrap();
         opening.write().await.status = ConnectionStatus::Connecting;
         assert!(mgr.release_idle("opening", chrono::Utc::now()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn release_idle_observes_goals_and_arbitrates_autonomous_turn_start() {
+        let mgr = ConnectionManager::new();
+        insert_fake_connection(&mgr, "auto", AgentType::Grok, None, EventEmitter::Noop).await;
+        let state = mgr.get_state("auto").await.unwrap();
+        {
+            let mut snapshot = state.write().await;
+            snapshot.status = ConnectionStatus::Connected;
+            snapshot.goal_active = true;
+        }
+        assert!(!mgr.release_idle("auto", chrono::Utc::now()).await.unwrap());
+        {
+            let mut snapshot = state.write().await;
+            snapshot.goal_active = false;
+            assert!(snapshot.begin_agent_initiated_turn());
+            assert_eq!(snapshot.status, ConnectionStatus::Connected);
+        }
+        assert!(!mgr.release_idle("auto", chrono::Utc::now()).await.unwrap());
+        state.write().await.agent_initiated_turn = false;
+        assert!(mgr.release_idle("auto", chrono::Utc::now()).await.unwrap());
+        assert!(!state.write().await.begin_agent_initiated_turn());
+    }
+
+    #[tokio::test]
+    async fn group_chat_tools_are_hidden_without_an_active_turn_receipt() {
+        use crate::acp::delegation::listener::ParentSessionLookup;
+        let manager = Arc::new(ConnectionManager::new());
+        insert_fake_connection(&manager, "group", AgentType::Codex, None, EventEmitter::Noop).await;
+        let lookup = ConnectionManagerParentLookup { manager: manager.clone() };
+        assert!(!lookup.group_chat_tools("group").await.post);
+        manager.get_state("group").await.unwrap().write().await.turn_in_flight = true;
+        assert!(!lookup.group_chat_tools("group").await.post);
     }
 
     #[tokio::test]

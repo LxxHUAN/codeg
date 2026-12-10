@@ -56,6 +56,12 @@ describe("toolStepKind", () => {
     ["mcp__linear__get_issue", { id: "HVAC-1" }, "mcp"],
     // codeg's own MCP companions are never third-party MCP rows
     ["mcp__codeg-mcp__delegate_to_agent", { task: "t" }, "delegation"],
+    [
+      "mcp__codeg-mcp__continue_delegation",
+      { task_id: "old", task: "t" },
+      "delegation",
+    ],
+    ["codeg-mcp/retry_delegation", { task_id: "old" }, "delegation"],
     // opencode 2.x code-mode: the delegation call rides inside the `execute`
     // tool's `code` source string, so only the input shape can classify it.
     [

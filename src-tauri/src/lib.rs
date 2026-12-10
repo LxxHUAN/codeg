@@ -29,6 +29,7 @@ pub use acp::{
 pub use network::proxy::init_proxy_from_db;
 #[cfg(feature = "runtime-core")]
 mod app_error;
+mod app_error_code;
 #[cfg(all(feature = "tauri-runtime", target_os = "macos"))]
 mod app_menu;
 #[cfg(feature = "runtime-core")]

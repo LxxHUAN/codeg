@@ -76,7 +76,7 @@ use crate::acp::delegation::assistants::{AssistantLookup, AssistantRosterEntry, 
 use crate::acp::delegation::types::{
     AgentDelegationDefaults, AssistantRef, BlockedKind, BlockedOn, DelegationAssistant,
     DelegationError, DelegationOutcome, DelegationProgress, DelegationRequest,
-    DelegationTaskReport, ResumeDelegationRequest, TaskStatus,
+    DelegationTaskReport, FollowupKind, ResumeDelegationRequest, TaskStatus,
 };
 use crate::acp::types::DelegationResultSummary;
 use crate::app_error::AppCommandError;
@@ -86,7 +86,7 @@ use crate::web::event_bridge::EventEmitter;
 
 use super::ledger::{
     self, DelegationAttempt, DelegationLedger, DelegationRoom, ParentExecution, ParentTurn,
-    Reservation, Terminal,
+    Followup, FollowupWindow, Reservation, Terminal,
 };
 
 /// Default per-parent byte budget for cached completed-task result text. The
@@ -828,7 +828,7 @@ fn build_text_preview(text: &str) -> Option<String> {
 /// Truncate `s` so the RESULT (including the appended ellipsis) is at most `cap`
 /// bytes, cut on a UTF-8 char boundary. Reserving the ellipsis bytes keeps the
 /// output within the advertised cap rather than `cap + 3`.
-fn truncate_on_char_boundary(s: &str, cap: usize) -> String {
+pub(super) fn truncate_on_char_boundary(s: &str, cap: usize) -> String {
     if s.len() <= cap {
         return s.to_string();
     }
@@ -1027,6 +1027,7 @@ fn command_outcome(error: AppCommandError, child_id: Option<i32>) -> DelegationO
         .unwrap_or_else(|| "delegation_error".into());
     let message = if error.retryable.is_some() || error.data.is_some() {
         let admission = serde_json::json!({
+            "code": code,
             "retryable": error.retryable,
             "data": error.data,
         });
@@ -2830,7 +2831,15 @@ impl DelegationBroker {
     }
 
     pub async fn config_snapshot(&self) -> DelegationConfig {
-        self.config.lock().await.clone()
+        let mut config = self.config.lock().await.clone();
+        if let Some(ledger) = self.ledger() {
+            match crate::commands::delegation::delegation_features(&ledger.conn).await {
+                Ok((Some(enabled), _, _)) => config.enabled = enabled,
+                Ok((None, _, _)) => {}
+                Err(_) => config.enabled = false,
+            }
+        }
+        config
     }
 
     /// If this in-flight setup has been flagged canceled by a parent cancel,
@@ -2919,9 +2928,154 @@ impl DelegationBroker {
         declared_read_only: bool,
     ) -> DelegationTaskReport {
         let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
-        self.start_delegation_inner(req, turn.as_ref(), declared_read_only)
+        self.start_delegation_inner(req, turn.as_ref(), declared_read_only, None)
             .await
             .with_assistant(identity.as_ref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn followup_delegation(
+        &self,
+        parent_conn: &str,
+        parent: ParentTurn,
+        previous_task_id: String,
+        task: String,
+        request_id: String,
+        kind: FollowupKind,
+        external_handle: Option<String>,
+    ) -> DelegationTaskReport {
+        let refuse = |error| command_report(Some(previous_task_id.clone()), None, error);
+        if parent.key.as_deref().is_none_or(|key| key.is_empty()) {
+            return refuse(AppCommandError::permission_denied("Follow-up requires an active parent turn"));
+        }
+        if request_id.trim().is_empty() || request_id.len() > 256 || task.trim().is_empty() {
+            return refuse(AppCommandError::invalid_input(
+                "A bounded request ID and a nonempty task are required",
+            ));
+        }
+        let Some(ledger) = &self.ledger else {
+            return refuse(AppCommandError::invalid_input(
+                "Follow-up tasks require the delegation ledger",
+            ));
+        };
+        if let Err(error) = ledger.require_followup().await {
+            return refuse(error);
+        }
+        let request_hash = Followup::hash(kind, &previous_task_id, &task);
+        match ledger
+            .replay_followup(&parent, &request_id, &request_hash)
+            .await
+        {
+            Ok(Some(row)) => return ledger::report(&row),
+            Err(error) => return refuse(error),
+            Ok(None) => {}
+        }
+        let source = match self
+            .owned_ledger_row(ledger, Some(parent.conversation_id), &previous_task_id)
+            .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return unknown_report(&previous_task_id),
+            Err(error) => return refuse(error),
+        };
+        let Some(agent_type) = AgentType::from_wire(&source.agent_type) else {
+            return refuse(AppCommandError::invalid_input("Unknown source agent"));
+        };
+        let Some(spec) = source
+            .task_spec_json
+            .as_ref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        else {
+            return refuse(AppCommandError::invalid_input(
+                "The original task specification is unavailable",
+            ));
+        };
+        let assistant = match source
+            .assistant_snapshot
+            .as_deref()
+            .map(serde_json::from_str::<DelegationAssistant>)
+            .transpose()
+        {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                return refuse(AppCommandError::invalid_input(
+                    "Invalid original assistant snapshot",
+                ))
+            }
+        };
+        if let Some(a) = &assistant {
+            let resolved = match &a.bot_uid {
+                Some(uid) => self.resolve_bot(uid).await,
+                None => self.resolve_legacy_assistant(a.id).await,
+            };
+            if !resolved.is_some_and(|(agent, current)| {
+                agent == agent_type && current.id == a.id && current.bot_uid == a.bot_uid
+                    && current.agent_options == a.agent_options && current.instructions == a.instructions
+            }) {
+                return refuse(AppCommandError::permission_denied(
+                    "The assistant is unavailable or its execution settings changed",
+                ));
+            }
+        }
+        let window = match kind {
+            FollowupKind::Continue => {
+                if source.status != "completed" {
+                    return refuse(AppCommandError::invalid_input(
+                        "Only a completed delegation can be continued",
+                    ));
+                }
+                let live = match source.child_conversation_id {
+                    Some(child) => self.spawner.has_live_connection_for_conversation(child).await,
+                    None => false,
+                };
+                let ready = if live {
+                    Err(AppCommandError::new(crate::app_error::AppErrorCode::SessionBusy, "The child session is already open"))
+                } else {
+                    ledger.continuation_window(&source, &task).await
+                };
+                match ready {
+                    Ok(window) => window,
+                    Err(error) => {
+                        // A concurrent request can commit and open the child after
+                        // the first idempotency lookup but before the transcript read.
+                        return match ledger.replay_followup(&parent, &request_id, &request_hash).await {
+                            Ok(Some(row)) => ledger::report(&row),
+                            Ok(None) => refuse(error),
+                            Err(conflict) => refuse(conflict),
+                        };
+                    }
+                }
+            }
+            FollowupKind::Retry => FollowupWindow::Clean,
+        };
+        let req = DelegationRequest {
+            parent_connection_id: parent_conn.into(),
+            parent_conversation_id: parent.conversation_id,
+            parent_tool_use_id: format!("delegation-{}", uuid::Uuid::new_v4()),
+            agent_type,
+            task,
+            working_dir: spec["working_dir"].as_str().map(str::to_owned),
+            requested_working_dir: spec["requested_working_dir"].as_str().map(str::to_owned),
+            external_handle,
+            assistant,
+            asked: None,
+        };
+        let read_only = spec["declared_read_only"].as_bool().unwrap_or(false);
+        let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
+        self.start_delegation_inner(
+            req,
+            Some(&parent),
+            read_only,
+            Some(Followup {
+                source,
+                kind,
+                request_id,
+                request_hash,
+                window,
+            }),
+        )
+        .await
+        .with_assistant(identity.as_ref())
     }
 
     async fn start_delegation_inner(
@@ -2929,6 +3083,7 @@ impl DelegationBroker {
         mut req: DelegationRequest,
         turn: Option<&ParentTurn>,
         declared_read_only: bool,
+        followup: Option<Followup>,
     ) -> DelegationTaskReport {
         let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
         // Register this setup as the VERY FIRST thing — before the pre-cancel
@@ -3130,14 +3285,47 @@ impl DelegationBroker {
             false, // None of the current adapters attests to enforced read-only execution.
         );
         let call_id = uuid::Uuid::new_v4().to_string();
+        let launch_options = serde_json::json!([mode, config]);
+        let host_tools = if self.ledger.is_some() {
+            match self.spawner.host_tools_policy(req.agent_type).await {
+                Ok(policy) => Some(policy),
+                Err(error) => {
+                    self.drop_inflight(inflight_id).await;
+                    return command_report(None, Some(req.agent_type), error);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(f) = &followup {
+            let spec = f.source.task_spec_json.as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+            let prior_options = spec.as_ref().and_then(|spec| spec.get("launch_options"));
+            // An assistant's frozen settings fully specified its launch even
+            // before launch_options was persisted for bare agent targets.
+            let compatible = prior_options.map_or(req.assistant.is_some(), |old| old == &launch_options);
+            let host_tools_match = f.kind != FollowupKind::Continue
+                || host_tools.is_some_and(|policy| {
+                    let epoch = f.source.attempt_epoch.to_string();
+                    spec.as_ref()
+                        .and_then(|spec| spec["attempt_host_tools_policies"][&epoch].as_str())
+                        == Some(policy.snapshot_key())
+                });
+            if !compatible || !host_tools_match {
+                self.drop_inflight(inflight_id).await;
+                return command_report(None, Some(req.agent_type), AppCommandError::permission_denied("The original launch permissions are unavailable or have changed"));
+            }
+        }
         let attempt = match &self.ledger {
             Some(ledger) => match ledger
-                .reserve(
+                .reserve_with_followup(
                     call_id.clone(),
                     &req,
                     turn,
                     self.parent_execution(&req.parent_connection_id).await,
                     access,
+                    followup.as_ref(),
+                    host_tools.map(|policy| (&launch_options, policy)),
                 )
                 .await
             {
@@ -3214,10 +3402,32 @@ impl DelegationBroker {
                     .to_string_lossy()
                     .into_owned()
             })
-            .or(req.working_dir);
-        let child_connection_id = match self
-            .spawner
-            .spawn(
+            .or_else(|| req.working_dir.clone());
+        let reuse = followup.as_ref().and_then(|f| match &f.window {
+            FollowupWindow::Existing { child_id, folder_id, session_id } => Some((*child_id, *folder_id, session_id.as_str())),
+            _ => None,
+        });
+        if let (Some(f), Some(attempt)) = (&followup, &attempt) {
+            if let FollowupWindow::Handoff { session_id, .. } = &f.window {
+                let verified = self.verify_handoff_source(
+                    &req, f, session_id, attempt, working_dir.as_deref(), &mode, &config,
+                ).await;
+                if let Err(error) = verified {
+                    self.drop_inflight(inflight_id).await;
+                    return self.finish_setup(Some(attempt), None, req.agent_type, spawn_outcome(error, None)).await;
+                }
+            }
+        }
+        let spawned = if let Some((_, _, session_id)) = reuse {
+            self.spawner.spawn_for_resume(&req.parent_connection_id, req.agent_type, working_dir,
+                session_id, mode, config, attempt.clone()).await.and_then(|spawn| {
+                if spawn.reused {
+                    Err(SpawnerError::Admission(AppCommandError::new(crate::app_error::AppErrorCode::SessionBusy,
+                        "Another connection owns the child session")))
+                } else { Ok(spawn.connection_id) }
+            })
+        } else {
+            self.spawner.spawn(
                 &req.parent_connection_id,
                 req.agent_type,
                 working_dir,
@@ -3226,7 +3436,8 @@ impl DelegationBroker {
                 attempt.clone(),
             )
             .await
-        {
+        };
+        let child_connection_id = match spawned {
             Ok(id) => id,
             Err(error) => {
                 self.drop_inflight(inflight_id).await;
@@ -3281,17 +3492,33 @@ impl DelegationBroker {
             .lock()
             .await
             .reserve(&call_id, &child_connection_id, attempt.as_deref());
-        let child_conversation_id = match self
-            .spawner
-            .send_prompt_linked_for_delegation(
+        let sent = if let Some((child, folder, _)) = reuse {
+            let checked = match (&self.ledger, &followup) {
+                (Some(ledger), Some(f)) => ledger.continuation_window(&f.source, &req.task).await,
+                _ => unreachable!("a follow-up requires a ledger"),
+            };
+            match checked {
+                Ok(FollowupWindow::Existing { child_id, session_id, .. })
+                    if child_id == child && Some(session_id.as_str()) == reuse.map(|r| r.2) =>
+                    self.spawner.send_resume_prompt(&child_connection_id, req.task, folder, child, brief, attempt.clone()).await.map(|()| child),
+                Err(error) => Err(SpawnerError::Admission(error)),
+                _ => Err(SpawnerError::Admission(AppCommandError::new(crate::app_error::AppErrorCode::SessionBusy, "The child session changed during load"))),
+            }
+        } else {
+            let prompt = match followup.as_ref().map(|f| &f.window) {
+                Some(FollowupWindow::Handoff { prompt, .. }) => prompt.clone(),
+                _ => req.task,
+            };
+            self.spawner.send_prompt_linked_for_delegation(
                 &child_connection_id,
-                req.task,
+                prompt,
                 link,
                 brief,
                 attempt.clone(),
             )
             .await
-        {
+        };
+        let child_conversation_id = match sent {
             Ok(id) => id,
             Err(error) => {
                 self.unreserve_setup(inflight_id, &call_id, &child_connection_id)
@@ -3325,6 +3552,42 @@ impl DelegationBroker {
             false,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_handoff_source(
+        &self, req: &DelegationRequest, f: &Followup, session: &str,
+        attempt: &Arc<DelegationAttempt>, cwd: Option<&str>, mode: &Option<String>,
+        config: &BTreeMap<String, String>,
+    ) -> Result<(), SpawnerError> {
+        let probe = attempt.source_probe().await?;
+        let loaded = self.spawner.spawn_for_resume(
+            &req.parent_connection_id, req.agent_type, cwd.map(str::to_owned), session,
+            mode.clone(), config.clone(), Some(probe.clone()),
+        ).await;
+        let source = match loaded {
+            Ok(connection) if !connection.reused => connection.connection_id,
+            Ok(_) => return Err(AppCommandError::new(crate::app_error::AppErrorCode::SessionBusy,
+                "Another connection owns the handoff source").into()),
+            Err(error) => {
+                self.release_attempt(&probe, None, false).await;
+                return Err(error);
+            }
+        };
+        let ledger = self.ledger.as_ref().expect("durable handoff");
+        let checked = ledger.continuation_window(&f.source, &req.task).await;
+        self.release_attempt(&probe, Some(&source), false).await;
+        match (&f.window, checked?) {
+            (FollowupWindow::Handoff { child_id, prompt, .. },
+             FollowupWindow::Handoff { child_id: checked_child, session_id, prompt: checked_prompt })
+                if *child_id == checked_child && session == session_id && prompt == &checked_prompt => {}
+            _ => return Err(AppCommandError::new(crate::app_error::AppErrorCode::SessionBusy,
+                "The handoff source or context budget changed during load").into()),
+        }
+        // The source probe has exited. Renew the spawn uncertainty fence for
+        // the clean process; the original child claim is held until release.
+        attempt.arm_workspace().await?;
+        Ok(())
     }
 
     async fn unreserve_setup(&self, inflight_id: u64, call_id: &str, connection_id: &str) {
@@ -3459,7 +3722,7 @@ impl DelegationBroker {
             // A failed handshake or rejected enqueue did not deliver new
             // work. The operation reports its error but the previous
             // interruption remains resumable under the fenced new epoch.
-            self.finish(attempt, &Terminal::interrupted(previous)).await;
+            self.finish(attempt, &Terminal::interrupted(previous, &failure)).await;
             self.confirm_release(attempt).await;
         } else if let Some(child) = child_connection_id {
             let _ = self.spawner.disconnect(child).await;
@@ -3604,6 +3867,13 @@ impl DelegationBroker {
         self.ledger.as_ref()?.child_attempt(child, connection_id)
     }
 
+    pub(crate) async fn check_foreground_child(&self, child: i32) -> Result<(), AppCommandError> {
+        if let Some(ledger) = &self.ledger {
+            ledger.check_child_available(child).await?;
+        }
+        Ok(())
+    }
+
     pub async fn complete_child_turn(
         &self,
         task_id: &str,
@@ -3713,9 +3983,8 @@ impl DelegationBroker {
                     terminal.outcome = command_outcome(error.clone(), Some(task.child_conversation_id));
                 }
             }
-            let Some(row) = self
-                .finish(attempt, &terminal.into_terminal(progress))
-                .await
+            let terminal = terminal.into_terminal(progress);
+            let Some(row) = self.finish(attempt, &terminal).await
             else {
                 return unknown_report(&task.task_id);
             };
@@ -3728,6 +3997,9 @@ impl DelegationBroker {
             .await;
             self.release_attempt(attempt, Some(&task.child_connection_id), cancel_turn)
                 .await;
+            if let (Some(ledger), Some(result)) = (&self.ledger, terminal.body.as_deref()) {
+                ledger.capture_transcript_tip(&row, result).await;
+            }
             self.confirm_release(attempt).await;
             report
         } else {
@@ -4963,7 +5235,8 @@ impl DelegationBroker {
             .find_resume_context_by_call_id(&req.task_id)
             .await;
         let Some(mut context) = context
-            .filter(|context| row.child_conversation_id == Some(context.child_conversation_id))
+            .filter(|context| row.child_conversation_id == Some(context.child_conversation_id)
+                && row.agent_type == context.agent_type.as_wire())
         else {
             self.drop_inflight(inflight_id).await;
             stored.error_code = Some(NOT_RESUMABLE_CODE.into());
@@ -5188,6 +5461,14 @@ impl DelegationBroker {
                         "the child session is already active.",
                     );
                 }
+                // The connection checks the resolved launch policy against this attempt.
+                let host_tools = match self.spawner.host_tools_policy(ctx.agent_type).await {
+                    Ok(policy) => policy,
+                    Err(error) => {
+                        self.drop_inflight(inflight_id).await;
+                        return command_report(Some(call_id), Some(ctx.agent_type), error);
+                    }
+                };
                 match ledger
                     .resume(
                         row,
@@ -5195,6 +5476,7 @@ impl DelegationBroker {
                         self.parent_execution(&req.parent_connection_id).await,
                         crate::acp::connection::resolve_working_dir(Some(&working_dir)),
                         access,
+                        host_tools,
                     )
                     .await
                 {
@@ -5592,13 +5874,13 @@ impl ChildStatusLookup for DbChildStatusLookup {
     }
 
     async fn find_resume_context_by_call_id(&self, call_id: &str) -> Option<ChildResumeContext> {
-        let summary = crate::db::service::conversation_service::get_by_delegation_call_id(
-            &self.db.conn,
-            call_id,
-        )
-        .await
-        .ok()
-        .flatten()?;
+        use sea_orm::EntityTrait;
+        use crate::db::service::conversation_service;
+        let row = delegation_task::Entity::find_by_id(call_id).one(&self.db.conn).await.ok()?;
+        let summary = match row.and_then(|task| task.child_conversation_id) {
+            Some(id) => conversation_service::get_by_id(&self.db.conn, id).await.ok()?,
+            None => conversation_service::get_by_delegation_call_id(&self.db.conn, call_id).await.ok().flatten()?,
+        };
         // The row's folder supplies the resumed connection's working_dir. A
         // deleted folder yields `working_dir: None`, which the broker turns
         // into an explicit "folder no longer exists" refusal.
@@ -11089,6 +11371,7 @@ mod tests {
         assert_eq!(structured["data"]["conflict_resource"], "checkout");
         assert_eq!(structured["data"]["holder_id"], "conn:other:turn:0");
         assert_eq!(structured["data"]["suggestion"], "use_isolated_worktree");
+        assert_eq!(structured["code"], error["code"]);
         assert_eq!(structured["retryable"], error["retryable"]);
         assert_eq!(structured["data"], error["data"]);
         foreground.finish().await;
@@ -11177,6 +11460,8 @@ mod tests {
         assert!(forbidden.text.is_none());
     }
 
+    mod followup_cases;
+
     #[tokio::test]
     async fn failed_durable_resume_preserves_interruption_and_fences_old_child() {
         use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
@@ -11191,9 +11476,11 @@ mod tests {
         let broker = broker.with_ledger(DelegationLedger::new(db.conn, dir.path().to_owned()));
         mock.queue_spawn(Ok("first-child".into())).await;
         mock.queue_send(Ok(42)).await;
+        let mut initial = request(parent, "tool-1");
+        initial.working_dir = Some(dir.path().to_string_lossy().into_owned());
         let ack = broker
             .start_delegation_from_turn(
-                request(parent, "tool-1"),
+                initial,
                 Some(ParentTurn {
                     conversation_id: parent,
                     key: Some("parent-turn".into()),
@@ -11261,6 +11548,9 @@ mod tests {
         assert_eq!(row.status, "running");
         assert_eq!(row.attempt_epoch, 3);
         assert!(row.finished_at.is_none());
+        let spec: serde_json::Value = serde_json::from_str(row.task_spec_json.as_deref().unwrap()).unwrap();
+        assert_eq!(spec["attempt_host_tools_policies"]["1"], "default");
+        assert_eq!(spec["attempt_host_tools_policies"]["3"], "default");
         broker.cancel_by_child_connection("next-child", None).await;
     }
 

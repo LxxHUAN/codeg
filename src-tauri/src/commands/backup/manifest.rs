@@ -13,8 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped only on an incompatible change to the archive layout / manifest
-/// shape. Restores reject any archive whose `format_version` exceeds this.
+/// Bumped when an older reader cannot safely restore the archive or database.
+/// Restores reject any archive whose `format_version` exceeds this.
 ///
 /// **2** — the archive gained the codeg-owned sections beyond `uploads`
 /// (`acp-transcripts/`, `pets/`, `skills/`, …) and one self-contained file per
@@ -29,7 +29,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// **3** — `group-chats/` travels with the database, preserving internal Wikis
 /// and legacy room data that earlier readers would silently discard.
-pub const BACKUP_FORMAT_VERSION: u32 = 3;
+///
+/// **4** — Stage 9 added migrations before the previous last migration.
+/// The unchanged `latest_migration` cannot tell a v3 reader to refuse the DB.
+pub const BACKUP_FORMAT_VERSION: u32 = 4;
 
 /// Magic discriminator stored in every manifest so a stray ZIP can't be
 /// mistaken for a codeg backup.

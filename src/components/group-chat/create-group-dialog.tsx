@@ -7,6 +7,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
+import { DelegationParallelControl } from "@/components/chat/composer/delegation-parallel-control"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { DirectoryPathInput } from "@/components/shared/directory-path-input"
@@ -428,6 +429,17 @@ export function CreateGroupDialog({
               </Button>
             </div>
           </details>
+          <DelegationParallelControl
+            showLabel
+            singleOutput={
+              team &&
+              lead != null &&
+              resolveEffectiveSinglePolicy({
+                lead: { agentType: lead },
+                singleExecPolicy: roomPolicy,
+              }) === "in_session"
+            }
+          />
           {error && <p role="alert">{error}</p>}
           <Button
             type="submit"

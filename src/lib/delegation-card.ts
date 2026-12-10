@@ -10,6 +10,7 @@
  * lookups live in `useDelegationCardModel`.
  */
 
+import { delegationLaunchToolName } from "@/lib/adapters/tool-kind-classifier"
 import { extractEmbeddedJsonObject } from "@/lib/embedded-json"
 import { peelMcpResultEnvelope } from "@/lib/mcp-result-envelope"
 import { ALL_AGENT_TYPES, isCustomAgentType, type AgentType } from "@/lib/types"
@@ -18,6 +19,159 @@ import {
   type DelegationStatus,
 } from "@/contexts/delegation-context"
 import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
+import type { DbConversationDetail, MessageTurn } from "@/lib/types"
+import { normalizeToolName } from "@/lib/tool-call-normalization"
+
+export interface DelegationHandoffSource {
+  conversation_id: number
+  turn_key: string
+  task_id: string
+  tool_use_id: string | null
+  agent_type?: string
+}
+
+const admissionReasons = [
+  "parallel_rollout_disabled",
+  "max_parallel_is_one",
+  "sandbox_not_enforced_fail_closed",
+  "same_agent_already_running",
+  "parent_at_capacity",
+  "workspace_lease_conflict",
+  "session_busy",
+] as const
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+export function delegationAdmissionReason(
+  meta: Record<string, unknown> | null | undefined,
+  errorCode?: string
+) {
+  const admission = record(meta?.["codeg.delegation.admission"])
+  const error = record(admission.error)
+  const causes = [
+    record(error.data).reason,
+    error.code,
+    record(admission.dispatch).reason,
+    errorCode,
+  ]
+  for (const cause of causes) {
+    const reason = admissionReasons.find((value) => value === cause)
+    if (reason) return reason
+  }
+  return null
+}
+
+export function delegationConflictSuggestion(
+  meta: Record<string, unknown> | null | undefined
+) {
+  const admission = record(meta?.["codeg.delegation.admission"])
+  const suggestion = record(record(admission.error).data).suggestion
+  switch (suggestion) {
+    case "use_isolated_worktree":
+    case "use_isolated_clone_or_queue":
+    case "wait_for_release":
+      return suggestion
+    default:
+      return null
+  }
+}
+
+export function handoffSources(
+  data: Record<string, unknown> | null | undefined
+): DelegationHandoffSource[] {
+  if (data?.marker !== "segment_start" || !Array.isArray(data.handoff_sources))
+    return []
+  return data.handoff_sources.filter(
+    (source): source is DelegationHandoffSource =>
+      source != null &&
+      Number.isSafeInteger(source.conversation_id) &&
+      source.conversation_id > 0 &&
+      typeof source.task_id === "string" &&
+      source.task_id.length > 0 &&
+      typeof source.turn_key === "string" &&
+      source.turn_key.length > 0 &&
+      (source.tool_use_id == null || typeof source.tool_use_id === "string")
+  )
+}
+
+function startsHandoffRound(turn: MessageTurn) {
+  return (
+    turn.role === "user" &&
+    turn.blocks.some((block) => block.type !== "tool_result")
+  )
+}
+
+/** Match the saved broker key where the transcript can identify it. Older
+ * transcripts can still identify the original call or a unique task result. */
+export function selectDelegationHandoffTurn(
+  detail: DbConversationDetail,
+  source: DelegationHandoffSource
+): DbConversationDetail | null {
+  if (detail.summary.id !== source.conversation_id) return null
+  let round = 0
+  const keyedRounds = new Set<number>()
+  const callRounds = new Set<number>()
+  const taskRounds = new Set<number>()
+  const launchCalls = new Set<string>()
+  for (const [index, turn] of detail.turns.entries()) {
+    if (startsHandoffRound(turn)) {
+      round = index
+      launchCalls.clear()
+    }
+    if (turn.id === source.turn_key || turn.source_turn_id === source.turn_key)
+      keyedRounds.add(round)
+    for (const block of turn.blocks) {
+      if (block.type === "tool_use") {
+        const ledgerCall =
+          !!source.tool_use_id && block.tool_use_id === source.tool_use_id
+        const launches =
+          ledgerCall ||
+          delegationLaunchToolName(block.tool_name) ||
+          isCodeModeDelegationCall(
+            normalizeToolName(block.tool_name).toLowerCase(),
+            block.input_preview
+          )
+        if (!launches) continue
+        const turnKey = block.meta?.["codeg.delegation.turnKey"]
+        if (typeof turnKey === "string") {
+          if (turnKey === source.turn_key) keyedRounds.add(round)
+          continue
+        }
+        if (block.tool_use_id) launchCalls.add(block.tool_use_id)
+        const taskId = delegateCallTaskId({ meta: block.meta })
+        if (ledgerCall && (!taskId || taskId === source.task_id))
+          callRounds.add(round)
+        if (taskId === source.task_id) taskRounds.add(round)
+      }
+      if (block.type === "tool_result") {
+        const isLaunch =
+          !!block.tool_use_id && launchCalls.has(block.tool_use_id)
+        if (!isLaunch && !block.output_preview?.includes("turnKey")) continue
+        const { taskId, turnKey } = delegationResultIdentity(
+          block.output_preview
+        )
+        if (taskId !== source.task_id) continue
+        if (turnKey === source.turn_key) keyedRounds.add(round)
+        if (!turnKey && isLaunch) taskRounds.add(round)
+      }
+    }
+  }
+  const candidates = keyedRounds.size
+    ? keyedRounds
+    : callRounds.size
+      ? callRounds
+      : taskRounds
+  const [selected] = candidates
+  if (candidates.size !== 1 || selected === undefined) return null
+  let end = selected + 1
+  while (end < detail.turns.length && !startsHandoffRound(detail.turns[end]))
+    end++
+  return { ...detail, turns: detail.turns.slice(selected, end) }
+}
 
 /**
  * The full status a delegation card can render. Extends the wire-level
@@ -1642,39 +1796,44 @@ export function parseDelegateTaskId(
   output: string | null | undefined,
   errorText: string | null | undefined
 ): string | null {
-  for (const raw of [output, errorText]) {
-    if (!raw || typeof raw !== "string") continue
-    const trimmed = raw.trim()
-    if (!trimmed) continue
-    let obj: Record<string, unknown> | null = null
-    try {
-      const v = JSON.parse(trimmed) as unknown
-      if (v && typeof v === "object" && !Array.isArray(v)) {
-        obj = v as Record<string, unknown>
-      }
-    } catch {
-      obj = extractEmbeddedJsonObject(trimmed)
-    }
-    if (obj) {
-      // Peel Codex's live `{result, error}` wrapper so `structuredContent` is
-      // reachable; a bare `task_id` at this level already ends the walk.
-      const { obj: result } = peelMcpResultEnvelope(
-        obj,
-        (o) => typeof o.task_id === "string" || isResolvableDelegateResult(o)
-      )
-      const sc = result.structuredContent
-      if (sc && typeof sc === "object" && !Array.isArray(sc)) {
-        const id = (sc as Record<string, unknown>).task_id
-        if (typeof id === "string" && id) return id
-      }
-      if (typeof result.task_id === "string" && result.task_id)
-        return result.task_id
-    }
-    // Live wire: the ack message text embeds `task_id=<id>`.
-    const m = trimmed.match(/task_id[=:]\s*"?([A-Za-z0-9][\w-]*)"?/)
-    if (m) return m[1]
+  return (
+    delegationResultIdentity(output).taskId ??
+    delegationResultIdentity(errorText).taskId
+  )
+}
+
+function delegationResultIdentity(raw: string | null | undefined): {
+  taskId: string | null
+  turnKey: string | null
+} {
+  const trimmed = typeof raw === "string" ? raw.trim() : ""
+  if (!trimmed) return { taskId: null, turnKey: null }
+  let obj: Record<string, unknown> | null
+  try {
+    obj = record(JSON.parse(trimmed))
+  } catch {
+    obj = extractEmbeddedJsonObject(trimmed)
   }
-  return null
+  if (obj) {
+    const { obj: result } = peelMcpResultEnvelope(
+      obj,
+      (o) => typeof o.task_id === "string" || isResolvableDelegateResult(o)
+    )
+    for (const report of [record(result.structuredContent), result]) {
+      if (typeof report.task_id === "string" && report.task_id) {
+        return {
+          taskId: report.task_id,
+          turnKey: typeof report.turnKey === "string" ? report.turnKey : null,
+        }
+      }
+    }
+  }
+  const anchor = trimmed.match(
+    /task_id=([A-Za-z0-9][\w-]*) turnKey=([^\s"\\]+)/
+  )
+  if (anchor) return { taskId: anchor[1], turnKey: anchor[2] }
+  const ack = trimmed.match(/task_id[=:]\s*"?([A-Za-z0-9][\w-]*)"?/)
+  return { taskId: ack?.[1] ?? null, turnKey: null }
 }
 
 /**
@@ -1690,19 +1849,6 @@ export function delegateCallTaskId(call: {
     parseDelegateTaskId(call.output, call.errorText) ??
     parseDelegationMeta(call.meta)?.taskId ??
     null
-  )
-}
-
-/**
- * Whether a (already normalized or raw) tool name denotes the multi-agent
- * `delegate_to_agent` companion tool. Matches the bare canonical name plus any
- * host-specific server-prefixed form (`mcp__<server>__delegate_to_agent`,
- * `<server>/delegate_to_agent`, `<server>.delegate_to_agent`, …).
- */
-export function isDelegateToAgentToolName(name: string): boolean {
-  const lower = name.toLowerCase()
-  return (
-    lower === "delegate_to_agent" || /[^a-z0-9]delegate_to_agent$/.test(lower)
   )
 }
 

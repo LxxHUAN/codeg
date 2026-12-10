@@ -1,6 +1,13 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useState,
+  type RefObject,
+} from "react"
 import {
   ChevronDown,
   GitBranch,
@@ -123,6 +130,7 @@ interface GitPushSucceededEventPayload {
 }
 
 interface BranchDropdownProps {
+  openWorktreeRef?: RefObject<(() => void) | null>
   /** The row's OWN folder (each conversation tile passes its own), not the
    *  active one — so a tiled view keeps every tile's branch chip live. */
   folder: FolderDetail | null
@@ -133,7 +141,11 @@ interface BranchDropdownProps {
 // The branch chip in the below-composer folder/branch row. It's mounted once per
 // conversation tile with that tile's own `folder`, and carries per-instance
 // machinery (git event subscriptions + dialogs).
-export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
+export function BranchDropdown({
+  folder,
+  isChatMode,
+  openWorktreeRef,
+}: BranchDropdownProps) {
   const t = useTranslations("Folder.branchDropdown")
   const ime = useImeGuard()
   const tCommon = useTranslations("Folder.common")
@@ -378,7 +390,7 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
     )
   }
 
-  function handleOpenWorktreeDialog() {
+  const handleOpenWorktreeDialog = useCallback(() => {
     const chars = "abcdefghijklmnopqrstuvwxyz0123456789"
     let random = ""
     for (let i = 0; i < 6; i++) {
@@ -396,7 +408,13 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
       siblingFsPath(folderPath, `${folderName}-${currentBranch}-${random}`)
     )
     setWorktreeOpen(true)
-  }
+  }, [folderPath, branch])
+  useImperativeHandle<(() => void) | null, (() => void) | null>(
+    openWorktreeRef,
+    () =>
+      !isChatMode && isRepo && folderPath ? handleOpenWorktreeDialog : null,
+    [isChatMode, isRepo, folderPath, handleOpenWorktreeDialog]
+  )
 
   async function handleNewWorktree() {
     const name = worktreeBranchName.trim()

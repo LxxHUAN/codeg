@@ -2,6 +2,7 @@ import {
   parseCodexListFilesTitle,
   parseCodexSearchTitle,
 } from "@/lib/codex-command-action"
+import { delegationLaunchToolName } from "@/lib/adapters/tool-kind-classifier"
 import { CODEX_SCRIPT_TOOL_NAME } from "@/lib/codex-code-mode"
 import { COLLAB_AGENT_TOOL_NAME, isCodexCollabInput } from "@/lib/collab-tool"
 import { WAIT_TOOL_NAME, WRITE_STDIN_TOOL_NAME } from "@/lib/shell-session-tool"
@@ -649,7 +650,8 @@ function normalizeUncached(toolName: string): string {
   // exposes `<server>/<tool>`, others use `.` or `:`. Match the bare tool
   // name after any non-alphanumeric separator so every form collapses to
   // the same canonical name the renderer dispatches on.
-  if (/[^a-z0-9]delegate_to_agent$/.test(canonical)) return "delegate_to_agent"
+  const launch = delegationLaunchToolName(canonical)
+  if (launch) return launch
   if (/[^a-z0-9]get_delegation_status$/.test(canonical))
     return "get_delegation_status"
   if (/[^a-z0-9]cancel_delegation$/.test(canonical)) return "cancel_delegation"
@@ -698,6 +700,8 @@ function normalizeUncached(toolName: string): string {
 // `{task_id}` (generic "task" tool).
 const DELEGATION_COMPANION_TOOLS: ReadonlySet<string> = new Set([
   "delegate_to_agent",
+  "continue_delegation",
+  "retry_delegation",
   "get_delegation_status",
   "cancel_delegation",
   "resume_delegation",

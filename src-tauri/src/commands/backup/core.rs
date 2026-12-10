@@ -270,9 +270,8 @@ pub(crate) fn scratch_root(data_dir: &Path) -> Result<PathBuf, AppCommandError> 
     Ok(root)
 }
 
-/// `(compatible, reject_reason_i18n_key)`. Schema compatibility is keyed off
-/// the migration identity (more robust than semver): an unknown
-/// `latest_migration` means the backup is newer than this binary understands.
+/// `(compatible, reject_reason_i18n_key)`. The format also fences migrations
+/// inserted before the last known migration. Check both before staging a swap.
 pub(crate) fn evaluate_compat(manifest: &BackupManifest) -> (bool, Option<String>) {
     if manifest.format_version > BACKUP_FORMAT_VERSION || manifest.kind != BACKUP_KIND {
         return (false, Some(BACKUP_I18N_KEY_UNKNOWN_FORMAT.to_string()));
@@ -290,7 +289,7 @@ fn latest_migration_name() -> String {
         .unwrap_or_default()
 }
 
-fn known_migration(name: &str) -> bool {
+pub(super) fn known_migration(name: &str) -> bool {
     Migrator::migrations().iter().any(|m| m.name() == name)
 }
 
@@ -475,7 +474,7 @@ mod tests {
     async fn backup_then_stage_then_apply_roundtrip() {
         use super::super::restore::{
             apply_pending_restore_with_paths, stage_restore_core, RestoreApplied,
-            PENDING_MARKER,
+            PENDING_MARKER_V4,
         };
 
         let src_dir = tempfile::tempdir().unwrap();
@@ -515,7 +514,7 @@ mod tests {
         .await
         .unwrap();
         assert!(PathBuf::from(&staged.staging_dir).join("db/codeg.db").exists());
-        assert!(restore_dir.path().join(PENDING_MARKER).is_file());
+        assert!(restore_dir.path().join(PENDING_MARKER_V4).is_file());
 
         // Apply on "startup" → live DB carries the two seeded folders. Inject
         // temp section roots so the test never touches ~/.codeg.
@@ -525,7 +524,7 @@ mod tests {
         assert!(matches!(applied, RestoreApplied::Applied { .. }));
         let db_name = crate::db::database_file_name();
         assert_eq!(count_folders(&restore_dir.path().join(db_name)).await, 2);
-        assert!(!restore_dir.path().join(PENDING_MARKER).exists());
+        assert!(!restore_dir.path().join(PENDING_MARKER_V4).exists());
     }
 
     #[tokio::test]
@@ -709,10 +708,7 @@ mod tests {
         // has no live path for, and reports success — handing back
         // conversations with no messages. The version gate is what turns that
         // into an up-front refusal.
-        assert!(
-            manifest.format_version > 1,
-            "declaring new sections requires a format bump"
-        );
+        assert_eq!(manifest.format_version, BACKUP_FORMAT_VERSION);
 
         // Swapped: stage + apply into a fresh data dir brings them all back.
         let restore_dir = tempfile::tempdir().unwrap();
@@ -1012,5 +1008,21 @@ mod tests {
             evaluate_compat(&manifest_with_migration(&known, BACKUP_FORMAT_VERSION + 1));
         assert!(!ok);
         assert_eq!(reason.as_deref(), Some(BACKUP_I18N_KEY_UNKNOWN_FORMAT));
+    }
+
+    #[test]
+    fn stage_nine_backups_exceed_the_baseline_format_with_the_same_latest_migration() {
+        let known = "m20261209_000001_group_chat_delivery_confirmation";
+        let stage_nine = manifest_with_migration(&latest_migration_name(), BACKUP_FORMAT_VERSION);
+        assert_eq!(stage_nine.format_version, 4);
+        // The previous reader accepts up to v3, even for its own latest
+        // migration name. v4 must be rejected before it can stage the database.
+        assert!(stage_nine.format_version > 3);
+        for version in 1..=3 {
+            assert_eq!(
+                evaluate_compat(&manifest_with_migration(known, version)),
+                (true, None)
+            );
+        }
     }
 }

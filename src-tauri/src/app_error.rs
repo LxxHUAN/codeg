@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::app_error_code::AppErrorCode;
 use crate::db::error::DbError;
 
 // ─── Shared i18n keys ─────────────────────────────────────────────────
@@ -114,57 +115,6 @@ pub const CONFIG_SYNC_I18N_KEY_CREDENTIALS_UNREADABLE: &str =
 /// Encryption is on locally but the remote copy is not encrypted. Accepting it
 /// would let anyone who can write to the share undo the setting.
 pub const CONFIG_SYNC_I18N_KEY_NOT_ENCRYPTED: &str = "configSync.error.notEncrypted";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AppErrorCode {
-    InvalidInput,
-    AmbiguousMember,
-    ConfigurationMissing,
-    ConfigurationInvalid,
-    NotFound,
-    NotAGitRepository,
-    AlreadyExists,
-    PermissionDenied,
-    DependencyMissing,
-    NetworkError,
-    AuthenticationFailed,
-    DatabaseError,
-    IoError,
-    ExternalCommandFailed,
-    WindowOperationFailed,
-    TaskExecutionFailed,
-    /// A prompt was rejected because a turn is already in flight on the
-    /// connection (a second, concurrent send). Maps to HTTP 409 — an expected,
-    /// recoverable condition in multi-client co-control, not a server fault.
-    TurnInProgress,
-    /// The structured group prompt failed before its ACP command was queued.
-    GroupChatNotSent,
-    /// The room's conversation is already using a different ACP session.
-    GroupChatSessionChanged,
-    BindingRevConflict,
-    MentionPolicyRevConflict,
-    IdempotencyConflict,
-    RoomRebinding,
-    RoomTaskOwned,
-    SessionBusy,
-    RoomCollecting,
-    RoomStopping,
-    RoomDeleting,
-    WorkspaceLeaseConflict,
-    UndoConflict,
-    RoomLockTimeout,
-    MentionDisabled,
-    NotSupportedInTeamMode,
-    RoomBudgetExhausted,
-    ParentBudgetExhausted,
-    BlindIsolationUnavailable,
-    RateLimited,
-    ParentAtCapacity,
-    TodoVersionConflict,
-    #[serde(rename = "workbuddy_desktop_required")]
-    WorkBuddyDesktopRequired,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
 #[error("{message}")]

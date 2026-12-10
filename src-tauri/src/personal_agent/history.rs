@@ -151,6 +151,79 @@ fn data_of(row: &timeline::Model) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// Parent turn keys name a live connection's turn, not a parser ordinal.
+/// Keep the original key for historical detail to match against the broker's
+/// call. Task and tool call IDs also support transcripts without a key.
+pub(super) async fn delegation_handoff_sources(
+    db: &sea_orm::DatabaseConnection,
+    segment_id: i32,
+    bot_id: i32,
+) -> Result<Vec<Value>, sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    // The assistant's brain hands work to a dispatch. Broker tasks originate
+    // in that work's session (including board work), or its delegated children.
+    let query = Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        r#"WITH RECURSIVE
+           segment AS (SELECT conversation_id FROM personal_agent_segment WHERE id = ?1 AND bot_id = ?2),
+           dispatches AS (
+               SELECT d.conversation_id, d.work_task_id FROM personal_agent_dispatch d
+               JOIN personal_agent_timeline t ON t.dispatch_id = d.id
+               WHERE t.segment_id = ?1 AND t.bot_id = ?2 AND d.bot_id = ?2
+                 AND EXISTS (SELECT 1 FROM segment)
+           ),
+           owned(id) AS (
+               SELECT conversation_id FROM segment
+               UNION SELECT conversation_id FROM dispatches
+               UNION SELECT w.conversation_id FROM work_task w JOIN dispatches d ON w.id = d.work_task_id
+               UNION SELECT c.id FROM conversation c JOIN owned o ON c.parent_id = o.id
+           )
+           SELECT d.parent_conversation_id, d.parent_turn_key, d.task_id, d.parent_tool_use_id, c.agent_type
+           FROM delegation_task d JOIN owned o ON d.parent_conversation_id = o.id
+           JOIN conversation c ON c.id = o.id
+           WHERE d.room_id IS NULL ORDER BY d.created_at, d.task_id"#,
+        [segment_id.into(), bot_id.into()],
+    );
+    db.query_all(query)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(json!({
+                "conversation_id": row.try_get::<i32>("", "parent_conversation_id")?,
+                "turn_key": row.try_get::<String>("", "parent_turn_key")?,
+                "task_id": row.try_get::<String>("", "task_id")?,
+                "tool_use_id": row.try_get::<Option<String>>("", "parent_tool_use_id")?,
+                "agent_type": row.try_get::<String>("", "agent_type")?,
+            }))
+        })
+        .collect()
+}
+
+fn handoff_text(row: &timeline::Model, data: &Value) -> Option<String> {
+    let sources = data.get("handoff_sources")?.as_array()?;
+    if data.get("marker")?.as_str()? != "segment_start" || sources.is_empty() {
+        return None;
+    }
+    Some(format!("{}\nDelegation handoff sources: {}", row.body, data["handoff_sources"]))
+}
+
+pub(super) async fn segment_handoff_line(
+    db: &sea_orm::DatabaseConnection,
+    segment_id: i32,
+) -> Option<super::cards::RecentLine> {
+    let marker = timeline::Entity::find()
+        .filter(timeline::Column::SegmentId.eq(segment_id))
+        .filter(timeline::Column::Kind.eq(TimelineKind::Marker))
+        .order_by_asc(timeline::Column::Id)
+        .one(db)
+        .await.ok()??;
+    Some(super::cards::RecentLine {
+        id: marker.id,
+        who: "codeg",
+        text: handoff_text(&marker, &data_of(&marker))?,
+    })
+}
+
 /// What the owner chose for a question: the labels of their answers.
 fn answer_words(answer: &Value) -> Vec<String> {
     answer
@@ -208,7 +281,11 @@ pub(super) fn timeline_doc(row: &timeline::Model, folder: Option<i32>) -> Vec<Ne
             "codeg",
             super::spec_text::cards_as_text(&row.body).into_owned(),
         ),
-        TimelineKind::Marker | TimelineKind::Permission | TimelineKind::Exchange => {
+        TimelineKind::Marker => match handoff_text(row, &data) {
+            Some(text) => ("codeg", text),
+            None => return Vec::new(),
+        },
+        TimelineKind::Permission | TimelineKind::Exchange => {
             return Vec::new()
         }
     };
@@ -1417,6 +1494,24 @@ mod tests {
     fn one(docs: Vec<NewDoc>) -> NewDoc {
         assert_eq!(docs.len(), 1, "{docs:?}");
         docs.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn only_a_segment_handoff_with_sources_enters_the_time_machine() {
+        let sources = json!([{
+            "conversation_id": 47, "turn_key": "conn:turn:3", "task_id": "task-1",
+            "tool_use_id": "call-1"
+        }]);
+        let handoff = row(TimelineKind::Marker, "Switched sessions", Some(json!({
+            "marker": "segment_start", "handoff_sources": sources
+        })));
+        let doc = one(timeline_doc(&handoff, None));
+        assert_eq!(doc.row_id, Some(handoff.id));
+        assert!(doc.body.contains("conn:turn:3") && doc.body.contains("task-1"));
+        let ordinary = row(TimelineKind::Marker, "Started", Some(json!({
+            "marker": "segment_start", "handoff_sources": []
+        })));
+        assert!(timeline_doc(&ordinary, None).is_empty());
     }
 
     #[test]

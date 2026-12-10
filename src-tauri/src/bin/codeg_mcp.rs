@@ -40,12 +40,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use codeg_lib::acp::delegation::companion::{
-    dispatch_line, drain_and_cancel_all, CompanionContext, CompanionFeatures, InflightCalls,
-    JsonRpcResponse, LineAction, SpawnResult,
+    dispatch_line, drain_and_cancel_all, watch_tool_changes, CompanionContext, CompanionFeatures,
+    InflightCalls, JsonRpcResponse, LineAction, SpawnResult,
 };
 use codeg_lib::acp::delegation::parent_watcher::{wait_for_parent_exit, DEFAULT_POLL_INTERVAL};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 struct Args {
     parent_connection_id: String,
@@ -167,6 +167,7 @@ fn parse_csv(raw: Option<&str>) -> Vec<String> {
 struct StdioOutput<W> {
     writer: Mutex<W>,
     closed: AtomicBool,
+    initialized: Notify,
 }
 
 enum WriteOutcome {
@@ -179,6 +180,7 @@ impl<W: AsyncWrite + Unpin> StdioOutput<W> {
         Self {
             writer: Mutex::new(writer),
             closed: AtomicBool::new(false),
+            initialized: Notify::new(),
         }
     }
 
@@ -195,10 +197,18 @@ impl<W: AsyncWrite + Unpin> StdioOutput<W> {
         resp: &JsonRpcResponse,
         close_on_error: bool,
     ) -> io::Result<WriteOutcome> {
+        self.write_json(resp, close_on_error).await
+    }
+
+    async fn write_json(
+        &self,
+        value: &impl serde::Serialize,
+        close_on_error: bool,
+    ) -> io::Result<WriteOutcome> {
         if self.is_closed() {
             return Ok(WriteOutcome::Closed);
         }
-        let mut frame = serde_json::to_vec(resp)
+        let mut frame = serde_json::to_vec(value)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("encode: {e}")))?;
         frame.push(b'\n');
         let mut guard = self.writer.lock().await;
@@ -292,14 +302,41 @@ async fn run_stdio(ctx: &CompanionContext, parent_pid: Option<u32>) -> LoopExit 
     let stdin = tokio::io::stdin();
     let output = Arc::new(StdioOutput::new(tokio::io::stdout()));
     let inflight = &Arc::new(InflightCalls::new());
-    run_stdio_with_hooks(
+    let watcher = ctx.has_negotiated_tools().then(|| {
+        let ctx = ctx.clone();
+        let output = output.clone();
+        tokio::spawn(async move { notify_tool_changes(&ctx, &output).await })
+    });
+    let exit = run_stdio_with_hooks(
         stdin,
         &output,
         parent_watchdog(parent_pid),
         |line| async move { dispatch_line(ctx, inflight.clone(), &line).await },
         |reason| drain_and_cancel_all(ctx, inflight, reason),
     )
-    .await
+    .await;
+    if let Some(watcher) = watcher {
+        watcher.abort();
+    }
+    exit
+}
+
+async fn notify_tool_changes<W: AsyncWrite + Unpin>(ctx: &CompanionContext, output: &StdioOutput<W>) {
+    output.initialized.notified().await;
+    watch_tool_changes(
+        |known| ctx.tool_capabilities(Some(known)),
+        || async {
+            let notification = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed",
+            });
+            matches!(
+                output.write_json(&notification, false).await,
+                Ok(WriteOutcome::Flushed)
+            )
+        },
+    )
+    .await;
 }
 
 async fn run_stdio_with_hooks<R, W, D, DFut, CFut>(
@@ -376,6 +413,7 @@ where
                         });
                     }
                     LineAction::Silent => {}
+                    LineAction::Initialized => stdout.initialized.notify_one(),
                 }
             }
             Ok(None) => return LoopExit::StdioClosed,
@@ -651,4 +689,5 @@ mod tests {
         check_exit(Case::ReadError, Return(ExitCode::from(1))).await;
         check_exit(Case::Eof, HardExit(0)).await;
     }
+
 }

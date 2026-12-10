@@ -6,7 +6,7 @@ use axum::{
 
 use crate::app_error::{AppCommandError, AppErrorCode};
 
-fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
+pub(crate) fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
     match code {
         AppErrorCode::InvalidInput | AppErrorCode::AmbiguousMember => StatusCode::BAD_REQUEST,
         AppErrorCode::NotFound => StatusCode::NOT_FOUND,

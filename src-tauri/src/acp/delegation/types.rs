@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{app_error::AppErrorCode, models::AgentType};
+use crate::{app_error_code::AppErrorCode, models::AgentType};
 
 /// Per-agent defaults applied when codeg-mcp spawns a subagent on behalf of a
 /// `delegate_to_agent` call. Mirrors the two knobs `ConnectionManager::spawn_agent`
@@ -260,6 +260,23 @@ impl DelegationRequest {
                 None => DelegationTarget::Assistant(a.id),
             },
             None => DelegationTarget::Agent(self.agent_type),
+        }
+    }
+}
+
+#[cfg(feature = "runtime-core")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowupKind {
+    Continue,
+    Retry,
+}
+
+#[cfg(feature = "runtime-core")]
+impl FollowupKind {
+    pub fn relation(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::Retry => "retry",
         }
     }
 }

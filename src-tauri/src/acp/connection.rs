@@ -2799,6 +2799,9 @@ pub async fn spawn_agent_connection(
         .group_chat
         .as_ref()
         .and_then(|target| target.binding_rev);
+    if let Some(attempt) = &seed.delegation {
+        initial_state.delegation_post_grant = attempt.group_chat_post_grant(emitter.clone()).await?;
+    }
 
     // Install the SessionStarted dedup signal BEFORE wrapping into Arc so the
     // first event (StatusChanged{Connecting} below) doesn't race with the
@@ -2839,6 +2842,7 @@ pub async fn spawn_agent_connection(
     // The personal agent's connection, the same way: its tool group is decided
     // by the injection below, which reads this.
     initial_state.personal_agent = seed.personal_agent;
+    initial_state.strict_delegation_load = seed.delegation.is_some() && session_id.is_some();
     initial_state.group_chat_predecessor = seed.group_chat_predecessor;
     if let Some(target) = &seed.group_chat {
         initial_state.selection_conversation_id = Some(target.conversation_id);
@@ -3042,6 +3046,14 @@ pub async fn spawn_agent_connection(
     // Resolved here for the same reason as `fs_policy`: it reads the full
     // per-agent `runtime_env`, which does not survive into `run_connection`.
     let host_tools = HostToolsPolicy::from_env(&runtime_env);
+    if seed.delegation.as_ref()
+        .and_then(|attempt| attempt.expected_host_tools)
+        .is_some_and(|expected| expected != host_tools)
+    {
+        return Err(crate::app_error::AppCommandError::permission_denied(
+            "The delegation's host tool permissions changed before launch",
+        ).into());
+    }
 
     // Where this launch's Claude writes its transcripts, for the background
     // watcher. Resolved here for the same reason as `fs_policy`: a
@@ -4103,10 +4115,33 @@ async fn drain_permissions_then_emit(
     state: &Arc<RwLock<SessionState>>,
     emitter: &EventEmitter,
     follow_up: AcpEvent,
-) {
+) -> Result<(), agent_client_protocol::Error> {
     let mut queue = perms.lock().await;
     drain_permissions_locked(&mut queue, state, emitter).await;
-    emit_with_state(state, emitter, follow_up).await;
+    emit_turn_complete(state, emitter, follow_up).await
+}
+
+pub(crate) async fn emit_turn_complete(
+    state: &Arc<RwLock<SessionState>>,
+    emitter: &EventEmitter,
+    event: AcpEvent,
+) -> Result<(), agent_client_protocol::Error> {
+    let grant = {
+        let s = state.read().await;
+        s.delegation_post_grant
+            .clone()
+            .zip(s.conversation_id)
+            .map(|(grant, child)| {
+                (grant, child, format!("{}:turn:{}", s.connection_id, s.turns_completed))
+            })
+    };
+    if let Some((grant, child, turn_key)) = grant {
+        grant.revoke(child, &turn_key).await.map_err(|error| {
+            agent_client_protocol::Error::internal_error().data(error.to_string())
+        })?;
+    }
+    emit_with_state(state, emitter, event).await;
+    Ok(())
 }
 
 /// What Qoder records as the result of a tool call whose permission request a
@@ -4163,14 +4198,14 @@ async fn drain_permissions_on_stop_then_emit<R: PermissionResponder>(
     emitter: &EventEmitter,
     agent_type: AgentType,
     follow_up: AcpEvent,
-) {
+) -> Result<(), agent_client_protocol::Error> {
     let mut queue = perms.lock().await;
     let closings = stopped_call_reports(agent_type, &queue);
     drain_permissions_locked(&mut queue, state, emitter).await;
     for closing in closings {
         emit_with_state(state, emitter, closing).await;
     }
-    emit_with_state(state, emitter, follow_up).await;
+    emit_turn_complete(state, emitter, follow_up).await
 }
 
 /// Shared body of the drains above. Emits the compensating
@@ -8598,6 +8633,7 @@ fn is_executable_file(path: &Path) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CompanionFeatureFlags {
     delegation: bool,
+    group_chat: bool,
     feedback: bool,
     ask: bool,
     sessions: bool,
@@ -8642,6 +8678,9 @@ fn companion_features_arg(flags: CompanionFeatureFlags) -> Option<String> {
     let mut features: Vec<&str> = Vec::new();
     if flags.delegation {
         features.push("delegation");
+    }
+    if flags.group_chat {
+        features.push("group_chat");
     }
     if flags.feedback {
         features.push("feedback");
@@ -8697,6 +8736,7 @@ fn companion_features_arg(flags: CompanionFeatureFlags) -> Option<String> {
 /// to this agent (so the session can gate submit + UI on its real capability).
 struct CompanionInjection {
     token: String,
+    features_rev: u64,
     feedback_available: bool,
     /// Whether the `delegate_to_agent` tool group was exposed this launch.
     delegation_enabled: bool,
@@ -8716,6 +8756,7 @@ struct LaunchGroups {
     /// delegation or board-authoring ones: it hands work out only through its
     /// own dispatch tool, which the runtime (not this connection) owns.
     personal_agent: bool,
+    group_chat: bool,
 }
 
 async fn inject_codeg_mcp(
@@ -8768,7 +8809,15 @@ where
     // withholds this group too. The other groups stay: they surface codeg's own
     // state (feedback, ask, session info, task reporting), not arbitrary file
     // or command execution on the user's machine.
-    let delegation_configured = injection.broker.config_snapshot().await.enabled;
+    let (enabled, _, features_rev) = match injection.broker.ledger() {
+        Some(ledger) => crate::commands::delegation::delegation_features(&ledger.conn)
+            .await.unwrap_or((Some(false), false, 0)),
+        None => (None, false, 0),
+    };
+    let delegation_configured = match enabled {
+        Some(value) => value,
+        None => injection.broker.config_snapshot().await.enabled,
+    };
     let delegation_enabled = delegation_configured && host_tools.hosts_channels();
     if delegation_configured && !delegation_enabled {
         // The one combination that looks like a bug from the settings UI: the
@@ -8797,6 +8846,7 @@ where
     };
     let flags = CompanionFeatureFlags {
         delegation: delegation_enabled,
+        group_chat: groups.group_chat,
         // The personal agent takes the owner's words only as queued messages
         // its engine delivers; a live-feedback note has no way in, and the
         // tool would only leave empty checks in its replies.
@@ -8830,7 +8880,12 @@ where
     // token registration and the server append: there is no companion to launch,
     // and looking for a binary we would never use would also emit the "binary
     // not found" warning below for a connection that asked for nothing.
-    let features_arg = companion_features_arg(flags)?;
+    let mut features_arg = companion_features_arg(flags)?;
+    // This marker advertises support for capability negotiation, independently
+    // of the followup rollout. Legacy companions ignore unfamiliar groups.
+    if flags.delegation {
+        features_arg.push_str(",delegation_followup");
+    }
     let Some(binary_path) = locate_binary() else {
         tracing::warn!(
             "[delegation][WARN] codeg-mcp companion binary not found (checked CODEG_MCP_BIN, \
@@ -8850,13 +8905,14 @@ where
     let token = uuid::Uuid::new_v4().to_string();
     injection
         .tokens
-        .register(
+        .register_with_group_chat(
             token.clone(),
             crate::acp::delegation::listener::TokenEntry {
                 parent_connection_id: parent_connection_id.to_string(),
                 working_dir: working_dir.to_path_buf(),
                 agent_hosts_tools: !host_tools.hosts_channels(),
             },
+            flags.group_chat,
         )
         .await;
     let mut server = McpServerStdio::new("codeg-mcp", binary_path.clone());
@@ -8889,6 +8945,7 @@ where
     servers.push(McpServer::Stdio(server));
     Some(CompanionInjection {
         token,
+        features_rev,
         feedback_available: feedback_enabled,
         delegation_enabled: flags.delegation,
         result_enabled: flags.result,
@@ -9883,6 +9940,7 @@ async fn run_connection(
                             tasks: s.owner_window_label == "work_task",
                             result: s.cli_output_schema.is_some(),
                             personal_agent: s.personal_agent,
+                            group_chat: s.group_chat_binding_rev.is_some() || s.delegation_post_grant.is_some(),
                         }
                     };
                     inject_codeg_mcp(
@@ -9899,6 +9957,14 @@ async fn run_connection(
                 }
             } else {
                 None
+            };
+            let skipped_features_rev = match (&delegate_injection, &delegation_injection) {
+                (None, Some(injection)) => match injection.broker.ledger() {
+                    Some(ledger) => crate::commands::delegation::delegation_features(&ledger.conn)
+                        .await.ok().map(|(_, _, rev)| rev.to_string()),
+                    None => Some("0".into()),
+                },
+                _ => None,
             };
             {
                 let mut s = state.write().await;
@@ -9928,9 +9994,13 @@ async fn run_connection(
                     s.goal_control_method = method;
                 }
                 s.goal_actions = Some(goal_actions);
+                s.delegation_tools_supported = delegation_injection.is_some()
+                    && offer_mcp && agent_delivers_wire_mcp(agent_type)
+                    && host_tools.hosts_channels() && !s.personal_agent;
                 if let Some(ref injected) = delegate_injection {
                     s.delegation_token = Some(injected.token.clone());
                     s.delegation_enabled = injected.delegation_enabled;
+                    s.connection_features_rev = Some(injected.features_rev.to_string());
                     // The agent's actual feedback capability for this session
                     // — the authoritative gate for submit + UI, fixed at
                     // launch.
@@ -9942,6 +10012,7 @@ async fn run_connection(
                     // capability may survive.
                     s.delegation_token = None;
                     s.delegation_enabled = false;
+                    s.connection_features_rev = skipped_features_rev;
                     s.feedback_tool_available = false;
                     s.result_tool_available = false;
                 }
@@ -9988,6 +10059,7 @@ async fn run_connection(
                 tokio::time::Instant::now() + HANDSHAKE_STARTUP_RETRY_BUDGET;
 
             if let Some(sid) = session_id {
+                let strict_delegation_load = state.read().await.strict_delegation_load;
                 // Prefer session/resume when the agent advertises the
                 // capability: it restores session context WITHOUT replaying
                 // history (which session/load does only for us to drain and
@@ -10514,6 +10586,9 @@ async fn run_connection(
                             )
                             .await;
                             return Ok(());
+                        }
+                        if strict_delegation_load {
+                            return Err(e);
                         }
                         if attempted_load {
                             tracing::warn!(
@@ -16323,7 +16398,7 @@ async fn run_conversation_loop(
                                 agent_type: agent_type.to_string(),
                             },
                         )
-                        .await;
+                        .await?;
                         continue;
                     }
                 }
@@ -16378,7 +16453,7 @@ async fn run_conversation_loop(
                                 agent_type: agent_type.to_string(),
                             },
                         )
-                        .await;
+                        .await?;
                         emit_with_state(
                             state,
                             emitter,
@@ -16423,7 +16498,7 @@ async fn run_conversation_loop(
                         }
                         drain_permissions_then_emit(perms, state, emitter, AcpEvent::TurnComplete {
                             session_id: sid.0.to_string(), stop_reason: "rejected".into(), agent_type: agent_type.to_string(),
-                        }).await;
+                        }).await?;
                         emit_with_state(state, emitter, AcpEvent::StatusChanged { status: ConnectionStatus::Connected }).await;
                         continue;
                     }
@@ -16935,7 +17010,7 @@ async fn run_conversation_loop(
                                             agent_type: agent_type.to_string(),
                                         },
                                     )
-                                    .await;
+                                    .await?;
                                     // Non-`end_turn`, so detach this turn's
                                     // delegation bookkeeping — but leave its
                                     // running children alone: they are
@@ -17115,7 +17190,7 @@ async fn run_conversation_loop(
                                     agent_type: agent_type.to_string(),
                                 },
                             )
-                            .await;
+                            .await?;
                             // `TurnComplete` has just taken any
                             // `ask_user_question` card off every client, so
                             // decline a question still parked on this
@@ -17449,7 +17524,7 @@ async fn run_conversation_loop(
                                             agent_type: agent_type.to_string(),
                                         },
                                     )
-                                    .await;
+                                    .await?;
                                     // A user Cancel stops the PARENT's
                                     // generation — not its delegated children.
                                     // Detach the dying turn's tool-call
@@ -27201,7 +27276,7 @@ async fn close_grok_agent_turn(
     if let Some(error) = turn_failure_error_event(stop_reason, agent_type, None) {
         emit_with_state(state, emitter, error).await;
     }
-    drain_permissions_then_emit(
+    if let Err(error) = drain_permissions_then_emit(
         perms,
         state,
         emitter,
@@ -27211,7 +27286,11 @@ async fn close_grok_agent_turn(
             agent_type: agent_type.to_string(),
         },
     )
-    .await;
+    .await
+    {
+        tracing::warn!(%error, "Could not close the group chat turn grant");
+        return true;
+    }
     emit_with_state(
         state,
         emitter,
@@ -30041,7 +30120,8 @@ mod tests {
                 agent_type: agent_type.to_string(),
             },
         )
-        .await;
+        .await
+        .unwrap();
         let mut seen = Vec::new();
         while let Ok(envelope) = events.try_recv() {
             seen.push(match &envelope.payload {
@@ -50117,6 +50197,7 @@ mod tests {
                 tasks: false,
                 result: true,
                 personal_agent: false,
+                group_chat: false,
             },
             HostToolsPolicy::Agent,
             || Some(PathBuf::from("/opt/codeg/codeg-mcp")),
@@ -50354,6 +50435,7 @@ mod tests {
         assert_eq!(
             companion_features_arg(CompanionFeatureFlags {
                 delegation: true,
+                group_chat: false,
                 feedback: true,
                 ask: true,
                 sessions: true,

@@ -17,6 +17,8 @@ pub struct Model {
     pub binding_id: Option<String>,
     pub session_epoch: Option<i64>,
     pub turn_key: Option<String>,
+    pub turn_grant_hash: Option<Vec<u8>>,
+    pub turn_granted_at: Option<String>,
     pub task_id: Option<String>,
     pub source_message_id: Option<String>,
     pub trigger_seq: Option<i64>,

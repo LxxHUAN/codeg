@@ -637,7 +637,16 @@ export function buildMessageItems(
   }
   for (const r of rows) {
     let item: Placed | null = null
-    if (r.kind === "marker" || isDiscarded(r)) continue
+    if (isDiscarded(r)) continue
+    if (
+      r.kind === "marker" &&
+      !(
+        r.data?.marker === "segment_start" &&
+        Array.isArray(r.data.handoff_sources) &&
+        r.data.handoff_sources.length > 0
+      )
+    )
+      continue
     // Drawn on its work's head (A4).
     if (foldedIds.has(r.id)) continue
     if (r.kind === "exchange") {
@@ -682,7 +691,7 @@ export function buildMessageItems(
             : null,
         pills: pillsOf.get(r.id) ?? [],
       }
-    } else if (r.kind === "notice") {
+    } else if (r.kind === "notice" || r.kind === "marker") {
       item = {
         kind: "notice",
         key: `n${r.id}`,

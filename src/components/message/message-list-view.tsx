@@ -1,5 +1,6 @@
 "use client"
 
+import { delegationLaunchToolName } from "@/lib/adapters/tool-kind-classifier"
 import {
   memo,
   useCallback,
@@ -69,7 +70,6 @@ import { normalizeToolName } from "@/lib/tool-call-normalization"
 import { parseResumeTaskId } from "@/lib/codeg-mcp-tool"
 import {
   isCodeModeDelegationCall,
-  isDelegateToAgentToolName,
   isRefusedResume,
   parseDelegateTaskId,
 } from "@/lib/delegation-card"
@@ -584,7 +584,7 @@ function collectDelegationSources(
       // reach this arm by their INPUT — the delegation call lives inside the
       // `code` string, so the tool name alone can't classify them.
       if (
-        isDelegateToAgentToolName(name) ||
+        delegationLaunchToolName(name) ||
         isCodeModeDelegationCall(name, part.input ?? null)
       ) {
         out.push({
