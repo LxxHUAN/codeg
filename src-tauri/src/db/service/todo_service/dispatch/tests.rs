@@ -76,7 +76,7 @@ async fn concurrent_replay_reopens_once_and_creates_one_work_task() {
     assert_eq!(task.goal_id.as_deref(), Some(req.goal_id.as_str()));
     assert_eq!(task.todo_dispatch_id.as_deref(), Some(id.as_str()));
     assert_eq!(task.goal_title_snapshot.as_deref(), Some("Release"));
-    super::super::delete_goal(&db, data.path(), &req.goal_id, Some(2))
+    super::super::delete_goal(&db, data.path(), &req.goal_id, Some(2), None)
         .await
         .unwrap();
     assert_eq!(
@@ -87,6 +87,22 @@ async fn concurrent_replay_reopens_once_and_creates_one_work_task() {
         list_dispatches(&db.conn, &req.goal_id).await.unwrap().len(),
         1
     );
+}
+
+#[tokio::test]
+async fn expired_goal_tombstone_keeps_unknown_dispatches_until_terminal_receipt() {
+    let data = tempfile::tempdir().unwrap();
+    let db = fresh_in_memory_db().await;
+    let req = fixture(&db, data.path()).await;
+    let reserved = reserve(&db.conn, &req, &current_owner().unwrap(), None).await.unwrap();
+    let id = &reserved.row.dispatch_id;
+    super::super::delete_goal(&db, data.path(), &req.goal_id, Some(2), Some("desktop")).await.unwrap();
+    let due = chrono::Utc::now() + chrono::Days::new(181);
+    for status in ["pending", "sending", "delivery_unknown", "failed"] {
+        db.conn.execute(sql("UPDATE todo_dispatch_receipt SET status=? WHERE dispatch_id=?", [status.into(), id.into()])).await.unwrap();
+        let removed = super::super::audit::purge_expired_tombstones(&db.conn, due).await.unwrap();
+        assert_eq!(removed, u64::from(status == "failed"), "receipt {status}");
+    }
 }
 
 #[tokio::test]

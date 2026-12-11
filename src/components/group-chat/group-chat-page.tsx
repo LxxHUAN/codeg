@@ -41,7 +41,12 @@ import type {
   UpdateGroupChatRoomRequest,
 } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
-import { clearGroupChatFocus, peekGroupChatFocus } from "@/lib/workbench-focus"
+import {
+  clearGroupChatFocus,
+  peekGroupChatFocus,
+  subscribeTurnFocus,
+  type GroupChatFocus,
+} from "@/lib/workbench-focus"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { CreateGroupDialog } from "./create-group-dialog"
 import { getGroupChatScope } from "./group-chat-submissions"
@@ -79,16 +84,30 @@ export function GroupChatPage() {
     getActiveTransportGeneration,
     () => 0
   )
-  return <GroupChatPageContent key={generation} />
+  return <GroupChatPageContent key={generation} generation={generation} />
 }
 
-function GroupChatPageContent() {
+function GroupChatPageContent({ generation }: { generation: number }) {
   const t = useTranslations()
   const scope = getGroupChatScope(getTransport())
   const { deletingRooms, rebindRequests } = scope
   const [rooms, setRooms] = useState<GroupChatRoom[]>([])
-  const [requestedFocus] = useState(peekGroupChatFocus)
-  const [selected, setSelected] = useState(requestedFocus?.roomId ?? "")
+  const requestedFocus = useSyncExternalStore(
+    subscribeTurnFocus,
+    peekGroupChatFocus,
+    () => null
+  )
+  const [appliedFocus, setAppliedFocus] = useState<GroupChatFocus | null>(null)
+  const [selected, setSelected] = useState("")
+  if (
+    requestedFocus &&
+    requestedFocus !== appliedFocus &&
+    (requestedFocus.generation == null ||
+      requestedFocus.generation === generation)
+  ) {
+    setAppliedFocus(requestedFocus)
+    setSelected(requestedFocus.roomId)
+  }
   useEffect(() => clearGroupChatFocus(requestedFocus), [requestedFocus])
   const [deleting, setDeleting] = useState<GroupChatRoom | null>(null)
   const [creating, setCreating] = useState(false)
@@ -101,7 +120,11 @@ function GroupChatPageContent() {
   )
   const savingRooms = useRef(new Set<string>())
   const timelineBindingRevs = useRef(new Map<string, string>())
-  const room = rooms.find((candidate) => candidate.id === selected) ?? rooms[0]
+  const source =
+    appliedFocus?.roomId === selected ? appliedFocus.source : undefined
+  const room =
+    rooms.find((candidate) => candidate.id === selected) ??
+    (source ? undefined : rooms[0])
 
   const updateRoomView = useCallback(
     (roomId: string, patch: GroupChatRoomView) => {
@@ -364,7 +387,10 @@ function GroupChatPageContent() {
             <button
               disabled={locked}
               aria-pressed={room?.id === candidate.id}
-              onClick={() => setSelected(candidate.id)}
+              onClick={() => {
+                setAppliedFocus(null)
+                setSelected(candidate.id)
+              }}
               className="w-full space-y-2 p-2 text-start"
             >
               <strong className="block truncate pe-6 text-sm">
@@ -411,6 +437,7 @@ function GroupChatPageContent() {
         <GroupChatWorkspace
           key={room.id}
           room={room}
+          sourceFocus={source}
           view={{ ...roomViews[room.id], deleting: deletingRooms.has(room.id) }}
           scope={scope}
           onSaveRoom={(request) => saveRoom(room.id, request)}
@@ -422,7 +449,11 @@ function GroupChatPageContent() {
         />
       ) : (
         <div className="m-auto text-sm text-muted-foreground">
-          {loading ? "…" : t("GroupChat.newRoom")}
+          {loading
+            ? "…"
+            : source
+              ? t("DelegationMonitor.locateTurn", { turnKey: source.turnKey })
+              : t("GroupChat.newRoom")}
         </div>
       )}
       {deleting && (
@@ -474,6 +505,7 @@ function GroupChatPageContent() {
               created,
               ...list.filter((candidate) => candidate.id !== created.id),
             ])
+            setAppliedFocus(null)
             setSelected(created.id)
             setCreating(false)
           }}

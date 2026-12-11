@@ -82,6 +82,7 @@ mod m20261202_000009_group_chat_post_grants;
 mod m20261202_000010_todo_policy_suggestion;
 mod m20261202_000011_todo_subgoal_receipt;
 mod m20261202_000012_todo_dispatch_work_task_link;
+mod m20261202_000013_todo_audit_v2_tombstone;
 mod m20261202_000014_group_chat_member_mentions;
 mod m20261208_000001_group_chat_delete_scope;
 mod m20261209_000001_group_chat_delivery_confirmation;
@@ -173,6 +174,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000010_todo_policy_suggestion::Migration),
             Box::new(m20261202_000011_todo_subgoal_receipt::Migration),
             Box::new(m20261202_000012_todo_dispatch_work_task_link::Migration),
+            Box::new(m20261202_000013_todo_audit_v2_tombstone::Migration),
             Box::new(m20261202_000014_group_chat_member_mentions::Migration),
             Box::new(m20261208_000001_group_chat_delete_scope::Migration),
             Box::new(m20261209_000001_group_chat_delivery_confirmation::Migration),
@@ -204,6 +206,18 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn todo_audit_v2_occupies_the_reserved_migration_slot() {
+        let migrations = Migrator::migrations();
+        let names: Vec<&str> = migrations.iter().map(|m| m.name()).collect();
+        let slot = [
+            "m20261202_000012_todo_dispatch_work_task_link",
+            "m20261202_000013_todo_audit_v2_tombstone",
+            "m20261202_000014_group_chat_member_mentions",
+        ];
+        assert!(names.windows(slot.len()).any(|window| window == slot));
     }
 
     #[tokio::test]

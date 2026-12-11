@@ -39,6 +39,7 @@ import type {
   TodoSuggestion,
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
+import type { SourceTurnFocus } from "@/lib/workbench-focus"
 import { RoundChainStrip } from "./round-chain-strip"
 
 const PROGRESS_WINDOW_MS = 8_000
@@ -131,6 +132,8 @@ type TimelineRow = {
 
 export const GroupChatTimeline = memo(function GroupChatTimeline({
   room,
+  sourceFocus,
+  sourceHistoryReady = false,
   todoEnabled,
   canAddTodo,
   lastPublicSeq,
@@ -147,6 +150,8 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   onSelectWikiFile,
 }: {
   room: GroupChatRoom
+  sourceFocus?: SourceTurnFocus
+  sourceHistoryReady?: boolean
   todoEnabled?: boolean
   canAddTodo?: boolean
   lastPublicSeq?: string
@@ -288,6 +293,27 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
     source.focus({ preventScroll: true })
     source.scrollIntoView?.({ block: "center" })
   }, [])
+  const locatedSource = useRef<SourceTurnFocus | undefined>(undefined)
+  useEffect(() => {
+    if (
+      !sourceFocus ||
+      sourceFocus === locatedSource.current ||
+      document.hidden
+    )
+      return
+    const message = items.find(
+      (item) =>
+        item.sourceConversationId === sourceFocus.conversationId &&
+        item.sourceTurnKey === sourceFocus.turnKey
+    )
+    if (message) jumpToSource(message.seq)
+    else if (sourceHistoryReady)
+      toast.info(
+        t("DelegationMonitor.locateTurn", { turnKey: sourceFocus.turnKey })
+      )
+    else return
+    locatedSource.current = sourceFocus
+  }, [items, jumpToSource, sourceFocus, sourceHistoryReady, t])
   const publicTurnKeys = useMemo(
     () => new Set(items.map(messageTurnKey).filter((key) => key !== null)),
     [items]
@@ -371,9 +397,20 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   // One keyed sibling list lets a persisted row take over the existing DOM
   // node even when the new position comes from the server's sequence order.
   const publicRows = useMemo(() => {
+    // The latest result keeps the preview's key when different sessions
+    // publish the same member turn key.
+    const latestIds = new Map(
+      items.map((message) => [messageKey(message), message.messageId])
+    )
+    const rowKey = (message: GroupChatMessage) => {
+      const key = messageKey(message)
+      return latestIds.get(key) === message.messageId
+        ? key
+        : `message:${message.messageId}`
+    }
     const renderMessage = (message: GroupChatMessage) => (
       <MessageBubble
-        key={messageKey(message)}
+        key={rowKey(message)}
         message={message}
         room={room}
         selected={selected}
@@ -404,7 +441,7 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
       if (group.length > 1) {
         return (
           <details
-            key={messageKey(first)}
+            key={rowKey(first)}
             className={cn(
               "rounded-lg border border-dashed bg-muted/20",
               selected != null &&
@@ -427,6 +464,7 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   }, [
     canAddTodo,
     entries,
+    items,
     jumpToSource,
     mentionActions,
     mentionReceipts,

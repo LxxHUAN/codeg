@@ -1,6 +1,13 @@
 "use client"
 
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import {
   Plus,
   Upload,
@@ -26,7 +33,6 @@ import {
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import type {
   TodoGoalDetail as TodoGoalDetailModel,
-  TodoConversationTurnEventItem,
   UpdateTodoGoalRequest,
 } from "@/lib/types"
 import { useTodoGoalSync } from "./use-todo-goal-sync"
@@ -60,9 +66,6 @@ import {
 } from "./todo-chrome-action"
 import {
   announceTodoChanged,
-  loadReviewedTurnEvents,
-  saveReviewedTurnEvents,
-  turnEventReviewSignature,
   loadTodoFocusIds,
   saveTodoFocusIds,
   nextTodoValue,
@@ -94,10 +97,11 @@ export function TodoPage() {
     hasMoreEvents,
     loadingEvents,
     refreshEvents,
+    scheduleRefresh,
     loadMoreEvents,
     resetEvents,
+    reviewEvents,
   } = useTodoTriageEvents()
-  const [reviewed, setReviewed] = useState(loadReviewedTurnEvents)
   const [focusIds, setFocusIds] = useState(loadTodoFocusIds)
   const [view, setView] = useState<View>("all")
   const [board, setBoard] = useState(false)
@@ -176,7 +180,8 @@ export function TodoPage() {
     "todo-page",
     onList,
     onGoal,
-    refreshEvents
+    refreshEvents,
+    scheduleRefresh
   )
   const { release, setRelease } = useTodoPolicyRelease()
   const policyEnabled = release?.enabled === true
@@ -215,8 +220,6 @@ export function TodoPage() {
     const storage = (e: StorageEvent) => {
       if (!e.key || e.key === "codeg:todo:focus-ids")
         setFocusIds(loadTodoFocusIds())
-      if (!e.key || e.key === "codeg:todo:reviewed-events")
-        setReviewed(loadReviewedTurnEvents())
     }
     window.addEventListener("storage", storage)
     window.addEventListener(TODO_SELECT_GOAL_EVENT, selectGoal)
@@ -255,14 +258,6 @@ export function TodoPage() {
     saveTodoFocusIds(next)
     setFocusIds(next)
   }
-  const approve = (ev: TodoConversationTurnEventItem) => {
-    const next = {
-      ...loadReviewedTurnEvents(),
-      [ev.id]: turnEventReviewSignature(ev),
-    }
-    saveReviewedTurnEvents(next)
-    setReviewed(next)
-  }
   const importFile = async (file: File) => {
     try {
       const markdown = await file.text()
@@ -288,15 +283,18 @@ export function TodoPage() {
     []
   )
 
-  const pending = new Map<string, number>()
-  let unread = 0
-  for (const ev of events) {
-    if (!isPendingTurn(ev, reviewed)) continue
-    unread++
-    for (const id of new Set([ev.goalId, ...ev.ops.map((op) => op.goalId)])) {
-      if (id) pending.set(id, (pending.get(id) ?? 0) + 1)
+  const { pending, unread } = useMemo(() => {
+    const pending = new Map<string, number>()
+    let unread = 0
+    for (const ev of events) {
+      if (!isPendingTurn(ev)) continue
+      unread++
+      for (const id of new Set([ev.goalId, ...ev.ops.map((op) => op.goalId)])) {
+        if (id) pending.set(id, (pending.get(id) ?? 0) + 1)
+      }
     }
-  }
+    return { pending, unread }
+  }, [events])
   const projects = new Map(
     (policyEnabled ? folders.filter((f) => f.kind === "regular") : folders).map(
       (f) => [f.id, f.name]
@@ -616,14 +614,14 @@ export function TodoPage() {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[64rem]/workbench:flex-row">
           {view === "triage" ? (
             <TodoTriageView
-              showSuggestions={policyEnabled}
+              key={backend}
+              policyEnabled={policyEnabled}
               events={events}
               loadingEvents={loadingEvents}
               hasMoreEvents={hasMoreEvents}
               onLoadMore={() => void loadMoreEvents()}
-              reviewed={reviewed}
               goals={goals}
-              onReview={approve}
+              onReviewEvents={reviewEvents}
               onSelect={select}
               onRefresh={refresh}
               onChanged={changed}

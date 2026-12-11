@@ -193,33 +193,36 @@ impl Followup {
     }
 }
 
-async fn verified_auth_recovery(
-    tx: &DatabaseTransaction,
-    source: &task::Model,
-) -> Result<bool, AppCommandError> {
-    // Recovery must have succeeded with the same launch options, since both
-    // the last matching auth failure and the last change to bound credentials.
-    let proof = tx.query_one(Statement::from_sql_and_values(DbBackend::Sqlite,
-        "WITH observations AS (
-           SELECT t.status, t.error_code, t.started_at, t.finished_at
-             FROM delegation_task t
-            WHERE t.parent_conversation_id=? AND t.agent_type=? AND t.workspace_key IS ?
-              AND t.assistant_snapshot IS ? AND t.auth_scope_json IS ?
-              AND json_valid(t.task_spec_json)
-              AND json_extract(t.task_spec_json, '$.launch_options') = json_extract(?, '$.launch_options')
-              AND julianday(t.finished_at) >= julianday(?)
+// Correlated to the source task (alias `t`). Recovery must use the same launch
+// options and follow both the last matching failure and the last credential change.
+pub(crate) const AUTH_RECOVERY_PROOF: &str = "EXISTS (
+         WITH observations AS (
+           SELECT attempt.status, attempt.error_code, attempt.started_at, attempt.finished_at
+             FROM delegation_task attempt
+            WHERE attempt.parent_conversation_id = t.parent_conversation_id
+              AND attempt.agent_type = t.agent_type AND attempt.workspace_key IS t.workspace_key
+              AND attempt.assistant_snapshot IS t.assistant_snapshot AND attempt.auth_scope_json IS t.auth_scope_json
+              AND CASE WHEN json_valid(attempt.task_spec_json) THEN json_extract(attempt.task_spec_json, '$.launch_options') END
+                  = CASE WHEN json_valid(t.task_spec_json) THEN json_extract(t.task_spec_json, '$.launch_options') END
+              AND julianday(attempt.finished_at) >= julianday(t.finished_at)
          ), credential_change AS (
            SELECT MAX(MAX(COALESCE(julianday(s.updated_at),0), COALESCE(julianday(p.updated_at),0))) AS stamp
              FROM agent_setting s LEFT JOIN model_provider p ON p.id=s.model_provider_id
-            WHERE s.agent_type=?
+            WHERE s.agent_type = t.agent_type
          )
          SELECT 1 FROM observations o WHERE o.status='completed'
           AND julianday(o.started_at) > COALESCE((SELECT stamp FROM credential_change),0)
           AND julianday(o.started_at) > (SELECT MAX(julianday(finished_at))
-              FROM observations WHERE status='failed' AND error_code='child_auth_required') LIMIT 1",
-        [source.parent_conversation_id.into(), source.agent_type.as_str().into(), source.workspace_key.clone().into(),
-         source.assistant_snapshot.clone().into(), source.auth_scope_json.clone().into(), source.task_spec_json.clone().into(),
-         source.finished_at.clone().into(), source.agent_type.as_str().into()])).await.map_err(db_error)?;
+              FROM observations WHERE status='failed' AND error_code='child_auth_required')
+       )";
+
+async fn verified_auth_recovery(
+    tx: &DatabaseTransaction,
+    source: &task::Model,
+) -> Result<bool, AppCommandError> {
+    let proof = tx.query_one(Statement::from_sql_and_values(DbBackend::Sqlite,
+        format!("SELECT 1 FROM delegation_task t WHERE t.task_id = ? AND {AUTH_RECOVERY_PROOF}"),
+        [source.task_id.as_str().into()])).await.map_err(db_error)?;
     Ok(proof.is_some())
 }
 

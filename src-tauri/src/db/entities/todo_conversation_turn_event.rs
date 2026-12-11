@@ -25,6 +25,16 @@ pub struct Model {
     pub undo_result_json: Option<String>,
     pub reverted_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
+    pub schema_version: i32,
+    pub after_snapshot_json: Option<String>,
+    pub context_omitted_json: Option<String>,
+    pub skipped_locked_preview_json: Option<String>,
+    pub source_turn_key: Option<String>,
+    pub review_state: String,
+    pub reviewed_at: Option<String>,
+    pub reviewed_by: Option<String>,
+    pub review_signature: Option<String>,
+    pub goal_id_snapshot: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

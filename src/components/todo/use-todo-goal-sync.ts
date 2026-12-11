@@ -61,7 +61,8 @@ export function useTodoGoalSync(
   source: string,
   onList: (goals: TodoGoalDetail[], backendChanged?: boolean) => void,
   onGoal: (goal: TodoGoalDetail) => void,
-  refreshEvents?: (eventId?: string) => Promise<void>
+  refreshEvents?: () => Promise<void>,
+  scheduleEventsRefresh?: (eventId?: string) => void
 ) {
   const t = useTranslations("Todo")
   const backend = useRef(newBackend())
@@ -171,6 +172,13 @@ export function useTodoGoalSync(
         TODO_CONVERSATION_SYNC_EVENT,
         ({ reason, activeGoalId: id, eventId }) => {
           if (cancelled || !isCurrent(current, backend)) return
+          if (
+            reason === "review_updated" ||
+            reason === "review_state_changed"
+          ) {
+            scheduleEventsRefresh?.(eventId ?? undefined)
+            return
+          }
           if (reason === "turn_sync_failed" || reason === "turn_sync_timeout")
             return
           if (
@@ -178,7 +186,7 @@ export function useTodoGoalSync(
             id
           ) {
             removed(id)
-            void refreshEvents?.()
+            scheduleEventsRefresh?.()
             return
           }
           if (reason === "markdown_sync_failed") {
@@ -191,10 +199,8 @@ export function useTodoGoalSync(
               reason !== "manual_attachment_change") ||
             !id
           ) {
-            if (eventId) {
-              void refreshGoals()
-              void refreshEvents?.(eventId)
-            } else void refresh()
+            void refreshGoals()
+            scheduleEventsRefresh?.(eventId ?? undefined)
             return
           }
           const ticket = ++current.clock
@@ -252,9 +258,9 @@ export function useTodoGoalSync(
     changed,
     onList,
     refresh,
-    refreshEvents,
     refreshGoals,
     removed,
+    scheduleEventsRefresh,
     source,
     t,
   ])

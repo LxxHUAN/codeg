@@ -42,6 +42,7 @@ import type {
   UpdateGroupChatRoomRequest,
 } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
+import type { SourceTurnFocus } from "@/lib/workbench-focus"
 import { CollabWikiPanel } from "./collab-wiki-panel"
 import { GroupChatComposer } from "./group-chat-composer"
 import { GroupChatDelegationReconnect } from "./group-chat-delegation-reconnect"
@@ -124,6 +125,7 @@ function statusOf(receipt: GroupChatDeliveryReceipt): MemberStatus {
 
 export function GroupChatWorkspace({
   room,
+  sourceFocus,
   view,
   scope,
   refreshRoom,
@@ -132,6 +134,7 @@ export function GroupChatWorkspace({
   onRebindRoom,
 }: {
   room: GroupChatRoom
+  sourceFocus?: SourceTurnFocus
   view?: GroupChatRoomView
   scope: GroupChatScope
   refreshRoom: () => Promise<GroupChatRoom | undefined>
@@ -639,6 +642,10 @@ export function GroupChatWorkspace({
           })}
         <GroupChatTimeline
           room={room}
+          sourceFocus={sourceFocus}
+          sourceHistoryReady={Boolean(
+            (snapshot && !snapshot.hasMore) || timelineError
+          )}
           todoEnabled={groupTodo.policy?.enabled === true}
           canAddTodo={
             groupTodo.policy?.canAddMessage === true && !deleting && !rebinding

@@ -62,6 +62,7 @@ pub mod token_usage_sync;
 pub mod token_usage_turn;
 pub mod todo_attachment;
 pub mod todo_goal;
+pub mod todo_goal_tombstone;
 pub mod todo_conversation_state;
 pub mod todo_goal_conversation;
 pub mod todo_suggestion;

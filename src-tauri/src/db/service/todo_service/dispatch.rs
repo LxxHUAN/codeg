@@ -459,6 +459,7 @@ async fn continuation(
         .filter(turn_event::Column::ConversationId.eq(cid))
         .filter(turn_event::Column::GoalId.eq(goal_id))
         .filter(turn_event::Column::RevertedAt.is_null())
+        .filter(turn_event::Column::Source.ne("system"))
         .order_by_desc(turn_event::Column::CreatedAt)
         .order_by_desc(turn_event::Column::Id)
         .one(db)

@@ -665,6 +665,7 @@ pub(super) struct ParentExecution {
 }
 
 mod followup;
+pub(crate) use followup::AUTH_RECOVERY_PROOF;
 pub(super) use followup::{Followup, FollowupWindow};
 
 pub(crate) struct DelegationLedger {

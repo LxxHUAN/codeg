@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import messages from "@/i18n/messages/en.json"
 import { clearMessageInputDraft } from "@/lib/message-input-draft"
 import type { GroupChatDeliveryReceipt, GroupChatRoom } from "@/lib/types"
+import { requestGroupChatFocus } from "@/lib/workbench-focus"
 import { GroupChatPage } from "./group-chat-page"
 
 const mock = vi.hoisted(() => ({
@@ -277,6 +278,33 @@ const mentionPolicy = {
     maxMemberTriggersPerRun: 8,
   },
 }
+
+it("focuses the exact source pair when the room is already open", async () => {
+  mock.listMessages.mockResolvedValue(
+    page({
+      items: [
+        { ...firstMessage, sourceConversationId: 19, bodyMd: "Other source" },
+        { ...firstMessage, messageId: "message-2", seq: "2" },
+      ],
+      lastPublicSeq: "2",
+      nextAfterSeq: "2",
+    })
+  )
+  renderPage()
+  await screen.findByText("Recorded response")
+
+  act(() =>
+    requestGroupChatFocus({
+      roomId: room.id,
+      source: { conversationId: 45, turnKey: "turn-1" },
+    })
+  )
+
+  await waitFor(() =>
+    expect(document.activeElement).toHaveAttribute("data-seq", "2")
+  )
+  expect(screen.getByText("Other source")).toBeVisible()
+})
 
 it("applies a versioned mention policy even while the timeline stays empty", async () => {
   mock.listMessages.mockResolvedValue(

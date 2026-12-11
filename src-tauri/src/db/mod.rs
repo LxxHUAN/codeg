@@ -110,6 +110,9 @@ pub async fn init_database(
     }
     drop(migrate_lock);
 
+    if let Err(error) = service::todo_service::audit::purge_expired_tombstones(&conn, chrono::Utc::now()).await {
+        tracing::warn!(%error, "TODO tombstone cleanup failed");
+    }
     service::app_metadata_service::update_app_version(&conn, app_version).await?;
 
     // Publish user-registered ACP agents into the process-global launch

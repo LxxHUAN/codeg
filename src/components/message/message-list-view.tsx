@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
 } from "react"
@@ -103,6 +104,7 @@ import { useCreateTaskFromMessage } from "./use-create-task-from-message"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { useTranslations } from "next-intl"
+import { toast } from "sonner"
 import {
   buildPlanKey,
   extractLatestPlanEntriesFromMessages,
@@ -127,6 +129,12 @@ import {
   type DelegationBinding,
 } from "@/contexts/delegation-context"
 import { cn, copyTextToClipboard } from "@/lib/utils"
+import { getActiveTransportGeneration } from "@/lib/transport"
+import {
+  clearConversationTurnFocus,
+  peekConversationTurnFocus,
+  subscribeTurnFocus,
+} from "@/lib/workbench-focus"
 import { stripCodegTodoBlocks } from "@/components/todo/todo-block-strip"
 import {
   VirtualizedMessageThread,
@@ -812,6 +820,62 @@ export function currentNavTurnIdAt(
     }
   }
   return earlierRoundTurnId
+}
+
+function findSourceTurnByTime(
+  createdAt: string | undefined,
+  userTurns: readonly MessageTurn[]
+): MessageTurn | undefined {
+  const sourceTime = createdAt ? Date.parse(createdAt) : NaN
+  if (!Number.isFinite(sourceTime)) return undefined
+  let preceding: MessageTurn | undefined
+  let following: MessageTurn | undefined
+  let precedingTime = -Infinity
+  let followingTime = sourceTime + 60_000
+  for (const turn of userTurns) {
+    const time = Date.parse(turn.timestamp)
+    if (time <= sourceTime && time >= precedingTime) {
+      preceding = turn
+      precedingTime = time
+    } else if (time > sourceTime && time <= followingTime) {
+      following = turn
+      followingTime = time
+    }
+  }
+  return preceding ?? following
+}
+
+function findSourceTurnFallback(
+  turnKey: string,
+  createdAt: string | undefined,
+  userTurns: readonly MessageTurn[],
+  earlierUserCount: number
+): MessageTurn | undefined {
+  const match = /^(turn-|.+:turn:)(\d+)$/.exec(turnKey)
+  if (match && match[1] !== "turn-") {
+    // Connection-scoped `:turn:N` resets on resumed ACP connections; prefer
+    // timestamp proximity when available so we don't jump to turn 0.
+    const byTime = findSourceTurnByTime(createdAt, userTurns)
+    if (byTime) return byTime
+  }
+  if (match) {
+    const n = Number(match[2])
+    if (Number.isSafeInteger(n)) {
+      const positional = userTurns.find((turn) => turn.id === `turn-${n}`)
+      const previous = userTurns.find((turn) => turn.id === `turn-${n - 1}`)
+      // ACP keys count completed user turns. Parser IDs also count assistant
+      // and system rows. The preceding ordinal covers one-based keys.
+      const ordinal =
+        userTurns[n - earlierUserCount] ?? userTurns[n - 1 - earlierUserCount]
+      const turn =
+        match[1] === "turn-"
+          ? (positional ?? previous ?? ordinal)
+          : (ordinal ?? positional ?? previous)
+      if (turn) return turn
+    }
+  }
+
+  return findSourceTurnByTime(createdAt, userTurns)
 }
 
 function extractTextFromParts(parts: AdaptedContentPart[]): string {
@@ -1779,6 +1843,7 @@ export function MessageListView({
 }: MessageListViewProps) {
   const t = useTranslations("Folder.chat.messageList")
   const sharedT = useTranslations("Folder.chat.shared")
+  const sourceT = useTranslations("DelegationMonitor")
   const pageHandoffName = usePageHandoffName()
   // Resolved once for the whole thread rather than per reply: the labels are a
   // property of the agent, not of any one turn.
@@ -2122,6 +2187,16 @@ export function MessageListView({
     )
   }, [onEditUserTurn, detail, timelineTurns])
 
+  const [sourceHighlight, setSourceHighlight] = useState<{
+    conversationId: number
+    generation: number
+    turnId: string
+  } | null>(null)
+  const sourceHighlightId =
+    sourceHighlight?.conversationId === conversationId &&
+    sourceHighlight.generation === getActiveTransportGeneration()
+      ? sourceHighlight.turnId
+      : null
   const renderThreadItem = useCallback(
     (item: ThreadRenderItem) => {
       switch (item.kind) {
@@ -2132,7 +2207,14 @@ export function MessageListView({
               ? userTurnHeader(item.group)
               : null
           return (
-            <div style={pt > 0 ? { paddingTop: pt } : undefined}>
+            <div
+              style={pt > 0 ? { paddingTop: pt } : undefined}
+              className={
+                sourceHighlightId === item.group.id
+                  ? "rounded-lg ring-2 ring-primary/60 ring-inset"
+                  : undefined
+              }
+            >
               {phaseLabel ? (
                 <div className="flex items-center gap-2 px-1 pb-3 pt-1">
                   <span aria-hidden="true" className="h-px flex-1 bg-border" />
@@ -2205,6 +2287,7 @@ export function MessageListView({
       firstUserTurnId,
       snapshot,
       todoMessageConversationId,
+      sourceHighlightId,
     ]
   )
 
@@ -2281,6 +2364,22 @@ export function MessageListView({
     conversationId,
     insightsInSidebar
   )
+  const dbConversationId = session?.dbConversationId ?? conversationId
+  const sourceFocus = useSyncExternalStore(
+    subscribeTurnFocus,
+    () => {
+      const focus = peekConversationTurnFocus()
+      return insightsInSidebar &&
+        isActive &&
+        isVisible &&
+        !snapshot &&
+        focus?.conversationId === dbConversationId &&
+        focus.generation === getActiveTransportGeneration()
+        ? focus
+        : null
+    },
+    () => null
+  )
 
   // Positioning box for the text-selection bubble. It is the transcript's outer
   // (non-scrolling) frame, so the bubble is clipped to the message area and
@@ -2342,11 +2441,15 @@ export function MessageListView({
     ? (windowedDetail?.user_turns_before_offset ?? 0)
     : 0
   const userMessageCount = earlierUserCount + loadedUserMessages.count
+  const sourceIndex = sourceFocus
+    ? (loadedUserMessages.threadIndexByTurnId.get(sourceFocus.turnKey) ?? null)
+    : null
+  const locateEarlier = sourceFocus != null && sourceIndex == null
   const earlierOutline = useConversationOutline({
-    fetchId: session?.dbConversationId ?? conversationId,
+    fetchId: dbConversationId,
     offset: windowedDetail?.turns_offset ?? 0,
     prefixHash: windowedDetail?.prefix_hash ?? null,
-    enabled: navDemanded && earlierUserCount > 0,
+    enabled: (navDemanded || locateEarlier) && earlierUserCount > 0,
   })
   const earlierOutlineState = earlierOutline.state
 
@@ -2411,13 +2514,98 @@ export function MessageListView({
     [navDemanded, viewportTop, threadItems, earlierRoundTurnId]
   )
 
-  const navJump = useMessageNavJump({
+  const { select: selectNavEntry, revealingTurnId: navRevealingTurnId } =
+    useMessageNavJump({
+      conversationId,
+      threadIndexByTurnId: loadedUserMessages.threadIndexByTurnId,
+      scrollApiRef,
+      smooth: chatAnimations,
+      isVisible: isVisible && isActive,
+      loadOlderTurnsThrough,
+    })
+  const detailSettled =
+    !detailLoading && Boolean(detail || detailError || acpLoadError)
+  const sourceHighlightLoaded =
+    sourceHighlightId != null &&
+    loadedUserMessages.threadIndexByTurnId.has(sourceHighlightId)
+  useEffect(() => {
+    if (!sourceHighlightLoaded) return
+    const timer = setTimeout(() => setSourceHighlight(null), 2000)
+    return () => clearTimeout(timer)
+  }, [sourceHighlight, sourceHighlightLoaded])
+  useEffect(() => {
+    if (
+      !sourceFocus ||
+      !detailSettled ||
+      document.hidden ||
+      peekConversationTurnFocus() !== sourceFocus ||
+      sourceFocus.generation !== getActiveTransportGeneration()
+    )
+      return
+    if (sourceIndex == null && earlierOutlineState.status === "loading") return
+
+    const earlier =
+      earlierOutlineState.status === "ready" ? earlierOutlineState.turns : []
+    let turnId = sourceFocus.turnKey
+    let threadIndex = sourceIndex
+    let turnIndex = earlier.findIndex(
+      (turn) => turn.role === "user" && turn.id === turnId
+    )
+    if (threadIndex == null && turnIndex < 0) {
+      const userTurns = [
+        ...earlier.filter((turn) => turn.role === "user"),
+        ...timelineTurns
+          .map(({ turn }) => turn)
+          .filter((turn) =>
+            loadedUserMessages.threadIndexByTurnId.has(turn.id)
+          ),
+      ]
+      const found = findSourceTurnFallback(
+        turnId,
+        sourceFocus.createdAt,
+        userTurns,
+        earlierOutlineState.status === "ready" ? 0 : earlierUserCount
+      )
+      if (found) {
+        turnId = found.id
+        threadIndex = loadedUserMessages.threadIndexByTurnId.get(turnId) ?? null
+        turnIndex = earlier.findIndex(
+          (turn) => turn.role === "user" && turn.id === turnId
+        )
+      }
+    }
+    if (threadIndex != null || turnIndex >= 0) {
+      selectNavEntry({
+        turnId,
+        threadIndex,
+        turnIndex: turnIndex >= 0 ? turnIndex : null,
+      })
+      const highlight = {
+        conversationId,
+        generation: sourceFocus.generation,
+        turnId,
+      }
+      queueMicrotask(() => {
+        if (highlight.generation === getActiveTransportGeneration()) {
+          setSourceHighlight(highlight)
+        }
+      })
+    } else {
+      toast.info(sourceT("locateTurn", { turnKey: sourceFocus.turnKey }))
+    }
+    clearConversationTurnFocus(sourceFocus)
+  }, [
     conversationId,
-    threadIndexByTurnId: loadedUserMessages.threadIndexByTurnId,
-    scrollApiRef,
-    smooth: chatAnimations,
-    loadOlderTurnsThrough,
-  })
+    detailSettled,
+    earlierOutlineState,
+    earlierUserCount,
+    loadedUserMessages.threadIndexByTurnId,
+    selectNavEntry,
+    sourceFocus,
+    sourceIndex,
+    sourceT,
+    timelineTurns,
+  ])
 
   // --- Session Details side panel ---------------------------------------------
   // The plan it shows: the live reply's latest plan block while it has one,
@@ -2434,17 +2622,16 @@ export function MessageListView({
     livePlanEntries.length > 0 ? livePlanEntries : historicalPlanEntries
   const insightsActions = useMemo<TranscriptInsightsActions>(
     () => ({
-      selectNavEntry: navJump.select,
+      selectNavEntry,
       retryEarlierNav: earlierOutline.retry,
     }),
-    [navJump.select, earlierOutline.retry]
+    [selectNavEntry, earlierOutline.retry]
   )
   const navEarlier =
     earlierOutlineState.status === "loading" ||
     earlierOutlineState.status === "error"
       ? earlierOutlineState.status
       : null
-  const navRevealingTurnId = navJump.revealingTurnId
   const replyStreaming = connStatus === "prompting"
   // The round the agent is on, which the navigator lists first while it runs:
   // from the send (the prompt is in, no word back yet) to the reply settling,

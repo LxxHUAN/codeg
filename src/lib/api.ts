@@ -23,6 +23,9 @@ import type {
   TodoGoalListQuery,
   TodoTurnEventListQuery,
   TodoConversationTurnEventItem,
+  TodoReviewTurnEventsRequest,
+  TodoReviewTurnEventsResult,
+  TodoGoalTombstoneResult,
   TodoConversationContext,
   TodoConversationPolicy,
   TodoPolicyRelease,
@@ -39,6 +42,8 @@ import type {
   UnlinkConversationGoalRequest,
   UndoConversationTurnEventRequest,
   RebindConversationTurnEventRequest,
+  DelegationObservabilityPage,
+  DelegationObservabilityQuery,
 } from "./types"
 
 // The same transport selects Tauri, Web, or Remote Desktop for every TODO RPC.
@@ -50,6 +55,14 @@ export const todoListTurnEvents = (
   query?: TodoTurnEventListQuery
 ): Promise<TodoConversationTurnEventItem[]> =>
   getTransport().call("todo_list_turn_events", query ? { query } : {})
+export const todoReviewTurnEvents = (
+  request: TodoReviewTurnEventsRequest
+): Promise<TodoReviewTurnEventsResult> =>
+  getTransport().call("todo_review_turn_events", { request })
+export const todoGetGoalTombstone = (
+  goalId: string
+): Promise<TodoGoalTombstoneResult> =>
+  getTransport().call("todo_get_goal_tombstone", { goalId })
 export const todoGetConversationContext = (
   conversationId: number
 ): Promise<TodoConversationContext> =>
@@ -6998,6 +7011,15 @@ export interface DelegationSettings {
 
 export async function getDelegationSettings(): Promise<DelegationSettings> {
   return getTransport().call("get_delegation_settings")
+}
+
+export function delegationListObservability(
+  query?: DelegationObservabilityQuery
+): Promise<DelegationObservabilityPage> {
+  return getTransport().call(
+    "delegation_list_observability",
+    query ? { query } : {}
+  )
 }
 
 export async function setDelegationSettings(

@@ -9,6 +9,7 @@ import { StatusBarUpdate } from "@/components/layout/status-bar-update"
 import { StatusBarWebService } from "@/components/layout/status-bar-web-service"
 import { CommandDropdown } from "@/components/layout/command-dropdown"
 import { StatusBarSrn } from "@/components/layout/status-bar-srn"
+import { GlobalDelegationDrawer } from "@/components/delegation/global-delegation-drawer"
 import { useIsMobile } from "@/hooks/use-mobile"
 
 export function StatusBar() {
@@ -30,6 +31,7 @@ export function StatusBar() {
         </div>
         <div className="flex items-center gap-3">
           <StatusBarUpdate />
+          <GlobalDelegationDrawer />
           <CommandDropdown />
           {/* Narrow is a viewport width, not a browser: a desktop window
               shrunk below the breakpoint must still say the web service is
@@ -77,6 +79,7 @@ export function StatusBar() {
       <div className="flex items-center gap-4">
         <StatusBarUpdate />
         <StatusBarTasks />
+        <GlobalDelegationDrawer />
         {/* Command launcher (moved from the aux "session details" tab), taking
             the slot the old static branch label (StatusBarSessionInfo) held. */}
         <CommandDropdown />

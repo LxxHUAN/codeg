@@ -80,12 +80,12 @@ impl PendingTodoCompletion {
                 } else {
                     if omission == TodoContextOmission::TrackingDisabled {
                         todo_service::mark_conversation_turn_skipped(&db, conversation_id, &turn_key, lineage_epoch).await?;
+                        Ok(None)
                     } else {
                         todo_service::mark_conversation_turn_omitted(
                             &db, conversation_id, &turn_key, lineage_epoch, omission, true,
-                        ).await?;
+                        ).await
                     }
-                    Ok(None)
                 }
             })
             .await;
@@ -94,8 +94,11 @@ impl PendingTodoCompletion {
                 Err(error) => {
                     tracing::warn!(conversation_id, %turn_key, %error, "TODO turn DB sync failed");
                     if let Some(meta) = &meta {
-                        if let Err(error) = retry_db_write(|| todo_service::mark_conversation_turn_failed(&db, meta)).await {
-                            tracing::warn!(conversation_id, %turn_key, %error, "TODO failure receipt write failed");
+                        let reason = if matches!(error, DbError::TodoVersionConflict(_)) { "version_conflict" } else { "turn_sync_failed" };
+                        match retry_db_write(|| todo_service::mark_conversation_turn_failed(&db, meta, reason)).await {
+                            Ok(Some(committed)) => committed.after_commit(&db, &emitter),
+                            Ok(None) => {},
+                            Err(error) => tracing::warn!(conversation_id, %turn_key, %error, "TODO failure receipt write failed"),
                         }
                     }
                     todo_service::emit_turn_sync_status(
@@ -282,11 +285,12 @@ fn retryable(error: &DbError) -> bool {
 /// the agent cancels or disconnects before there is a normal completion.
 pub(crate) async fn persist_context_timeout(
     db: &DatabaseConnection,
+    emitter: &EventEmitter,
     conversation_id: i32,
     turn_key: &str,
     lineage_epoch: i64,
 ) -> Result<(), DbError> {
-    retry_db_write(|| {
+    let committed = retry_db_write(|| {
         todo_service::mark_conversation_turn_omitted(
             db,
             conversation_id,
@@ -296,7 +300,9 @@ pub(crate) async fn persist_context_timeout(
             false,
         )
     })
-    .await
+    .await?;
+    if let Some(committed) = committed { committed.after_commit(db, emitter); }
+    Ok(())
 }
 
 /// A timed-out send can reach the agent while the previous TODO task owns

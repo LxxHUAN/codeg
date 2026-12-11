@@ -4478,6 +4478,35 @@ impl DelegationBroker {
             .unwrap_or_else(|| unknown_report(task_id))
     }
 
+    /// Dashboard probes identify the exact ledger attempt and leave the
+    /// parent's blocking-prompt delivery cursor alone.
+    pub(crate) async fn observability_blocked(
+        &self,
+        tasks: &[(&str, i64)],
+    ) -> HashSet<String> {
+        if tasks.is_empty() {
+            return HashSet::new();
+        }
+        let children = {
+            let inner = self.pending.inner.lock().await;
+            tasks
+                .iter()
+                .filter_map(|&(id, epoch)| {
+                    let task = inner.running.get(id)?;
+                    let attempt = task.attempt.as_ref()?;
+                    (attempt.epoch == epoch).then(|| (id, task.child_connection_id.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut blocked = HashSet::new();
+        for (id, connection) in children {
+            if self.live_reply_lookup.blocked_on(&connection).await.is_some() {
+                blocked.insert(id.to_owned());
+            }
+        }
+        blocked
+    }
+
     /// Wake every parked status long-poll so it can re-probe its children.
     ///
     /// Called by the lifecycle dispatcher when ANY connection raises or resolves

@@ -36,6 +36,10 @@ use crate::db::service::app_metadata_service;
 use crate::models::AgentType;
 use crate::web::event_bridge::{emit_event, EventEmitter, DELEGATION_SETTINGS_CHANGED_EVENT};
 
+mod observability;
+pub(crate) use observability::list_observability;
+pub use observability::{DelegationObservabilityPage, DelegationObservabilityQuery};
+
 pub const KEY_DELEGATION_ENABLED: &str = "delegation.enabled";
 pub const KEY_DELEGATION_DEPTH: &str = "delegation.depth_limit";
 /// Single JSON-serialized key for the per-agent delegation overrides.
@@ -376,6 +380,16 @@ pub async fn patch_delegation_settings(
 }
 
 // -------- Tauri commands -----------------------------------------------------
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn delegation_list_observability(
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    broker: tauri::State<'_, Arc<DelegationBroker>>,
+    query: Option<DelegationObservabilityQuery>,
+) -> Result<DelegationObservabilityPage, AppCommandError> {
+    list_observability(&db.conn, broker.inner(), None, query).await
+}
 
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn get_delegation_settings(

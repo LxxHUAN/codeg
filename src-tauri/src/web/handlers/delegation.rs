@@ -13,9 +13,30 @@ use serde::Deserialize;
 use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
 use crate::commands::delegation::{
-    load_delegation_preferences, patch_delegation_settings, DelegationPreferences,
+    list_observability, load_delegation_preferences, patch_delegation_settings,
+    DelegationObservabilityPage, DelegationObservabilityQuery, DelegationPreferences,
     DelegationSettingsPatch,
 };
+
+#[derive(Deserialize)]
+pub struct DelegationObservabilityParams {
+    query: Option<DelegationObservabilityQuery>,
+}
+
+pub async fn delegation_list_observability(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Option<Json<DelegationObservabilityParams>>,
+) -> Result<Json<DelegationObservabilityPage>, AppCommandError> {
+    let query = body.and_then(|Json(params)| params.query);
+    list_observability(
+        &state.db.conn,
+        &state.delegation_broker,
+        Some(&state),
+        query,
+    )
+    .await
+    .map(Json)
+}
 
 pub async fn get_delegation_settings(
     Extension(state): Extension<Arc<AppState>>,

@@ -730,6 +730,57 @@ export const BROWSER_TOOLS_SETTINGS_CHANGED_EVENT =
  *  Rust `DELEGATION_SETTINGS_CHANGED_EVENT`. */
 export const DELEGATION_SETTINGS_CHANGED_EVENT = "delegation-settings://changed"
 
+export type DelegationObservabilityStatus =
+  | "running"
+  | "queued"
+  | "waiting_lock"
+  | "blocked_approval"
+  | "failed_retryable"
+  | "completed"
+  | "failed"
+  | "canceled"
+
+export type DelegationObservabilityKind =
+  | "delegation"
+  | "followup"
+  | "todo_dispatch"
+
+export interface DelegationObservabilityQuery {
+  limit?: number
+  offset?: number
+  status?: DelegationObservabilityStatus
+}
+
+export interface DelegationObservabilityItem {
+  id: string
+  kind: DelegationObservabilityKind
+  status: DelegationObservabilityStatus
+  folderId: number | null
+  projectName: string | null
+  agentType: AgentType | null
+  parentConversationId: number | null
+  childConversationId: number | null
+  sourceTurnKey: string | null
+  roomId: string | null
+  concurrencyUsed: number | null
+  concurrencyLimit: number | null
+  degradationReason: string | null
+  errorSummary: string | null
+  updatedAt: string
+}
+
+export interface DelegationObservabilityPage {
+  items: DelegationObservabilityItem[]
+  summary: {
+    running: number
+    queued: number
+    waitingLock: number
+    blockedApproval: number
+    failedRetryable: number
+  }
+  nextOffset: number | null
+}
+
 /** Payload for the global `tabs://changed` side-channel that keeps every
  *  client's open-tab set in sync across desktop + browsers. Mirrors the Rust
  *  `TabsChanged` struct. The full conversation-bound tab set is sent as a
@@ -5563,6 +5614,54 @@ export interface TodoTurnOpSummary {
   detail: string
 }
 
+export interface TodoAuditGoalSnapshot {
+  id: string
+  title: string
+  descriptionMd: string
+  subgoalsMd: string
+  status: string
+  priority?: string | null
+  lockedFields: string[]
+  folderId: number | null
+  linkedConversationIds: number[]
+}
+
+export interface TodoAuditSnapshot {
+  activeGoalId: string | null
+  goals: TodoAuditGoalSnapshot[]
+  createdGoalIds?: string[]
+}
+
+export type TodoReviewState = "pending" | "reviewed" | "dismissed"
+
+export interface TodoReviewTurnEventsRequest {
+  items: {
+    eventId: string
+    signature: string
+    state: TodoReviewState
+  }[]
+  pendingOnly?: boolean
+}
+
+export interface TodoReviewTurnEventsResult {
+  updated: string[]
+  skipped: { eventId: string; reason: string }[]
+}
+
+export interface TodoGoalTombstoneResult {
+  status: "available" | "expired" | "not_found"
+  tombstone?: {
+    goalId: string
+    folderId: number | null
+    title: string
+    status: string
+    snapshot: TodoAuditGoalSnapshot
+    deletedAt: string
+    expiresAt: string
+    deletedBy: string | null
+  } | null
+}
+
 export interface TodoConversationTurnEventItem {
   conversationTitle?: string | null
   id: string
@@ -5578,6 +5677,22 @@ export interface TodoConversationTurnEventItem {
   omittedCount?: number
   revertedAt: string | null
   createdAt: string
+  schemaVersion?: number
+  beforeSnapshot?: TodoAuditSnapshot | null
+  afterSnapshot?: TodoAuditSnapshot | null
+  contextOmitted?: { reason: string; count: number } | null
+  skippedLockedPreview?: { goalId: string; field: string; value: string }[]
+  sourceTurnKey?: string | null
+  reviewState?: TodoReviewState
+  reviewedAt?: string | null
+  reviewedBy?: string | null
+  reviewSignature?: string | null
+  signature?: string
+  goalIdSnapshot?: string | null
+  folderId?: number | null
+  folderName?: string | null
+  roomId?: string | null
+  riskFlags?: string[]
 }
 
 export type TodoPolicyMode = "inherit" | "track" | "off"

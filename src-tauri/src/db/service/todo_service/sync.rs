@@ -4,13 +4,13 @@ use chrono::Utc;
 use sea_orm::{sea_query::{Expr, OnConflict}, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
-use crate::db::entities::{conversation, todo_attachment, todo_conversation_state as state, todo_conversation_turn_event as event, todo_conversation_turn_receipt as receipt, todo_goal as goal, todo_goal_conversation as link};
+use crate::db::entities::{conversation, folder, todo_attachment, todo_conversation_state as state, todo_conversation_turn_event as event, todo_conversation_turn_receipt as receipt, todo_goal as goal, todo_goal_conversation as link, todo_goal_tombstone as tombstone};
 use crate::db::error::DbError;
 use crate::db::AppDatabase;
 use crate::models::todo::*;
 use crate::todo_sync::{self, FrozenTodoTurnPolicy, PendingTodoTurnMeta};
 use crate::web::event_bridge::{emit_event, EventEmitter};
-use super::{goal_write_error, markdown, policy, save_goal, subgoals, suggestion};
+use super::{audit, goal_write_error, markdown, policy, save_goal, subgoals, suggestion};
 
 mod undo;
 pub use undo::undo_conversation_turn_event;
@@ -25,7 +25,66 @@ fn summary(row: &goal::Model, ids: Vec<i32>) -> TodoGoalSummary {
     TodoGoalSummary { id: row.id.clone(), title: row.title.clone(), description_md: row.description_md.clone(), subgoals_md: row.subgoals_md.clone(), status: row.status.clone(), folder_id: row.folder_id, origin: row.origin.clone(), locked_fields: parse_locked_fields(&row.locked_fields_json), rev: row.rev, write_version: row.write_version, linked_conversation_ids: ids }
 }
 fn item(row: event::Model, title: Option<String>) -> TodoConversationTurnEventItem {
-    TodoConversationTurnEventItem { id: row.id, conversation_id: row.conversation_id, conversation_title: None, turn_key: row.turn_key, goal_id: row.goal_id, goal_title: title, relation: row.relation, source: row.source, summary: row.summary, ops: serde_json::from_str(&row.ops_json).unwrap_or_default(), skipped_locked: serde_json::from_str(&row.skipped_locked_json).unwrap_or_default(), omitted_count: row.omitted_count, reverted_at: row.reverted_at, created_at: row.created_at }
+    let signature = audit::signature(&row);
+    let before = serde_json::from_str::<BeforeSnapshot>(&row.before_snapshot_json).ok();
+    let before_snapshot = before.as_ref().map(BeforeSnapshot::review_view);
+    let after_snapshot = row.after_snapshot_json.as_deref().and_then(|raw| serde_json::from_str::<TodoAuditSnapshot>(raw).ok());
+    let context_omitted = row.context_omitted_json.as_deref().and_then(|raw| serde_json::from_str(raw).ok());
+    let skipped_locked: Vec<String> = serde_json::from_str(&row.skipped_locked_json).unwrap_or_default();
+    let frozen_goal = row.goal_id_snapshot.as_ref().or(row.goal_id.as_ref()).and_then(|id| {
+        after_snapshot.as_ref()?.goals.iter().find(|snapshot| snapshot.id == *id)
+    });
+    let risk_flags = audit_risks(before.as_ref(), after_snapshot.as_ref(), &row, context_omitted.is_some(), !skipped_locked.is_empty());
+    TodoConversationTurnEventItem {
+        id: row.id, conversation_id: row.conversation_id, conversation_title: None,
+        turn_key: row.turn_key, goal_id: row.goal_id, goal_title: frozen_goal.map(|goal| goal.title.clone()).or(title),
+        relation: row.relation, source: row.source, summary: row.summary,
+        ops: serde_json::from_str(&row.ops_json).unwrap_or_default(), skipped_locked,
+        omitted_count: row.omitted_count, reverted_at: row.reverted_at, created_at: row.created_at,
+        schema_version: row.schema_version, before_snapshot, context_omitted,
+        skipped_locked_preview: row.skipped_locked_preview_json.as_deref().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
+        source_turn_key: row.source_turn_key, review_state: TodoReviewState::from_stored(&row.review_state),
+        reviewed_at: row.reviewed_at, reviewed_by: row.reviewed_by, review_signature: row.review_signature,
+        signature, goal_id_snapshot: row.goal_id_snapshot, folder_id: frozen_goal.and_then(|goal| goal.folder_id),
+        folder_name: None, room_id: None, after_snapshot, risk_flags,
+    }
+}
+
+fn audit_risks(
+    before: Option<&BeforeSnapshot>,
+    after: Option<&TodoAuditSnapshot>,
+    row: &event::Model,
+    omitted: bool,
+    locked: bool,
+) -> Vec<TodoAuditRisk> {
+    use TodoAuditRisk::*;
+    let mut flags = Vec::new();
+    if after.is_some_and(|after| {
+        after.goals.iter().any(|new| {
+            let old = before.and_then(|snapshot| snapshot.touched_goals.iter().find(|old| old.id == new.id));
+            if let Some(old) = old {
+                (old.status == "done") != (new.status == "done")
+            } else {
+                new.status == "done" && after.created_goal_ids.contains(&new.id)
+            }
+        })
+    }) {
+        flags.push(CompletedOrReopened);
+    }
+    if before.is_some_and(|before| before.previous_active_goal_id.is_some()
+        && before.previous_active_goal_id != before.after_active_goal_id) {
+        flags.push(SwitchedPrimaryGoal);
+    }
+    if let Some(expected) = before.and_then(|snapshot| snapshot.owner_folder_id) {
+        if after.is_some_and(|snapshot| snapshot.goals.iter().any(|goal| {
+            goal.folder_id.is_some_and(|actual| actual != expected)
+        })) {
+            flags.push(PossibleWrongProject);
+        }
+    }
+    if locked { flags.push(LockedSkipped); }
+    if omitted || row.omitted_count > 0 { flags.push(VersionConflictOrOmitted); }
+    flags
 }
 fn emit(emitter: Option<&EventEmitter>, cid: i32, active: Option<String>, event_id: Option<String>) {
     if let Some(emitter) = emitter { emit_event(emitter, "todo://conversation-sync", TodoConversationSyncEventPayload { conversation_id: cid, active_goal_id: active, event_id, reason: None }); }
@@ -76,13 +135,56 @@ pub(super) async fn conversation_ids_by_goal<C: ConnectionTrait>(db: &C, ids: &[
     Ok(linked)
 }
 
-async fn fill_goal_titles<C: ConnectionTrait>(db: &C, events: &mut [TodoConversationTurnEventItem]) -> Result<(), DbError> {
+async fn fill_event_metadata<C: ConnectionTrait>(db: &C, events: &mut [TodoConversationTurnEventItem]) -> Result<(), DbError> {
+    if events.is_empty() { return Ok(()); }
     let ids = events.iter().filter_map(|e| e.goal_id.clone()).collect::<HashSet<_>>();
-    if ids.is_empty() { return Ok(()); }
-    let titles: HashMap<String, String> = goal::Entity::find().select_only()
-        .columns([goal::Column::Id, goal::Column::Title]).filter(goal::Column::Id.is_in(ids))
-        .into_tuple().all(db).await?.into_iter().collect();
-    for ev in events { ev.goal_title = ev.goal_id.as_ref().and_then(|id| titles.get(id)).cloned(); }
+    let live: HashMap<_, _> = if ids.is_empty() { HashMap::new() } else {
+        goal::Entity::find().select_only()
+            .columns([goal::Column::Id, goal::Column::Title, goal::Column::FolderId])
+            .filter(goal::Column::Id.is_in(ids)).into_tuple::<(String, String, Option<i32>)>().all(db).await?
+            .into_iter().map(|(id, title, folder)| (id, (title, folder))).collect()
+    };
+    let deleted_ids = events.iter().filter(|e| e.goal_id.is_none() && e.goal_title.is_none())
+        .filter_map(|e| e.goal_id_snapshot.as_deref()).collect::<HashSet<_>>();
+    let deleted: HashMap<_, _> = if deleted_ids.is_empty() { HashMap::new() } else {
+        tombstone::Entity::find().select_only()
+            .columns([tombstone::Column::GoalId, tombstone::Column::Title, tombstone::Column::FolderId])
+            .filter(tombstone::Column::GoalId.is_in(deleted_ids))
+            .filter(tombstone::Column::ExpiresAt.gt(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
+            .into_tuple::<(String, String, Option<i32>)>().all(db).await?
+            .into_iter().map(|(id, title, folder)| (id, (title, folder))).collect()
+    };
+    let ids = events.iter().map(|e| e.conversation_id).collect::<HashSet<_>>();
+    let conversations: HashMap<_, _> = conversation::Entity::find().select_only()
+        .columns([conversation::Column::Id, conversation::Column::Title, conversation::Column::GroupRoomId, conversation::Column::FolderId])
+        .filter(conversation::Column::Id.is_in(ids))
+        .into_tuple::<(i32, Option<String>, Option<String>, i32)>().all(db).await?
+        .into_iter().map(|(id, title, room, folder)| (id, (title, room, folder))).collect();
+    let folder_ids = events.iter().filter_map(|ev| ev.folder_id)
+        .chain(live.values().chain(deleted.values()).filter_map(|(_, folder)| *folder))
+        .chain(conversations.values().map(|(_, _, folder)| *folder)).collect::<HashSet<_>>();
+    let folders: HashMap<i32, String> = if folder_ids.is_empty() { HashMap::new() } else {
+        folder::Entity::find().select_only().columns([folder::Column::Id, folder::Column::Name])
+            .filter(folder::Column::Kind.eq(folder::FolderKind::Regular)).filter(folder::Column::Id.is_in(folder_ids))
+            .into_tuple().all(db).await?.into_iter().collect()
+    };
+    for ev in events {
+        let known = ev.goal_id.as_ref().and_then(|id| live.get(id))
+            .or_else(|| ev.goal_id_snapshot.as_ref().and_then(|id| deleted.get(id)));
+        let frozen_goal = ev.goal_id_snapshot.as_ref().or(ev.goal_id.as_ref()).and_then(|id| {
+            ev.after_snapshot.as_ref()?.goals.iter().find(|goal| goal.id == *id)
+        });
+        if let Some((title, goal_folder)) = known {
+            ev.goal_title.get_or_insert_with(|| title.clone());
+            if frozen_goal.is_none() { ev.folder_id = *goal_folder; }
+        }
+        if let Some((title, room, folder)) = conversations.get(&ev.conversation_id) {
+            ev.conversation_title = title.clone();
+            ev.room_id = room.clone();
+            if frozen_goal.is_none() && known.is_none() && folders.contains_key(folder) { ev.folder_id = Some(*folder); }
+        }
+        ev.folder_name = ev.folder_id.and_then(|id| folders.get(&id).cloned());
+    }
     Ok(())
 }
 
@@ -108,7 +210,7 @@ where
             "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(ops_json) THEN ops_json ELSE '[]' END) AS op WHERE CASE WHEN op.type = 'object' THEN json_extract(op.value, '$.goalId') END = ?)",
             [gid.to_owned()],
         );
-        select = select.filter(sea_orm::Condition::any().add(event::Column::GoalId.eq(gid)).add(op_match));
+        select = select.filter(sea_orm::Condition::any().add(event::Column::GoalId.eq(gid)).add(event::Column::GoalIdSnapshot.eq(gid)).add(op_match));
     }
     let mut cursor = query.before_created_at.zip(query.before_id);
     let mut decisions = HashMap::new();
@@ -137,24 +239,18 @@ where
         }
         if exhausted { break; }
     }
-    if events.is_empty() { return Ok(events); }
-    fill_goal_titles(db, &mut events).await?;
-    let ids = events.iter().map(|e| e.conversation_id).collect::<HashSet<_>>();
-    let titles: HashMap<i32, Option<String>> = conversation::Entity::find().select_only()
-        .columns([conversation::Column::Id, conversation::Column::Title]).filter(conversation::Column::Id.is_in(ids))
-        .into_tuple().all(db).await.map_err(DbError::from)?.into_iter().collect();
-    for ev in &mut events { ev.conversation_title = titles.get(&ev.conversation_id).cloned().flatten(); }
+    fill_event_metadata(db, &mut events).await?;
     Ok(events)
 }
 
 pub async fn get_conversation_context(db: &DatabaseConnection, conversation_id: i32) -> Result<TodoConversationContext, DbError> {
     let txn = db.begin().await?;
-    let (context, _) = read_conversation_context(&txn, conversation_id).await?;
+    let (context, _) = read_conversation_context(&txn, conversation_id, true).await?;
     txn.commit().await?;
     Ok(context)
 }
 
-async fn read_conversation_context<C: ConnectionTrait>(db: &C, conversation_id: i32) -> Result<(TodoConversationContext, i64), DbError> {
+async fn read_conversation_context<C: ConnectionTrait>(db: &C, conversation_id: i32, include_events: bool) -> Result<(TodoConversationContext, i64), DbError> {
     let state_row = state::Entity::find_by_id(conversation_id).one(db).await?;
     let policy = policy::resolve_conversation(db, conversation_id, state_row.as_ref()).await?;
     let eligible = policy.can_track;
@@ -170,10 +266,16 @@ async fn read_conversation_context<C: ConnectionTrait>(db: &C, conversation_id: 
     let goal_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let mut ids = conversation_ids_by_goal(db, &goal_ids).await?;
     let linked_goals = rows.iter().map(|row| summary(row, ids.remove(&row.id).unwrap_or_default())).collect();
-    let mut recent_events: Vec<_> = event::Entity::find().filter(event::Column::ConversationId.eq(conversation_id))
-        .order_by_desc(event::Column::CreatedAt).order_by_desc(event::Column::Id)
-        .limit(20).all(db).await?.into_iter().map(|r| item(r, None)).collect();
-    fill_goal_titles(db, &mut recent_events).await?;
+    let mut recent_events = Vec::new();
+    if include_events {
+        recent_events = event::Entity::find().filter(event::Column::ConversationId.eq(conversation_id))
+            // Diagnostic receipts are reviewable in the audit, while the
+            // conversation context lists the turn's TODO writes.
+            .filter(event::Column::Source.ne("system"))
+            .order_by_desc(event::Column::CreatedAt).order_by_desc(event::Column::Id)
+            .limit(20).all(db).await?.into_iter().map(|r| item(r, None)).collect();
+        fill_event_metadata(db, &mut recent_events).await?;
+    }
     let tracking_enabled = if policy.enabled {
         matches!(policy.effect, TodoPolicyEffect::Sync | TodoPolicyEffect::Suggest)
     } else {
@@ -392,7 +494,7 @@ pub(super) async fn build_turn_injection_in(
     first_prompt_title: Option<String>,
     user_prompt_preview: Option<String>,
 ) -> Result<Option<(String, PendingTodoTurnMeta)>, DbError> {
-    let (context, lineage_epoch) = read_conversation_context(txn, cid).await?;
+    let (context, lineage_epoch) = read_conversation_context(txn, cid, false).await?;
     let v2 = context.policy.enabled;
     let reference_only = v2 && context.policy.effect == TodoPolicyEffect::Reference;
     let Some(conversation) = conversation::Entity::find_by_id(cid).one(txn).await? else { return Ok(None); };
@@ -474,7 +576,7 @@ pub(crate) async fn build_personal_todo_reference(db: &DatabaseConnection, cid: 
     let Some(row) = conversation::Entity::find_by_id(cid).filter(conversation::Column::DeletedAt.is_null()).one(&txn).await? else { return Ok(None); };
     if row.group_room_id.is_some() || (row.kind != conversation::ConversationKind::Personal
         && row.source.as_deref() != Some(conversation::SOURCE_PERSONAL_AGENT)) { return Ok(None); }
-    let (context, _) = read_conversation_context(&txn, cid).await?;
+    let (context, _) = read_conversation_context(&txn, cid, false).await?;
     let Some(active) = context.active_goal_id.as_ref().and_then(|id| context.linked_goals.iter().find(|goal| &goal.id == id)) else { return Ok(None); };
     let (suffix, _) = todo_sync::build_todo_reference_suffix(active);
     txn.commit().await?;
@@ -482,7 +584,7 @@ pub(crate) async fn build_personal_todo_reference(db: &DatabaseConnection, cid: 
 }
 
 pub(crate) async fn mark_conversation_turn_skipped(db: &DatabaseConnection, conversation_id: i32, turn_key: &str, lineage_epoch: i64) -> Result<(), DbError> {
-    mark_conversation_turn_omitted(db, conversation_id, turn_key, lineage_epoch, TodoContextOmission::TrackingDisabled, true).await
+    mark_conversation_turn_omitted(db, conversation_id, turn_key, lineage_epoch, TodoContextOmission::TrackingDisabled, true).await.map(|_| ())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,18 +606,21 @@ impl TodoContextOmission {
     }
 }
 
-pub(crate) async fn mark_conversation_turn_omitted(db: &DatabaseConnection, conversation_id: i32, turn_key: &str, lineage_epoch: i64, cause: TodoContextOmission, advance: bool) -> Result<(), DbError> {
+pub(crate) async fn mark_conversation_turn_omitted(db: &DatabaseConnection, conversation_id: i32, turn_key: &str, lineage_epoch: i64, cause: TodoContextOmission, advance: bool) -> Result<Option<CommittedTodoTurn>, DbError> {
     let txn = db.begin().await?;
-    if cause == TodoContextOmission::TrackingDisabled && !is_conversation_todo_eligible(&txn, conversation_id).await? { return Ok(()); }
+    if cause == TodoContextOmission::TrackingDisabled && !is_conversation_todo_eligible(&txn, conversation_id).await? { return Ok(None); }
     let current = state::Entity::find_by_id(conversation_id).one(&txn).await?;
     if current.as_ref().map_or(1, |row| row.lineage_epoch) != lineage_epoch
         || (cause == TodoContextOmission::TrackingDisabled && current.as_ref().is_some_and(|row| row.policy_origin.as_deref() == Some("fork")))
         || (current.is_none() && conversation::Entity::find_by_id(conversation_id).one(&txn).await?.is_none()) {
-        return Ok(());
+        return Ok(None);
     }
     let meta = PendingTodoTurnMeta { conversation_id, lineage_epoch, turn_key: turn_key.to_owned(), ..Default::default() };
     let (outcome, reason) = cause.receipt();
     let inserted = insert_turn_receipt(&txn, &meta, outcome, Some(reason)).await?;
+    let audit = if inserted && cause != TodoContextOmission::TrackingDisabled {
+        Some(record_turn_diagnostic(&txn, &meta, current.as_ref(), reason).await?)
+    } else { None };
     if advance && (inserted || cause == TodoContextOmission::TimedOut) {
         state::Entity::update_many().filter(state::Column::ConversationId.eq(conversation_id))
             .filter(state::Column::LineageEpoch.eq(lineage_epoch))
@@ -525,18 +630,19 @@ pub(crate) async fn mark_conversation_turn_omitted(db: &DatabaseConnection, conv
             .exec(&txn).await?;
     }
     txn.commit().await?;
-    Ok(())
+    Ok(audit)
 }
 
-pub(crate) async fn mark_conversation_turn_failed(db: &DatabaseConnection, meta: &PendingTodoTurnMeta) -> Result<(), DbError> {
+pub(crate) async fn mark_conversation_turn_failed(db: &DatabaseConnection, meta: &PendingTodoTurnMeta, reason: &str) -> Result<Option<CommittedTodoTurn>, DbError> {
     let txn = db.begin().await?;
     let current = state::Entity::find_by_id(meta.conversation_id).one(&txn).await?;
-    if current.is_some_and(|row| row.lineage_epoch == meta.lineage_epoch) {
+    let audit = if current.as_ref().is_some_and(|row| row.lineage_epoch == meta.lineage_epoch)
         // The shared insert keeps the first outcome, including context_wait_500ms.
-        insert_turn_receipt(&txn, meta, "failed", Some("turn_sync_failed")).await?;
-        txn.commit().await?;
-    }
-    Ok(())
+        && insert_turn_receipt(&txn, meta, "failed", Some(reason)).await? {
+        Some(record_turn_diagnostic(&txn, meta, current.as_ref(), reason).await?)
+    } else { None };
+    txn.commit().await?;
+    Ok(audit)
 }
 
 pub(super) async fn insert_turn_receipt<C: ConnectionTrait>(db: &C, meta: &PendingTodoTurnMeta, outcome: &str, reason: Option<&str>) -> Result<bool, DbError> {
@@ -599,11 +705,11 @@ pub(crate) async fn fork_conversation_todo<C: ConnectionTrait>(db: &C, cid: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct BeforeGoalSnapshot { id: String, title: String, description_md: String, subgoals_md: String, status: String, locked_fields_json: String, #[serde(default)] before_rev: Option<i32>, after_rev: i32 }
+struct BeforeGoalSnapshot { id: String, title: String, description_md: String, subgoals_md: String, status: String, locked_fields_json: String, #[serde(default)] before_rev: Option<i32>, after_rev: i32, #[serde(default)] priority: Option<String>, #[serde(default)] folder_id: Option<i32> }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CreatedGoalSnapshot { goal_id: String, final_turn_rev: i32 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct BeforeSnapshot { previous_active_goal_id: Option<String>, after_active_goal_id: Option<String>, touched_goals: Vec<BeforeGoalSnapshot>, created_goals: Vec<CreatedGoalSnapshot>, created_links: Vec<CreatedLinkSnapshot> }
+struct BeforeSnapshot { previous_active_goal_id: Option<String>, after_active_goal_id: Option<String>, touched_goals: Vec<BeforeGoalSnapshot>, created_goals: Vec<CreatedGoalSnapshot>, created_links: Vec<CreatedLinkSnapshot>, #[serde(default)] owner_folder_id: Option<i32> }
 
 impl BeforeGoalSnapshot {
     fn restore(&self, row: goal::Model) -> goal::ActiveModel {
@@ -650,12 +756,32 @@ impl BeforeSnapshot {
             .chain(self.created_goals.iter().map(|goal| goal.goal_id.as_str()))
             .chain(self.created_links.iter().map(CreatedLinkSnapshot::goal_id))
     }
+
+    fn review_view(&self) -> TodoAuditSnapshot {
+        TodoAuditSnapshot {
+            active_goal_id: self.previous_active_goal_id.clone(),
+            goals: self.touched_goals.iter().map(|goal| TodoAuditGoalSnapshot {
+                id: goal.id.clone(), title: goal.title.clone(), description_md: goal.description_md.clone(),
+                subgoals_md: goal.subgoals_md.clone(), status: goal.status.clone(),
+                locked_fields: parse_locked_fields(&goal.locked_fields_json), priority: goal.priority.clone(),
+                folder_id: goal.folder_id, ..Default::default()
+            }).collect(),
+            created_goal_ids: self.created_goals.iter().map(|goal| goal.goal_id.clone()).collect(),
+        }
+    }
 }
 
 type UndoVersions = HashMap<String, i64>;
 fn snapshot_goal(snapshot: &mut BeforeSnapshot, row: &goal::Model) {
     if snapshot.created_goals.iter().any(|g| g.goal_id == row.id) { return; }
-    if !snapshot.touched_goals.iter().any(|g| g.id == row.id) { snapshot.touched_goals.push(BeforeGoalSnapshot { id: row.id.clone(), title: row.title.clone(), description_md: row.description_md.clone(), subgoals_md: row.subgoals_md.clone(), status: row.status.clone(), locked_fields_json: row.locked_fields_json.clone(), before_rev: Some(row.rev), after_rev: row.rev }); }
+    if !snapshot.touched_goals.iter().any(|g| g.id == row.id) { snapshot.touched_goals.push(BeforeGoalSnapshot { id: row.id.clone(), title: row.title.clone(), description_md: row.description_md.clone(), subgoals_md: row.subgoals_md.clone(), status: row.status.clone(), locked_fields_json: row.locked_fields_json.clone(), before_rev: Some(row.rev), after_rev: row.rev, priority: Some(row.priority.clone()), folder_id: row.folder_id }); }
+}
+
+fn locked_preview(goal_id: &str, field: &str, value: &str) -> TodoLockedFieldPreview {
+    let bounded = value.char_indices().nth(240).map_or_else(|| value.to_owned(), |(index, _)| {
+        format!("{}…", &value[..index])
+    });
+    TodoLockedFieldPreview { goal_id: goal_id.to_owned(), field: field.to_owned(), value: bounded }
 }
 fn resolve_goal(reference: Option<&str>, active: &Option<String>, refs: &HashMap<String, String>, linked_ids: &HashSet<String>) -> Option<String> {
     let Some(reference) = reference.map(str::trim).filter(|r| !r.is_empty()) else { return active.clone(); };
@@ -692,6 +818,33 @@ impl CommittedTodoTurn {
             Self::Suggestion(row) => suggestion::emit(emitter, &row),
         }
     }
+}
+
+async fn record_turn_diagnostic(
+    txn: &sea_orm::DatabaseTransaction,
+    meta: &PendingTodoTurnMeta,
+    state: Option<&state::Model>,
+    reason: &str,
+) -> Result<CommittedTodoTurn, DbError> {
+    let active = state.and_then(|row| row.active_goal_id.clone());
+    let before = BeforeSnapshot {
+        previous_active_goal_id: active.clone(), after_active_goal_id: active.clone(),
+        owner_folder_id: state.and_then(|row| row.owner_folder_id), ..Default::default()
+    };
+    let after = TodoAuditSnapshot { active_goal_id: active.clone(), ..Default::default() };
+    let row = event::ActiveModel {
+        id: Set(uuid::Uuid::new_v4().to_string()), conversation_id: Set(meta.conversation_id),
+        lineage_epoch: Set(meta.lineage_epoch), turn_key: Set(meta.turn_key.clone()),
+        source_turn_key: Set(Some(meta.turn_key.clone())), goal_id: Set(active.clone()),
+        goal_id_snapshot: Set(active), schema_version: Set(audit::AUDIT_VERSION),
+        review_state: Set(TodoReviewState::Pending.as_str().into()),
+        relation: Set("none".into()), source: Set("system".into()),
+        before_snapshot_json: Set(json(&before)?), after_snapshot_json: Set(Some(json(&after)?)),
+        context_omitted_json: Set(Some(json(&TodoAuditOmission { reason: reason.into(), count: meta.omitted_count })?)),
+        omitted_count: Set(meta.omitted_count), created_at: Set(Utc::now()),
+        ..Default::default()
+    }.insert(txn).await?;
+    Ok(CommittedTodoTurn::Goal { event: item(row, None), changed: HashSet::new(), web_data_dir: None })
 }
 
 #[cfg(test)]
@@ -795,7 +948,9 @@ async fn commit_turn_in(
     let access = policy::resolve_conversation_for_release(txn, meta.conversation_id, Some(&state_row), v2).await?;
     let owner_folder = if let Some((_, folder)) = &dispatch { *folder } else if v2 { access.owner_folder_id } else { Some(conv.folder_id) };
     if !adopting && meta.frozen_policy.as_ref().is_some_and(|policy| policy.owner_folder_id != owner_folder) {
-        insert_turn_receipt(txn, meta, "skipped", Some("owner_folder_changed")).await?;
+        if insert_turn_receipt(txn, meta, "skipped", Some("owner_folder_changed")).await? {
+            return Ok(Some(record_turn_diagnostic(txn, meta, Some(&state_row), "owner_folder_changed").await?));
+        }
         return Ok(None);
     }
     let effect = meta.frozen_policy.as_ref().map_or_else(
@@ -825,19 +980,23 @@ async fn commit_turn_in(
     if !in_room && (meta.frozen_policy.is_some() || v2 && meta.subgoal_ref_map.is_some())
         && state_row.active_goal_id != meta.frozen_active_goal_id
     {
-        insert_turn_receipt(txn, meta, "skipped", Some("active_goal_changed")).await?;
+        if insert_turn_receipt(txn, meta, "skipped", Some("active_goal_changed")).await? {
+            return Ok(Some(record_turn_diagnostic(txn, meta, Some(&state_row), "active_goal_changed").await?));
+        }
         return Ok(None);
     }
     let explicit_none = patch.as_ref().is_some_and(|p| p.relation.eq_ignore_ascii_case("none") && p.ops.is_empty());
-    let existing_event_count = event::Entity::find().filter(event::Column::ConversationId.eq(meta.conversation_id)).count(txn).await?;
+    let existing_event_count = event::Entity::find().filter(event::Column::ConversationId.eq(meta.conversation_id))
+        .filter(event::Column::Source.ne("system")).count(txn).await?;
     let mut relation = patch.as_ref().map(|p| p.relation.clone()).unwrap_or_else(|| "none".into());
     let mut source = if adopting { "suggestion" } else { "agent" }.to_owned();
     let mut summary_text = patch.as_ref().map(|p| p.summary.clone()).unwrap_or_default();
     let mut active = if in_room || meta.frozen_policy.is_some() { meta.frozen_active_goal_id.clone() } else { state_row.active_goal_id.clone() };
-    let mut snapshot = BeforeSnapshot { previous_active_goal_id: state_row.active_goal_id.clone(), ..Default::default() };
+    let mut snapshot = BeforeSnapshot { previous_active_goal_id: state_row.active_goal_id.clone(), owner_folder_id: owner_folder, ..Default::default() };
     let mut changed: HashSet<String> = HashSet::new();
     let mut ops = Vec::new();
     let mut skipped_locked = Vec::new();
+    let mut skipped_previews = Vec::new();
     let refs = &meta.goal_ref_map;
     let mut linked_ids: HashSet<String> = link::Entity::find().filter(link::Column::ConversationId.eq(meta.conversation_id)).all(txn).await?.into_iter().map(|row| row.goal_id).collect();
     let mut added_budget = 6;
@@ -887,7 +1046,11 @@ async fn commit_turn_in(
                     if op.op == "update_goal" {
                         for (field, value) in [("title", op.title), ("description_md", op.description_md), ("status", op.status)] {
                             let Some(value) = value else { continue; };
-                            if locked.iter().any(|f| f == field) { skipped_locked.push(format!("{}:{}", id, field)); continue; }
+                            if locked.iter().any(|f| f == field) {
+                                skipped_locked.push(format!("{}:{}", id, field));
+                                skipped_previews.push(locked_preview(&id, field, &value));
+                                continue;
+                            }
                             match field {
                                 "title" if !value.trim().is_empty() => { let title = value.trim().chars().take(80).collect::<String>(); if old.title != title { row.title = Set(title); fields.push(field); } }
                                 "description_md" if old.description_md != value => { row.description_md = Set(value); fields.push(field); }
@@ -897,7 +1060,15 @@ async fn commit_turn_in(
                         }
                         modified = !fields.is_empty();
                     } else {
-                        if locked.iter().any(|f| f == "subgoals_md") { skipped_locked.push(format!("{}:subgoals_md", id)); continue; }
+                        if locked.iter().any(|f| f == "subgoals_md") {
+                            skipped_locked.push(format!("{}:subgoals_md", id));
+                            let value = json(&serde_json::json!({
+                                "targetRef": op.target_ref, "parentRef": op.parent_ref,
+                                "subgoals": op.subgoals, "checked": op.checked,
+                            }))?;
+                            skipped_previews.push(locked_preview(&id, "subgoals_md", &value));
+                            continue;
+                        }
                         let mut blocks = todo_sync::parse_subgoals_md(&old.subgoals_md);
                         if let Some(refs) = &meta.subgoal_ref_map {
                             let reference = if op.op == "add_subgoals" { op.parent_ref.as_deref() } else { op.target_ref.as_deref() };
@@ -976,22 +1147,39 @@ async fn commit_turn_in(
         m.update(txn).await?;
     }
     snapshot.after_active_goal_id = active.clone();
+    let undo_ids = snapshot.goal_ids().map(str::to_owned).collect::<HashSet<_>>();
+    let ids = undo_ids.iter().map(String::as_str).chain(active.as_deref())
+        .chain(ops.iter().filter_map(|op| op.goal_id.as_deref()))
+        .chain(skipped_previews.iter().map(|preview| preview.goal_id.as_str())).collect::<HashSet<_>>();
+    let final_goals = if ids.is_empty() { Vec::new() } else {
+        goal::Entity::find().filter(goal::Column::Id.is_in(ids)).order_by_asc(goal::Column::Id).all(txn).await?
+    };
+    let revisions: HashMap<&str, i32> = final_goals.iter().map(|row| (row.id.as_str(), row.rev)).collect();
     for created in &mut snapshot.created_goals {
-        if let Some(row) = goal::Entity::find_by_id(created.goal_id.clone()).one(txn).await? { created.final_turn_rev = row.rev; }
+        if let Some(&rev) = revisions.get(created.goal_id.as_str()) { created.final_turn_rev = rev; }
     }
     for before in &mut snapshot.touched_goals {
-        if let Some(row) = goal::Entity::find_by_id(before.id.clone()).one(txn).await? { before.after_rev = row.rev; }
+        if let Some(&rev) = revisions.get(before.id.as_str()) { before.after_rev = rev; }
     }
-    let ids = snapshot.goal_ids().collect::<HashSet<_>>();
-    let versions: UndoVersions = goal::Entity::find().select_only()
-        .columns([goal::Column::Id, goal::Column::WriteVersion])
-        .filter(goal::Column::Id.is_in(ids)).into_tuple().all(txn).await?.into_iter().collect();
-    let title = if let Some(id) = &active { goal::Entity::find_by_id(id).one(txn).await?.map(|r| r.title) } else { None };
+    let versions: UndoVersions = final_goals.iter().filter(|row| undo_ids.contains(&row.id))
+        .map(|row| (row.id.clone(), row.write_version)).collect();
+    let after = TodoAuditSnapshot {
+        active_goal_id: active.clone(), goals: audit::capture_goals(txn, &final_goals).await?,
+        created_goal_ids: snapshot.created_goals.iter().map(|goal| goal.goal_id.clone()).collect(),
+    };
+    let omitted = (meta.omitted_count > 0).then(|| TodoAuditOmission { reason: "context_truncated".into(), count: meta.omitted_count });
     let row = event::ActiveModel {
         id: Set(uuid::Uuid::new_v4().to_string()),
         conversation_id: Set(meta.conversation_id),
         turn_key: Set(meta.turn_key.clone()),
-        goal_id: Set(active),
+        goal_id: Set(active.clone()),
+        goal_id_snapshot: Set(active),
+        schema_version: Set(audit::AUDIT_VERSION),
+        after_snapshot_json: Set(Some(json(&after)?)),
+        context_omitted_json: Set(omitted.as_ref().map(json).transpose()?),
+        skipped_locked_preview_json: Set((!skipped_previews.is_empty()).then(|| json(&skipped_previews)).transpose()?),
+        source_turn_key: Set(Some(meta.turn_key.clone())),
+        review_state: Set(TodoReviewState::Pending.as_str().into()),
         relation: Set(relation),
         source: Set(source),
         summary: Set(summary_text),
@@ -1005,7 +1193,7 @@ async fn commit_turn_in(
         created_at: Set(Utc::now()),
         ..Default::default()
     }.insert(txn).await?;
-    Ok(Some(CommittedTodoTurn::Goal { event: item(row, title), changed, web_data_dir: meta.web_data_dir.clone() }))
+    Ok(Some(CommittedTodoTurn::Goal { event: item(row, None), changed, web_data_dir: meta.web_data_dir.clone() }))
 }
 
 struct SettledMutations {
@@ -1022,9 +1210,9 @@ async fn only_owned_links<C: ConnectionTrait>(db: &C, id: &str, owner: &event::M
     Ok(links.iter().all(|live| snapshot.created_links.iter().any(|created| created.owns(live, owner))))
 }
 
-async fn settle_turn_mutations<C: sea_orm::ConnectionTrait>(db: &C, row: &event::Model, snapshot: &BeforeSnapshot) -> Result<SettledMutations, DbError> {
+async fn settle_turn_mutations(db: &sea_orm::DatabaseTransaction, row: &event::Model, snapshot: &BeforeSnapshot) -> Result<SettledMutations, DbError> {
     let cid = row.conversation_id;
-    let other_events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).filter(event::Column::Id.ne(row.id.clone())).filter(event::Column::RevertedAt.is_null()).all(db).await?;
+    let other_events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).filter(event::Column::Id.ne(row.id.clone())).filter(event::Column::RevertedAt.is_null()).filter(event::Column::Source.ne("system")).all(db).await?;
     let mut other_referenced_goals = HashSet::new();
     for other in &other_events {
         if let Some(id) = &other.goal_id { other_referenced_goals.insert(id.clone()); }
@@ -1055,6 +1243,7 @@ async fn settle_turn_mutations<C: sea_orm::ConnectionTrait>(db: &C, row: &event:
             let attachment_count = todo_attachment::Entity::find().filter(todo_attachment::Column::GoalId.eq(id.clone())).count(db).await?;
             if current.rev == created.final_turn_rev && attachment_count == 0
                 && !other_referenced_goals.contains(id) && only_owned_links(db, id, row, snapshot).await? {
+                audit::freeze_deleted_goal(db, &current, None).await?;
                 goal::Entity::delete_by_id(id.clone()).exec(db).await.map_err(|error| goal_write_error(error, id))?;
                 deleted.insert(id.clone());
             } else {
@@ -1078,14 +1267,14 @@ async fn settle_turn_mutations<C: sea_orm::ConnectionTrait>(db: &C, row: &event:
     Ok(SettledMutations { changed, deleted, remaining_touched_goals, remaining_created_goals, remaining_created_links })
 }
 
-async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event::Model, snapshot: &BeforeSnapshot, keep: Option<&str>, deleted: &mut HashSet<String>) -> Result<(), DbError> {
+async fn delete_deferred_reverted_goals(db: &sea_orm::DatabaseTransaction, row: &event::Model, snapshot: &BeforeSnapshot, keep: Option<&str>, deleted: &mut HashSet<String>) -> Result<(), DbError> {
     let cid = row.conversation_id;
     let mut referenced = HashSet::new();
     if let Some(id) = &row.goal_id { referenced.insert(id.clone()); }
     referenced.extend(snapshot.touched_goals.iter().map(|g| g.id.clone()));
     referenced.extend(snapshot.created_links.iter().map(|link| link.goal_id().to_owned()));
     if let Some(id) = keep { referenced.remove(id); }
-    let events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).all(db).await?;
+    let events = event::Entity::find().filter(event::Column::ConversationId.eq(cid)).filter(event::Column::Source.ne("system")).all(db).await?;
     for earlier in events.iter().filter(|e| e.reverted_at.is_some() && e.undo_after_versions_json.is_none() && e.id != row.id) {
         let Ok(before) = serde_json::from_str::<BeforeSnapshot>(&earlier.before_snapshot_json) else { continue; };
         for created in before.created_goals.iter().filter(|g| referenced.contains(&g.goal_id)) {
@@ -1099,6 +1288,7 @@ async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event:
                     || serde_json::from_str::<BeforeSnapshot>(&e.before_snapshot_json).map(|snap| snap.goal_ids().any(|goal_id| goal_id == id)).unwrap_or(true)
             });
             if referenced_by_live_event || !only_owned_links(db, id, earlier, &before).await? { continue; }
+            audit::freeze_deleted_goal(db, &current, None).await?;
             goal::Entity::delete_by_id(id.clone()).exec(db).await.map_err(|error| goal_write_error(error, id))?;
             deleted.insert(id.clone());
         }
@@ -1109,6 +1299,7 @@ async fn delete_deferred_reverted_goals<C: ConnectionTrait>(db: &C, row: &event:
 pub async fn rebind_conversation_turn_event(db: &DatabaseConnection, req: RebindConversationTurnEventRequest, emitter: Option<&EventEmitter>) -> Result<TodoConversationContext, DbError> {
     let txn = db.begin().await?;
     let row = event::Entity::find_by_id(req.event_id.clone()).one(&txn).await?.ok_or_else(|| DbError::NotFound(format!("TODO event {}", req.event_id)))?;
+    if row.source == "system" { return Err(DbError::Validation("A TODO diagnostic has no changes to rebind".into())); }
     if row.reverted_at.is_some() { return Err(DbError::Validation("cannot rebind a reverted turn event".into())); }
     if row.goal_id.as_deref() == Some(req.target_goal_id.as_str()) {
         let cid = row.conversation_id;
@@ -1144,7 +1335,20 @@ pub async fn rebind_conversation_turn_event(db: &DatabaseConnection, req: Rebind
     settled.changed.insert(req.target_goal_id.clone());
     snapshot.after_active_goal_id = Some(req.target_goal_id.clone());
     let ops = vec![TodoTurnOpSummary { op: "rebind".into(), goal_id: Some(req.target_goal_id.clone()), goal_title: Some(target.title.clone()), detail: String::new() }];
+    let schema_version = row.schema_version;
     let mut m: event::ActiveModel = row.into(); m.goal_id = Set(Some(req.target_goal_id.clone())); m.relation = Set("rebind".into()); m.source = Set("manual".into()); m.summary = Set(format!("Rebound to {}", target.title)); m.before_snapshot_json = Set(json(&snapshot)?); m.ops_json = Set(json(&ops)?); m.skipped_locked_json = Set("[]".into());
+    m.goal_id_snapshot = Set(Some(req.target_goal_id.clone()));
+    m.skipped_locked_preview_json = Set(None);
+    audit::reset_review(&mut m);
+    if schema_version == audit::AUDIT_VERSION {
+        let ids = snapshot.goal_ids().chain(std::iter::once(req.target_goal_id.as_str())).collect::<HashSet<_>>();
+        let rows = goal::Entity::find().filter(goal::Column::Id.is_in(ids)).order_by_asc(goal::Column::Id).all(&txn).await?;
+        m.after_snapshot_json = Set(Some(json(&TodoAuditSnapshot {
+            active_goal_id: Some(req.target_goal_id.clone()),
+            goals: audit::capture_goals(&txn, &rows).await?,
+            created_goal_ids: snapshot.created_goals.iter().map(|goal| goal.goal_id.clone()).collect(),
+        })?));
+    }
     if let Some(versions) = versions { m.undo_after_versions_json = Set(Some(json(&versions)?)); }
     m.update(&txn).await?;
     if let Some(current) = state::Entity::find_by_id(cid).one(&txn).await? { let mut m: state::ActiveModel = current.into(); m.active_goal_id = Set(Some(req.target_goal_id.clone())); m.updated_at = Set(Utc::now()); m.update(&txn).await?; }
@@ -1187,11 +1391,20 @@ mod tests {
         mark_conversation_turn_omitted(
             &db.conn, cid, &turn.turn_key, 1, TodoContextOmission::TimedOut, true,
         ).await.unwrap();
-        mark_conversation_turn_failed(&db.conn, &turn).await.unwrap();
+        mark_conversation_turn_failed(&db.conn, &turn, "turn_sync_failed").await.unwrap();
         let row = receipt::Entity::find_by_id((cid, turn.turn_key))
             .one(&db.conn).await.unwrap().unwrap();
         assert_eq!(row.outcome.as_deref(), Some("timeout"));
         assert_eq!(row.reason.as_deref(), Some("context_wait_500ms"));
+        let events = list_turn_events(&db.conn, None).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].schema_version, 2);
+        assert_eq!(events[0].source_turn_key.as_deref(), Some("timeout-first"));
+        assert_eq!(events[0].context_omitted.as_ref().unwrap().reason, "context_wait_500ms");
+        assert_eq!(events[0].risk_flags, [TodoAuditRisk::VersionConflictOrOmitted]);
+        assert!(events[0].ops.is_empty());
+        let context = get_conversation_context(&db.conn, cid).await.unwrap();
+        assert!(context.recent_events.is_empty());
     }
 
     #[tokio::test]
@@ -1214,11 +1427,43 @@ mod tests {
         }, None, None).await.unwrap();
         let event = turn(&db, admitted, r#"<codeg-todo>{"relation":"continue","ops":[{"op":"toggle_subgoal","target_ref":"S1","checked":true}]}</codeg-todo>"#).await;
         assert_eq!(event.omitted_count, 1);
+        assert_eq!(event.context_omitted.as_ref().unwrap().count, 1);
+        assert_eq!(event.before_snapshot.as_ref().unwrap().goals[0].subgoals_md, "- [ ] Second\n- [ ] First");
+        assert_eq!(event.after_snapshot.as_ref().unwrap().goals[0].subgoals_md, "- [ ] Second\n- [x] First");
         assert_eq!(super::super::get_goal(&db, &created.id).await.unwrap().subgoals_md, "- [ ] Second\n- [x] First");
         let receipt = receipt::Entity::find_by_id((cid, "stable-ref".into())).one(&db.conn).await.unwrap().unwrap();
         assert_eq!((receipt.outcome.as_deref(), receipt.omitted_count), (Some("synced"), 1));
         let persisted: std::collections::BTreeMap<String, todo_sync::FrozenSubgoalRef> = serde_json::from_str(receipt.subgoal_map_json.as_deref().unwrap()).unwrap();
         assert_eq!(persisted["S1"].subgoal_id, created.subgoals[0].id);
+    }
+
+    #[tokio::test]
+    async fn v2_audit_freezes_applied_fields_and_original_locked_values() {
+        let (db, cid) = setup().await;
+        let created = turn(&db, meta(cid, "create-audit", HashMap::new()), "fallback").await;
+        let id = created.goal_id.unwrap();
+        super::super::update_goal(&db, &id, UpdateTodoGoalRequest {
+            locked_fields: Some(vec!["title".into()]), ..Default::default()
+        }, None, None).await.unwrap();
+        let event = turn(&db, meta(cid, "finish-audit", HashMap::new()), r#"<codeg-todo>{"relation":"continue","ops":[{"op":"update_goal","title":"Proposed title","description_md":"Final text","status":"done"}]}</codeg-todo>"#).await;
+        let before = &event.before_snapshot.as_ref().unwrap().goals[0];
+        let after = &event.after_snapshot.as_ref().unwrap().goals[0];
+        assert_eq!(event.schema_version, 2);
+        assert_eq!(event.goal_id_snapshot.as_deref(), Some(id.as_str()));
+        assert_eq!(event.source_turn_key.as_deref(), Some("finish-audit"));
+        assert_eq!(event.review_state, TodoReviewState::Pending);
+        assert_eq!(before.description_md, "");
+        assert_eq!(before.status, "active");
+        assert_eq!(after.title, "Fallback");
+        assert_eq!(after.description_md, "Final text");
+        assert_eq!(after.status, "done");
+        assert_eq!(after.linked_conversation_ids, [cid]);
+        assert_eq!(event.skipped_locked_preview[0].value, "Proposed title");
+        assert_eq!(event.risk_flags, [TodoAuditRisk::CompletedOrReopened, TodoAuditRisk::LockedSkipped]);
+        let row = event::Entity::find_by_id(event.id).one(&db.conn).await.unwrap().unwrap();
+        assert_eq!(row.schema_version, 2);
+        assert!(row.after_snapshot_json.is_some());
+        assert!(row.skipped_locked_preview_json.is_some());
     }
 
     async fn assert_undo_conflict(db: &crate::db::AppDatabase, event_id: &str, reason: &str) {
@@ -1290,6 +1535,7 @@ mod tests {
         event::Entity::update_many().filter(event::Column::Id.eq(&row.id))
             .col_expr(event::Column::OpsJson, sea_orm::sea_query::Expr::value("[]")).exec(&db.conn).await.unwrap();
         row.goal_id = None;
+        row.goal_id_snapshot = None;
         row.created_at += chrono::Duration::seconds(1);
         for id in ["a-related", "z-unrelated"] {
             row.id = id.into();

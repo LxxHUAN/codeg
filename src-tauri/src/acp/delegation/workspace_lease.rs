@@ -79,7 +79,7 @@ pub(super) struct AdmissionPolicy {
 }
 
 impl AdmissionPolicy {
-    pub async fn load(tx: &DatabaseTransaction) -> Result<Self, AppCommandError> {
+    pub async fn load(tx: &impl ConnectionTrait) -> Result<Self, AppCommandError> {
         let policy: ParallelPolicy = app_metadata_service::get_value_conn(tx, PARALLEL_POLICY_KEY)
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -135,7 +135,7 @@ impl AdmissionPolicy {
     }
 }
 
-pub(crate) async fn timeline_capacity(tx: &DatabaseTransaction) -> Result<u32, AppCommandError> {
+pub(crate) async fn timeline_capacity(tx: &impl ConnectionTrait) -> Result<u32, AppCommandError> {
     Ok(AdmissionPolicy::load(tx).await?.max_parallel)
 }
 

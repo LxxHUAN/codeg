@@ -12,7 +12,7 @@ use crate::models::todo::TodoConversationContext;
 use crate::web::event_bridge::EventEmitter;
 
 use super::{
-    emit, emit_goal_changed_sync_for_conversations, event, goal, goal_write_error, json, link,
+    audit, emit, emit_goal_changed_sync_for_conversations, event, goal, goal_write_error, json, link,
     only_owned_links, read_conversation_context, save_goal, spawn_markdown, state, todo_attachment,
     BeforeSnapshot, UndoVersions,
 };
@@ -95,7 +95,7 @@ async fn live_turn_references_goal(
 ) -> Result<bool, DbError> {
     let result = txn.query_one(Statement::from_sql_and_values(DbBackend::Sqlite,
         "SELECT 1 FROM todo_conversation_turn_event AS other
-         WHERE other.id <> ? AND other.reverted_at IS NULL
+         WHERE other.id <> ? AND other.reverted_at IS NULL AND other.source <> 'system'
            AND (? IS NULL OR other.conversation_id = ?)
            AND (other.goal_id = ?
                 OR EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(other.ops_json) THEN other.ops_json ELSE '[]' END) AS op
@@ -162,6 +162,7 @@ async fn undo_mutations(
         {
             return Err(blocked("goal_referenced"));
         }
+        audit::freeze_deleted_goal(txn, &current, None).await?;
         let deleted = goal::Entity::delete_many()
             .filter(goal::Column::Id.eq(id))
             .filter(goal::Column::WriteVersion.eq(expected))
@@ -306,7 +307,7 @@ pub async fn undo_conversation_turn_event(
                             .map_err(|error| DbError::Validation(error.to_string()))?
                     } else {
                         // Old releases already undid this event and never saved a reply.
-                        let (context, _) = read_conversation_context(txn, cid).await?;
+                        let (context, _) = read_conversation_context(txn, cid, true).await?;
                         let mut event: event::ActiveModel = row.into();
                         event.undo_result_json = Set(Some(json(&context)?));
                         event.update(txn).await?;
@@ -326,17 +327,12 @@ pub async fn undo_conversation_turn_event(
                 let changes = undo_mutations(txn, &row, &snapshot, &versions).await?;
                 restore_active_goal(txn, &row, &snapshot).await?;
 
-                let reverted_at = Utc::now();
-                let (mut context, _) = read_conversation_context(txn, cid).await?;
-                if let Some(event) = context
-                    .recent_events
-                    .iter_mut()
-                    .find(|event| event.id == lookup)
-                {
-                    event.reverted_at = Some(reverted_at);
-                }
                 let mut event: event::ActiveModel = row.into();
-                event.reverted_at = Set(Some(reverted_at));
+                event.reverted_at = Set(Some(Utc::now()));
+                audit::reset_review(&mut event);
+                let row = event.update(txn).await?;
+                let (context, _) = read_conversation_context(txn, cid, true).await?;
+                let mut event: event::ActiveModel = row.into();
                 event.undo_result_json = Set(Some(json(&context)?));
                 event.update(txn).await?;
                 Ok((context, Some(changes)))

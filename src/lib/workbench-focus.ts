@@ -1,6 +1,6 @@
 /**
- * "Open this workbench page on what I was looking at" — the hand-off from the
- * aux panel's work tabs to the full Automations / Tasks pages.
+ * Hand-offs between workbench surfaces, including deep links to conversation
+ * and room turns. A turn request also notifies the already-mounted view.
  *
  * The route pages are not kept mounted (WorkbenchRoutePage renders only the
  * active route), so the request is parked here for the page to pick up as it
@@ -26,11 +26,36 @@ export interface TasksFocus {
 
 export interface GroupChatFocus {
   roomId: string
+  source?: SourceTurnFocus
+  generation?: number
+}
+
+export interface SourceTurnFocus {
+  conversationId: number
+  turnKey: string
+}
+
+interface ConversationTurnFocus extends SourceTurnFocus {
+  createdAt?: string
+  generation: number
 }
 
 let automationsFocus: AutomationsFocus | null = null
 let tasksFocus: TasksFocus | null = null
 let groupChatFocus: GroupChatFocus | null = null
+let conversationTurnFocus: ConversationTurnFocus | null = null
+const turnFocusListeners = new Set<() => void>()
+
+export function subscribeTurnFocus(listener: () => void): () => void {
+  turnFocusListeners.add(listener)
+  return () => {
+    turnFocusListeners.delete(listener)
+  }
+}
+
+function notifyTurnFocus() {
+  for (const listener of turnFocusListeners) listener()
+}
 
 /** Park a focus for the Automations page (the caller then switches routes). */
 export function requestAutomationsFocus(focus: AutomationsFocus): void {
@@ -63,6 +88,7 @@ export function clearTasksFocus(focus: TasksFocus | null): void {
 
 export function requestGroupChatFocus(focus: GroupChatFocus): void {
   groupChatFocus = focus
+  notifyTurnFocus()
 }
 
 export function peekGroupChatFocus(): GroupChatFocus | null {
@@ -70,5 +96,24 @@ export function peekGroupChatFocus(): GroupChatFocus | null {
 }
 
 export function clearGroupChatFocus(focus: GroupChatFocus | null): void {
-  if (focus != null && groupChatFocus === focus) groupChatFocus = null
+  if (focus == null || groupChatFocus !== focus) return
+  groupChatFocus = null
+  notifyTurnFocus()
+}
+
+export function requestConversationTurnFocus(focus: ConversationTurnFocus) {
+  conversationTurnFocus = focus
+  notifyTurnFocus()
+}
+
+export function peekConversationTurnFocus(): ConversationTurnFocus | null {
+  return conversationTurnFocus
+}
+
+export function clearConversationTurnFocus(
+  focus: ConversationTurnFocus | null
+): void {
+  if (focus == null || conversationTurnFocus !== focus) return
+  conversationTurnFocus = null
+  notifyTurnFocus()
 }

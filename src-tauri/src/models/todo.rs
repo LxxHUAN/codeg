@@ -188,6 +188,190 @@ pub struct TodoConversationTurnEventItem {
     #[serde(default)] pub omitted_count: i32,
     pub reverted_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    #[serde(default = "legacy_audit_version")]
+    pub schema_version: i32,
+    #[serde(default)]
+    pub before_snapshot: Option<TodoAuditSnapshot>,
+    #[serde(default)]
+    pub after_snapshot: Option<TodoAuditSnapshot>,
+    #[serde(default)]
+    pub context_omitted: Option<TodoAuditOmission>,
+    #[serde(default)]
+    pub skipped_locked_preview: Vec<TodoLockedFieldPreview>,
+    #[serde(default)]
+    pub source_turn_key: Option<String>,
+    #[serde(default)]
+    pub review_state: TodoReviewState,
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+    #[serde(default)]
+    pub reviewed_by: Option<String>,
+    #[serde(default)]
+    pub review_signature: Option<String>,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub goal_id_snapshot: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<i32>,
+    #[serde(default)]
+    pub folder_name: Option<String>,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub risk_flags: Vec<TodoAuditRisk>,
+}
+
+fn legacy_audit_version() -> i32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoAuditGoalSnapshot {
+    pub id: String,
+    pub title: String,
+    pub description_md: String,
+    pub subgoals_md: String,
+    pub status: String,
+    pub locked_fields: Vec<String>,
+    pub priority: Option<String>,
+    pub folder_id: Option<i32>,
+    #[serde(default)]
+    pub linked_conversation_ids: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<TodoAuditGoalDetails>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoAuditGoalDetails {
+    pub origin: String,
+    pub rev: i32,
+    pub write_version: i64,
+    pub color: String,
+    pub due_date: Option<String>,
+    pub pinned: bool,
+    pub tags: Vec<String>,
+    pub md_sync_enabled: bool,
+    pub md_sync_path: Option<String>,
+    pub md_last_synced_at: Option<DateTime<Utc>>,
+    pub sort_order: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub subgoals: Vec<TodoSubgoalIdentity>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoAuditSnapshot {
+    pub active_goal_id: Option<String>,
+    pub goals: Vec<TodoAuditGoalSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_goal_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoAuditOmission {
+    pub reason: String,
+    pub count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoLockedFieldPreview {
+    pub goal_id: String,
+    pub field: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoAuditRisk {
+    CompletedOrReopened,
+    SwitchedPrimaryGoal,
+    PossibleWrongProject,
+    LockedSkipped,
+    VersionConflictOrOmitted,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoReviewState {
+    #[default]
+    Pending,
+    Reviewed,
+    Dismissed,
+}
+
+impl TodoReviewState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Reviewed => "reviewed",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub(crate) fn from_stored(value: &str) -> Self {
+        match value {
+            "reviewed" => Self::Reviewed,
+            "dismissed" => Self::Dismissed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoReviewTurnEventsRequest {
+    pub items: Vec<TodoReviewTurnEvent>,
+    #[serde(default)]
+    pub pending_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoReviewTurnEvent {
+    pub event_id: String,
+    pub signature: String,
+    pub state: TodoReviewState,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoReviewTurnEventsResult {
+    pub updated: Vec<String>,
+    pub skipped: Vec<TodoReviewTurnEventSkip>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoReviewTurnEventSkip {
+    pub event_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoGoalTombstone {
+    pub goal_id: String,
+    pub folder_id: Option<i32>,
+    pub title: String,
+    pub status: String,
+    pub snapshot: TodoAuditGoalSnapshot,
+    pub deleted_at: String,
+    pub expires_at: String,
+    pub deleted_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TodoGoalTombstoneResult {
+    Available { tombstone: Box<TodoGoalTombstone> },
+    Expired,
+    NotFound,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

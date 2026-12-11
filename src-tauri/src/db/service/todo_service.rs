@@ -11,6 +11,7 @@ use crate::db::AppDatabase;
 use crate::models::todo::*;
 use crate::todo_fs;
 use crate::web::event_bridge::EventEmitter;
+pub(crate) mod audit;
 mod markdown;
 pub(crate) mod dispatch;
 pub(crate) mod policy;
@@ -290,11 +291,15 @@ fn remove_managed(data_dir: &Path, goal_id: &str, attachment_id: &str) -> Result
     Ok(())
 }
 
-pub async fn delete_goal(db: &AppDatabase, data_dir: &Path, id: &str, expected_version: Option<i64>) -> Result<Vec<i32>, DbError> {
+pub async fn delete_goal(db: &AppDatabase, data_dir: &Path, id: &str, expected_version: Option<i64>, deleted_by: Option<&str>) -> Result<Vec<i32>, DbError> {
     let _writer = markdown::lock_goal(id).await;
     let txn = db.conn.begin().await?;
     let row = require_goal(&txn, id).await?;
     require_version(id, row.write_version, expected_version)?;
+    audit::freeze_deleted_goal(&txn, &row, deleted_by).await.map_err(|error| match error {
+        DbError::Database(error) => goal_write_error(error, id),
+        error => error,
+    })?;
     let linked = link::Entity::find().filter(link::Column::GoalId.eq(id)).all(&txn).await?
         .into_iter().map(|row| row.conversation_id).collect();
     attachment::Entity::delete_many().filter(attachment::Column::GoalId.eq(id))
@@ -722,7 +727,7 @@ mod tests {
             root_folder_name: None,
             files: vec![TodoUploadFile { relative_path: "a.txt".into(), content_base64: "YQ==".into() }],
         }).await.unwrap();
-        delete_goal(&db, dir.path(), &goal.id, None).await.unwrap();
+        delete_goal(&db, dir.path(), &goal.id, None, None).await.unwrap();
         assert!(attachment::Entity::find_by_id(upload.id).one(&db.conn).await.unwrap().is_none());
     }
 
@@ -772,7 +777,7 @@ mod tests {
         }, None, None).await.unwrap();
         assert_eq!(description_locked.rev, explicitly_unlocked.rev + 1);
         assert!(description_locked.locked_fields.contains(&"description_md".to_owned()));
-        delete_goal(&db, dir.path(), &created.id, None).await.unwrap();
+        delete_goal(&db, dir.path(), &created.id, None, None).await.unwrap();
         assert!(list_goals(&db, None).await.unwrap().is_empty());
     }
 

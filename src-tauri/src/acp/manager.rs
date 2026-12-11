@@ -3152,9 +3152,10 @@ impl ConnectionManager {
                     tracing::warn!(conversation_id = cid, %turn_key, "TODO context omitted while the previous turn commits");
                     todo_timeout = Some((cid, lineage_epoch, turn_key.clone(), state_arc.read().await.turns_completed, track_todo_goal == Some(true)));
                     let timeout_db = db.conn.clone();
+                    let timeout_emitter = emitter.clone();
                     let timeout_key = turn_key.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = super::todo_turn_queue::persist_context_timeout(&timeout_db, cid, &timeout_key, lineage_epoch).await {
+                        if let Err(error) = super::todo_turn_queue::persist_context_timeout(&timeout_db, &timeout_emitter, cid, &timeout_key, lineage_epoch).await {
                             tracing::warn!(conversation_id = cid, turn_key = %timeout_key, %error, "TODO timeout receipt write failed");
                         }
                     });

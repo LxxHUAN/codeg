@@ -299,6 +299,7 @@ async fn write_frames(
 }
 
 async fn can_forward_event(app: Option<&AppState>, event: &WebEvent) -> bool {
+    use crate::db::service::todo_service::audit::REVIEW_UPDATED_REASON;
     use crate::db::service::todo_service::suggestion::CHANGED_EVENT;
     use crate::group_chat::{room_run::GroupChatRuntime, timeline};
 
@@ -309,6 +310,11 @@ async fn can_forward_event(app: Option<&AppState>, event: &WebEvent) -> bool {
     let Some(cid) = event.payload.get("conversationId")
         .and_then(serde_json::Value::as_i64)
         .and_then(|id| i32::try_from(id).ok()) else { return false };
+    if cid == 0 {
+        return event.channel == "todo://conversation-sync"
+            && event.payload.get("reason").and_then(serde_json::Value::as_str) == Some(REVIEW_UPDATED_REASON)
+            && ["activeGoalId", "eventId"].iter().all(|key| event.payload.get(*key).is_none_or(serde_json::Value::is_null));
+    }
     if event.channel == CHANGED_EVENT {
         let Some(room) = event.payload.get("roomId").and_then(serde_json::Value::as_str) else {
             return false;
@@ -431,6 +437,25 @@ mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::time::advance;
+
+    #[tokio::test]
+    async fn web_forwards_only_identifier_free_global_todo_review_updates() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new_for_test(db, dir.path().to_owned());
+        let mut payload = json!({
+            "conversationId": 0, "reason": "review_updated", "eventId": null, "activeGoalId": null,
+        });
+        let event = |payload| WebEvent {
+            channel: "todo://conversation-sync".into(), payload: Arc::new(payload),
+        };
+        assert!(can_forward_event(Some(&app), &event(payload.clone())).await);
+        payload["eventId"] = json!("event-id");
+        assert!(!can_forward_event(Some(&app), &event(payload.clone())).await);
+        payload["eventId"] = Value::Null;
+        payload["reason"] = json!("goal_deleted");
+        assert!(!can_forward_event(Some(&app), &event(payload)).await);
+    }
 
     type Incoming = Option<Result<Message, axum::Error>>;
     type Events = broadcast::Sender<Arc<EventEnvelope>>;

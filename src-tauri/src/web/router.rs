@@ -102,6 +102,7 @@ pub fn build_router_with_srn(
             "/get_delegation_settings",
             post(handlers::delegation::get_delegation_settings),
         )
+        .route("/delegation_list_observability", post(handlers::delegation::delegation_list_observability))
         .route(
             "/set_delegation_settings",
             post(handlers::delegation::set_delegation_settings),
@@ -2283,6 +2284,8 @@ pub fn build_router_with_srn(
         // ─── TODO panel ───
         .route("/todo_list_goals", post(handlers::todo::todo_list_goals))
         .route("/todo_list_turn_events", post(handlers::todo::todo_list_turn_events))
+        .route("/todo_review_turn_events", post(handlers::todo::todo_review_turn_events))
+        .route("/todo_get_goal_tombstone", post(handlers::todo::todo_get_goal_tombstone))
         .route("/todo_get_conversation_context", post(handlers::todo::todo_get_conversation_context))
         .route("/todo_get_policy_v2", post(handlers::todo::todo_get_policy_v2))
         .route("/todo_set_policy_v2", post(handlers::todo::todo_set_policy_v2))

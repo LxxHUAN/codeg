@@ -8,15 +8,24 @@
  * thread) and the overlays themselves are stubbed — the list stub exposes the
  * scroll handle so a navigator jump is observable.
  */
-import { act, cleanup, render, screen } from "@testing-library/react"
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import type { ReactNode, RefObject } from "react"
+import { toast } from "sonner"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import type {
+  AgentType,
   ContentBlock,
   DbConversationDetail,
   MessageTurn,
 } from "@/lib/types"
+import { getFolderConversationOutline } from "@/lib/api"
+import { getActiveTransportGeneration } from "@/lib/transport"
+import {
+  clearConversationTurnFocus,
+  peekConversationTurnFocus,
+  requestConversationTurnFocus,
+} from "@/lib/workbench-focus"
 import {
   resetConversationRuntimeStore,
   useConversationRuntimeStore,
@@ -30,7 +39,8 @@ import {
 import type { MessageScrollContextValue } from "./message-scroll-context"
 
 const { stableT, scrollToIndex, viewport } = vi.hoisted(() => ({
-  stableT: (key: string) => key,
+  stableT: (key: string, values?: { turnKey?: string }) =>
+    key === "locateTurn" ? `Source turn ${values?.turnKey}` : key,
   scrollToIndex: vi.fn(),
   // What the list was last told to report its top row to.
   viewport: {
@@ -226,12 +236,15 @@ function seed(over: Partial<DbConversationDetail> = {}): void {
   })
 }
 
-function renderTranscript(insightsInSidebar: boolean) {
+function renderTranscript(
+  insightsInSidebar: boolean,
+  agentType: AgentType = "claude_code"
+) {
   return render(
     <MessageListView
       conversationId={CID}
       imageRoot={null}
-      agentType="claude_code"
+      agentType={agentType}
       availableCommands={[]}
       connStatus="connected"
       insightsInSidebar={insightsInSidebar}
@@ -252,6 +265,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
+  clearConversationTurnFocus(peekConversationTurnFocus())
   useTranscriptInsightsStore.setState({
     byConversationId: new Map(),
     navDemand: new Map(),
@@ -308,6 +323,119 @@ describe("MessageListView insights", () => {
       align: "start",
       smooth: false,
     })
+  })
+
+  it("jumps to a source turn without demanding session details", async () => {
+    seed()
+    renderTranscript(true)
+    await act(async () =>
+      requestConversationTurnFocus({
+        conversationId: CID,
+        turnKey: "u2",
+        generation: getActiveTransportGeneration(),
+      })
+    )
+
+    expect(scrollToIndex).toHaveBeenCalledWith(2, {
+      align: "start",
+      smooth: false,
+    })
+    expect(published()?.nav.entries).toEqual([])
+    expect(peekConversationTurnFocus()).toBeNull()
+  })
+
+  it.each([
+    { turnKey: "conn:turn:2", index: 1 },
+    { turnKey: "resumed-conn:turn:0", createdAt: at(84), index: 1 },
+    { turnKey: "live-user-key", createdAt: at(84), index: 1 },
+    { turnKey: "another-live-key", createdAt: at(79), index: 0 },
+  ])(
+    "jumps to the persisted Codex user turn for $turnKey",
+    async ({ turnKey, createdAt, index }) => {
+      const hint = vi
+        .spyOn(toast, "info")
+        .mockImplementation(() => "source-hint")
+      seed({
+        turns: [
+          turn("turn-0", "user", [{ type: "text", text: "first" }], 60),
+          turn("turn-1", "user", [{ type: "text", text: "second" }], 80),
+        ],
+      })
+      renderTranscript(true, "codex")
+      await act(async () =>
+        requestConversationTurnFocus({
+          conversationId: CID,
+          turnKey,
+          createdAt,
+          generation: getActiveTransportGeneration(),
+        })
+      )
+
+      expect(scrollToIndex).toHaveBeenCalledWith(index, {
+        align: "start",
+        smooth: false,
+      })
+      expect(hint).not.toHaveBeenCalled()
+      expect(peekConversationTurnFocus()).toBeNull()
+    }
+  )
+
+  it("uses the earlier outline when it contains the nearest preceding source turn", async () => {
+    const hint = vi.spyOn(toast, "info").mockImplementation(() => "source-hint")
+    const prefixHash = "0123456789abcdef"
+    const earlier = turn(
+      "turn-0",
+      "user",
+      [{ type: "text", text: "earlier" }],
+      30
+    )
+    vi.mocked(getFolderConversationOutline).mockResolvedValueOnce({
+      turns: [earlier],
+      turns_total: 2,
+      prefix_hash: prefixHash,
+    })
+    const load = vi
+      .spyOn(
+        useConversationRuntimeStore.getState().actions,
+        "loadOlderTurnsThrough"
+      )
+      .mockResolvedValue(false)
+    seed({
+      turns: [turn("turn-1", "user", [{ type: "text", text: "latest" }], 50)],
+      turns_offset: 1,
+      turns_total: 2,
+      prefix_hash: prefixHash,
+      user_turns_before_offset: 1,
+    })
+    renderTranscript(true, "codex")
+    act(() =>
+      requestConversationTurnFocus({
+        conversationId: CID,
+        turnKey: "live-earlier-key",
+        createdAt: at(40),
+        generation: getActiveTransportGeneration(),
+      })
+    )
+
+    await waitFor(() => expect(load).toHaveBeenCalledWith(CID, 0))
+    expect(hint).not.toHaveBeenCalled()
+  })
+
+  it("shows the recorded key when the transcript has no matching turn", () => {
+    const hint = vi.spyOn(toast, "info").mockImplementation(() => "source-hint")
+    seed()
+    renderTranscript(true)
+    act(() =>
+      requestConversationTurnFocus({
+        conversationId: CID,
+        turnKey: "recorded-source-key",
+        generation: getActiveTransportGeneration(),
+      })
+    )
+
+    expect(hint).toHaveBeenCalledWith("Source turn recorded-source-key")
+    expect(scrollToIndex).not.toHaveBeenCalled()
+    expect(peekConversationTurnFocus()).toBeNull()
   })
 
   it("tells the navigator nothing runs while the agent is idle", () => {

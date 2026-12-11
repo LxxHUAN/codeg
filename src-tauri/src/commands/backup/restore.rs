@@ -5,7 +5,7 @@
 //! Restore therefore runs in two phases:
 //!
 //! 1. **Stage** (while running) — decrypt + extract + checksum-verify the
-//!    archive into `<data_dir>/.codeg-restore-staging-v6/<op_id>/`, then write a
+//!    archive into `<data_dir>/.codeg-restore-staging-v7/<op_id>/`, then write a
 //!    pending-restore marker. Live data is untouched until this fully succeeds.
 //! 2. **Swap** (next startup) — [`prepare_database_startup`] runs as the
 //!    first step of `db::init_database`, before any connection is opened: it
@@ -43,8 +43,15 @@ use crate::web::event_bridge::{emit_event, EventEmitter};
 pub const PENDING_MARKER: &str = ".codeg-restore-pending.json";
 const PENDING_MARKER_V4: &str = ".codeg-restore-pending-v4.json";
 const PENDING_MARKER_V5: &str = ".codeg-restore-pending-v5.json";
-pub(super) const PENDING_MARKER_V6: &str = ".codeg-restore-pending-v6.json";
-const PENDING_MARKERS: [&str; 4] = [PENDING_MARKER_V6, PENDING_MARKER_V5, PENDING_MARKER_V4, PENDING_MARKER];
+const PENDING_MARKER_V6: &str = ".codeg-restore-pending-v6.json";
+pub(super) const PENDING_MARKER_V7: &str = ".codeg-restore-pending-v7.json";
+const PENDING_MARKERS: [&str; 5] = [
+    PENDING_MARKER_V7,
+    PENDING_MARKER_V6,
+    PENDING_MARKER_V5,
+    PENDING_MARKER_V4,
+    PENDING_MARKER,
+];
 const RESTORE_LOCK: &str = ".codeg-restore.lock";
 /// Survives a restart between swapping the database and rebuilding its projection.
 const GROUP_CHAT_RESTORE_MARKER: &str = ".codeg-restore-group-chat-projection";
@@ -53,7 +60,14 @@ pub const STAGING_DIR: &str = ".codeg-restore-staging";
 const STAGING_DIR_V4: &str = ".codeg-restore-staging-v4";
 const STAGING_DIR_V5: &str = ".codeg-restore-staging-v5";
 const STAGING_DIR_V6: &str = ".codeg-restore-staging-v6";
-const STAGING_DIRS: [&str; 4] = [STAGING_DIR, STAGING_DIR_V4, STAGING_DIR_V5, STAGING_DIR_V6];
+const STAGING_DIR_V7: &str = ".codeg-restore-staging-v7";
+const STAGING_DIRS: [&str; 5] = [
+    STAGING_DIR,
+    STAGING_DIR_V4,
+    STAGING_DIR_V5,
+    STAGING_DIR_V6,
+    STAGING_DIR_V7,
+];
 /// Root for pre-restore safety snapshots of the previous live data.
 pub const SAFETY_DIR: &str = ".codeg-restore-backup";
 /// Side location external transcripts are restored to (never clobbers the
@@ -253,8 +267,8 @@ pub(crate) async fn stage_restore_core(
 
     // 3. Extract into a fresh staging dir + verify every checksum. Extraction
     //    is manifest-bounded, so the staged set equals the checksum-covered set.
-    // Older binaries sweep the legacy staging root when their marker is absent.
-    let staging_root = data_dir.join(STAGING_DIR_V6).join(op_id);
+    // Older binaries sweep their staging roots when their marker is absent.
+    let staging_root = data_dir.join(STAGING_DIR_V7).join(op_id);
     let _ = tokio::fs::remove_dir_all(&staging_root).await;
     tokio::fs::create_dir_all(&staging_root)
         .await
@@ -730,8 +744,10 @@ fn apply_pending_restore_locked(
     {
         return Err(DbError::Migration("Multiple restores are staged".into()));
     }
-    let marker_max_format = if marker.ends_with(PENDING_MARKER_V6) {
-        super::manifest::BACKUP_FORMAT_VERSION
+    let marker_max_format = if marker.ends_with(PENDING_MARKER_V7) {
+        7
+    } else if marker.ends_with(PENDING_MARKER_V6) {
+        6
     } else if marker.ends_with(PENDING_MARKER_V5) {
         5
     } else if marker.ends_with(PENDING_MARKER_V4) {
@@ -1495,7 +1511,7 @@ fn commit_pending_marker(
     }
     let json = serde_json::to_vec_pretty(pending)
         .map_err(|e| AppCommandError::task_execution_failed("Serialize restore marker").with_detail(e.to_string()))?;
-    let marker = data_dir.join(PENDING_MARKER_V6);
+    let marker = data_dir.join(PENDING_MARKER_V7);
     // Atomic, no-clobber claim: `create_new` lets exactly one concurrent stage
     // commit. A second one fails with AlreadyExists rather than racing a rename
     // and silently committing a different staging dir. A crash mid-write leaves
@@ -1715,10 +1731,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v6_pending_survives_legacy_cleanup_and_rechecks_compatibility_before_swap() {
+    async fn v7_pending_survives_legacy_cleanup_and_rechecks_compatibility_before_swap() {
         let root = tempfile::tempdir().unwrap();
         let data_dir = root.path();
-        let archive = data_dir.join("v6.zip");
+        let archive = data_dir.join("v7.zip");
         write_archive(&archive, Some(Vec::new()), &[("db/codeg.db", b"NEW-DB")]);
         let live = data_dir.join(crate::db::database_file_name());
         std::fs::write(&live, b"LIVE-DB").unwrap();
@@ -1726,76 +1742,138 @@ mod tests {
         let stage = |op: &'static str| {
             stage_restore_core(&archive, data_dir, &EventEmitter::Noop, op, &cancel, None)
         };
-        let staged = stage("v6").await.unwrap();
-        assert!(!data_dir.join(PENDING_MARKER).exists());
-        assert!(!data_dir.join(PENDING_MARKER_V4).exists());
+        let staged = stage("v7").await.unwrap();
+        assert!(Path::new(&staged.staging_dir).starts_with(data_dir.join(STAGING_DIR_V7)));
         // Older binaries sweep their own staging roots without a marker.
-        let _ = std::fs::remove_dir_all(data_dir.join(STAGING_DIR));
-        let _ = std::fs::remove_dir_all(data_dir.join(STAGING_DIR_V4));
+        for (old_marker, old_staging) in [
+            (PENDING_MARKER, STAGING_DIR),
+            (PENDING_MARKER_V4, STAGING_DIR_V4),
+            (PENDING_MARKER_V5, STAGING_DIR_V5),
+            (PENDING_MARKER_V6, STAGING_DIR_V6),
+        ] {
+            assert!(!data_dir.join(old_marker).exists());
+            let _ = std::fs::remove_dir_all(data_dir.join(old_staging));
+        }
         assert!(Path::new(&staged.staging_dir).is_dir());
         assert!(stage("second").await.is_err());
 
-        let marker = data_dir.join(PENDING_MARKER_V6);
+        let marker = data_dir.join(PENDING_MARKER_V7);
         let raw = std::fs::read(&marker).unwrap();
         let pending: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(pending["format_version"], 6);
+        assert_eq!(pending["format_version"], 7);
         let roots = LiveRoots::rooted_at(data_dir);
         for (key, value) in [
-            ("format_version", serde_json::json!(7)),
+            ("format_version", serde_json::json!(8)),
             ("latest_migration", serde_json::json!("unknown")),
         ] {
             let mut invalid = pending.clone();
             invalid[key] = value;
             std::fs::write(&marker, invalid.to_string()).unwrap();
-            assert!(apply_pending_restore_with_paths(data_dir, &roots).is_err());
+            assert!(matches!(
+                apply_pending_restore_with_paths(data_dir, &roots),
+                Err(DbError::Migration(_))
+            ));
             assert_eq!(std::fs::read(&live).unwrap(), b"LIVE-DB");
         }
         std::fs::write(&marker, &raw).unwrap();
+        let v6_marker = data_dir.join(PENDING_MARKER_V6);
+        std::fs::rename(&marker, &v6_marker).unwrap();
+        assert!(matches!(
+            apply_pending_restore_with_paths(data_dir, &roots),
+            Err(DbError::Migration(_))
+        ));
+        assert_eq!(std::fs::read(&live).unwrap(), b"LIVE-DB");
+        std::fs::rename(&v6_marker, &marker).unwrap();
+
         apply_pending_restore_with_paths(data_dir, &roots).unwrap();
         assert_eq!(std::fs::read(&live).unwrap(), b"NEW-DB");
         assert!(!marker.exists());
-        let staged = stage("discard-v6").await.unwrap();
+        let staged = stage("discard-v7").await.unwrap();
         assert!(discard_pending_restore_core(data_dir).unwrap());
         assert!(!marker.exists());
         assert!(!Path::new(&staged.staging_dir).exists());
     }
 
     #[tokio::test]
-    async fn v6_restores_v1_through_v5_archives_and_old_versioned_markers() {
+    async fn v7_restores_v1_through_v6_archives_and_old_versioned_markers() {
         let root = tempfile::tempdir().unwrap();
         let data_dir = root.path();
         let live = data_dir.join(crate::db::database_file_name());
         let roots = LiveRoots::rooted_at(data_dir);
         let cancel = CancellationToken::new();
-        for version in 1..=5 {
+        for version in 1..=6 {
             let archive = data_dir.join(format!("v{version}.zip"));
             let bytes = format!("V{version}-DB");
             write_archive_with_version(
-                &archive, (version >= 2).then(Vec::new), &[("db/codeg.db", bytes.as_bytes())], version,
+                &archive,
+                (version >= 2).then(Vec::new),
+                &[("db/codeg.db", bytes.as_bytes())],
+                version,
             );
             let op = format!("archive-v{version}");
-            let restore = stage_restore_core(&archive, data_dir, &EventEmitter::Noop, &op, &cancel, None)
-                .await.unwrap();
-            let v6 = data_dir.join(PENDING_MARKER_V6);
-            assert!(v6.exists());
+            let restore =
+                stage_restore_core(&archive, data_dir, &EventEmitter::Noop, &op, &cancel, None)
+                    .await
+                    .unwrap();
+            let marker = data_dir.join(PENDING_MARKER_V7);
+            assert!(marker.exists());
             if let Some((old_dir, old_marker)) = match version {
                 4 => Some((STAGING_DIR_V4, PENDING_MARKER_V4)),
                 5 => Some((STAGING_DIR_V5, PENDING_MARKER_V5)),
+                6 => Some((STAGING_DIR_V6, PENDING_MARKER_V6)),
                 _ => None,
             } {
                 let old_staging = data_dir.join(old_dir).join(&op);
                 std::fs::create_dir_all(old_staging.parent().unwrap()).unwrap();
                 std::fs::rename(&restore.staging_dir, &old_staging).unwrap();
-                let mut pending: PendingRestore = serde_json::from_slice(&std::fs::read(&v6).unwrap()).unwrap();
+                let mut pending: PendingRestore =
+                    serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
                 pending.staging_dir = old_staging.to_string_lossy().into_owned();
-                std::fs::write(data_dir.join(old_marker), serde_json::to_vec(&pending).unwrap()).unwrap();
-                std::fs::remove_file(v6).unwrap();
+                std::fs::write(
+                    data_dir.join(old_marker),
+                    serde_json::to_vec(&pending).unwrap(),
+                )
+                .unwrap();
+                std::fs::remove_file(&marker).unwrap();
             }
             std::fs::write(&live, b"LIVE-DB").unwrap();
             apply_pending_restore_with_paths(data_dir, &roots).unwrap();
             assert_eq!(std::fs::read(&live).unwrap(), bytes.as_bytes());
             assert!(pending_marker(data_dir).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn v8_archive_is_rejected_before_staging_even_with_a_known_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path();
+        let archive = data_dir.join("v8.zip");
+        write_archive_with_version(
+            &archive,
+            Some(Vec::new()),
+            &[("db/codeg.db", b"NEW-DB")],
+            8,
+        );
+        let live_db = data_dir.join(crate::db::database_file_name());
+        std::fs::write(&live_db, b"LIVE-DB").unwrap();
+
+        let error = stage_restore_core(
+            &archive,
+            data_dir,
+            &EventEmitter::Noop,
+            "future",
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.i18n_key.as_deref(),
+            Some(crate::app_error::BACKUP_I18N_KEY_UNKNOWN_FORMAT)
+        );
+        assert!(pending_marker(data_dir).is_none());
+        assert!(!data_dir.join(STAGING_DIR_V7).exists());
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"LIVE-DB");
     }
 
     /// A marker written before managed sections can still reach startup.
@@ -1992,7 +2070,7 @@ mod tests {
             .message
             .contains("Close all other running Codeg instances"));
         assert!(pending_marker(data_dir).is_none());
-        assert!(!data_dir.join(STAGING_DIR_V6).exists());
+        assert!(!data_dir.join(STAGING_DIR_V7).exists());
 
         peer_db.conn.close().await.unwrap();
         drop(peer_owner);
@@ -2020,7 +2098,7 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&live_db).unwrap(), live_before);
         assert_eq!(std::fs::read(&staged_db).unwrap(), b"staged DB");
-        assert!(data_dir.join(PENDING_MARKER_V6).exists());
+        assert!(data_dir.join(PENDING_MARKER_V7).exists());
         db.conn.close().await.unwrap();
     }
 
@@ -2280,7 +2358,7 @@ mod tests {
             .json(&rollback)
             .await
             .assert_status_ok();
-        assert!(data_dir.join(PENDING_MARKER_V6).exists());
+        assert!(data_dir.join(PENDING_MARKER_V7).exists());
     }
 
     /// A snapshot that only recorded what WAS there could never undo a restore
@@ -2323,22 +2401,21 @@ mod tests {
     }
 
     #[test]
-    fn stage_eleven_snapshot_is_versioned_and_rechecked_before_rollback() {
+    fn v7_safety_snapshot_version_is_rechecked_before_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path();
         let live = data_dir.join(crate::db::database_file_name());
         std::fs::write(&live, b"LIVE").unwrap();
-        let snapshot = data_dir.join(SAFETY_DIR).join("20261211-000000-phase-c");
+        let snapshot = data_dir.join(SAFETY_DIR).join("20261211-000000-todo-audit");
         std::fs::create_dir_all(snapshot.join(DB_STAGING_DIR)).unwrap();
         std::fs::write(snapshot.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"OLD").unwrap();
         write_snapshot_manifest(&snapshot, "2026-12-11T00:00:00Z", &[]).unwrap();
         let manifest_path = snapshot.join(SNAPSHOT_MANIFEST);
         let mut manifest = read_snapshot_manifest(&snapshot).unwrap();
-        // The Stage 10 snapshot reader requires v == 1.
         assert_eq!(manifest.v, 2);
-        assert_eq!(manifest.format_version, Some(6));
-        rollback_to_snapshot_core(data_dir, "20261211-000000-phase-c", None).unwrap();
-        manifest.format_version = Some(7);
+        assert_eq!(manifest.format_version, Some(7));
+        rollback_to_snapshot_core(data_dir, "20261211-000000-todo-audit", None).unwrap();
+        manifest.format_version = Some(6);
         std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(apply_pending_restore_with_paths(data_dir, &LiveRoots::rooted_at(data_dir)).is_err());
         assert_eq!(std::fs::read(live).unwrap(), b"LIVE");

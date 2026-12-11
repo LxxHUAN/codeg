@@ -38,7 +38,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// **6** — Phase C adds an earlier migration while retaining the same latest
 /// migration name. A v5 reader must reject the archive before swapping data.
-pub const BACKUP_FORMAT_VERSION: u32 = 6;
+///
+/// **7** — The TODO audit v2 and tombstone migration fills an earlier reserved
+/// slot. A v6 reader must reject the archive even with a known latest migration.
+pub const BACKUP_FORMAT_VERSION: u32 = 7;
 
 /// Magic discriminator stored in every manifest so a stray ZIP can't be
 /// mistaken for a codeg backup.

@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+import { TextDecoder } from "node:util"
 import { createTranslator } from "next-intl"
 import { describe, expect, it } from "vitest"
 
@@ -61,6 +64,58 @@ const ALL_LOCALES = [
   ["zh-CN", zhCN],
   ["zh-TW", zhTW],
 ] as const
+
+function stageTwelveMessages(messages: (typeof ALL_LOCALES)[number][1]) {
+  return Object.fromEntries([
+    ...Object.entries(messages.Todo)
+      .filter(
+        ([key]) =>
+          (key.startsWith("review") && key !== "reviewLatestGoal") ||
+          key === "triage"
+      )
+      .map(([key, value]) => [`Todo.${key}`, value] as const),
+    ...Object.entries(messages.DelegationMonitor).map(
+      ([key, value]) => [`DelegationMonitor.${key}`, value] as const
+    ),
+  ])
+}
+
+function placeholders(value: string) {
+  return [...value.matchAll(/\{\s*([A-Za-z]\w*)\s*(?=[},])/g)]
+    .map((match) => match[1])
+    .sort()
+}
+
+describe("change review and delegation monitor locale contracts", () => {
+  const expected = stageTwelveMessages(en)
+  const scripts: Partial<Record<string, RegExp>> = {
+    ar: /\p{Script=Arabic}/u,
+    ja: /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u,
+    ko: /\p{Script=Hangul}/u,
+    "zh-CN": /\p{Script=Han}/u,
+    "zh-TW": /\p{Script=Han}/u,
+  }
+  it.each(ALL_LOCALES)(
+    "%s has UTF-8 labels with matching placeholders",
+    (locale, messages) => {
+      const bytes = readFileSync(
+        resolve("src", "i18n", "messages", `${locale}.json`)
+      )
+      expect([...bytes.subarray(0, 3)]).not.toEqual([0xef, 0xbb, 0xbf])
+      expect(() =>
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+      ).not.toThrow()
+      const labels = stageTwelveMessages(messages)
+      expect(Object.keys(labels).sort()).toEqual(Object.keys(expected).sort())
+      for (const [key, value] of Object.entries(labels)) {
+        expect(value, key).not.toMatch(/[?\uFFFD]|â€|锟斤拷/u)
+        expect(placeholders(value), key).toEqual(placeholders(expected[key]))
+        const script = scripts[locale]
+        if (script) expect(value, key).toMatch(script)
+      }
+    }
+  )
+})
 
 // Every message goes through ICU MessageFormat, which reserves `<tag>`, `{`,
 // `}` and `#`. A string like `<QODER_CONFIG_DIR>/settings.json` parses as an

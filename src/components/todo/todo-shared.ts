@@ -101,6 +101,14 @@ export function saveReviewedTurnEvents(map: Record<string, string>) {
   writeStored(REVIEWED_EVENTS, map)
 }
 
+export function forgetLegacyReviews(resolved: ReadonlyMap<string, string>) {
+  if (!resolved.size) return
+  const stored = loadReviewedTurnEvents()
+  for (const [id, signature] of resolved)
+    if (stored[id] === signature) delete stored[id]
+  saveReviewedTurnEvents(stored)
+}
+
 export function turnEventReviewSignature(
   ev: Pick<TodoConversationTurnEventItem, "goalId" | "revertedAt">
 ) {

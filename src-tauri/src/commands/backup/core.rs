@@ -386,6 +386,7 @@ mod tests {
         .unwrap();
 
         assert!(dest.exists());
+        assert_eq!(archive::read_manifest(&dest).unwrap().format_version, 7);
         // Scratch is under the data dir, not `std::env::temp_dir()`: on Linux
         // that is often tmpfs, so a multi-GB archive would be built in RAM,
         // and a cross-filesystem temp turns the delivery rename into a copy.
@@ -473,8 +474,7 @@ mod tests {
     #[tokio::test]
     async fn backup_then_stage_then_apply_roundtrip() {
         use super::super::restore::{
-            apply_pending_restore_with_paths, stage_restore_core, RestoreApplied,
-            PENDING_MARKER_V6,
+            apply_pending_restore_with_paths, stage_restore_core, RestoreApplied, PENDING_MARKER_V7,
         };
 
         let src_dir = tempfile::tempdir().unwrap();
@@ -514,7 +514,7 @@ mod tests {
         .await
         .unwrap();
         assert!(PathBuf::from(&staged.staging_dir).join("db/codeg.db").exists());
-        assert!(restore_dir.path().join(PENDING_MARKER_V6).is_file());
+        assert!(restore_dir.path().join(PENDING_MARKER_V7).is_file());
 
         // Apply on "startup" → live DB carries the two seeded folders. Inject
         // temp section roots so the test never touches ~/.codeg.
@@ -524,7 +524,7 @@ mod tests {
         assert!(matches!(applied, RestoreApplied::Applied { .. }));
         let db_name = crate::db::database_file_name();
         assert_eq!(count_folders(&restore_dir.path().join(db_name)).await, 2);
-        assert!(!restore_dir.path().join(PENDING_MARKER_V6).exists());
+        assert!(!restore_dir.path().join(PENDING_MARKER_V7).exists());
     }
 
     #[tokio::test]
@@ -1011,17 +1011,14 @@ mod tests {
     }
 
     #[test]
-    fn stage_eleven_backups_are_rejected_by_stage_ten_before_restore() {
+    fn stage_twelve_reader_accepts_v1_through_v7_with_the_same_latest_migration() {
         let known = "m20261209_000001_group_chat_delivery_confirmation";
-        let stage_eleven = manifest_with_migration(&latest_migration_name(), BACKUP_FORMAT_VERSION);
-        assert_eq!(stage_eleven.latest_migration, known);
-        assert_eq!(stage_eleven.format_version, 6);
-        // Stage 10's compatibility gate rejects formats above 5 even with a known migration.
-        assert!(stage_eleven.format_version > 5);
-        for version in 1..=5 {
+        assert_eq!(latest_migration_name(), known);
+        for version in 1..=7 {
             assert_eq!(
                 evaluate_compat(&manifest_with_migration(known, version)),
-                (true, None)
+                (true, None),
+                "format v{version}"
             );
         }
     }

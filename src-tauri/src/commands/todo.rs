@@ -39,6 +39,24 @@ fn data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, DbError> {
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 pub async fn todo_list_turn_events(db: tauri::State<'_, AppDatabase>, query: Option<TodoTurnEventListQuery>) -> Result<Vec<TodoConversationTurnEventItem>, DbError> { service::list_turn_events(&db.conn, query).await }
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_review_turn_events(
+    db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, request: TodoReviewTurnEventsRequest,
+) -> Result<TodoReviewTurnEventsResult, AppCommandError> {
+    service::audit::review_turn_events(&db.conn, &EventEmitter::from_app(&app), "desktop", request,
+        |_| std::future::ready(Ok(true)), false).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn todo_get_goal_tombstone(
+    db: tauri::State<'_, AppDatabase>, goal_id: String,
+) -> Result<TodoGoalTombstoneResult, AppCommandError> {
+    service::audit::get_goal_tombstone(&db.conn, &goal_id, |_| std::future::ready(Ok(true)),
+        |_| std::future::ready(Ok(true))).await
+}
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 pub async fn todo_list_goals(db: tauri::State<'_, AppDatabase>, query: Option<TodoGoalListQuery>) -> Result<Vec<TodoGoalDetail>, DbError> { service::list_goals(&db, query).await }
@@ -124,7 +142,7 @@ pub async fn todo_update_goal(db: tauri::State<'_, AppDatabase>, app: tauri::App
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 pub async fn todo_delete_goal(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, id: String, expected_version: Option<i64>) -> Result<(), AppCommandError> {
-    let linked = service::delete_goal(&db, &data_dir(&app)?, &id, expected_version).await?;
+    let linked = service::delete_goal(&db, &data_dir(&app)?, &id, expected_version, Some("desktop")).await?;
     service::emit_goal_changed_sync_for_conversations(Some(&EventEmitter::from_app(&app)), &id, "manual_goal_delete", &linked);
     Ok(())
 }

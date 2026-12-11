@@ -1,17 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
-import { todoListTurnEvents } from "@/lib/api"
+import { todoListTurnEvents, todoReviewTurnEvents } from "@/lib/api"
 import { getActiveTransportGeneration } from "@/lib/transport"
-import type { TodoConversationTurnEventItem as TurnEvent } from "@/lib/types"
+import type {
+  TodoConversationTurnEventItem as TurnEvent,
+  TodoReviewTurnEventsRequest,
+  TodoReviewTurnEventsResult,
+} from "@/lib/types"
+import {
+  forgetLegacyReviews,
+  loadReviewedTurnEvents,
+  turnEventReviewSignature,
+} from "./todo-shared"
 
 const PAGE_SIZE = 50
 const MAX_PAGE_SIZE = 200
+const REVIEW_BATCH_SIZE = 200
+const REFRESH_DELAY_MS = 150
 
 type Cursor = Pick<TurnEvent, "createdAt" | "id">
 type History = {
   events: TurnEvent[]
   pagination: { cursor?: Cursor; hasMore: boolean }
   version: number
+}
+type ScheduledRefresh = {
+  eventId?: string
+  timer?: ReturnType<typeof setTimeout>
+  wake: () => void
 }
 
 const EMPTY_HISTORY: History = {
@@ -46,15 +62,29 @@ export function useTodoTriageEvents() {
     pendingEvents: Set<string>
   } | null>(null)
   const moreRequest = useRef<symbol | null>(null)
+  const legacyRequest = useRef<symbol | null>(null)
+  const scheduledRefresh = useRef<ScheduledRefresh | null>(null)
+  const reviewWrites = useRef(0)
+  const context = useRef(Symbol())
 
   const publish = useCallback((next: History) => {
     current.current = next
     setHistory(next)
   }, [])
+  const takeScheduledRefresh = useCallback(() => {
+    const scheduled = scheduledRefresh.current
+    scheduledRefresh.current = null
+    clearTimeout(scheduled?.timer)
+    return scheduled
+  }, [])
   const invalidate = useCallback(() => {
+    takeScheduledRefresh()
+    reviewWrites.current = 0
     refreshRequest.current = null
     moreRequest.current = null
-  }, [])
+    legacyRequest.current = null
+    context.current = Symbol()
+  }, [takeScheduledRefresh])
   useEffect(() => invalidate, [invalidate])
 
   const resetEvents = useCallback(() => {
@@ -100,6 +130,9 @@ export function useTodoTriageEvents() {
 
   const refreshEvents = useCallback(
     async (eventId?: string) => {
+      const scheduled = takeScheduledRefresh()
+      const requestedId =
+        scheduled && scheduled.eventId !== eventId ? undefined : eventId
       const start = current.current
       const head = start.events[0]
       const tail = start.pagination.cursor
@@ -107,9 +140,9 @@ export function useTodoTriageEvents() {
       // Carry unresolved notifications and full reads into the next request.
       const previous = refreshRequest.current
       const pendingEvents = new Set(previous?.pendingEvents)
-      if (eventId) pendingEvents.add(eventId)
+      if (requestedId) pendingEvents.add(requestedId)
       const request = {
-        full: !eventId || !head || !!previous?.full,
+        full: !requestedId || !head || !!previous?.full,
         pendingEvents,
       }
       refreshRequest.current = request
@@ -190,10 +223,44 @@ export function useTodoTriageEvents() {
         if (live()) {
           refreshRequest.current = null
           if (moreRequest.current) void readMoreEvents()
+          scheduledRefresh.current?.wake()
         }
       }
     },
-    [finishMore, publish, readMoreEvents]
+    [finishMore, publish, readMoreEvents, takeScheduledRefresh]
+  )
+
+  const scheduleRefresh = useCallback(
+    (eventId?: string) => {
+      const existing = scheduledRefresh.current
+      if (existing) {
+        if (existing.eventId !== eventId) existing.eventId = undefined
+        existing.wake()
+        return
+      }
+
+      const generation = getActiveTransportGeneration()
+      const busy = () =>
+        refreshRequest.current != null || reviewWrites.current > 0
+      const batch: ScheduledRefresh = {
+        eventId,
+        wake: () => {
+          if (batch.timer !== undefined || busy()) return
+          batch.timer = setTimeout(() => {
+            batch.timer = undefined
+            if (scheduledRefresh.current !== batch) return
+            if (generation !== getActiveTransportGeneration()) {
+              scheduledRefresh.current = null
+              return
+            }
+            if (!busy()) void refreshEvents(batch.eventId)
+          }, REFRESH_DELAY_MS)
+        },
+      }
+      scheduledRefresh.current = batch
+      batch.wake()
+    },
+    [refreshEvents]
   )
 
   const loadMoreEvents = useCallback(async () => {
@@ -203,13 +270,104 @@ export function useTodoTriageEvents() {
     if (!refreshRequest.current) await readMoreEvents()
   }, [readMoreEvents])
 
+  const reviewEvents = useCallback(
+    async (items: TodoReviewTurnEventsRequest["items"]) => {
+      const backend = getActiveTransportGeneration()
+      const started = context.current
+      const live = () =>
+        context.current === started &&
+        backend === getActiveTransportGeneration()
+      const result: TodoReviewTurnEventsResult = { updated: [], skipped: [] }
+      if (!items.length) return result
+      reviewWrites.current++
+      try {
+        for (
+          let offset = 0;
+          offset < items.length;
+          offset += REVIEW_BATCH_SIZE
+        ) {
+          if (!live()) return null
+          const batch = await todoReviewTurnEvents({
+            items: items.slice(offset, offset + REVIEW_BATCH_SIZE),
+          })
+          result.updated.push(...batch.updated)
+          result.skipped.push(...batch.skipped)
+        }
+      } finally {
+        if (context.current === started) reviewWrites.current--
+        if (live())
+          scheduleRefresh(items.length === 1 ? items[0].eventId : undefined)
+      }
+      return live() ? result : null
+    },
+    [scheduleRefresh]
+  )
+
+  useEffect(() => {
+    if (!history.events.length || legacyRequest.current) return
+    const stored = loadReviewedTurnEvents()
+    if (!Object.keys(stored).length) return
+    const matching = new Map<string, string>()
+    const resolved = new Map<string, string>()
+    const items: TodoReviewTurnEventsRequest["items"] = []
+    for (const event of history.events) {
+      const saved = stored[event.id]
+      if (typeof saved !== "string" || !event.signature || !event.reviewState)
+        continue
+      if (
+        saved !== turnEventReviewSignature(event) ||
+        event.reviewState !== "pending"
+      ) {
+        resolved.set(event.id, saved)
+      } else if (items.length < REVIEW_BATCH_SIZE) {
+        matching.set(event.id, saved)
+        items.push({
+          eventId: event.id,
+          signature: event.signature,
+          state: "reviewed",
+        })
+      }
+    }
+    forgetLegacyReviews(resolved)
+    if (!items.length) return
+    const request = Symbol()
+    const backend = getActiveTransportGeneration()
+    legacyRequest.current = request
+    const live = () =>
+      legacyRequest.current === request &&
+      backend === getActiveTransportGeneration()
+    void todoReviewTurnEvents({ items, pendingOnly: true })
+      .then(({ updated, skipped }) => {
+        if (!live()) return
+        const resolved = new Map<string, string>()
+        for (const id of [
+          ...updated,
+          ...skipped.map(({ eventId }) => eventId),
+        ]) {
+          const saved = matching.get(id)
+          if (saved !== undefined) resolved.set(id, saved)
+        }
+        forgetLegacyReviews(resolved)
+        legacyRequest.current = null
+        if (resolved.size) scheduleRefresh()
+      })
+      .catch(() => {
+        // A failed import leaves the local entries available for the next read.
+      })
+      .finally(() => {
+        if (live()) legacyRequest.current = null
+      })
+  }, [history.events, scheduleRefresh])
+
   return {
     events: history.events,
     hasMoreEvents: history.pagination.hasMore,
     eventsVersion: history.version,
     loadingEvents,
     refreshEvents,
+    scheduleRefresh,
     loadMoreEvents,
     resetEvents,
+    reviewEvents,
   }
 }
