@@ -1259,7 +1259,6 @@ fn wait_for_lock_sync(
     }
 }
 
-#[cfg(test)]
 async fn wait_for_lock(file: File, timeout: Duration) -> Result<File, DbError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {

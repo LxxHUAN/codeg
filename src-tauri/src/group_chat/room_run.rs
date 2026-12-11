@@ -522,6 +522,7 @@ async fn change(
         })?;
 
     let (_, room) = control_room(&runtime, &room_id).await?;
+    let gate = super::timeline::mention::lock_handoff(&runtime.data_dir, &room_id).await?;
     let tx = begin_write(&runtime.conn, &room_id).await?;
     if super::timeline::active(&tx, &room_id).await?.binding_rev != room.binding_rev {
         return Err(DbError::GroupChatSessionChanged.into());
@@ -572,11 +573,13 @@ async fn change(
         (Action::Collect, "stopping") => return Err(closing_error(&run)),
         (Action::Collect, "active") => {
             run.state = "collecting".into();
+            super::timeline::revoke_mentions(&tx, &room_id, Some(&run_id), "room_collecting").await?;
             canceled = super::timeline::cancel_queued(&tx, &room_id, &run_id, "room_collecting").await?;
             count = remaining(&tx, &room_id, &run_id).await?;
         }
         (Action::Stop, "active" | "collecting" | "stopping") => {
             run.state = "stopping".into();
+            super::timeline::revoke_mentions(&tx, &room_id, Some(&run_id), "room_stopped").await?;
             canceled = super::timeline::cancel(&tx, &room_id, &run_id).await?;
             count = remaining(&tx, &room_id, &run_id).await?;
             complete_if_drained(&mut run, &outbox, count);
@@ -597,6 +600,7 @@ async fn change(
     });
     update(&tx, run, &outbox).await?;
     tx.commit().await.map_err(database)?;
+    drop(gate);
     for delivery in canceled {
         dispatch::emit_room_outcome(&runtime, &delivery).await;
     }

@@ -2750,6 +2750,7 @@ pub struct SpawnSeed {
     /// and cancel the connection before its handshake finishes.
     pub(crate) group_chat: Option<crate::group_chat::RoomAcpTarget>,
     pub(crate) group_chat_predecessor: Option<String>,
+    pub(crate) group_chat_load_failure: Option<Arc<std::sync::OnceLock<String>>>,
     pub(crate) delegation: Option<Arc<crate::acp::delegation::ledger::DelegationAttempt>>,
 }
 
@@ -2799,6 +2800,7 @@ pub async fn spawn_agent_connection(
         .group_chat
         .as_ref()
         .and_then(|target| target.binding_rev);
+    initial_state.group_chat_load_failure = seed.group_chat_load_failure.clone();
     if let Some(attempt) = &seed.delegation {
         initial_state.delegation_post_grant = attempt.group_chat_post_grant(emitter.clone()).await?;
     }
@@ -16360,13 +16362,16 @@ async fn run_conversation_loop(
                 // transcript/user-message projection of a refused prompt.
                 let cx = session.connection();
                 let sid = session.session_id().clone();
+                let timeline_hook = receipt.as_ref().and_then(|r| r.sink.timeline_hook());
                 if let Some(receipt) = receipt.as_ref() {
                     let attempted = if group_prompt && cx.is_incoming_closed() {
                         let why = "The connection closed before writing the prompt";
                         receipt.not_sent(why).await;
                         Err(why.to_owned())
-                    } else {
+                    } else if timeline_hook.is_none() {
                         receipt.attempted().await
+                    } else {
+                        Ok(())
                     };
                     if let Err(why) = attempted {
                         if let Some(lease) = &mut workspace_lease {
@@ -16468,10 +16473,38 @@ async fn run_conversation_loop(
 
                 let remote_control = remote_control_command(agent_type, &prompt_blocks);
                 let transcript_blocks = transcript_dir_for(agent_type).map(|_| prompt_blocks.clone());
+                let delegation_grant = if let Some(receipt) = &receipt {
+                    state.read().await.delegation_post_grant.clone()
+                        .filter(|grant| grant.task_id == receipt.op_id)
+                } else {
+                    None
+                };
+                let candidate = if let Some(hook) = timeline_hook {
+                    hook.prepare_mention_prompt().await.unwrap_or_default()
+                } else if let Some(grant) = &delegation_grant {
+                    grant.prepare_mention_prompt().await.unwrap_or_default()
+                } else {
+                    None
+                };
+                let offered_policy = candidate.as_ref().map(|(revision, _)| *revision);
+                let mention_request = candidate.map(|(_, instructions)| {
+                    let mut blocks = prompt_blocks.clone();
+                    let mut suffix = Vec::new();
+                    crate::acp::agent_mentions::append_group_chat_context(&mut suffix, &instructions);
+                    blocks.extend(prepare_agent_bound_prompt(agent_type, suffix, false, Vec::new()));
+                    cx.prepare_request_to(Agent, PromptRequest::new(sid.clone(), blocks))
+                });
+                let prepared = cx.prepare_request_to(Agent, PromptRequest::new(sid.clone(), prompt_blocks));
+                let publish = |granted| {
+                    let request = if granted { mention_request.unwrap_or(prepared) } else { prepared };
+                    let mut response = Box::pin(request.block_task());
+                    // block_task queues synchronously. This poll only observes
+                    // immediate local refusal and never waits for the agent.
+                    let first = futures::FutureExt::now_or_never(response.as_mut());
+                    (response, first)
+                };
                 let room_fence = match &receipt {
-                    Some(receipt) if receipt.sink.timeline_hook().is_some() => {
-                        receipt.sink.timeline_hook().expect("delivery hook").fence("sending").await.map(Some)
-                    }
+                    Some(_) if timeline_hook.is_some() => Ok(None),
                     Some(receipt) if receipt.room_run.is_some() => {
                         receipt.room_run.as_ref().expect("room run").lock_handoff().await.map(Some)
                     }
@@ -16506,11 +16539,31 @@ async fn run_conversation_loop(
                 // Capture diagnostics immediately before publishing to ACP.
                 let stderr_mark = stderr_tail.mark();
                 let turn_started_at_ms = crate::acp_transcript::now_epoch_ms();
-                let prepared = cx.prepare_request_to(Agent, PromptRequest::new(sid.clone(), prompt_blocks));
-                let mut response = Box::pin(prepared.block_task());
-                // The SDK queues synchronously and returns immediate local
-                // publication errors through the response future.
-                let first = futures::FutureExt::now_or_never(response.as_mut());
+                let publication = if let Some(hook) = timeline_hook {
+                    hook.handoff(offered_policy, publish).await
+                } else {
+                    let granted = match (&delegation_grant, &room_fence) {
+                        (Some(grant), Some(tx)) => grant.grant_mention_handoff(tx, offered_policy).await.unwrap_or(false),
+                        _ => false,
+                    };
+                    Ok(publish(granted))
+                };
+                let (response, first) = match publication {
+                    Ok(sent) => sent,
+                    Err(error) => {
+                        drop(guard);
+                        if let Some(lease) = &mut workspace_lease { lease.finish().await; }
+                        if let Some(receipt) = &receipt {
+                            receipt.not_sent(&error.to_string()).await;
+                            receipt.finish_room_run("not_sent", None).await;
+                        }
+                        drain_permissions_then_emit(perms, state, emitter, AcpEvent::TurnComplete {
+                            session_id: sid.0.to_string(), stop_reason: "rejected".into(), agent_type: agent_type.to_string(),
+                        }).await?;
+                        emit_with_state(state, emitter, AcpEvent::StatusChanged { status: ConnectionStatus::Connected }).await;
+                        continue;
+                    }
+                };
                 let early_error = first.as_ref().and_then(|result| result.as_ref().err());
                 let local_refusal = early_error.is_some_and(prompt_failed_before_publication);
                 let project_prompt = !local_refusal
@@ -16532,6 +16585,9 @@ async fn run_conversation_loop(
                     if let Err(error) = fence.commit().await {
                         tracing::warn!(%error, "Group chat handoff fence release failed");
                     }
+                }
+                if delegation_grant.is_some() && offered_policy.is_some() {
+                    crate::acp::delegation::listener::notify_tools_changed();
                 }
                 if !local_refusal {
                     if let Some(run) = receipt.as_ref().and_then(|receipt| receipt.room_run.as_ref()) {
@@ -17601,6 +17657,8 @@ async fn run_conversation_loop(
                                         }
                                         let release = answer.as_ref().err().is_none_or(|error| !prompt_rejection_is_terminal(error));
                                         let timeline = receipt.as_ref().is_some_and(|r| r.sink.timeline_hook().is_some());
+                                        let member_mention = receipt.as_ref().and_then(|r| r.sink.timeline_hook())
+                                            .is_some_and(|hook| hook.is_member_mention());
                                         if release && !timeline {
                                             if let Some(lease) = &mut workspace_lease { lease.finish().await; }
                                         }
@@ -17627,7 +17685,7 @@ async fn run_conversation_loop(
                                                 }
                                             }
                                         }
-                                        if release && timeline {
+                                        if release && timeline && !member_mention {
                                             if let Some(lease) = &mut workspace_lease { lease.finish().await; }
                                         }
                                     });

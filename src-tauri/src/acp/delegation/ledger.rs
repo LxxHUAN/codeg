@@ -1340,6 +1340,7 @@ impl DelegationLedger {
              WHERE c.child_conversation_id=? AND t.child_conversation_id=c.child_conversation_id
                AND t.status='running' AND t.released_at IS NULL",
             [parent_conversation_id.into()])).one(conn).await.map_err(db_error)? {
+            Self::reject_group_member_delegation(conn, &row).await?;
             return Ok((DelegationRoom::from_row(&row), Some(row)));
         }
         let old_task_id = parent.delegation_call_id.as_deref();
@@ -1350,6 +1351,7 @@ impl DelegationLedger {
                 .map_err(db_error)?
             {
                 if row.child_conversation_id == Some(parent_conversation_id) {
+                    Self::reject_group_member_delegation(conn, &row).await?;
                     return Ok((DelegationRoom::from_row(&row), Some(row)));
                 }
             }
@@ -1373,6 +1375,22 @@ impl DelegationLedger {
             ));
         }
         Ok((None, None))
+    }
+
+    async fn reject_group_member_delegation(
+        conn: &impl ConnectionTrait,
+        task: &task::Model,
+    ) -> Result<(), AppCommandError> {
+        if let Some(room_id) = &task.room_id {
+            let room = authorize_room(conn, room_id).await?;
+            if room.mode == crate::models::group_chat::GroupChatMode::Group {
+                return Err(AppCommandError::new(
+                    AppErrorCode::MentionDisabled,
+                    "Group chat members can request other members only through a structured post",
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn check_room_parent(
@@ -1691,6 +1709,23 @@ impl DelegationLedger {
             return Ok(());
         };
         if let Some(group) = current.lease_group_id {
+            // A dead adapter PID establishes neither that all its descendants
+            // exited nor that they lost write access. An unconfirmed relay
+            // keeps its lease unless the turn already proved a safe outcome.
+            let member_execution_unconfirmed = self.conn.query_one(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT 1 FROM room_delivery_receipt d
+                 JOIN delegation_workspace_lease l ON l.lease_id=d.lease_ref AND l.fence=d.lease_fence
+                 WHERE l.lease_group_id=? AND l.owner_instance=? AND d.origin='member_mention'
+                   AND d.status NOT IN ('queued','reserved','canceled_policy','not_sent','completed','rejected')
+                    AND NOT (d.status IN ('canceled','failed') AND d.confirmed_at IS NOT NULL
+                             AND COALESCE(d.reason_code, '') NOT IN ('blind_deadline','auth_required','rejected'))
+                 LIMIT 1",
+                [group.as_str().into(), row.owner_instance.as_str().into()],
+            )).await.map_err(db_error)?.is_some();
+            if member_execution_unconfirmed {
+                return Ok(());
+            }
             let released = match current.process_identity_json.as_deref() {
                 None | Some(PRE_HANDOFF) => true,
                 Some(identity) => process_released(identity, &row.holder_id).await,

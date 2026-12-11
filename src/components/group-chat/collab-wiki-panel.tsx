@@ -53,6 +53,7 @@ export function CollabWikiPanel({
   savingRoom,
   onSaveRoom,
   onOpenProjectFolder,
+  mentionSettings,
 }: {
   onClose: () => void
   room: GroupChatRoom
@@ -64,6 +65,7 @@ export function CollabWikiPanel({
   savingRoom: boolean
   onSaveRoom: (request: UpdateGroupChatRoomRequest) => Promise<boolean>
   onOpenProjectFolder?: () => void
+  mentionSettings?: React.ReactNode
 }) {
   const t = useTranslations()
   const [refresh, setRefresh] = useState(0)
@@ -463,6 +465,9 @@ export function CollabWikiPanel({
               </Button>
             </div>
           </form>
+          {mentionSettings && (
+            <div className="mt-3 border-t pt-2">{mentionSettings}</div>
+          )}
         </TabsContent>
         {notice?.tab === tab &&
           (notice.error ? (

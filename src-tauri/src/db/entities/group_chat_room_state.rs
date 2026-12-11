@@ -16,6 +16,13 @@ pub struct Model {
     pub config_json: String,
     pub legacy_history_ref_json: Option<String>,
     pub last_public_seq: i64,
+    pub allow_member_mentions: bool,
+    pub mention_policy_rev: i64,
+    pub mention_enable_after_seq: i64,
+    pub max_mentions_per_post: i32,
+    pub max_mention_hops: i32,
+    pub max_member_triggers_per_round: i32,
+    pub max_member_triggers_per_run: i32,
     pub pending_cleanup_json: String,
     pub deleted_at: Option<String>,
 }

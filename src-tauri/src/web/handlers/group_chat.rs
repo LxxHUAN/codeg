@@ -13,6 +13,7 @@ use crate::{
     models::group_chat::{
         CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatBinding,
         GroupChatContinueRequest, GroupChatDelivery, GroupChatListMessagesRequest, GroupChatRoom,
+        GroupChatMentionPolicySnapshot, GroupChatSetMentionPolicyRequest,
         GroupChatRunControlRequest, GroupChatRunStatus, GroupChatSendReceipt, GroupChatSendRequest,
         GroupChatSendResult, GroupChatTimelineControl, GroupChatTimelinePage,
         RebindGroupChatFolderRequest, RebindGroupChatFolderResponse, SyncGroupTaskRequest,
@@ -254,6 +255,22 @@ pub struct DeliveryParams {
     room_id: String,
     run_id: String,
     client_message_id: Option<String>,
+}
+
+pub async fn group_chat_set_mention_policy(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<RequestParams<GroupChatSetMentionPolicyRequest>>, JsonRejection>,
+) -> Result<Json<GroupChatMentionPolicySnapshot>, AppCommandError> {
+    group_chat::timeline::mention::set_policy(GroupChatRuntime::for_web(&state), timeline_params(body)?.request)
+        .await.map(Json)
+}
+
+pub async fn group_chat_request_summary(
+    Extension(state): Extension<Arc<AppState>>,
+    body: Result<Json<RequestParams<GroupChatRunControlRequest>>, JsonRejection>,
+) -> Result<Json<GroupChatDelivery>, AppCommandError> {
+    group_chat::timeline::request_summary(GroupChatRuntime::for_web(&state), timeline_params(body)?.request)
+        .await.map(Json)
 }
 
 pub async fn group_chat_get_delivery_receipts(

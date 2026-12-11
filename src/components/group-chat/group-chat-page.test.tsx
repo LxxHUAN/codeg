@@ -29,6 +29,8 @@ const mock = vi.hoisted(() => ({
   rebind: vi.fn(),
   collect: vi.fn(),
   stop: vi.fn(),
+  mentionPolicy: vi.fn(),
+  requestSummary: vi.fn(),
   legacy: vi.fn(),
   session: vi.fn(),
   roomTodoPolicy: vi.fn(),
@@ -54,6 +56,8 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   groupChatRebindFolder: mock.rebind,
   groupChatCollect: mock.collect,
   groupChatStopRound: mock.stop,
+  groupChatSetMentionPolicy: mock.mentionPolicy,
+  groupChatRequestSummary: mock.requestSummary,
   groupChatReadLegacyHistory: mock.legacy,
   groupChatReadMessageSession: mock.session,
   todoGetRoomPolicy: mock.roomTodoPolicy,
@@ -259,6 +263,219 @@ afterEach(() => {
   cleanup()
   vi.useRealTimers()
   vi.restoreAllMocks()
+})
+
+const mentionPolicy = {
+  stateRev: "11",
+  mentionPolicyRev: "0",
+  mentionEnableAfterSeq: "0",
+  policy: {
+    allowMemberMentions: false,
+    maxMentionsPerPost: 2,
+    maxMentionHops: 2,
+    maxMemberTriggersPerRound: 4,
+    maxMemberTriggersPerRun: 8,
+  },
+}
+
+it("applies a versioned mention policy even while the timeline stays empty", async () => {
+  mock.listMessages.mockResolvedValue(
+    page({ mentionPolicy, memberMentionsAvailable: true })
+  )
+  mock.mentionPolicy.mockResolvedValue({
+    ...mentionPolicy,
+    stateRev: "12",
+    mentionPolicyRev: "1",
+    policy: { ...mentionPolicy.policy, allowMemberMentions: true },
+  })
+  renderPage()
+  const button = await screen.findByRole("switch", { name: "Member mentions" })
+  await waitFor(() => expect(button).toBeEnabled())
+  expect(button).toHaveAttribute("aria-checked", "false")
+  fireEvent.click(button)
+  expect(mock.mentionPolicy).toHaveBeenCalledWith({
+    roomId: room.id,
+    expectedMentionPolicyRev: "0",
+    allowMemberMentions: true,
+  })
+  await waitFor(() => expect(button).toHaveAttribute("aria-checked", "true"))
+  expect(screen.getByText(/Up to 2 hops and 4 mentions/)).toBeVisible()
+})
+
+it("requires Phase B tools and hides the member switch in Team mode", async () => {
+  mock.listMessages.mockResolvedValue(
+    page({ mentionPolicy, memberMentionsAvailable: false })
+  )
+  mock.listRooms.mockResolvedValue([room, { ...other, mode: "team" }])
+  renderPage()
+  const noTools = await screen.findByText("Requires Phase B group-chat tools")
+  expect(noTools).toBeVisible()
+  expect(screen.getByRole("switch", { name: "Member mentions" })).toBeDisabled()
+  fireEvent.click(screen.getByText("Design"))
+  await waitFor(() =>
+    expect(screen.queryByRole("switch", { name: "Member mentions" })).toBeNull()
+  )
+})
+
+it("saves all four mention limits from the policy version shown in settings", async () => {
+  mock.listMessages.mockResolvedValue(
+    page({ mentionPolicy, memberMentionsAvailable: true })
+  )
+  mock.mentionPolicy.mockResolvedValue({
+    ...mentionPolicy,
+    stateRev: "12",
+    mentionPolicyRev: "1",
+    policy: { ...mentionPolicy.policy, maxMentionHops: 3 },
+  })
+  renderPage()
+  const settings = await screen.findByRole("button", {
+    name: "Member mention limits",
+  })
+  await waitFor(() => expect(settings).toBeEnabled())
+  fireEvent.click(settings)
+  const dialog = await screen.findByRole("dialog")
+  fireEvent.change(within(dialog).getByLabelText("Relay hops"), {
+    target: { value: "3" },
+  })
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+  await waitFor(() =>
+    expect(mock.mentionPolicy).toHaveBeenCalledWith({
+      roomId: room.id,
+      expectedMentionPolicyRev: "0",
+      allowMemberMentions: false,
+      maxMentionsPerPost: 2,
+      maxMentionHops: 3,
+      maxMemberTriggersPerRound: 4,
+      maxMemberTriggersPerRun: 8,
+    })
+  )
+})
+
+it("jumps to the relay source and updates canceled feedback from an empty page", async () => {
+  const mention = {
+    ...receipt,
+    targetMemberId: "lead",
+    status: "queued",
+    mentionSourceMessageId: firstMessage.messageId,
+  }
+  const origin = {
+    ...firstMessage,
+    postId: "original-post",
+    mentionDeliveries: [mention],
+  }
+  const answer = {
+    ...firstMessage,
+    messageId: "relay-reply",
+    seq: "2",
+    memberId: "lead",
+    sourceTurnKey: "relayed-turn",
+    senderSnapshot: { name: "Lead" },
+    bodyMd: "Relay response",
+    mentionRelay: {
+      sourceMessageId: firstMessage.messageId,
+      sourceSeq: "1",
+      sourceMemberId: "reviewer",
+      sourceMemberName: "Reviewer",
+      hopDepth: 1,
+      maxHops: 2,
+    },
+  }
+  mock.listMessages.mockResolvedValue(
+    page({
+      items: [origin, answer],
+      lastPublicSeq: "2",
+      nextAfterSeq: "2",
+      stateRev: "20",
+      controlState: { ...run, deliveries: [mention] },
+    })
+  )
+  mock.requestSummary.mockResolvedValue(mention)
+  renderPage()
+  const badge = await screen.findByRole("button", {
+    name: "Replying to @Reviewer · Relay 1/2",
+  })
+  fireEvent.click(badge)
+  expect(document.activeElement).toHaveAttribute("data-seq", "1")
+  mock.listMessages.mockResolvedValue(
+    page({
+      lastPublicSeq: "2",
+      nextAfterSeq: "2",
+      stateRev: "21",
+      controlState: {
+        ...run,
+        stateRev: "21",
+        deliveries: [{ ...mention, status: "canceled_policy" }],
+      },
+    })
+  )
+  pushTimeline()
+  expect(
+    await screen.findByText(/Canceled · Quota used, undelivered/)
+  ).toBeVisible()
+  fireEvent.click(
+    screen.getByRole("button", { name: "Ask the lead to summarize" })
+  )
+  expect(mock.requestSummary).toHaveBeenCalledWith(
+    expect.objectContaining({
+      roomId: room.id,
+      runId: run.runId,
+      generation: run.generation,
+    })
+  )
+})
+
+it("collects the current run before continuing from an inline mention limit", async () => {
+  mock.listMessages.mockResolvedValue(
+    page({
+      items: [
+        {
+          ...firstMessage,
+          postId: "blocked-post",
+          mentionRejections: [{ code: "mention_round_limit", httpStatus: 422 }],
+        },
+      ],
+      lastPublicSeq: "1",
+      nextAfterSeq: "1",
+      stateRev: "20",
+      controlState: { ...run, state: "active", deliveries: [] },
+    })
+  )
+  mock.collect.mockResolvedValue({
+    ...run,
+    state: "collecting",
+    stateRev: "21",
+  })
+  mock.continueRound.mockResolvedValue({ runId: "run-2", stateRev: "23" })
+  renderPage()
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Continue one round" })
+  )
+  expect(mock.collect).toHaveBeenCalledWith(
+    expect.objectContaining({
+      roomId: room.id,
+      runId: run.runId,
+      generation: run.generation,
+    })
+  )
+  expect(mock.continueRound).not.toHaveBeenCalled()
+  mock.listMessages.mockResolvedValue(
+    page({
+      lastPublicSeq: "1",
+      nextAfterSeq: "1",
+      stateRev: "22",
+      controlState: { ...run, stateRev: "22", deliveries: [] },
+    })
+  )
+  pushTimeline()
+  await waitFor(() =>
+    expect(mock.continueRound).toHaveBeenCalledWith(
+      expect.objectContaining({
+        roomId: room.id,
+        previousRunId: run.runId,
+        expectedStateRev: "22",
+      })
+    )
+  )
 })
 
 it("exposes TODO actions and saved suggestions only on the published group message", async () => {

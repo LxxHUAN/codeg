@@ -25,6 +25,8 @@ use crate::{
 };
 
 mod delivery;
+pub(crate) mod mention;
+pub(super) use mention::revoke_pending as revoke_mentions;
 use room_run::GroupChatRuntime;
 
 const LIVE_DELIVERY: [&str; 4] = ["queued", "reserved", "sending", "running"];
@@ -114,6 +116,8 @@ pub(crate) fn observe_peer_starts(data_dir: &std::path::Path, emitter: EventEmit
     static WATCHERS: OnceLock<Mutex<HashMap<PathBuf, notify::RecommendedWatcher>>> =
         OnceLock::new();
     let dir = data_dir.join("delegation-owners");
+    let projection_dir = data_dir.join("group-chats");
+    let owner_dir = dir.clone();
     let mut watchers = WATCHERS
         .get_or_init(Default::default)
         .lock()
@@ -126,7 +130,16 @@ pub(crate) fn observe_peer_starts(data_dir: &std::path::Path, emitter: EventEmit
         let Ok(event) = event else {
             return;
         };
-        if matches!(event.kind, EventKind::Create(_)) {
+        if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
+            && event.paths.iter().any(|path| path.file_name().is_some_and(|name| name == "rooms.json"))
+        {
+            // The file only wakes the existing Sidecar subscription. Its
+            // response is based exclusively on the live SQLite capability.
+            crate::acp::delegation::listener::notify_tools_changed();
+        }
+        if matches!(event.kind, EventKind::Create(_))
+            && event.paths.iter().any(|path| path.parent() == Some(owner_dir.as_path()))
+        {
             let emitter = emitter.clone();
             handle.spawn(async move {
                 // The owner obtains its lock immediately after creating the
@@ -138,6 +151,9 @@ pub(crate) fn observe_peer_starts(data_dir: &std::path::Path, emitter: EventEmit
     });
     match watcher.and_then(|mut watcher| {
         watcher.watch(&dir, RecursiveMode::NonRecursive)?;
+        if projection_dir.is_dir() {
+            watcher.watch(&projection_dir, RecursiveMode::NonRecursive)?;
+        }
         Ok(watcher)
     }) {
         Ok(watcher) => {
@@ -273,12 +289,16 @@ fn delivery(d: receipts::Model) -> GroupChatDelivery {
         context_from_seq: d.context_from_seq.map(|x| x.to_string()),
         context_through_seq: d.context_through_seq.map(|x| x.to_string()),
         trigger_seq: d.trigger_seq.map(|x| x.to_string()),
+        mention_source_message_id: (d.origin == "member_mention").then_some(d.source_message_id).flatten(),
+        mention_free_summary: d.origin == "member_mention" && d.pair_low.is_none(),
         connection_id: None,
         blocking_prompts: None,
     }
 }
 
 fn message(m: messages::Model) -> GroupChatTimelineMessage {
+    let mention_rejections = mention::StoredFeedback::from_message(&m)
+        .map(|feedback| feedback.rejections).unwrap_or_default();
     let client_message_id = if m.sender_kind == "user" {
         serde_json::from_str::<(String, String)>(&m.idempotency_key)
             .ok()
@@ -318,6 +338,9 @@ fn message(m: messages::Model) -> GroupChatTimelineMessage {
         task_id: m.task_id,
         client_message_id,
         post_id,
+        mention_relay: None,
+        mention_rejections,
+        mention_deliveries: Vec::new(),
         created_at: m.created_at,
         published_at: m.published_at,
     }
@@ -500,17 +523,22 @@ pub(crate) async fn list(
         Some(run) => Some(control(&tx, &run, room.state_rev).await?),
         None => None,
     };
+    let items = mention::project_messages(&tx, room_id, rows).await?;
     tx.commit().await.map_err(db)?;
     if let Some(control) = &mut control_state {
         attach_blocking_prompts(&runtime, room_id, &mut control.deliveries).await?;
     }
     Ok(GroupChatTimelinePage {
-        items: rows.into_iter().map(message).collect(),
+        items,
         next_after_seq: next.to_string(),
         has_more,
         last_public_seq: room.last_public_seq.to_string(),
         state_rev: room.state_rev.to_string(),
         binding_rev: room.binding_rev.to_string(),
+        mention_policy: mention::snapshot(&room),
+        member_mentions_available: visible.mode == GroupChatMode::Group
+            && runtime.manager.delegation_broker().is_some()
+            && crate::acp::connection::locate_codeg_mcp_binary().is_some(),
         control_state,
         legacy_history_ref: room
             .legacy_history_ref_json
@@ -649,7 +677,7 @@ pub(crate) async fn send_todo_continuation(
         blind: None,
         expected_binding_rev: target.binding_rev.clone(),
     };
-    let result = reserve_send_inner(&runtime.conn, &room, request, None, false, runtime.web, Some(target)).await?;
+    let result = reserve_send_inner(&runtime.conn, &room, request, None, false, runtime.web, Some(target), None).await?;
     notify(&runtime.emitter, &room.id);
     delivery::wake(runtime, room.id, result.run_id);
     Ok(())
@@ -663,9 +691,10 @@ async fn reserve_send(
     isolated: bool,
     web: bool,
 ) -> Result<GroupChatSendResult, AppCommandError> {
-    reserve_send_inner(db_conn, authorized, request, previous, isolated, web, None).await
+    reserve_send_inner(db_conn, authorized, request, previous, isolated, web, None, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reserve_send_inner(
     db_conn: &DatabaseConnection,
     authorized: &GroupChatRoom,
@@ -674,6 +703,7 @@ async fn reserve_send_inner(
     isolated: bool,
     web: bool,
     todo_source: Option<&TodoContinuationRoom>,
+    summary_for: Option<&str>,
 ) -> Result<GroupChatSendResult, AppCommandError> {
     id(&request.room_id)?;
     id(&request.client_message_id)?;
@@ -700,7 +730,10 @@ async fn reserve_send_inner(
         .retain(|member_id| mentions.insert(member_id.clone()));
     request.mention_member_ids.sort_unstable();
     let key = json!(["user", request.client_message_id]).to_string();
-    let hash = digest(&(&request, &previous));
+    let hash = match summary_for {
+        Some(run) => digest(&(&request, run)),
+        None => digest(&(&request, &previous)),
+    };
     let tx = room_run::begin_write(db_conn, &request.room_id).await?;
     let anchor = active(&tx, &request.room_id).await?;
     unchanged(authorized, &anchor)?;
@@ -754,6 +787,9 @@ async fn reserve_send_inner(
         return Err(room_run::closing_error(&run));
     }
     let latest = room_run::latest(&tx, &room.id).await.map_err(db)?;
+    if summary_for.is_some_and(|id| latest.as_ref().is_none_or(|run| run.run_id != id)) {
+        return Err(AppCommandError::new(AppErrorCode::GroupChatSessionChanged, "The group chat round changed"));
+    }
     let run_id = Uuid::new_v4().to_string();
     let (cycle, round, max_rounds) = match &previous {
         Some((previous_run, _)) => {
@@ -856,7 +892,7 @@ async fn reserve_send_inner(
                 } else {
                     hash.clone()
                 }),
-                origin: Set(if lead_only { "lead" } else { "user_direct" }.into()),
+                origin: Set(if summary_for.is_some() { "user_summary" } else if lead_only { "lead" } else { "user_direct" }.into()),
                 binding_rev: Set(anchor.binding_rev),
                 binding_id: Set(todo_source.map(|source| source.binding_id.clone())),
                 session_epoch: Set(todo_source.map(|source| revision(&source.session_epoch)).transpose()?),
@@ -875,6 +911,86 @@ async fn reserve_send_inner(
     let rev = room_run::bump(&tx, &room.id).await?;
     tx.commit().await.map_err(db)?;
     Ok(send_result(&m, &run, rev, deliveries))
+}
+
+pub(crate) async fn request_summary(
+    runtime: GroupChatRuntime,
+    request: GroupChatRunControlRequest,
+) -> Result<GroupChatDelivery, AppCommandError> {
+    let room_id = &request.room_id;
+    let visible = authorized_room(&runtime, room_id).await?;
+    id(&request.run_id)?;
+    id(&request.request_id)?;
+    let generation = revision(&request.generation)?;
+    let request_id = format!("user-summary:{}", request.run_id);
+    let tx = room_run::begin_write(&runtime.conn, room_id).await?;
+    let anchor = active(&tx, room_id).await?;
+    unchanged(&visible, &anchor)?;
+    if visible.mode != GroupChatMode::Group {
+        return Err(AppCommandError::new(AppErrorCode::NotSupportedInTeamMode, "Team rooms use their existing role summary"));
+    }
+    let run = load_run(&tx, room_id, &request.run_id).await?;
+    if run.generation != generation {
+        return Err(AppCommandError::new(AppErrorCode::GroupChatSessionChanged, "The group chat round changed"));
+    }
+    if let Some(d) = receipts::Entity::find().filter(receipts::Column::RoomId.eq(room_id))
+        .filter(receipts::Column::Origin.eq("user_summary"))
+        .filter(receipts::Column::RequestId.eq(&request_id))
+        .one(&tx).await.map_err(db)?
+    {
+        tx.commit().await.map_err(db)?;
+        delivery::wake(runtime, room_id.clone(), d.run_id.clone());
+        return Ok(delivery(d));
+    }
+    if matches!(run.state.as_str(), "completed" | "stopped") {
+        // An explicit user action may start a summary-only run after the
+        // prior run ends. It does not reopen or advance that run's cycle.
+        tx.commit().await.map_err(db)?;
+        let send = GroupChatSendRequest {
+            room_id: room_id.clone(), client_message_id: request_id,
+            text: "Please summarize the room discussion.".into(),
+            mention_member_ids: Vec::new(), blind: Some(false),
+            expected_binding_rev: anchor.binding_rev.to_string(),
+        };
+        let mut sent = reserve_send_inner(&runtime.conn, &visible, send, None, false, runtime.web, None, Some(&run.run_id)).await?;
+        notify(&runtime.emitter, room_id);
+        delivery::wake(runtime, room_id.clone(), sent.run_id);
+        return sent.deliveries.pop().ok_or_else(|| invalid("Missing summary receipt"));
+    }
+    if run.state != "active" || run.blind_state == "private" {
+        return Err(room_run::closing_error(&run));
+    }
+    if !mention::has_final_capacity(&tx, &run, &visible.lead.id).await? {
+        return Err(AppCommandError::new(AppErrorCode::RoomBudgetExhausted, "The group chat message limit was reached"));
+    }
+    let source = messages::Entity::find().filter(messages::Column::RoomId.eq(room_id))
+        .filter(messages::Column::RunId.eq(&run.run_id))
+        .filter(messages::Column::Visibility.eq("public"))
+        .order_by_desc(messages::Column::Seq).one(&tx).await.map_err(db)?
+        .ok_or_else(|| invalid("The group chat has no public discussion to summarize"))?;
+    let ts = now();
+    let d = receipts::ActiveModel {
+        receipt_id: Set(Uuid::new_v4().to_string()),
+        room_id: Set(room_id.clone()),
+        run_id: Set(run.run_id.clone()),
+        round_no: Set(run.round_no),
+        target_member_id: Set(visible.lead.id),
+        request_id: Set(request_id),
+        request_hash: Set(if runtime.web { "web:user-summary".into() } else { "user-summary".into() }),
+        origin: Set("user_summary".into()),
+        binding_rev: Set(anchor.binding_rev),
+        source_message_id: Set(Some(source.message_id)),
+        trigger_seq: Set(source.seq),
+        turn_key: Set(Some(Uuid::new_v4().to_string())),
+        created_at: Set(ts.clone()),
+        updated_at: Set(ts),
+        ..Default::default()
+    }.insert(&tx).await.map_err(db)?;
+    room_run::bump(&tx, room_id).await?;
+    tx.commit().await.map_err(db)?;
+    notify(&runtime.emitter, room_id);
+    delivery::wake(runtime, room_id.clone(), run.run_id);
+    Ok(delivery(d))
 }
 
 async fn load_run(

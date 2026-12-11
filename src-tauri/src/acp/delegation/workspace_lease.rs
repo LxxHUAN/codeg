@@ -481,6 +481,7 @@ pub struct ForegroundLease {
     pid: Arc<AtomicU32>,
     identified: bool,
     handed_off: bool,
+    retain_if_unconfirmed: bool,
 }
 
 impl ForegroundLease {
@@ -498,6 +499,7 @@ impl ForegroundLease {
             pid,
             identified,
             handed_off: false,
+            retain_if_unconfirmed: false,
         }
     }
 
@@ -575,6 +577,10 @@ impl ForegroundLease {
         self.handed_off = true;
     }
 
+    pub(crate) fn retain_if_unconfirmed(&mut self) {
+        self.retain_if_unconfirmed = true;
+    }
+
     pub(crate) async fn finish(&mut self) {
         self.handed_off = false;
         if let Some(group) = &self.group_id {
@@ -594,8 +600,8 @@ impl ForegroundLease {
 
 impl Drop for ForegroundLease {
     fn drop(&mut self) {
-        if self.handed_off && !self.identified {
-            tracing::warn!(holder_id = %self.holder_id, "Retaining an unreleased foreground workspace lease without process proof");
+        if self.handed_off && (!self.identified || self.retain_if_unconfirmed) {
+            tracing::warn!(holder_id = %self.holder_id, "Retaining a foreground workspace lease without execution release proof");
             return;
         }
         let (Some(group_id), Ok(runtime)) =

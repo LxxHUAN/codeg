@@ -474,7 +474,16 @@ pub(crate) async fn bump_projection(tx: &impl ConnectionTrait) -> Result<(), DbE
 struct Projection {
     schema_version: u8,
     projection_rev: String,
-    rooms: Vec<GroupChatRoom>,
+    rooms: Vec<ProjectionRoom>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectionRoom {
+    #[serde(flatten)]
+    room: GroupChatRoom,
+    state_rev: Option<String>,
+    mention_policy: Option<crate::models::group_chat::GroupChatMentionPolicySnapshot>,
 }
 
 #[cfg(test)]
@@ -484,7 +493,7 @@ pub(super) fn read_test_projection(dir: &Path) -> Result<Vec<GroupChatRoom>, DbE
         Err(_) => {
             let (_, file) = open_checked_file(dir, Path::new("rooms.json"))?;
             let projection: Projection = serde_json::from_reader(file).map_err(io::Error::from)?;
-            Ok(projection.rooms)
+            Ok(projection.rooms.into_iter().map(|row| row.room).collect())
         }
     }
 }
@@ -505,11 +514,24 @@ async fn write_projection(
 ) -> Result<(), AppCommandError> {
     let tx = conn.begin().await.map_err(DbError::from)?;
     let projection_rev = projection_revision(&tx).await?;
-    let rooms = all_rooms(&tx).await?;
+    let mut rooms = Vec::new();
+    for row in states::Entity::find()
+        .filter(states::Column::Lifecycle.is_in(["active", "deleting"]))
+        .filter(states::Column::ConfigJson.ne("{}"))
+        .all(&tx).await.map_err(DbError::from)?
+    {
+        let policy = super::timeline::mention::snapshot(&row);
+        rooms.push(ProjectionRoom {
+            room: from_state(&tx, row).await?,
+            state_rev: Some(policy.state_rev.clone()),
+            mention_policy: Some(policy),
+        });
+    }
+    rooms.sort_by(|a, b| (&a.room.created_at, &a.room.id).cmp(&(&b.room.created_at, &b.room.id)));
     tx.commit().await.map_err(DbError::from)?;
     let projected_rooms = rooms
         .iter()
-        .map(|room| (room.id.clone(), room.binding_rev))
+        .map(|row| (row.room.id.clone(), row.room.binding_rev))
         .collect::<Vec<_>>();
     let snapshot = Projection {
         schema_version: 2,
@@ -521,15 +543,26 @@ async fn write_projection(
         let dir = rooms_dir(&data_dir, true)?;
         let _lock = lock_rooms(&dir)?;
         let name = Path::new("rooms.json");
-        let current_rev = missing(open_checked_file(&dir, name))?
+        let current = missing(open_checked_file(&dir, name))?
             .and_then(|(_, file)| serde_json::from_reader::<_, Projection>(file).ok())
-            .filter(|current| current.schema_version == 2)
-            .and_then(|current| current.projection_rev.parse::<i64>().ok());
+            .filter(|current| current.schema_version == 2);
+        let current_rev = current.as_ref().and_then(|current| current.projection_rev.parse::<i64>().ok());
         if !restoring
             && current_rev.is_some_and(|current| {
                 current > projection_rev || (current == projection_rev && !force)
             })
         {
+            return Ok(());
+        }
+        if !restoring && current.as_ref().is_some_and(|current| {
+            let revisions: HashMap<_, _> = current.rooms.iter().filter_map(|row| {
+                Some((row.room.id.as_str(), row.state_rev.as_deref()?.parse::<i64>().ok()?))
+            }).collect();
+            snapshot.rooms.iter().any(|row| {
+                row.state_rev.as_deref().and_then(|rev| rev.parse::<i64>().ok())
+                    .is_some_and(|rev| revisions.get(row.room.id.as_str()).is_some_and(|old| *old > rev))
+            })
+        }) {
             return Ok(());
         }
         let bytes = serde_json::to_vec_pretty(&snapshot).map_err(io::Error::from)?;

@@ -253,6 +253,10 @@ impl DeliveryHook {
         self.live_post_grant(&self.runtime.conn, None).await
     }
 
+    pub(crate) async fn mention_capability(&self) -> Result<bool, AppCommandError> {
+        mention_capability(&self.runtime.conn, &self.id).await
+    }
+
     pub(crate) async fn post(
         &self,
         input: GroupChatPostInput,
@@ -272,6 +276,8 @@ pub(crate) struct DelegationPostGrant {
     run_id: String,
     member_id: String,
     binding_rev: i64,
+    /// A PR-06 retry or continuation does not receive a fresh mention grant.
+    fresh_turn: bool,
 }
 
 impl std::fmt::Debug for DelegationPostGrant {
@@ -284,6 +290,10 @@ impl std::fmt::Debug for DelegationPostGrant {
 }
 
 impl DelegationPostGrant {
+    pub(crate) fn emitter(&self) -> &EventEmitter {
+        &self.emitter
+    }
+
     pub(crate) async fn prepare(
         conn: &DatabaseConnection,
         emitter: EventEmitter,
@@ -313,6 +323,7 @@ impl DelegationPostGrant {
             run_id: run_id.clone(),
             member_id: member_id.to_owned(),
             binding_rev: room.binding_rev,
+            fresh_turn: task.attempt_epoch == 1 && task.previous_task_id.is_none() && task.retry_of.is_none(),
         })))
     }
 
@@ -331,7 +342,10 @@ impl DelegationPostGrant {
                     (receipt_id, room_id, run_id, round_no, target_member_id, request_id, request_hash,
                      origin, status, binding_rev, turn_key, attempt_epoch, owner_instance,
                      turn_grant_hash, turn_granted_at, created_at, updated_at)
-                 SELECT ?, t.room_id, t.run_id, r.round_no, ?, ?, ?,
+                 SELECT ?, t.room_id, t.run_id, r.round_no, ?, ?,
+                    COALESCE((SELECT lead.request_hash FROM room_delivery_receipt lead
+                        WHERE lead.room_id=t.room_id AND lead.run_id=t.run_id AND lead.origin='lead'
+                        LIMIT 1), ?),
                     'delegation', 'running', s.binding_rev, t.child_turn_key, t.attempt_epoch,
                     t.owner_instance, ?, ?, ?, ?
                  FROM delegation_task t
@@ -402,10 +416,87 @@ impl DelegationPostGrant {
     }
 
     pub(crate) async fn post(
-        &self, child_id: i32, turn_key: &str, input: GroupChatPostInput,
+        &self, child_id: i32, turn_key: &str, input: GroupChatPostInput, runtime: Option<GroupChatRuntime>,
     ) -> Result<serde_json::Value, AppCommandError> {
-        PostTurn::Delegation(self, child_id, turn_key).post(input).await
+        PostTurn::Delegation(self, child_id, turn_key).post_with_runtime(input, runtime).await
     }
+
+    pub(crate) async fn mention_capability(&self) -> Result<bool, AppCommandError> {
+        mention_capability(&self.conn, &delegation_post_receipt_id(&self.task_id, self.attempt)).await
+    }
+
+    pub(crate) async fn prepare_mention_prompt(&self) -> Result<Option<(i64, String)>, AppCommandError> {
+        if !self.fresh_turn {
+            return Ok(None);
+        }
+        prepare_mention_prompt(&self.conn, &delegation_post_receipt_id(&self.task_id, self.attempt)).await
+    }
+
+    pub(crate) async fn grant_mention_handoff(
+        &self, tx: &DatabaseTransaction, offered: Option<i64>,
+    ) -> Result<bool, AppCommandError> {
+        if !self.fresh_turn {
+            return Ok(false);
+        }
+        grant_current_policy(tx, &delegation_post_receipt_id(&self.task_id, self.attempt), offered).await
+    }
+}
+
+pub(super) async fn prepare_mention_prompt(
+    conn: &DatabaseConnection,
+    receipt_id: &str,
+) -> Result<Option<(i64, String)>, AppCommandError> {
+    let Some(d) = receipts::Entity::find_by_id(receipt_id)
+        .one(conn).await.map_err(db)?
+        .filter(|d| d.turn_grant_hash.is_some() && matches!(d.status.as_str(), "reserved" | "running"))
+    else {
+        return Ok(None);
+    };
+    let anchor = state(conn, &d.room_id).await?;
+    if !anchor.allow_member_mentions || anchor.lifecycle != "active" {
+        return Ok(None);
+    }
+    let run = load_run(conn, &d.room_id, &d.run_id).await?;
+    if !mention::permits(&anchor, &run, Some(anchor.mention_policy_rev)) {
+        return Ok(None);
+    }
+    let room = authority::from_state(conn, anchor.clone()).await?;
+    Ok(mention::instructions(&room, &anchor, &d).map(|text| (anchor.mention_policy_rev, text)))
+}
+
+pub(super) async fn grant_current_policy(
+    tx: &DatabaseTransaction,
+    receipt_id: &str,
+    offered: Option<i64>,
+) -> Result<bool, AppCommandError> {
+    let Some(offered) = offered else { return Ok(false) };
+    Ok(tx.execute(sql(
+        "UPDATE room_delivery_receipt AS d SET turn_granted_policy_rev=?
+         WHERE d.receipt_id=? AND d.status IN ('reserved','running') AND d.turn_grant_hash IS NOT NULL
+           AND d.turn_granted_policy_rev IS NULL AND EXISTS (
+             SELECT 1 FROM group_chat_room_state s JOIN room_run r ON r.room_id=s.room_id
+             WHERE s.room_id=d.room_id AND r.run_id=d.run_id AND s.binding_rev=d.binding_rev
+               AND s.lifecycle='active' AND r.state='active' AND r.blind_state IN ('off','published')
+               AND s.allow_member_mentions=1 AND s.mention_policy_rev=?
+               AND json_extract(s.config_json,'$.mode')='group'
+               AND json_extract(s.config_json,'$.lead.id')<>d.target_member_id
+           )",
+        [offered.into(), receipt_id.into(), offered.into()],
+    )).await.map_err(db)?.rows_affected() == 1)
+}
+
+async fn mention_capability(conn: &impl ConnectionTrait, receipt_id: &str) -> Result<bool, AppCommandError> {
+    Ok(conn.query_one(sql(
+        "SELECT 1 FROM room_delivery_receipt d
+         JOIN group_chat_room_state s ON s.room_id=d.room_id AND s.binding_rev=d.binding_rev
+         JOIN room_run r ON r.room_id=d.room_id AND r.run_id=d.run_id
+         WHERE d.receipt_id=? AND d.turn_granted_policy_rev=s.mention_policy_rev
+           AND s.allow_member_mentions=1 AND s.lifecycle='active'
+           AND json_extract(s.config_json,'$.mode')='group'
+           AND r.state='active' AND r.blind_state IN ('off','published')
+           AND d.status IN ('sending','running') AND d.turn_grant_hash IS NOT NULL",
+        [receipt_id.into()],
+    )).await.map_err(db)?.is_some())
 }
 
 pub(in crate::group_chat::timeline) async fn same_turn_mcp_post(
@@ -438,6 +529,14 @@ enum PostTurn<'a> {
 
 impl PostTurn<'_> {
     async fn post(self, input: GroupChatPostInput) -> Result<serde_json::Value, AppCommandError> {
+        let runtime = match self {
+            Self::Delivery(hook) => Some(hook.runtime.clone()),
+            Self::Delegation(..) => None,
+        };
+        self.post_with_runtime(input, runtime).await
+    }
+
+    async fn post_with_runtime(self, input: GroupChatPostInput, runtime: Option<GroupChatRuntime>) -> Result<serde_json::Value, AppCommandError> {
         if !input
             .turn_grant
             .strip_prefix(GRANT_PREFIX)
@@ -464,17 +563,28 @@ impl PostTurn<'_> {
             &reply,
             &input.mention_member_ids,
         ));
-        let (conn, emitter, room_id, run_id, member_id, child_id, turn_key, task_id) = match self {
+        let (conn, emitter, room_id, run_id, member_id, child_id, turn_key, task_id, parent_id) = match self {
             Self::Delivery(hook) => (
                 &hook.runtime.conn, &hook.runtime.emitter, &hook.room_id, &hook.run_id,
-                &hook.binding.member_id, hook.binding.conversation_id, hook.turn_key.as_str(), None,
+                &hook.binding.member_id, hook.binding.conversation_id, hook.turn_key.as_str(), None, hook.id.clone(),
             ),
             Self::Delegation(grant, child, turn) => (
                 &grant.conn, &grant.emitter, &grant.room_id, &grant.run_id,
                 &grant.member_id, child, turn, Some(grant.task_id.as_str()),
+                delegation_post_receipt_id(&grant.task_id, grant.attempt),
             ),
         };
         let tx = room_run::begin_write(conn, room_id).await?;
+        let run = load_run(&tx, room_id, run_id).await?;
+        if input.mention_member_ids.is_some() {
+            active(&tx, room_id).await?;
+            if run.state == "stopping" {
+                return Err(room_run::closing_error(&run));
+            }
+            if run.state == "collecting" || run.blind_state == "private" {
+                return Err(AppCommandError::new(AppErrorCode::RoomCollecting, "The room is collecting results"));
+            }
+        }
         let authorized = match self {
             Self::Delivery(hook) => hook.live_post_grant(&tx, Some(hash)).await?,
             Self::Delegation(grant, child, turn) => grant.live_post_grant(&tx, child, turn, Some(hash)).await?,
@@ -512,7 +622,6 @@ impl PostTurn<'_> {
                     return Err(invalid("The reply target is not a public room message"));
                 }
             }
-            let run = load_run(&tx, room_id, run_id).await?;
             match insert_post(
                 &tx,
                 MemberPost {
@@ -541,21 +650,52 @@ impl PostTurn<'_> {
                 }
                 None => return Err(denied()),
             }
-            let row = matching().one(&tx).await.map_err(db)?.ok_or_else(denied)?;
+            let mut row = matching().one(&tx).await.map_err(db)?.ok_or_else(denied)?;
+            if let Some(targets) = &input.mention_member_ids {
+                let rejections = mention::admit(&tx, &room, &run, &row, &parent_id, targets).await?;
+                let max_hops = state(&tx, room_id).await?.max_mention_hops;
+                row.mentions_json = json!(mention::StoredFeedback { rejections, max_hops }).to_string();
+                tx.execute(sql(
+                    "UPDATE group_chat_message SET mentions_json=? WHERE message_id=?",
+                    [row.mentions_json.as_str().into(), row.message_id.as_str().into()],
+                )).await.map_err(db)?;
+            }
             room_run::bump(&tx, room_id).await?;
             (row, true)
         };
         if matches!(self, Self::Delivery(hook) if hook.posts_closed.load(Ordering::Acquire)) {
             return Err(denied());
         }
+        let accepted = if input.mention_member_ids.is_some() {
+            mention::accepted_by_source(&tx, room_id, [row.run_id.clone()], std::slice::from_ref(&row.message_id)).await?
+        } else {
+            Vec::new()
+        };
         tx.commit().await.map_err(db)?;
         if inserted {
             notify(emitter, room_id);
+            if !accepted.is_empty() {
+                if let Some(runtime) = runtime.filter(|r| r.manager.delegation_broker().is_some()) {
+                    wake(runtime, room_id.clone(), run_id.clone());
+                }
+            }
         }
-        let delivery = if input.mention_member_ids.is_some() {
-            json!({"status": "rejected", "code": "mention_disabled", "httpStatus": 422})
-        } else {
-            json!({"status": "not_requested"})
+        let delivery = match (input.mention_member_ids.is_some(), mention::StoredFeedback::from_message(&row)) {
+            (false, _) => json!({"status": "not_requested"}),
+            (true, None) => json!({"status": "rejected", "code": "mention_disabled", "httpStatus": 422}),
+            (true, Some(feedback)) => {
+                if accepted.is_empty() {
+                    if let Some(first) = feedback.rejections.first() {
+                        json!({"status": "rejected", "code": first.code, "httpStatus": first.http_status,
+                            "rejections": feedback.rejections})
+                    } else {
+                        json!({"status": "not_requested"})
+                    }
+                } else {
+                    json!({"status": "accepted", "accepted": accepted.into_iter().map(super::delivery).collect::<Vec<_>>(),
+                        "rejections": feedback.rejections})
+                }
+            }
         };
         Ok(
             json!({"body": {"status": "accepted", "messageId": row.message_id,
@@ -578,11 +718,19 @@ mod tests {
     }
 
     async fn turn() -> Turn {
+        turn_with_policy(false).await
+    }
+
+    async fn turn_with_policy(enabled: bool) -> Turn {
+        turn_with_limits(enabled, None, None).await
+    }
+
+    async fn turn_with_limits(enabled: bool, per_round: Option<i32>, per_run: Option<i32>) -> Turn {
         let data = tempfile::tempdir().unwrap();
         let conn = crate::db::test_helpers::fresh_wal_pool(data.path())
             .await
             .conn;
-        let room = fixture_room(data.path(), &conn).await;
+        let mut room = fixture_room(data.path(), &conn).await;
         let runtime = GroupChatRuntime {
             conn: conn.clone(),
             emitter: EventEmitter::Noop,
@@ -590,6 +738,20 @@ mod tests {
             data_dir: data.path().to_owned(),
             web: false,
         };
+        if enabled {
+            for id in ["c", "d", "e"] {
+                let mut spec = room.members[0].clone();
+                spec.id = id.into();
+                spec.name = format!("Member {id}");
+                room.members.push(spec);
+            }
+            conn.execute(sql("UPDATE group_chat_room_state SET config_json=? WHERE room_id=?",
+                [json!(room).to_string().into(), room.id.as_str().into()])).await.unwrap();
+            let mut policy = policy_request(&room.id, "0", true);
+            policy.max_member_triggers_per_round = per_round;
+            policy.max_member_triggers_per_run = per_run;
+            mention::set_policy(runtime.clone(), policy).await.unwrap();
+        }
         let mut req = request(&room, "initial", false);
         req.mention_member_ids = vec!["a".into(), "b".into()];
         let sent = reserve_send(&conn, &room, req, None, false, false)
@@ -601,31 +763,40 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let speaker = member(&room, "a").unwrap();
-        let binding = authority::open_member(&conn, data.path(), &room, speaker)
+        let (hook, lease, proof) = prepare(&runtime, &receipt).await;
+        start(&hook).await;
+        Turn { data, _lease: lease, hook, proof }
+    }
+
+    async fn prepare(runtime: &GroupChatRuntime, receipt: &receipts::Model) -> (DeliveryHook, ForegroundLease, String) {
+        let conn = &runtime.conn;
+        let room = authority::room(conn, &receipt.room_id).await.unwrap();
+        let run = load_run(conn, &receipt.room_id, &receipt.run_id).await.unwrap();
+        let speaker = member(&room, &receipt.target_member_id).unwrap();
+        let binding = authority::open_member(conn, &runtime.data_dir, &room, speaker)
             .await
             .unwrap();
         let conversation = conversation::Entity::find_by_id(binding.conversation_id)
-            .one(&conn)
+            .one(conn)
             .await
             .unwrap()
             .unwrap();
         let folder = folder::Entity::find_by_id(conversation.folder_id)
-            .one(&conn)
+            .one(conn)
             .await
             .unwrap()
             .unwrap();
-        let ledger = Arc::new(DelegationLedger::new(conn.clone(), data.path().into()));
-        let (reserved, lease) = reserve(&runtime, &receipt, &binding, &folder, &ledger)
+        let ledger = Arc::new(DelegationLedger::new(conn.clone(), runtime.data_dir.clone()));
+        let (reserved, lease) = reserve(runtime, receipt, &binding, &folder, &ledger)
             .await
             .unwrap()
             .unwrap();
         let hook = DeliveryHook {
-            runtime,
+            runtime: runtime.clone(),
             id: reserved.receipt_id,
             room_id: room.id,
-            run_id: sent.run_id,
-            generation: sent.generation.parse().unwrap(),
+            run_id: run.run_id,
+            generation: run.generation,
             binding,
             binding_rev: reserved.binding_rev,
             working_dir: folder.path.into(),
@@ -654,7 +825,7 @@ mod tests {
         let start = text.find(GRANT_PREFIX).unwrap();
         let proof = text[start..start + GRANT_PREFIX.len() + 64].to_owned();
         let row = receipts::Entity::find_by_id(&hook.id)
-            .one(&conn)
+            .one(conn)
             .await
             .unwrap()
             .unwrap();
@@ -663,14 +834,27 @@ mod tests {
             Sha256::digest(proof.as_bytes()).to_vec()
         );
         assert!(!hook.post_capability().await.unwrap());
-        hook.attempted(&hook.id).await.unwrap();
+        (hook, lease, proof)
+    }
+
+    async fn start(hook: &DeliveryHook) {
+        let offered = hook.prepare_mention_prompt().await.unwrap().map(|(rev, _)| rev);
+        hook.handoff(offered, |_| ()).await.unwrap();
         assert!(hook.post_capability().await.unwrap());
-        Turn {
-            data,
-            _lease: lease,
-            hook,
-            proof,
-        }
+    }
+
+    async fn member_post(hook: &DeliveryHook, proof: &str, post_id: &str, targets: &[&str]) -> serde_json::Value {
+        let mut req = input(proof);
+        req.post_id = post_id.into();
+        req.mention_member_ids = Some(targets.iter().map(|id| (*id).into()).collect());
+        hook.post(req).await.unwrap()
+    }
+
+    async fn trigger(runtime: &GroupChatRuntime, target: &str) -> receipts::Model {
+        receipts::Entity::find()
+            .filter(receipts::Column::Origin.eq("member_mention"))
+            .filter(receipts::Column::TargetMemberId.eq(target))
+            .one(&runtime.conn).await.unwrap().unwrap()
     }
 
     fn input(proof: &str) -> GroupChatPostInput {
@@ -682,6 +866,269 @@ mod tests {
             mention_member_ids: None,
             turn_grant: proof.into(),
         }
+    }
+
+    fn policy_request(room_id: &str, revision: &str, enabled: bool) -> GroupChatSetMentionPolicyRequest {
+        GroupChatSetMentionPolicyRequest {
+            room_id: room_id.into(),
+            expected_mention_policy_rev: revision.into(),
+            allow_member_mentions: enabled,
+            max_mentions_per_post: None,
+            max_mention_hops: None,
+            max_member_triggers_per_round: None,
+            max_member_triggers_per_run: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn group_chat_hot_enable_does_not_authorize_old_turn_or_replayed_post() {
+        let turn = turn().await;
+        let mut req = input(&turn.proof);
+        req.mention_member_ids = Some(vec!["b".into()]);
+        let receipt = turn.hook.post(req.clone()).await.unwrap();
+        assert_eq!(receipt["delivery"]["code"], "mention_disabled");
+        let policy = super::super::mention::set_policy(
+            turn.hook.runtime.clone(), policy_request(&turn.hook.room_id, "0", true),
+        ).await.unwrap();
+        assert_eq!(policy.mention_enable_after_seq, "2");
+        assert_eq!(turn.hook.post(req.clone()).await.unwrap(), receipt);
+        req.post_id = "new-post-old-turn".into();
+        assert_eq!(turn.hook.post(req).await.unwrap()["delivery"]["code"], "mention_disabled");
+        let count = receipts::Entity::find().filter(receipts::Column::Origin.eq("member_mention"))
+            .count(&turn.hook.runtime.conn).await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn group_chat_admits_while_source_occupies_a_slot_and_revokes_durably() {
+        let turn = turn_with_policy(true).await;
+        assert!(turn.hook.mention_capability().await.unwrap());
+        let mut req = input(&turn.proof);
+        req.mention_member_ids = Some(vec!["b".into(), "b".into()]);
+        let result = turn.hook.post(req.clone()).await.unwrap();
+        assert_eq!(result["delivery"]["accepted"][0]["status"], "queued");
+        assert_eq!(result["delivery"]["rejections"][0]["code"], "mention_duplicate");
+        super::super::mention::set_policy(
+            turn.hook.runtime.clone(), policy_request(&turn.hook.room_id, "1", false),
+        ).await.unwrap();
+        assert!(!turn.hook.mention_capability().await.unwrap());
+        assert!(turn.hook.post_capability().await.unwrap());
+        let replay = turn.hook.post(req).await.unwrap();
+        assert_eq!(replay["body"], result["body"]);
+        assert_eq!(replay["delivery"]["accepted"][0]["status"], "canceled_policy");
+        let d = receipts::Entity::find()
+            .filter(receipts::Column::Origin.eq("member_mention"))
+            .one(&turn.hook.runtime.conn).await.unwrap().unwrap();
+        assert_eq!((d.pair_low.as_deref(), d.pair_high.as_deref()), (Some("a"), Some("b")));
+    }
+
+    #[tokio::test]
+    async fn group_chat_mention_lineage_blocks_pairs_cycles_and_depth_but_lead_is_free() {
+        let mut initial = turn_with_policy(true).await;
+        let a = &initial.hook;
+        let r = &a.runtime;
+        let to_b = member_post(a, &initial.proof, "a-to-b", &["b"]).await;
+        assert_eq!(to_b["delivery"]["status"], "accepted");
+        assert!(a.finish("end_turn", Some("A completed")).await);
+        initial._lease.finish().await;
+
+        let (b, mut b_lease, b_proof) = prepare(r, &trigger(r, "b").await).await;
+        start(&b).await;
+        let to_c = member_post(&b, &b_proof, "b-to-c", &["a", "c"]).await;
+        assert_eq!(to_c["delivery"]["rejections"][0]["code"], "mention_pair_used");
+        assert_eq!(to_c["delivery"]["accepted"][0]["targetMemberId"], "c");
+        assert!(b.finish("end_turn", Some("B completed")).await);
+        b_lease.finish().await;
+
+        let next = trigger(r, "c").await;
+        assert_eq!(next.hop_depth, 2);
+        assert_eq!(next.parent_trigger_id.as_deref(), Some(b.id.as_str()));
+        let (c, _lease, c_proof) = prepare(r, &next).await;
+        start(&c).await;
+        let room = authority::room(&r.conn, &c.room_id).await.unwrap();
+        let result = member_post(&c, &c_proof, "c-relay", &["a", "d", &room.lead.id]).await;
+        assert_eq!(result["delivery"]["rejections"][0]["code"], "mention_cycle");
+        assert_eq!(result["delivery"]["rejections"][1]["code"], "mention_hop_limit");
+        assert_eq!(result["delivery"]["accepted"][0]["targetMemberId"], room.lead.id);
+        let summary = trigger(r, &room.lead.id).await;
+        assert_eq!(summary.hop_depth, 2);
+        assert!(summary.pair_low.is_none() && summary.pair_high.is_none());
+        let again = member_post(&c, &c_proof, "c-summary-again", &[&room.lead.id]).await;
+        assert_eq!(again["delivery"]["code"], "mention_lead_already_requested");
+        let page = list(r.clone(), GroupChatListMessagesRequest {
+            room_id: c.room_id.clone(), after_seq: None, limit: None, known_state_rev: None,
+        }).await.unwrap();
+        let badge = page.items.iter().find(|m| m.post_id.as_deref() == Some("c-relay"))
+            .and_then(|m| m.mention_relay.as_ref()).unwrap();
+        assert_eq!((badge.source_member_id.as_str(), badge.hop_depth, badge.max_hops), ("b", 2, 2));
+    }
+
+    #[tokio::test]
+    async fn group_chat_mention_budget_keeps_charges_across_revoke_and_reopen() {
+        for (per_round, per_run, reason) in [(2, 8, "mention_round_limit"), (4, 2, "mention_run_limit")] {
+            let mut turn = turn_with_limits(true, Some(per_round), Some(per_run)).await;
+            let hook = &turn.hook;
+            let r = &hook.runtime;
+            let first = member_post(hook, &turn.proof, "fanout", &["c", "d", "e"]).await;
+            assert_eq!(first["delivery"]["accepted"].as_array().unwrap().len(), 2);
+            assert_eq!(first["delivery"]["rejections"][0]["code"], "mention_post_limit");
+            for (revision, enabled) in [("1", false), ("2", true)] {
+                mention::set_policy(r.clone(), policy_request(&hook.room_id, revision, enabled)).await.unwrap();
+            }
+            assert!(hook.finish("end_turn", Some("A completed after closing")).await);
+            turn._lease.finish().await;
+            let root = delivery_query(&hook.room_id, &hook.run_id)
+                .filter(receipts::Column::Origin.eq("user_direct"))
+                .filter(receipts::Column::TargetMemberId.eq("b"))
+                .one(&r.conn).await.unwrap().unwrap();
+            let (b, _lease, proof) = prepare(r, &root).await;
+            start(&b).await;
+            let result = member_post(&b, &proof, "b-fresh", &["e"]).await;
+            assert_eq!(result["delivery"]["code"], reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn group_chat_hot_close_prevents_reserved_handoff_and_releases_lease() {
+        let mut initial = turn_with_policy(true).await;
+        let a = &initial.hook;
+        let r = &a.runtime;
+        member_post(a, &initial.proof, "queued-for-b", &["b"]).await;
+        assert!(a.finish("end_turn", Some("A completed")).await);
+        initial._lease.finish().await;
+        let (b, _lease, _) = prepare(r, &trigger(r, "b").await).await;
+        let offered = b.prepare_mention_prompt().await.unwrap().map(|(rev, _)| rev);
+        let rev = mention::set_policy(r.clone(), policy_request(&a.room_id, "1", false)).await.unwrap();
+        assert_eq!(rev.mention_policy_rev, "2");
+        assert!(b.handoff(offered, |_| panic!("revoked receipt reached ACP")).await.is_err());
+        let canceled = trigger(r, "b").await;
+        assert_eq!(canceled.status, "canceled_policy");
+        let lease = leases::Entity::find_by_id(canceled.lease_ref.unwrap()).one(&r.conn).await.unwrap().unwrap();
+        assert!(lease.released_at.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_chat_hot_close_serializes_with_committed_sending_before_acp_handoff() {
+        let mut initial = turn_with_policy(true).await;
+        let a = &initial.hook;
+        let r = &a.runtime;
+        member_post(a, &initial.proof, "queued-for-b", &["b"]).await;
+        assert!(a.finish("end_turn", Some("A completed")).await);
+        initial._lease.finish().await;
+        let (b, _lease, proof) = prepare(r, &trigger(r, "b").await).await;
+        let b = Arc::new(b);
+        let (at_handoff, paused) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let sender = b.clone();
+        let sending = tokio::spawn(async move {
+            sender.handoff(Some(1), move |granted| {
+                assert!(granted);
+                at_handoff.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+                "acp-accepted"
+            }).await
+        });
+        paused.await.unwrap();
+        assert_eq!(trigger(r, "b").await.status, "sending");
+        let request = policy_request(&a.room_id, "1", false);
+        let peer = r.clone();
+        let mut closing = tokio::spawn(async move { mention::set_policy(peer, request).await });
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut closing).await.is_err());
+        release.send(()).unwrap();
+        assert_eq!(sending.await.unwrap().unwrap(), "acp-accepted");
+        closing.await.unwrap().unwrap();
+        b.received(&b.id, ReceiptVia::UserMessageEcho).await;
+        let post = member_post(&b, &proof, "b-after-close", &["c"]).await;
+        assert_eq!(post["body"]["status"], "accepted");
+        assert_eq!(post["delivery"]["code"], "mention_disabled");
+        assert!(b.finish("end_turn", Some("B finished naturally")).await);
+        assert_eq!(trigger(r, "b").await.status, "completed");
+    }
+
+    #[tokio::test]
+    async fn group_chat_busy_member_retries_with_the_original_binding_and_a_fresh_grant() {
+        let mut initial = turn_with_policy(true).await;
+        let a = &initial.hook;
+        let r = &a.runtime;
+        member_post(a, &initial.proof, "queued-for-b", &["b"]).await;
+        assert!(a.finish("end_turn", Some("A completed")).await);
+        initial._lease.finish().await;
+        let (b, mut lease, old_proof) = prepare(r, &trigger(r, "b").await).await;
+        let mut opening = crate::acp::SessionState::new(
+            "opening".into(), AgentType::Codex, None, "test".into(), None,
+        );
+        let load_failure = Arc::new(OnceLock::new());
+        opening.group_chat_load_failure = Some(load_failure.clone());
+        opening.apply_event(&crate::acp::AcpEvent::SessionLoadFailed {
+            session_id: "original".into(), message: "Native session is held".into(), code: "session_busy".into(),
+        });
+        drop(opening);
+        let error = session_admission_error(
+            crate::acp::error::AcpError::ConnectionNotFound("opening".into()), true, Some(&load_failure),
+        );
+        assert_eq!(error.code, AppErrorCode::SessionBusy);
+        lease.finish().await;
+        let d = trigger(r, "b").await;
+        set_outcome(r, &d, "queued", Some("session_busy")).await.unwrap();
+        let queued = trigger(r, "b").await;
+        assert_eq!(queued.status, "queued");
+        let (reopened, _lease, new_proof) = prepare(r, &queued).await;
+        assert_eq!(reopened.binding.binding_id, b.binding.binding_id);
+        assert_ne!(reopened.attempt, b.attempt);
+        assert_ne!(old_proof, new_proof);
+    }
+
+    #[tokio::test]
+    async fn group_chat_unknown_member_delivery_reconciles_without_replay_and_ignores_late_ack() {
+        let mut initial = turn_with_policy(true).await;
+        let a = &initial.hook;
+        let r = &a.runtime;
+        member_post(a, &initial.proof, "queued-for-b", &["b"]).await;
+        assert!(a.finish("end_turn", Some("A completed")).await);
+        initial._lease.finish().await;
+        let (b, mut lease, _) = prepare(r, &trigger(r, "b").await).await;
+        start(&b).await;
+        let sending = trigger(r, "b").await;
+        mark_unconfirmed(r, &sending).await.unwrap();
+        let unknown = trigger(r, "b").await;
+        assert_eq!(unknown.status, "delivery_unknown");
+        assert_eq!(unknown.reason_code.as_deref(), Some("ack_timeout"));
+        lease.finish().await;
+        drop(lease);
+        let peer = DelegationLedger::new(r.conn.clone(), r.data_dir.clone());
+        // A new owner cannot claim a sending/unknown attempt for retransmission;
+        // the worker reconciles only after acquiring the old owner's marker.
+        reconcile_delivery(r, &peer, &unknown).await.unwrap();
+        b.received(&b.id, ReceiptVia::UserMessageEcho).await;
+        let final_row = trigger(r, "b").await;
+        assert_eq!(final_row.status, "delivery_unknown");
+        assert_ne!(final_row.attempt_epoch, sending.attempt_epoch);
+    }
+
+    #[tokio::test]
+    async fn group_chat_crashed_member_handoff_keeps_lease_without_isolation_proof() {
+        let mut initial = turn_with_policy(true).await;
+        let a = &initial.hook;
+        let r = &a.runtime;
+        member_post(a, &initial.proof, "queued-for-b", &["b"]).await;
+        assert!(a.finish("end_turn", Some("A completed")).await);
+        initial._lease.finish().await;
+        let (b, mut lease, _) = prepare(r, &trigger(r, "b").await).await;
+        lease.retain_if_unconfirmed();
+        start(&b).await;
+        lease.handed_off();
+        drop(lease);
+        let peer = DelegationLedger::new(r.conn.clone(), r.data_dir.clone());
+        peer.recover_room_foreground_leases().await.unwrap();
+        let sending = trigger(r, "b").await;
+        reconcile_delivery(r, &peer, &sending).await.unwrap();
+        let unknown = trigger(r, "b").await;
+        assert_eq!(unknown.reason_code.as_deref(), Some("execution_isolation_unconfirmed"));
+        b.received(&b.id, ReceiptVia::UserMessageEcho).await;
+        assert_eq!(trigger(r, "b").await.status, "delivery_unknown");
+        let anchor = leases::Entity::find_by_id(unknown.lease_ref.unwrap())
+            .one(&r.conn).await.unwrap().unwrap();
+        assert!(anchor.released_at.is_none());
     }
 
     #[tokio::test]
@@ -767,7 +1214,7 @@ mod tests {
         let receipt = receipts::Entity::find_by_id(&receipt_id).one(&conn).await.unwrap().unwrap();
         assert_eq!(receipt.status, "running");
         assert!(receipt.turn_grant_hash.is_none());
-        assert_eq!(handle.post(child, "delegate:turn:0", input(proof)).await.unwrap_err().code, AppErrorCode::PermissionDenied);
+        assert_eq!(handle.post(child, "delegate:turn:0", input(proof), None).await.unwrap_err().code, AppErrorCode::PermissionDenied);
 
         let tx = room_run::begin_write(&conn, &room.id).await.unwrap();
         let mut completed: delegation_task::ActiveModel = task.clone().into();
@@ -786,7 +1233,9 @@ mod tests {
             .all(&conn).await.unwrap();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].member_id.as_deref(), Some("a"));
-        assert_eq!(posts[0].mentions_json, "[]");
+        let post = message(posts.into_iter().next().unwrap());
+        assert!(post.mention_member_ids.is_empty());
+        assert_eq!(post.mention_rejections[0].code, "mention_disabled");
     }
 
     #[tokio::test]
@@ -864,7 +1313,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.body_md, "Update for @b");
-        assert_eq!(row.mentions_json, "[]");
         assert_eq!(
             row.source_conversation_id,
             Some(hook.binding.conversation_id)
@@ -873,7 +1321,10 @@ mod tests {
         assert_eq!(row.reply_to_seq, Some(1));
         assert_eq!(row.seq, Some(2));
         assert_eq!(row.idempotency_key, r#"["mcp","a","post-1"]"#);
-        assert_eq!(message(row).post_id.as_deref(), Some("post-1"));
+        let post = message(row);
+        assert_eq!(post.post_id.as_deref(), Some("post-1"));
+        assert!(post.mention_member_ids.is_empty());
+        assert_eq!(post.mention_rejections[0].code, "mention_disabled");
         let mut addressed = input(&turn.proof);
         addressed.post_id = "addressed".into();
         addressed.mention_member_ids = Some(vec!["b".into()]);
@@ -902,7 +1353,7 @@ mod tests {
         let mut suffix = Vec::new();
         hook.grant_post(&tx, &mut suffix).await.unwrap();
         tx.commit().await.unwrap();
-        hook.attempted(&hook.id).await.unwrap();
+        hook.handoff(None, |_| ()).await.unwrap();
         assert!(hook.post_capability().await.unwrap());
         assert_eq!(
             hook.post(input(&turn.proof)).await.unwrap_err().code,

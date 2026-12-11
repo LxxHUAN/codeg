@@ -372,7 +372,7 @@ async fn group_chat_timeline_sends_to_two_member_connections_and_settles_after_t
                 };
                 let hook = receipt.sink.timeline_hook().unwrap();
                 let expected_key = json!(["final", conversation_id, hook.turn_key]).to_string();
-                receipt.attempted().await.unwrap();
+                receipt.sink.timeline_hook().unwrap().handoff(None, |_| ()).await.unwrap();
                 hook.fence("sending").await.unwrap().commit().await.unwrap();
                 receipt.received(ReceiptVia::UserMessageEcho).await;
                 receipt
@@ -450,7 +450,7 @@ async fn group_chat_timeline_retries_the_captured_final_before_releasing_its_lea
     else {
         panic!("expected a direct ACP prompt");
     };
-    receipt.attempted().await.unwrap();
+    receipt.sink.timeline_hook().unwrap().handoff(None, |_| ()).await.unwrap();
     receipt.received(ReceiptVia::UserMessageEcho).await;
     db.execute_unprepared(
         "CREATE TRIGGER reject_final BEFORE INSERT ON group_chat_message
@@ -516,7 +516,7 @@ async fn group_chat_timeline_disconnects_unacknowledged_delivery_before_releasin
         panic!("expected a direct ACP prompt");
     };
     let _lease = workspace_lease.expect("keep the live lease guard through teardown");
-    receipt.attempted().await.unwrap();
+    receipt.sink.timeline_hook().unwrap().handoff(None, |_| ()).await.unwrap();
     db.execute(sql(
         "UPDATE room_delivery_receipt SET expires_at='2000-01-01T00:00:00Z' WHERE receipt_id=?",
         [receipt.op_id.as_str().into()],

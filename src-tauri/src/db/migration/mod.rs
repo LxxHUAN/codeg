@@ -82,6 +82,7 @@ mod m20261202_000009_group_chat_post_grants;
 mod m20261202_000010_todo_policy_suggestion;
 mod m20261202_000011_todo_subgoal_receipt;
 mod m20261202_000012_todo_dispatch_work_task_link;
+mod m20261202_000014_group_chat_member_mentions;
 mod m20261208_000001_group_chat_delete_scope;
 mod m20261209_000001_group_chat_delivery_confirmation;
 pub struct Migrator;
@@ -172,6 +173,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000010_todo_policy_suggestion::Migration),
             Box::new(m20261202_000011_todo_subgoal_receipt::Migration),
             Box::new(m20261202_000012_todo_dispatch_work_task_link::Migration),
+            Box::new(m20261202_000014_group_chat_member_mentions::Migration),
             Box::new(m20261208_000001_group_chat_delete_scope::Migration),
             Box::new(m20261209_000001_group_chat_delivery_confirmation::Migration),
         ]
@@ -191,8 +193,8 @@ mod tests {
     /// conflicts on this list) leaves the released name last, so that release
     /// accepts the newer backup and then cannot start on the migration the
     /// restore brought in. Names are dated when written, so name order keeps
-    /// the newest migration last. A new migration whose name sorts before a
-    /// released one needs a later name, not an earlier place in the list.
+    /// the newest migration last. Filling a reserved slot before an already
+    /// released migration requires a backup-format bump as well.
     #[test]
     fn migrations_are_listed_in_name_order() {
         let names: Vec<String> = Migrator::migrations()
@@ -282,5 +284,36 @@ mod tests {
             let attachment = todo_attachment::Entity::find_by_id("attachment").one(&db).await.unwrap().unwrap();
             assert_eq!(attachment.original_path, "ref.txt");
         }
+    }
+
+    #[tokio::test]
+    async fn member_mention_ddl_is_repeatable_and_fences_accepted_pairs() {
+        use sea_orm_migration::sea_orm::{ConnectionTrait, Database};
+        use sea_orm_migration::{MigrationTrait, SchemaManager};
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        conn.execute_unprepared(
+            "CREATE TABLE group_chat_room_state (room_id TEXT);
+             CREATE TABLE room_delivery_receipt (room_id TEXT, run_id TEXT);
+             INSERT INTO group_chat_room_state VALUES ('old');
+             INSERT INTO room_delivery_receipt VALUES ('old','run');",
+        ).await.unwrap();
+        let schema = SchemaManager::new(&conn);
+        let migration = super::m20261202_000014_group_chat_member_mentions::Migration;
+        migration.up(&schema).await.unwrap();
+        migration.up(&schema).await.unwrap();
+        for sql in [
+            "UPDATE group_chat_room_state SET allow_member_mentions=2",
+            "UPDATE group_chat_room_state SET max_mention_hops=0",
+            "UPDATE group_chat_room_state SET max_mentions_per_post=6",
+            "UPDATE group_chat_room_state SET max_member_triggers_per_round=13",
+            "UPDATE group_chat_room_state SET max_member_triggers_per_run=25",
+            "INSERT INTO room_delivery_receipt(room_id,run_id,pair_low,pair_high) VALUES ('old','run','b','a')",
+            "INSERT INTO room_delivery_receipt(room_id,run_id,pair_low) VALUES ('old','run','a')",
+        ] {
+            assert!(conn.execute_unprepared(sql).await.is_err(), "{sql}");
+        }
+        let pair = "INSERT INTO room_delivery_receipt(room_id,run_id,pair_low,pair_high) VALUES ('old','run','a','b')";
+        conn.execute_unprepared(pair).await.unwrap();
+        assert!(conn.execute_unprepared(pair).await.is_err());
     }
 }

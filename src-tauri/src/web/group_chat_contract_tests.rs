@@ -88,6 +88,61 @@ async fn group_chat_timeline_empty_page_returns_control_coordinates() {
     assert!(body["stateRev"].is_string());
     assert!(body.get("legacyHistoryRef").is_some());
     assert!(body.get("controlState").is_some());
+    assert_eq!(body["mentionPolicy"]["mentionPolicyRev"], "0");
+    assert_eq!(body["mentionPolicy"]["policy"]["allowMemberMentions"], false);
+}
+
+#[tokio::test]
+async fn group_chat_policy_desktop_core_and_http_race_twenty_times_on_empty_timeline() {
+    use crate::models::group_chat::GroupChatSetMentionPolicyRequest;
+    let fixture = RoomFixture::with_workspace(None).await;
+    let app = &fixture.app;
+    let db = &app.db.conn;
+    let room_id = &fixture.room.id;
+    group_chat::authority::ensure(db, &app.data_dir).await.unwrap();
+    db.execute_unprepared(
+        "UPDATE group_chat_room_state SET config_json=json_set(config_json,'$.mode','group'),
+            mention_policy_rev=9007199254740993",
+    ).await.unwrap();
+    let server = TestServer::new(build_router(
+        app.clone(), TOKEN.into(), app.data_dir.clone(), app.web_server_state.shutdown_signal(),
+    )).unwrap();
+    for cycle in 0..20 {
+        let expected = (GENERATION + cycle).to_string();
+        let enabled = cycle % 2 == 0;
+        let input = json!({"roomId": room_id, "expectedMentionPolicyRev": expected, "allowMemberMentions": enabled});
+        let request: GroupChatSetMentionPolicyRequest = serde_json::from_value(input.clone()).unwrap();
+        let (desktop, web) = tokio::join!(
+            group_chat::timeline::mention::set_policy(app.as_ref().into(), request),
+            async {
+                server.post("/api/group_chat_set_mention_policy").authorization_bearer(TOKEN)
+                    .json(&json!({"request": input})).await
+            },
+        );
+        if desktop.is_ok() {
+            web.assert_status(StatusCode::CONFLICT);
+            assert_eq!(web.json::<Value>()["code"], "mention_policy_rev_conflict");
+        } else {
+            web.assert_status_ok();
+            assert_eq!(desktop.unwrap_err().code, crate::app_error::AppErrorCode::MentionPolicyRevConflict);
+        }
+        let page = server.post("/api/group_chat_list_messages").authorization_bearer(TOKEN)
+            .json(&json!({"roomId": room_id, "afterSeq": "0"})).await;
+        page.assert_status_ok();
+        let body: Value = page.json();
+        let rev = (GENERATION + cycle + 1).to_string();
+        assert_eq!(body["items"], json!([]));
+        assert_eq!(body["mentionPolicy"]["mentionPolicyRev"], rev);
+        assert_eq!(body["mentionPolicy"]["stateRev"], body["stateRev"]);
+        assert_eq!(body["mentionPolicy"]["policy"]["allowMemberMentions"], enabled);
+    }
+    db.execute_unprepared("UPDATE group_chat_room_state SET config_json=json_set(config_json,'$.mode','team')")
+        .await.unwrap();
+    let response = server.post("/api/group_chat_set_mention_policy").authorization_bearer(TOKEN)
+        .json(&json!({"request": {"roomId": room_id, "expectedMentionPolicyRev": (GENERATION+20).to_string(), "allowMemberMentions": true}}))
+        .await;
+    response.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(response.json::<Value>()["code"], "not_supported_in_team_mode");
 }
 
 struct RoomFixture {

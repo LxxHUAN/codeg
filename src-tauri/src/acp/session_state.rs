@@ -631,6 +631,8 @@ pub struct SessionState {
     /// Exposed on `to_snapshot()` so clients that reconnect after missing the
     /// live `AcpEvent::Error` can still surface the latest agent failure.
     pub last_error: Option<SessionLastError>,
+    /// Kept by room dispatch even when the failed adapter removes its connection.
+    pub(crate) group_chat_load_failure: Option<Arc<std::sync::OnceLock<String>>>,
 
     /// Single-fire signal that fires when `SessionStarted` applies (i.e.
     /// `external_id` transitioned from None → Some). `ConnectionManager::
@@ -1138,6 +1140,7 @@ impl SessionState {
             composer_mode_touched: false,
             selection_finalized: false,
             last_error: None,
+            group_chat_load_failure: None,
             session_started_tx: None,
             event_seq: 0,
             fork_started_seq: None,
@@ -2254,9 +2257,13 @@ impl SessionState {
                 // window asks.
                 self.async_task_activity_at = Some(Utc::now());
             }
+            AcpEvent::SessionLoadFailed { code, .. } => {
+                if let Some(failure) = &self.group_chat_load_failure {
+                    let _ = failure.set(code.clone());
+                }
+            }
             AcpEvent::ClaudeSdkMessage { .. }
             | AcpEvent::ConfigOptionRejected { .. }
-            | AcpEvent::SessionLoadFailed { .. }
             | AcpEvent::TurnRetrying { .. }
             | AcpEvent::NativeSessionTitle { .. }
             | AcpEvent::TranscriptRolledOver { .. }

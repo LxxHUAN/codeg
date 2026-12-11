@@ -130,6 +130,56 @@ pub struct GroupChatContinueRequest {
     pub expected_state_rev: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatMentionPolicy {
+    pub allow_member_mentions: bool,
+    pub max_mentions_per_post: i32,
+    pub max_mention_hops: i32,
+    pub max_member_triggers_per_round: i32,
+    pub max_member_triggers_per_run: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatMentionPolicySnapshot {
+    pub state_rev: String,
+    pub mention_policy_rev: String,
+    pub mention_enable_after_seq: String,
+    pub policy: GroupChatMentionPolicy,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatSetMentionPolicyRequest {
+    pub room_id: String,
+    pub expected_mention_policy_rev: String,
+    pub allow_member_mentions: bool,
+    pub max_mentions_per_post: Option<i32>,
+    pub max_mention_hops: Option<i32>,
+    pub max_member_triggers_per_round: Option<i32>,
+    pub max_member_triggers_per_run: Option<i32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatMentionRejection {
+    pub target_member_id: Option<String>,
+    pub code: String,
+    pub http_status: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatMentionRelay {
+    pub source_message_id: String,
+    pub source_seq: String,
+    pub source_member_id: String,
+    pub source_member_name: String,
+    pub hop_depth: i64,
+    pub max_hops: i32,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatListMessagesRequest {
@@ -166,6 +216,10 @@ pub struct GroupChatDelivery {
     pub context_through_seq: Option<String>,
     pub trigger_seq: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mention_source_message_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mention_free_summary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub connection_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking_prompts: Option<serde_json::Value>,
@@ -195,6 +249,12 @@ pub struct GroupChatTimelineMessage {
     pub client_message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mention_relay: Option<GroupChatMentionRelay>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mention_rejections: Vec<GroupChatMentionRejection>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mention_deliveries: Vec<GroupChatDelivery>,
     pub created_at: String,
     pub published_at: Option<String>,
 }
@@ -220,6 +280,8 @@ pub struct GroupChatTimelinePage {
     pub last_public_seq: String,
     pub state_rev: String,
     pub binding_rev: String,
+    pub mention_policy: GroupChatMentionPolicySnapshot,
+    pub member_mentions_available: bool,
     pub control_state: Option<GroupChatTimelineControl>,
     pub legacy_history_ref: Option<serde_json::Value>,
     pub shared_directory: bool,

@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -10,10 +11,16 @@ import {
 } from "react"
 import { useTranslations } from "next-intl"
 import { BookOpen, FolderOpen } from "lucide-react"
+import { toast } from "sonner"
 import { WorkBuddyDesktopRequiredBanner } from "@/components/chat/workbuddy-desktop-required-banner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { groupChatContinueRound, groupChatSend } from "@/lib/api"
+import {
+  groupChatCollect,
+  groupChatContinueRound,
+  groupChatRequestSummary,
+  groupChatSend,
+} from "@/lib/api"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
 import { blockingPrompts } from "@/lib/blocking-prompts"
 import {
@@ -39,6 +46,11 @@ import { CollabWikiPanel } from "./collab-wiki-panel"
 import { GroupChatComposer } from "./group-chat-composer"
 import { GroupChatDelegationReconnect } from "./group-chat-delegation-reconnect"
 import { localizeGroupChatBindingError } from "./group-chat-binding-errors"
+import {
+  GroupChatMentionControls,
+  GroupChatMentionLimitsDialog,
+  useGroupChatMentionPolicy,
+} from "./group-chat-mention-controls"
 import { GroupChatMemberPrompts } from "./group-chat-member-prompts"
 import {
   GroupChatRunControls,
@@ -136,10 +148,21 @@ export function GroupChatWorkspace({
     cacheEpoch,
     items,
     snapshot,
+    mentionReceipts,
     error: timelineError,
     refresh,
   } = useGroupChatTimeline(room.id, bindingRev, refreshRoomList)
   const cacheKey = `${bindingRev}:${cacheEpoch}`
+  const mentionPolicy = useGroupChatMentionPolicy(
+    room.id,
+    cacheKey,
+    snapshot,
+    refresh
+  )
+  const [mentionDialogOpen, setMentionDialogOpen] = useState(false)
+  const [continuing, setContinuing] = useState<string | null>(null)
+  const [mentionActionBusy, setMentionActionBusy] = useState(false)
+  const mentionActionLock = useRef(false)
   const run = snapshot?.controlState ?? null
   const runId = run?.runId
   const stateRev = snapshot?.stateRev
@@ -201,6 +224,98 @@ export function GroupChatWorkspace({
     run?.deliveries ??
     (receiptResult?.runId === runId ? receiptResult?.deliveries : undefined) ??
     NO_DELIVERIES
+
+  async function performMentionAction(
+    action: () => Promise<unknown>,
+    budgetError: "roundsExhausted" | "roomLimit" = "roomLimit"
+  ) {
+    if (mentionActionLock.current) return
+    if (getTransport() !== scope.transport) return
+    mentionActionLock.current = true
+    setMentionActionBusy(true)
+    try {
+      await action()
+    } catch (cause) {
+      setContinuing(null)
+      toast.error(
+        extractAppCommandError(cause)?.code === "room_budget_exhausted"
+          ? t(`GroupChat.memberMentions.${budgetError}`)
+          : toErrorMessage(cause)
+      )
+    } finally {
+      mentionActionLock.current = false
+      setMentionActionBusy(false)
+      refresh()
+    }
+  }
+
+  function sendNextRound(previousRunId: string, expectedStateRev: string) {
+    return groupChatContinueRound({
+      roomId: room.id,
+      clientMessageId: randomUUID(),
+      text: t("GroupChat.memberMentions.continuePrompt"),
+      expectedBindingRev: bindingRev,
+      previousRunId,
+      expectedStateRev,
+      blind: false,
+    })
+  }
+
+  const finishContinuation = useEffectEvent(
+    (nextRunId: string, revision: string, proceed: boolean) => {
+      setContinuing(null)
+      if (proceed)
+        void performMentionAction(
+          () => sendNextRound(nextRunId, revision),
+          "roundsExhausted"
+        )
+    }
+  )
+  useEffect(() => {
+    if (!continuing || !run || !stateRev || mentionActionBusy) return
+    const proceed = run.runId === continuing && !deleting && !rebinding
+    if (proceed && isGroupChatRunOpen(run)) return
+    let current = true
+    queueMicrotask(() => {
+      if (current) finishContinuation(run.runId, stateRev, proceed)
+    })
+    return () => {
+      current = false
+    }
+  }, [continuing, deleting, mentionActionBusy, rebinding, run, stateRev])
+
+  function continueAfterMention() {
+    if (!run || !stateRev || mentionActionLock.current || continuing) return
+    if (isGroupChatRunOpen(run)) {
+      setContinuing(run.runId)
+      if (run.state === "active")
+        void performMentionAction(() =>
+          groupChatCollect({
+            roomId: room.id,
+            runId: run.runId,
+            generation: run.generation,
+            requestId: randomUUID(),
+          })
+        )
+    } else {
+      void performMentionAction(
+        () => sendNextRound(run.runId, stateRev),
+        "roundsExhausted"
+      )
+    }
+  }
+
+  function summarizeAfterMention() {
+    if (!run) return
+    void performMentionAction(() =>
+      groupChatRequestSummary({
+        roomId: room.id,
+        runId: run.runId,
+        generation: run.generation,
+        requestId: randomUUID(),
+      })
+    )
+  }
   const statuses = useMemo(() => {
     const statuses = new Map<string, MemberStatus>()
     for (const receipt of deliveries) {
@@ -220,6 +335,18 @@ export function GroupChatWorkspace({
         (item.kind === "chat" || item.kind === "summary")
       ) {
         statuses.set(item.memberId, "completed")
+      }
+    }
+    if (isGroupChatRunOpen(run)) {
+      for (const receipt of deliveries) {
+        if (!receipt.mentionSourceMessageId) continue
+        const status = statusOf(receipt)
+        if (
+          status === "running" ||
+          (status === "queued" &&
+            statuses.get(receipt.targetMemberId) !== "running")
+        )
+          statuses.set(receipt.targetMemberId, status)
       }
     }
     return statuses
@@ -399,6 +526,14 @@ export function GroupChatWorkspace({
   const roster = [room.lead, ...room.members]
   const showPrompts =
     !deleting && !rebinding && !blindPrivate && isGroupChatRunOpen(run)
+  const mentionControls =
+    room.mode === "group" ? (
+      <GroupChatMentionControls
+        control={mentionPolicy}
+        disabled={deleting || rebinding}
+        openSettings={() => setMentionDialogOpen(true)}
+      />
+    ) : null
 
   return (
     <div className="relative flex min-w-0 flex-1">
@@ -434,6 +569,7 @@ export function GroupChatWorkspace({
               run={run}
               refresh={refresh}
             />
+            {mentionControls}
             <Button
               size="sm"
               variant="ghost"
@@ -510,6 +646,23 @@ export function GroupChatWorkspace({
           lastPublicSeq={snapshot?.lastPublicSeq}
           items={items}
           deliveries={deliveries}
+          mentionReceipts={mentionReceipts}
+          mentionActions={
+            room.mode === "group" &&
+            run &&
+            !blindPrivate &&
+            !deleting &&
+            !rebinding
+              ? {
+                  runId: run.runId,
+                  continueRound: continueAfterMention,
+                  summarize: summarizeAfterMention,
+                  busy: mentionActionBusy || continuing != null,
+                  canSummarize:
+                    run.state !== "collecting" && run.state !== "stopping",
+                }
+              : undefined
+          }
           legacy={snapshot?.legacyHistoryRef ?? null}
           pending={localPendingTurn}
           selected={selected}
@@ -638,6 +791,7 @@ export function GroupChatWorkspace({
           onTab={setTab}
           savingRoom={view?.saving === true}
           onSaveRoom={onSaveRoom}
+          mentionSettings={mentionControls}
           onOpenProjectFolder={
             deleting ? undefined : () => setProjectFolderOpen(true)
           }
@@ -649,6 +803,13 @@ export function GroupChatWorkspace({
           busy={rebinding}
           onClose={() => setProjectFolderOpen(false)}
           onRebind={onRebindRoom}
+        />
+      )}
+      {room.mode === "group" && mentionDialogOpen && (
+        <GroupChatMentionLimitsDialog
+          key={cacheKey}
+          control={mentionPolicy}
+          onClose={() => setMentionDialogOpen(false)}
         />
       )}
     </div>

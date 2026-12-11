@@ -2202,6 +2202,8 @@ pub fn build_router_with_srn(
             "/group_chat_continue_round",
             post(handlers::group_chat::group_chat_continue_round),
         )
+        .route("/group_chat_set_mention_policy", post(handlers::group_chat::group_chat_set_mention_policy))
+        .route("/group_chat_request_summary", post(handlers::group_chat::group_chat_request_summary))
         .route(
             "/group_chat_get_delivery_receipts",
             post(handlers::group_chat::group_chat_get_delivery_receipts),

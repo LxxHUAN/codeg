@@ -10,6 +10,7 @@ import {
   useState,
 } from "react"
 import { useTranslations } from "next-intl"
+import { toast } from "sonner"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { MessageListView } from "@/components/message/message-list-view"
 import { SubAgentSessionDialog } from "@/components/message/sub-agent-session-dialog"
@@ -42,6 +43,39 @@ import { RoundChainStrip } from "./round-chain-strip"
 
 const PROGRESS_WINDOW_MS = 8_000
 const EMPTY_PREVIEWS: ReadonlyMap<string, GroupChatPreview | null> = new Map()
+const NO_MENTION_RECEIPTS: ReadonlyMap<string, GroupChatDeliveryReceipt> =
+  new Map()
+const mentionReasonKeys = {
+  mention_disabled: "disabled",
+  not_supported_in_team_mode: "disabled",
+  mention_duplicate: "duplicate",
+  mention_invalid_target: "invalidTarget",
+  mention_pair_used: "pairUsed",
+  mention_cycle: "cycle",
+  mention_hop_limit: "hopLimit",
+  mention_post_limit: "postLimit",
+  mention_round_limit: "roundLimit",
+  mention_run_limit: "runLimit",
+  mention_lead_already_requested: "leadUsed",
+  room_budget_exhausted: "roomLimit",
+} as const
+
+function mentionReason(code: string) {
+  return mentionReasonKeys[code as keyof typeof mentionReasonKeys] ?? "blocked"
+}
+
+function mentionCancellationLabel(receipt: GroupChatDeliveryReceipt) {
+  if (receipt.mentionFreeSummary) return "summaryCanceled"
+  return receipt.status === "canceled_policy" ? "canceled" : "stopped"
+}
+
+type MentionActions = {
+  runId: string
+  continueRound: () => void
+  summarize: () => void
+  canSummarize: boolean
+  busy: boolean
+}
 
 export interface LocalPendingTurn {
   clientMessageId: string
@@ -76,6 +110,10 @@ function canGroupProgress(previous: GroupChatMessage, next: GroupChatMessage) {
   return (
     previous.kind === "progress" &&
     next.kind === "progress" &&
+    !previous.mentionRejections?.length &&
+    !next.mentionRejections?.length &&
+    !previous.mentionDeliveries?.length &&
+    !next.mentionDeliveries?.length &&
     previous.memberId != null &&
     previous.memberId === next.memberId &&
     previous.runId === next.runId &&
@@ -98,6 +136,8 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   lastPublicSeq,
   items,
   deliveries,
+  mentionReceipts = NO_MENTION_RECEIPTS,
+  mentionActions,
   legacy,
   pending,
   selected,
@@ -112,6 +152,8 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   lastPublicSeq?: string
   items: readonly GroupChatMessage[]
   deliveries: readonly GroupChatDeliveryReceipt[]
+  mentionReceipts?: ReadonlyMap<string, GroupChatDeliveryReceipt>
+  mentionActions?: MentionActions
   legacy: GroupChatLegacyHistoryRef | null
   pending: LocalPendingTurn | null
   selected: string | null
@@ -121,6 +163,7 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   onSelectWikiFile: (path: string) => void
 }) {
   const t = useTranslations()
+  const mt = useTranslations("GroupChat.memberMentions")
   const { items: suggestions, onResolved } = useTodoSuggestions(
     todoEnabled === true,
     { roomId: room.id },
@@ -196,6 +239,55 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   } | null>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const isAtEnd = useRef(true)
+  const notices = useRef<{
+    cacheKey: string
+    seenSeq: bigint
+    canceled: Set<string>
+  } | null>(null)
+  useEffect(() => {
+    if (document.hidden || !lastPublicSeq) return
+    const canceled = [...mentionReceipts.values()].filter(
+      (receipt) =>
+        receipt.status === "canceled_policy" || receipt.status === "canceled"
+    )
+    const current = notices.current
+    if (!current || current.cacheKey !== cacheKey) {
+      notices.current = {
+        cacheKey,
+        seenSeq: BigInt(lastPublicSeq),
+        canceled: new Set(canceled.map((receipt) => receipt.receiptId)),
+      }
+      return
+    }
+    for (const item of items) {
+      const seq = BigInt(item.seq)
+      if (seq <= current.seenSeq) continue
+      current.seenSeq = seq
+      const reason = item.mentionRejections?.[0]
+      if (reason)
+        toast.warning(mt(mentionReason(reason.code)), { id: item.messageId })
+    }
+    for (const receipt of canceled) {
+      if (!current.canceled.has(receipt.receiptId)) {
+        current.canceled.add(receipt.receiptId)
+        toast.info(mt(mentionCancellationLabel(receipt)), {
+          id: receipt.receiptId,
+        })
+      }
+    }
+  }, [cacheKey, items, lastPublicSeq, mentionReceipts, mt])
+  const jumpToSource = useCallback((seq: string) => {
+    if (!/^\d+$/.test(seq)) return
+    const source = viewport.current?.querySelector<HTMLElement>(
+      `[data-seq="${seq}"]`
+    )
+    if (!source) return
+    const group = source.closest("details")
+    if (group) group.open = true
+    isAtEnd.current = false
+    source.focus({ preventScroll: true })
+    source.scrollIntoView?.({ block: "center" })
+  }, [])
   const publicTurnKeys = useMemo(
     () => new Set(items.map(messageTurnKey).filter((key) => key !== null)),
     [items]
@@ -286,6 +378,13 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
         room={room}
         selected={selected}
         onOpenSession={openSession}
+        onJumpToSource={jumpToSource}
+        mentionReceipts={
+          message.mentionDeliveries ? mentionReceipts : undefined
+        }
+        mentionActions={
+          message.runId === mentionActions?.runId ? mentionActions : undefined
+        }
         canAddTodo={canAddTodo}
         suggestion={
           messageTurnKey(message) == null
@@ -328,6 +427,9 @@ export const GroupChatTimeline = memo(function GroupChatTimeline({
   }, [
     canAddTodo,
     entries,
+    jumpToSource,
+    mentionActions,
+    mentionReceipts,
     onResolved,
     openSession,
     room,
@@ -425,6 +527,9 @@ const MessageBubble = memo(function MessageBubble({
   room,
   selected,
   onOpenSession,
+  onJumpToSource,
+  mentionReceipts,
+  mentionActions,
   canAddTodo,
   suggestion,
   onResolveSuggestion,
@@ -432,11 +537,15 @@ const MessageBubble = memo(function MessageBubble({
   room: GroupChatRoom
   selected: string | null
   onOpenSession: (message: GroupChatMessage) => void
+  onJumpToSource?: (seq: string) => void
+  mentionReceipts?: ReadonlyMap<string, GroupChatDeliveryReceipt>
+  mentionActions?: MentionActions
   canAddTodo?: boolean
   suggestion?: TodoSuggestion
   onResolveSuggestion?: (suggestion: TodoSuggestion) => void
 }) {
   const t = useTranslations("GroupChat")
+  const mt = useTranslations("GroupChat.memberMentions")
   const article = useRef<HTMLElement>(null)
   const streaming = preview != null
   const sender = message?.memberId ?? preview?.memberId
@@ -453,6 +562,7 @@ const MessageBubble = memo(function MessageBubble({
   const body = message?.bodyMd ?? preview?.bodyMd ?? pending?.text ?? ""
   const showTeamSections =
     room.mode === "team" && sender === room.lead.id && !streaming
+  const relay = message?.mentionRelay
 
   // Measure the same DOM node which will receive the durable message. Keep its
   // largest preview height through finalization, including width reflow.
@@ -475,6 +585,7 @@ const MessageBubble = memo(function MessageBubble({
   return (
     <article
       ref={article}
+      tabIndex={message ? -1 : undefined}
       data-seq={message?.seq}
       data-preview={streaming || undefined}
       data-member-highlighted={
@@ -492,12 +603,25 @@ const MessageBubble = memo(function MessageBubble({
       )}
     >
       {!isUser && (
-        <header className="mb-1 flex items-center gap-2 text-xs">
+        <header className="mb-1 flex flex-wrap items-center gap-2 text-xs">
           <strong>{senderName}</strong>
           {kind !== "chat" && (
             <span className="rounded-full bg-muted px-2 py-0.5">
               {t(`messageKind.${kind}`)}
             </span>
+          )}
+          {relay && (
+            <button
+              type="button"
+              className="rounded-full bg-muted px-2 py-0.5 text-muted-foreground hover:text-foreground"
+              onClick={() => onJumpToSource?.(relay.sourceSeq)}
+            >
+              {mt("relay", {
+                name: relay.sourceMemberName,
+                hop: relay.hopDepth,
+                max: relay.maxHops,
+              })}
+            </button>
           )}
           {message?.sourceConversationId != null && (
             <Button
@@ -528,6 +652,16 @@ const MessageBubble = memo(function MessageBubble({
           {body}
         </MessageResponse>
       )}
+      {message &&
+      (message.mentionDeliveries?.length ||
+        message.mentionRejections?.length) ? (
+        <MentionFeedback
+          message={message}
+          room={room}
+          updates={mentionReceipts}
+          actions={mentionActions}
+        />
+      ) : null}
       {message?.visibility === "public" &&
         suggestion &&
         onResolveSuggestion && (
@@ -556,6 +690,88 @@ const MessageBubble = memo(function MessageBubble({
     </article>
   )
 })
+
+function MentionFeedback({
+  message,
+  room,
+  updates,
+  actions,
+}: {
+  message: GroupChatMessage
+  room: GroupChatRoom
+  updates?: ReadonlyMap<string, GroupChatDeliveryReceipt>
+  actions?: MentionActions
+}) {
+  const t = useTranslations("GroupChat.memberMentions")
+  const name = (memberId: string) =>
+    (memberId === room.lead.id
+      ? room.lead.name
+      : room.members.find((member) => member.id === memberId)?.name) ?? memberId
+  const receipts = (message.mentionDeliveries ?? []).map(
+    (receipt) => updates?.get(receipt.receiptId) ?? receipt
+  )
+  const failed = receipts.some(
+    ({ status }) =>
+      !["queued", "reserved", "sending", "running", "completed"].includes(
+        status
+      )
+  )
+  return (
+    <div className="mt-2 border-t pt-2 text-xs text-muted-foreground">
+      <ul className="space-y-1">
+        {receipts.map((receipt) => {
+          const status = receipt.status
+          const label =
+            status === "canceled_policy" || status === "canceled"
+              ? mentionCancellationLabel(receipt)
+              : status === "queued" || status === "reserved"
+                ? "queued"
+                : status === "sending" || status === "running"
+                  ? "delivering"
+                  : status === "completed"
+                    ? "delivered"
+                    : status === "delivery_unknown"
+                      ? "unknown"
+                      : "blocked"
+          return (
+            <li key={receipt.receiptId}>
+              @{name(receipt.targetMemberId)} · {t(label)}
+            </li>
+          )
+        })}
+        {message.mentionRejections?.map((rejection, index) => (
+          <li key={`${rejection.code}:${index}`}>
+            {rejection.targetMemberId &&
+              `@${name(rejection.targetMemberId)} · `}
+            {t(mentionReason(rejection.code))}
+          </li>
+        ))}
+      </ul>
+      {actions && (failed || Boolean(message.mentionRejections?.length)) && (
+        <div className="mt-2 flex flex-wrap gap-1">
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={actions.busy}
+            onClick={actions.continueRound}
+          >
+            {t("continue")}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={actions.busy || !actions.canSummarize}
+            onClick={actions.summarize}
+          >
+            {t("summarize")}
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
 
 function TeamMessageBody({
   room,

@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool as StdAtomicBool, AtomicU32, AtomicU8, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -38,6 +38,10 @@ const FOLLOW_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_LEASE_BACKOFF: Duration = Duration::from_secs(5);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const DELIVERY_UNKNOWN_GRACE: Duration = Duration::from_secs(30);
+const ACK_OPEN: u8 = 0;
+const ACK_CONFIRMED: u8 = 1;
+const ACK_ISOLATING: u8 = 2;
+const MEMBER_SESSION_READY_TIMEOUT: Duration = Duration::from_secs(62);
 const TRANSCRIPT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_LIMIT: usize = 16 * 1024;
 const ENTRY_LIMIT: usize = 1024;
@@ -172,7 +176,7 @@ async fn run_worker(
                 let (id, result) = result
                     .map_err(|error| AppCommandError::task_execution_failed(error.to_string()))?;
                 match result {
-                    Err(error) if error.code == AppErrorCode::WorkspaceLeaseConflict => {
+                    Err(error) if matches!(error.code, AppErrorCode::WorkspaceLeaseConflict | AppErrorCode::SessionBusy | AppErrorCode::TurnInProgress) => {
                         let delay = lease_retries.get(&id).map_or(FOLLOW_INTERVAL, |(_, delay)| {
                             (*delay * 2).min(MAX_LEASE_BACKOFF)
                         });
@@ -227,18 +231,21 @@ async fn reconcile_delivery(
         };
         Some(lock)
     };
-    if let Some(lease_id) = receipt.lease_ref {
-        if leases::Entity::find_by_id(lease_id)
+    let lease_active = if let Some(lease_id) = receipt.lease_ref {
+        leases::Entity::find_by_id(lease_id)
             .one(&runtime.conn)
             .await
             .map_err(db)?
             .is_some_and(|lease| lease.released_at.is_none())
-        {
-            return Ok(());
-        }
+    } else {
+        false
+    };
+    let retained = lease_active && !local && receipt.origin == "member_mention" && receipt.status != "reserved";
+    if lease_active && !retained {
+        return Ok(());
     }
-    // Only probe the transcript after the execution lease ended. A native
-    // echo proves receipt, never completion, and a missing echo is inconclusive.
+    // The previous host is gone or the execution lease ended. A native echo
+    // can prove receipt in either case, but cannot establish safe release.
     let proven_binding = if receipt.confirmed_at.is_none() && receipt.status != "reserved" {
         transcript_confirmation(&runtime.conn, receipt).await?
     } else {
@@ -252,6 +259,7 @@ async fn reconcile_delivery(
         ("reserved", _) if local => ("not_sent", "turn_not_started"),
         ("reserved", _) => ("queued", "owner_released_before_handoff"),
         // An echo advances the cursor but does not establish a final result.
+        _ if retained => ("delivery_unknown", "execution_isolation_unconfirmed"),
         _ if local => ("delivery_unknown", "execution_exited"),
         _ => ("delivery_unknown", "owner_released_after_attempt"),
     };
@@ -261,8 +269,8 @@ async fn reconcile_delivery(
                confirmed_at=COALESCE(confirmed_at, ?), expires_at=NULL,
                attempt_epoch=attempt_epoch+1, updated_at=?
              WHERE receipt_id=? AND attempt_epoch=? AND status=? AND reason_code IS ?
-               AND NOT EXISTS (SELECT 1 FROM delegation_workspace_lease
-                               WHERE lease_id=lease_ref AND released_at IS NULL)",
+               AND (? OR NOT EXISTS (SELECT 1 FROM delegation_workspace_lease
+                               WHERE lease_id=lease_ref AND released_at IS NULL))",
             [
                 status.into(),
                 reason.into(),
@@ -273,6 +281,7 @@ async fn reconcile_delivery(
                 receipt.attempt_epoch.into(),
                 receipt.status.as_str().into(),
                 receipt.reason_code.as_deref().into(),
+                retained.into(),
             ],
         ))
         .await
@@ -361,10 +370,18 @@ async fn reserve(
     let admission = ledger
         .prepare_foreground(PathBuf::from(&folder.path), Some(&d.room_id))
         .await?;
+    let _gate = if d.origin == "member_mention" {
+        Some(mention::lock_handoff(&runtime.data_dir, &d.room_id).await?)
+    } else {
+        None
+    };
     let tx = room_run::begin_write(&runtime.conn, &d.room_id).await?;
     let room = active(&tx, &d.room_id).await?;
     let run = load_run(&tx, &d.room_id, &d.run_id).await?;
     if room.binding_rev != d.binding_rev || !dispatch_open(&run) {
+        return Ok(None);
+    }
+    if !mention::delivery_permitted(&room, &run, d) {
         return Ok(None);
     }
     if matches!(run.blind_state.as_str(), "private" | "void") {
@@ -388,7 +405,7 @@ async fn reserve(
         return Ok(None);
     }
     let cap = crate::acp::delegation::workspace_lease::timeline_capacity(&tx).await?;
-    let occupied = delivery_query(&d.room_id, &d.run_id)
+    let occupied_rows = delivery_query(&d.room_id, &d.run_id)
         .filter(
             sea_orm::Condition::any()
                 .add(receipts::Column::Status.is_in(["reserved", "sending", "running"]))
@@ -397,8 +414,14 @@ async fn reserve(
                         .add(receipts::Column::Status.eq("delivery_unknown"))
                         .add(receipts::Column::ReasonCode.is_in(UNCONFIRMED_DELIVERY)),
                 ),
-        )
-        .count(&tx)
+        );
+    if d.origin == "member_mention" && occupied_rows.clone()
+        .filter(receipts::Column::TargetMemberId.eq(&d.target_member_id))
+        .one(&tx).await.map_err(db)?.is_some()
+    {
+        return Ok(None);
+    }
+    let occupied = occupied_rows.count(&tx)
         .await
         .map_err(db)?;
     if occupied >= u64::from(cap) {
@@ -441,6 +464,7 @@ async fn reserve(
     let reserved = receipts::Entity::find().from_raw_sql(sql(
         "UPDATE room_delivery_receipt SET status='reserved', owner_instance=?, binding_id=?,
            session_epoch=?, lease_ref=?, lease_fence=?, reason_code=NULL, expires_at=NULL,
+           turn_grant_hash=NULL, turn_granted_at=NULL, turn_granted_policy_rev=NULL,
            attempt_epoch=attempt_epoch+1, updated_at=?
          WHERE receipt_id=? AND attempt_epoch=? AND status='queued' RETURNING *",
         [ledger.owner_id.as_str().into(), binding.binding_id.as_str().into(), binding.session_epoch.into(),
@@ -601,6 +625,12 @@ async fn drive(runtime: &GroupChatRuntime, mut d: receipts::Model) -> Result<(),
             };
         }
         if !released || still_leased {
+            if d.origin == "member_mention" {
+                return Err(AppCommandError::new(
+                    AppErrorCode::WorkspaceLeaseConflict,
+                    "The member's previous execution is awaiting reconciliation",
+                ));
+            }
             return set_outcome(runtime, &d, "not_sent", Some("delivery_unknown")).await;
         }
         authority::retire_member(&runtime.conn, &binding).await?;
@@ -611,6 +641,10 @@ async fn drive(runtime: &GroupChatRuntime, mut d: receipts::Model) -> Result<(),
         Err(error) if error.code == AppErrorCode::WorkspaceLeaseConflict => Err(error),
         Err(error) => {
             let reason = error_code(&error);
+            if d.origin == "member_mention" && matches!(error.code, AppErrorCode::SessionBusy | AppErrorCode::TurnInProgress) {
+                set_outcome(runtime, &d, "queued", reason.as_deref()).await?;
+                return Err(error);
+            }
             let status = match error.code {
                 AppErrorCode::ParentAtCapacity => "queued",
                 AppErrorCode::RoomStopping | AppErrorCode::RoomDeleting => "canceled",
@@ -681,7 +715,7 @@ async fn launch(
             .clone()
             .ok_or_else(|| invalid("Group chat turn key missing"))?,
         preview_clock: Mutex::new(None),
-        posts_closed: AtomicBool::new(false),
+        posts_closed: DeliveryGates::new(false),
         last_activity_at: Mutex::new(None),
         pending_final: Mutex::new(None),
         lease: Mutex::new(None),
@@ -736,8 +770,16 @@ async fn launch(
         }
         None => None,
     };
-    let conn = match existing {
-        Some(conn) => conn,
+    let mention_delivery = d.origin == "member_mention";
+    let (conn, load_failure, spawned_here) = match existing {
+        Some(conn) => {
+            let failure = if let Some(state) = runtime.manager.get_state(&conn).await {
+                state.read().await.group_chat_load_failure.clone()
+            } else {
+                None
+            };
+            (conn, failure, false)
+        }
         None => {
             acp_commands::verify_agent_installed(agent_type)
                 .await
@@ -766,15 +808,34 @@ async fn launch(
             )
             .await
             .map_err(acp_error)?;
-            result.bound.map_err(acp_error)?;
-            result.connection_id
+            if let Err(error) = result.bound {
+                return Err(session_admission_error(error, mention_delivery, result.group_chat_load_failure.as_deref()));
+            }
+            (result.connection_id, result.group_chat_load_failure, !result.reused)
         }
     };
+    let ready_timeout = if mention_delivery { MEMBER_SESSION_READY_TIMEOUT } else { Duration::from_secs(30) };
     if let Err(error) = runtime
         .manager
-        .wait_for_session_options(&conn, Duration::from_secs(30))
+        .wait_for_session_options(&conn, ready_timeout)
         .await
     {
+        if mention_delivery {
+            let error = session_admission_error(error, true, load_failure.as_deref());
+            if error.code == AppErrorCode::SessionBusy && spawned_here {
+                // Establishment has not sent a prompt. Tear it down if it
+                // is still warming up, and keep the original member binding.
+                let idle = if let Some(state) = runtime.manager.get_state(&conn).await {
+                    !state.read().await.turn_in_flight
+                } else {
+                    false
+                };
+                if idle {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), runtime.manager.disconnect_and_wait(&conn)).await;
+                }
+            }
+            return Err(error);
+        }
         if runtime.manager.get_state(&conn).await.is_none() && binding.session_epoch > 0 {
             authority::retire_member(&runtime.conn, binding).await?;
             return Err(AppCommandError::new(
@@ -791,6 +852,9 @@ async fn launch(
             .await
             .map_err(acp_error)?,
     );
+    if mention_delivery {
+        lease.retain_if_unconfirmed();
+    }
     let message_id = d
         .source_message_id
         .as_ref()
@@ -891,8 +955,10 @@ async fn launch(
                     }
                 }
             }
+        } else if d.origin == "user_summary" || d.origin == "member_mention" && d.pair_low.is_none() {
+            brief.push_str("Summarize the public discussion, decisions and open issues. Finish this turn with the summary.");
         } else {
-            brief.push_str("Answer the user directly as your assigned role. Do not delegate or route mentions.");
+            brief.push_str("Answer as your assigned role. Do not start delegated tasks.");
         }
         if binding.session_epoch > 1 {
             brief.push_str("\nThis is a new session. Use the public history already supplied to resume work. Do not repeat an earlier request without confirmation.");
@@ -924,13 +990,17 @@ async fn launch(
         }
         append_group_chat_context(&mut suffix, &turn_context);
     }
+    if d.origin == "user_summary" || d.origin == "member_mention" && d.pair_low.is_none() {
+        append_group_chat_context(&mut suffix, "Provide the requested room summary now. Use the public history and do not start more work.");
+    }
     if let Some(frame) = render_operation_frame(&d.receipt_id) {
         suffix.push(PromptInputBlock::Text { text: frame });
     }
     let owner = ExecutionIdentity::capture(std::process::id())?
         .ok_or_else(|| AppCommandError::io_error("Could not identify the host process"))?;
-    let allow_posts =
-        hook.preview_allowed && runtime.manager.group_chat_post_supported(&conn).await;
+    let summary_only = d.origin == "user_summary" || d.origin == "member_mention" && d.pair_low.is_none();
+    let allow_posts = !summary_only && hook.preview_allowed
+        && runtime.manager.group_chat_post_supported(&conn).await;
     let tx = hook.fence("reserved").await?;
     if allow_posts {
         hook.grant_post(&tx, &mut suffix).await?;
@@ -976,9 +1046,25 @@ async fn launch(
 }
 
 fn acp_error(error: crate::acp::error::AcpError) -> AppCommandError {
+    if matches!(error, crate::acp::error::AcpError::TurnInProgress) {
+        return AppCommandError::new(AppErrorCode::TurnInProgress, error.to_string());
+    }
     error
         .command_error()
         .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
+}
+
+fn session_admission_error(
+    error: crate::acp::error::AcpError,
+    member_mention: bool,
+    load_failure: Option<&OnceLock<String>>,
+) -> AppCommandError {
+    if member_mention && (load_failure.and_then(OnceLock::get).is_some_and(|code| code == "session_busy")
+        || matches!(error, crate::acp::error::AcpError::ProbeTimedOut))
+    {
+        return AppCommandError::new(AppErrorCode::SessionBusy, "The target member session is temporarily unavailable");
+    }
+    acp_error(error)
 }
 
 fn error_code(error: &AppCommandError) -> Option<String> {
@@ -1011,6 +1097,8 @@ async fn monitor(
         };
         if row.attempt_epoch != initial.attempt_epoch
             || row.run_id != initial.run_id
+            || row.lease_ref != initial.lease_ref
+            || row.lease_fence != initial.lease_fence
             || row.status == "queued"
         {
             return Ok(());
@@ -1054,6 +1142,9 @@ async fn monitor(
             && (!connection_open || stop_overdue || unknown_overdue)
             && Instant::now() >= next_teardown
         {
+            let isolate_on_ack_timeout = connection_open
+                && !stop_overdue
+                && row.reason_code.as_deref() == Some("ack_timeout");
             if connection_open && !stop_overdue {
                 let still_unknown = receipts::Entity::find_by_id(&row.receipt_id)
                     .one(&runtime.conn)
@@ -1062,6 +1153,8 @@ async fn monitor(
                     .is_some_and(|current| {
                         current.attempt_epoch == row.attempt_epoch
                             && current.run_id == row.run_id
+                            && current.lease_ref == row.lease_ref
+                            && current.lease_fence == row.lease_fence
                             && current.status == "delivery_unknown"
                             && pending_delivery(&current)
                     });
@@ -1070,12 +1163,27 @@ async fn monitor(
                 if !still_unknown || !still_idle {
                     continue;
                 }
+                if isolate_on_ack_timeout
+                    && transcript_confirmation(&runtime.conn, &row).await?.is_some()
+                {
+                    hook.confirm_received(Some(&row)).await?;
+                    unknown_since = None;
+                    continue;
+                }
+                // A wire acknowledgement may have arrived during the probe.
+                if unknown_since.is_some_and(|since| !hook.unknown_grace_elapsed(since)) {
+                    continue;
+                }
             }
             if hook.has_pending_final() {
                 return Ok(());
             }
             // TurnComplete can be projected before the native cancel response.
             // Only the owner's verified teardown may release an unconfirmed lease.
+            if isolate_on_ack_timeout && !hook.try_begin_ack_teardown() {
+                unknown_since = None;
+                continue;
+            }
             if matches!(
                 tokio::time::timeout(
                     Duration::from_secs(8),
@@ -1086,7 +1194,11 @@ async fn monitor(
                 // The connection can hand its captured final to the retry task
                 // while teardown waits for it to exit.
                 if !hook.has_pending_final() {
-                    release_after_teardown(runtime, &row).await?;
+                    if row.origin == "member_mention" {
+                        retain_uncertain_execution(runtime, &row).await?;
+                    } else {
+                        release_delivery_lease(&runtime.conn, &row).await?;
+                    }
                     wake(runtime.clone(), row.room_id, row.run_id);
                 }
                 return Ok(());
@@ -1160,11 +1272,11 @@ async fn collect_steering(
     true
 }
 
-async fn release_after_teardown(
-    runtime: &GroupChatRuntime,
+async fn release_delivery_lease(
+    conn: &impl ConnectionTrait,
     receipt: &receipts::Model,
 ) -> Result<(), AppCommandError> {
-    runtime.conn.execute(sql(
+    conn.execute(sql(
         "UPDATE delegation_workspace_lease SET released_at=?
          WHERE released_at IS NULL AND holder_kind='foreground' AND owner_instance=?
            AND lease_group_id=(
@@ -1177,6 +1289,35 @@ async fn release_after_teardown(
     Ok(())
 }
 
+async fn retain_uncertain_execution(
+    runtime: &GroupChatRuntime,
+    d: &receipts::Model,
+) -> Result<(), AppCommandError> {
+    let binding = transcript_confirmation(&runtime.conn, d).await?;
+    let tx = room_run::begin_write(&runtime.conn, &d.room_id).await?;
+    let changed = tx.execute(sql(
+        "UPDATE room_delivery_receipt SET status='delivery_unknown', reason_code='execution_isolation_unconfirmed',
+           expires_at=NULL, attempt_epoch=attempt_epoch+1, updated_at=?
+         WHERE receipt_id=? AND attempt_epoch=? AND lease_fence IS ?
+           AND (status IN ('sending','running')
+                OR (status='delivery_unknown' AND reason_code IN ('ack_timeout','response_unconfirmed')))",
+        [now().into(), d.receipt_id.as_str().into(), d.attempt_epoch.into(), d.lease_fence.into()],
+    )).await.map_err(db)?.rows_affected() != 0;
+    if changed {
+        if let Some(binding) = &binding {
+            advance_cursor(&tx, d, binding).await?;
+        }
+        room_run::bump(&tx, &d.room_id).await?;
+        room_run::settle_if_drained(&tx, &d.room_id, Some(&d.run_id)).await?;
+    }
+    tx.commit().await.map_err(db)?;
+    if changed {
+        crate::acp::delegation::listener::notify_tools_changed();
+        notify(&runtime.emitter, &d.room_id);
+    }
+    Ok(())
+}
+
 async fn mark_unconfirmed(
     runtime: &GroupChatRuntime,
     d: &receipts::Model,
@@ -1185,8 +1326,8 @@ async fn mark_unconfirmed(
     let tx = room_run::begin_write(&runtime.conn, &d.room_id).await?;
     let changed = tx.execute(sql(
         "UPDATE room_delivery_receipt SET status='delivery_unknown', reason_code='ack_timeout', updated_at=?
-         WHERE receipt_id=? AND attempt_epoch=? AND status='sending'",
-        [now().into(), d.receipt_id.as_str().into(), d.attempt_epoch.into()],
+         WHERE receipt_id=? AND attempt_epoch=? AND lease_fence IS ? AND status='sending'",
+        [now().into(), d.receipt_id.as_str().into(), d.attempt_epoch.into(), d.lease_fence.into()],
     )).await.map_err(db)?.rows_affected() != 0;
     let dispatch_changed = if changed {
         room_run::bump(&tx, &d.room_id).await?;
@@ -1318,6 +1459,32 @@ struct CapturedFinal {
     body: Option<String>,
 }
 
+struct DeliveryGates {
+    closed: StdAtomicBool,
+    ack_teardown_state: AtomicU8,
+}
+
+impl DeliveryGates {
+    fn new(closed: bool) -> Self {
+        Self {
+            closed: StdAtomicBool::new(closed),
+            ack_teardown_state: AtomicU8::new(ACK_OPEN),
+        }
+    }
+
+    fn load(&self, order: Ordering) -> bool {
+        self.closed.load(order)
+    }
+
+    fn swap(&self, closed: bool, order: Ordering) -> bool {
+        self.closed.swap(closed, order)
+    }
+}
+
+// The post tests import the posts_closed initializer from this module.
+#[cfg(test)]
+type AtomicBool = DeliveryGates;
+
 pub(crate) struct DeliveryHook {
     runtime: GroupChatRuntime,
     id: String,
@@ -1336,7 +1503,7 @@ pub(crate) struct DeliveryHook {
     web_visible: bool,
     pub(crate) turn_key: String,
     preview_clock: Mutex<Option<(Instant, u64)>>,
-    posts_closed: AtomicBool,
+    posts_closed: DeliveryGates,
     last_activity_at: Mutex<Option<tokio::time::Instant>>,
     pending_final: Mutex<Option<Arc<CapturedFinal>>>,
     lease: Mutex<Option<ForegroundLease>>,
@@ -1344,6 +1511,10 @@ pub(crate) struct DeliveryHook {
 }
 
 impl DeliveryHook {
+    pub(crate) fn is_member_mention(&self) -> bool {
+        self.origin == "member_mention"
+    }
+
     pub(crate) fn matches_attempt(&self, (id, epoch): (&str, i64)) -> bool {
         self.id == id && self.attempt == epoch
     }
@@ -1400,7 +1571,62 @@ impl DeliveryHook {
                 "The group chat member session changed",
             ));
         }
+        if self.origin == "member_mention" {
+            let d = receipts::Entity::find_by_id(&self.id).one(&tx).await.map_err(db)?
+                .ok_or_else(|| invalid("Missing member mention receipt"))?;
+            if !mention::delivery_permitted(&room, &run, &d) {
+                return Err(AppCommandError::new(AppErrorCode::MentionDisabled, "The member mention was revoked"));
+            }
+        }
         Ok(tx)
+    }
+
+    pub(crate) async fn prepare_mention_prompt(&self) -> Result<Option<(i64, String)>, AppCommandError> {
+        post::prepare_mention_prompt(&self.runtime.conn, &self.id).await
+    }
+
+    /// The caller prepares the transport request before taking this gate.
+    /// Once SQLite commits, the next operation is synchronous publication.
+    pub(crate) async fn handoff<T>(
+        &self,
+        offered_policy: Option<i64>,
+        publish: impl FnOnce(bool) -> T,
+    ) -> Result<T, AppCommandError> {
+        let gate = mention::lock_handoff(&self.runtime.data_dir, &self.room_id).await?;
+        let tx = self.fence("reserved").await?;
+        let granted = post::grant_current_policy(&tx, &self.id, offered_policy).await?;
+        let changed = tx.execute(sql(
+            "UPDATE room_delivery_receipt SET status='sending', expires_at=?, reason_code=NULL, updated_at=?
+             WHERE receipt_id=? AND attempt_epoch=? AND lease_fence IS ? AND status='reserved'",
+            [timestamp(chrono::Utc::now() + chrono::Duration::seconds(30)).into(), now().into(),
+             self.id.as_str().into(), self.attempt.into(), self.lease_fence.into()],
+        )).await.map_err(db)?;
+        if changed.rows_affected() != 1 {
+            return Err(AppCommandError::new(AppErrorCode::GroupChatSessionChanged, "The delivery reservation changed"));
+        }
+        room_run::bump(&tx, &self.room_id).await?;
+        tx.commit().await.map_err(db)?;
+        let published = publish(granted);
+        drop(gate);
+        crate::acp::delegation::listener::notify_tools_changed();
+        notify(&self.runtime.emitter, &self.room_id);
+        Ok(published)
+    }
+
+    fn claim_ack(&self) -> bool {
+        let state = &self.posts_closed.ack_teardown_state;
+        matches!(
+            state.compare_exchange(ACK_OPEN, ACK_CONFIRMED, Ordering::AcqRel, Ordering::Acquire),
+            Ok(_) | Err(ACK_CONFIRMED)
+        )
+    }
+
+    fn try_begin_ack_teardown(&self) -> bool {
+        let state = &self.posts_closed.ack_teardown_state;
+        matches!(
+            state.compare_exchange(ACK_OPEN, ACK_ISOLATING, Ordering::AcqRel, Ordering::Acquire),
+            Ok(_) | Err(ACK_ISOLATING)
+        )
     }
 
     pub(crate) fn note_output_activity(&self) {
@@ -1463,7 +1689,15 @@ impl DeliveryHook {
     }
 
     pub(crate) async fn release_finalized_lease(&self, mut lease: Option<ForegroundLease>) {
-        if let Some(lease) = &mut lease {
+        let mut confirmed = self.pending_final.lock().expect("delivery final reply").as_ref()
+            .is_some_and(|final_reply| !matches!(final_reply.reason, "auth_required" | "rejected"));
+        if self.is_member_mention() && !confirmed {
+            confirmed = receipts::Entity::find_by_id(&self.id)
+                .one(&self.runtime.conn).await.ok().flatten()
+                .is_some_and(|d| d.attempt_epoch == self.attempt && d.lease_fence == self.lease_fence
+                    && matches!(d.status.as_str(), "not_sent" | "rejected"));
+        }
+        if let Some(lease) = lease.as_mut().filter(|_| !self.is_member_mention() || confirmed) {
             lease.finish().await;
         }
         *self.pending_final.lock().expect("delivery final reply") = None;
@@ -1548,6 +1782,8 @@ impl DeliveryHook {
         let after_blind_deadline =
             d.status == "failed" && d.reason_code.as_deref() == Some("blind_deadline");
         if d.attempt_epoch != self.attempt
+            || d.lease_ref != self.lease_ref
+            || d.lease_fence != self.lease_fence
             || d.room_id != self.room_id
             || d.run_id != self.run_id
             || d.status == "queued"
@@ -1592,7 +1828,9 @@ impl DeliveryHook {
         if after_blind_deadline && !(complete && run.blind_state == "published") {
             return Ok(());
         }
-        let (status, reason_code) = if canceled {
+        let (status, reason_code) = if matches!(reason, "auth_required" | "rejected") {
+            ("delivery_unknown", Some("response_unconfirmed"))
+        } else if canceled {
             ("canceled", Some(reason))
         } else if complete {
             ("completed", None)
@@ -1602,7 +1840,6 @@ impl DeliveryHook {
             match reason {
                 "not_sent" => ("not_sent", Some(reason)),
                 "wire_rejected" => ("rejected", Some(reason)),
-                "auth_required" | "rejected" => ("delivery_unknown", Some("response_unconfirmed")),
                 _ => ("failed", Some(reason)),
             }
         };
@@ -1623,7 +1860,8 @@ impl DeliveryHook {
                         room: &room,
                         run: &run,
                         speaker,
-                        kind: if room.mode == GroupChatMode::Group && self.origin == "lead" {
+                        kind: if room.mode == GroupChatMode::Group && (matches!(self.origin.as_str(), "lead" | "user_summary")
+                            || self.origin == "member_mention" && d.pair_low.is_none()) {
                             "summary"
                         } else {
                             "chat"
@@ -1652,6 +1890,11 @@ impl DeliveryHook {
             [status.into(), reason_code.into(), now().into(), confirmed.then(now).into(),
              self.id.as_str().into(), self.attempt.into()],
         )).await.map_err(db)?;
+        if !after_blind_deadline && status != "delivery_unknown"
+            && d.lease_ref.is_some() && d.lease_fence.is_some()
+        {
+            release_delivery_lease(&tx, &d).await?;
+        }
         let dispatch_changed = if after_blind_deadline { false } else {
             crate::db::service::todo_service::dispatch::record_room_outcome_in(
                 &tx, &d, status, reason_code, confirmed,
@@ -1663,6 +1906,65 @@ impl DeliveryHook {
         notify(&self.runtime.emitter, &self.room_id);
         if dispatch_changed {
             crate::db::service::todo_service::dispatch::emit_room_outcome(&self.runtime, &d).await;
+        }
+        Ok(())
+    }
+
+    async fn confirm_received(
+        &self,
+        from_unknown: Option<&receipts::Model>,
+    ) -> Result<(), AppCommandError> {
+        use crate::db::service::todo_service::dispatch;
+        if !self.claim_ack() {
+            return Ok(());
+        }
+        let tx = room_run::begin_write(&self.runtime.conn, &self.room_id).await?;
+        let Some(d) = receipts::Entity::find_by_id(&self.id)
+            .one(&tx)
+            .await
+            .map_err(db)?
+        else {
+            return Ok(());
+        };
+        if d.attempt_epoch != self.attempt
+            || d.lease_ref != self.lease_ref
+            || d.lease_fence != self.lease_fence
+            || !(d.status == "sending"
+                || (d.status == "delivery_unknown" && d.reason_code.as_deref() == Some("ack_timeout")))
+            || from_unknown.is_some_and(|row| {
+                d.status != "delivery_unknown" || d.reason_code != row.reason_code
+            })
+        {
+            return Ok(());
+        }
+        let live = leases::Entity::find_by_id(self.lease_ref.unwrap_or_default())
+            .one(&tx)
+            .await
+            .map_err(db)?
+            .is_some_and(|l| l.released_at.is_none() && Some(l.fence) == self.lease_fence);
+        if !live {
+            return Ok(());
+        }
+        let confirmed_at = now();
+        let changed = tx.execute(sql(
+            "UPDATE room_delivery_receipt SET status='running', reason_code=NULL, expires_at=NULL,
+               confirmed_at=COALESCE(confirmed_at, ?), updated_at=?
+             WHERE receipt_id=? AND attempt_epoch=? AND lease_fence IS ? AND status=?",
+            [confirmed_at.as_str().into(), confirmed_at.as_str().into(), self.id.as_str().into(),
+             self.attempt.into(), self.lease_fence.into(), d.status.as_str().into()],
+        )).await.map_err(db)?.rows_affected() == 1;
+        if !changed {
+            return Ok(());
+        }
+        advance_cursor(&tx, &d, &self.binding).await?;
+        let dispatch_changed =
+            dispatch::record_room_outcome_in(&tx, &d, "running", None, true).await?;
+        room_run::bump(&tx, &self.room_id).await?;
+        tx.commit().await.map_err(db)?;
+        crate::acp::delegation::listener::notify_tools_changed();
+        notify(&self.runtime.emitter, &self.room_id);
+        if dispatch_changed {
+            dispatch::emit_room_outcome(&self.runtime, &d).await;
         }
         Ok(())
     }
@@ -1697,21 +1999,8 @@ impl PromptReceiptSink for DeliveryHook {
     }
 
     async fn attempted(&self, _op_id: &str) -> Result<(), String> {
-        let apply = async {
-            let tx = self.fence("reserved").await?;
-            tx.execute(sql(
-                "UPDATE room_delivery_receipt SET status='sending', expires_at=?, reason_code=NULL, updated_at=?
-                 WHERE receipt_id=? AND attempt_epoch=?",
-                [timestamp(chrono::Utc::now() + chrono::Duration::seconds(30)).into(), now().into(),
-                 self.id.as_str().into(), self.attempt.into()],
-            )).await.map_err(db)?;
-            room_run::bump(&tx, &self.room_id).await?;
-            tx.commit().await.map_err(db)?;
-            crate::acp::delegation::listener::notify_tools_changed();
-            notify(&self.runtime.emitter, &self.room_id);
-            Ok::<_, AppCommandError>(())
-        };
-        apply.await.map_err(|error| error.to_string())
+        // Timeline sends use handoff() at the ACP transport boundary.
+        Err("The room delivery requires a fenced ACP handoff".into())
     }
 
     async fn not_sent(&self, _op_id: &str, _reason: &str) {
@@ -1719,53 +2008,16 @@ impl PromptReceiptSink for DeliveryHook {
     }
 
     async fn received(&self, _op_id: &str, via: ReceiptVia) {
-        use crate::db::service::todo_service::dispatch;
         if via == ReceiptVia::PromptRejected {
             self.finish("wire_rejected", None).await;
             return;
         }
-        // Record activity before the write transaction so a contended SQLite
-        // commit cannot let the monitor tear down an already-acknowledged turn.
+        if !self.claim_ack() {
+            return;
+        }
         self.note_output_activity();
-        let apply = async {
-            let tx = room_run::begin_write(&self.runtime.conn, &self.room_id).await?;
-            let Some(d) = receipts::Entity::find_by_id(&self.id)
-                .one(&tx)
-                .await
-                .map_err(db)?
-            else {
-                return Ok(None);
-            };
-            if d.attempt_epoch != self.attempt
-                || !(d.status == "sending"
-                    || d.status == "delivery_unknown" && pending_delivery(&d))
-            {
-                return Ok(None);
-            }
-            advance_cursor(&tx, &d, &self.binding).await?;
-            tx.execute(sql(
-                "UPDATE room_delivery_receipt SET status='running', reason_code=NULL, expires_at=NULL,
-                   confirmed_at=COALESCE(confirmed_at, ?), updated_at=?
-                 WHERE receipt_id=? AND attempt_epoch=?",
-                [now().into(), now().into(), self.id.as_str().into(), self.attempt.into()],
-            )).await.map_err(db)?;
-            let dispatch_changed = dispatch::record_room_outcome_in(&tx, &d, "running", None, true).await?;
-            room_run::bump(&tx, &self.room_id).await?;
-            tx.commit().await.map_err(db)?;
-            Ok::<_, AppCommandError>(Some((d, dispatch_changed)))
-        };
-        match apply.await {
-            Ok(Some((d, dispatch_changed))) => {
-                crate::acp::delegation::listener::notify_tools_changed();
-                notify(&self.runtime.emitter, &self.room_id);
-                if dispatch_changed {
-                    dispatch::emit_room_outcome(&self.runtime, &d).await;
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(receipt_id = %self.id, %error, "Group chat delivery confirmation was not saved")
-            }
+        if let Err(error) = self.confirm_received(None).await {
+            tracing::warn!(receipt_id = %self.id, %error, "Group chat delivery confirmation was not saved");
         }
     }
 }
@@ -1884,31 +2136,8 @@ mod tests {
             .one(&conn).await.unwrap().unwrap();
         assert_eq!(reserved.lease_fence, Some(anchor.fence));
         assert!(anchor.released_at.is_none());
-        let hook = DeliveryHook {
-            runtime: runtime.clone(),
-            id: reserved.receipt_id.clone(),
-            room_id: room.id.clone(),
-            run_id: outcome.run_id.clone(),
-            generation: outcome.generation.parse().unwrap(),
-            binding,
-            binding_rev: room.binding_rev,
-            working_dir: folder.path.into(),
-            agent_type: AgentType::Codex,
-            attempt: reserved.attempt_epoch,
-            lease_ref: reserved.lease_ref,
-            lease_fence: reserved.lease_fence,
-            origin: reserved.origin.clone(),
-            preview_allowed: true,
-            web_visible: false,
-            turn_key: reserved.turn_key.clone().unwrap(),
-            preview_clock: Mutex::new(None),
-            posts_closed: AtomicBool::new(false),
-            last_activity_at: Mutex::new(None),
-            pending_final: Mutex::new(None),
-            lease: Mutex::new(None),
-            activity: OnceLock::new(),
-        };
-        hook.attempted(&reserved.receipt_id).await.unwrap();
+        let hook = test_hook(&runtime, &reserved, binding, folder.path.into(), outcome.generation.parse().unwrap());
+        hook.handoff(None, |_| ()).await.unwrap();
         hook.fence("sending").await.unwrap().commit().await.unwrap();
         conn.execute(sql(
             "UPDATE delegation_workspace_lease SET fence=fence+1 WHERE lease_id=?",
@@ -1944,5 +2173,418 @@ mod tests {
         assert_eq!(terminal.status, "delivery_unknown");
         assert_eq!(terminal.reason_code.as_deref(), Some("execution_exited"));
         assert_eq!(load_run(&conn, &room.id, &outcome.run_id).await.unwrap().state, "completed");
+    }
+
+    fn test_hook(
+        runtime: &GroupChatRuntime,
+        reserved: &receipts::Model,
+        binding: members::Model,
+        working_dir: PathBuf,
+        generation: i64,
+    ) -> DeliveryHook {
+        DeliveryHook {
+            runtime: runtime.clone(),
+            id: reserved.receipt_id.clone(),
+            room_id: reserved.room_id.clone(),
+            run_id: reserved.run_id.clone(),
+            generation,
+            binding,
+            binding_rev: reserved.binding_rev,
+            working_dir,
+            agent_type: AgentType::Codex,
+            attempt: reserved.attempt_epoch,
+            lease_ref: reserved.lease_ref,
+            lease_fence: reserved.lease_fence,
+            origin: reserved.origin.clone(),
+            preview_allowed: true,
+            web_visible: false,
+            turn_key: reserved.turn_key.clone().unwrap(),
+            preview_clock: Mutex::new(None),
+            posts_closed: DeliveryGates::new(false),
+            last_activity_at: Mutex::new(None),
+            pending_final: Mutex::new(None),
+            lease: Mutex::new(None),
+            activity: OnceLock::new(),
+        }
+    }
+
+    async fn handed_off_member_mention() -> (
+        tempfile::TempDir,
+        Arc<DelegationLedger>,
+        DeliveryHook,
+        receipts::Model,
+        ForegroundLease,
+    ) {
+        let (data, conn, room) = super::super::tests::fixture().await;
+        let runtime = GroupChatRuntime {
+            conn: conn.clone(),
+            emitter: EventEmitter::Noop,
+            manager: crate::acp::manager::ConnectionManager::new(),
+            data_dir: data.path().to_owned(),
+            web: false,
+        };
+        let mut request = super::super::tests::request(&room, "relay", false);
+        request.mention_member_ids = vec!["a".into(), "b".into()];
+        let outcome = reserve_send(&conn, &room, request, None, false, false)
+            .await
+            .unwrap();
+        conn.execute(sql(
+            "UPDATE group_chat_room_state SET allow_member_mentions=1 WHERE room_id=?",
+            [room.id.as_str().into()],
+        ))
+        .await
+        .unwrap();
+        conn.execute(sql(
+            "UPDATE room_delivery_receipt SET status='completed' WHERE run_id=? AND target_member_id='b'",
+            [outcome.run_id.as_str().into()],
+        )).await.unwrap();
+        let receipt = receipts::Entity::find()
+            .from_raw_sql(sql(
+                "UPDATE room_delivery_receipt SET origin='member_mention', policy_rev=0,
+                source_member_id='b', pair_low='a', pair_high='b', hop_depth=1
+             WHERE run_id=? AND target_member_id='a' RETURNING *",
+                [outcome.run_id.as_str().into()],
+            ))
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding =
+            authority::open_member(&conn, data.path(), &room, member(&room, "a").unwrap())
+                .await
+                .unwrap();
+        let session = conversation::Entity::find_by_id(binding.conversation_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+        let folder = folder::Entity::find_by_id(session.folder_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+        let ledger = Arc::new(DelegationLedger::new(conn, data.path().to_owned()));
+        let (reserved, lease) = reserve(&runtime, &receipt, &binding, &folder, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        let hook = test_hook(
+            &runtime,
+            &reserved,
+            binding,
+            folder.path.into(),
+            outcome.generation.parse().unwrap(),
+        );
+        hook.handoff(None, |_| ()).await.unwrap();
+        (data, ledger, hook, reserved, lease)
+    }
+
+    #[tokio::test]
+    async fn group_chat_member_mention_commits_final_and_releases_the_lease_group_together() {
+        for (reason, status, stopping) in [
+            ("cancelled", "canceled", false),
+            ("terminal_agent_failure", "failed", false),
+            ("rejected", "delivery_unknown", true),
+        ] {
+            let (_data, _ledger, hook, reserved, lease) = handed_off_member_mention().await;
+            let conn = &hook.runtime.conn;
+            if stopping {
+                conn.execute(sql(
+                    "UPDATE room_run SET state='stopping' WHERE room_id=? AND run_id=?",
+                    [hook.room_id.as_str().into(), hook.run_id.as_str().into()],
+                ))
+                .await
+                .unwrap();
+            }
+            hook.persist_final(reason, None).await.unwrap();
+            let row = receipts::Entity::find_by_id(&reserved.receipt_id)
+                .one(conn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status, status);
+            assert_eq!(
+                remaining(conn, &row.room_id, &row.run_id).await.unwrap(),
+                u64::from(stopping)
+            );
+            let active_leases = leases::Entity::find()
+                .filter(leases::Column::LeaseGroupId.eq(lease.group_id()))
+                .filter(leases::Column::ReleasedAt.is_null())
+                .all(conn)
+                .await
+                .unwrap();
+            assert_eq!(active_leases.is_empty(), !stopping);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn group_chat_member_mention_recovery_releases_only_confirmed_terminal_receipts() {
+        let (data, ledger, hook, receipt, lease) = handed_off_member_mention().await;
+        let conn = &hook.runtime.conn;
+        // The old driver's PID is now occupied by a different process.
+        let mut orphan = json!(ExecutionIdentity::capture(std::process::id())
+            .unwrap()
+            .unwrap());
+        let start = orphan["start_stamp"].as_u64().unwrap();
+        orphan["start_stamp"] = json!(if start == 1 { 2 } else { 1 });
+        conn.execute(sql(
+            "UPDATE delegation_workspace_lease SET process_identity_json=? WHERE lease_group_id=?",
+            [orphan.to_string().into(), lease.group_id().into()],
+        ))
+        .await
+        .unwrap();
+        // Lose the owner without running the guard's graceful release.
+        std::thread::spawn(move || drop(lease)).join().unwrap();
+        drop(ledger);
+        let recovered = DelegationLedger::new(conn.clone(), data.path().to_owned());
+        for (status, reason, confirmed_at, released) in [
+            ("delivery_unknown", "ack_timeout", None, false),
+            (
+                "delivery_unknown",
+                "ack_timeout",
+                Some("2026-12-11T00:00:00Z"),
+                false,
+            ),
+            ("sending", "", None, false),
+            ("running", "", Some("2026-12-11T00:00:00Z"), false),
+            ("failed", "terminal_agent_failure", None, false),
+            ("canceled", "cancelled", None, false),
+            ("canceled", "cancelled", Some("2026-12-11T00:00:00Z"), true),
+        ] {
+            conn.execute(sql(
+                "UPDATE room_delivery_receipt SET status=?, reason_code=?, confirmed_at=? WHERE receipt_id=?",
+                [status.into(), reason.into(), confirmed_at.into(), receipt.receipt_id.as_str().into()],
+            )).await.unwrap();
+            assert_eq!(
+                remaining(conn, &receipt.room_id, &receipt.run_id)
+                    .await
+                    .unwrap(),
+                1
+            );
+            recovered.recover_room_foreground_leases().await.unwrap();
+            let lease = leases::Entity::find_by_id(receipt.lease_ref.unwrap())
+                .one(conn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                lease.released_at.is_some(),
+                released,
+                "{status}, {confirmed_at:?}"
+            );
+            assert_eq!(
+                remaining(conn, &receipt.room_id, &receipt.run_id)
+                    .await
+                    .unwrap(),
+                u64::from(!released)
+            );
+        }
+        room_run::reconcile_drained_run(
+            conn,
+            &hook.runtime.emitter,
+            &receipt.room_id,
+            Some(&receipt.run_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_run(conn, &receipt.room_id, &receipt.run_id)
+                .await
+                .unwrap()
+                .state,
+            "completed"
+        );
+    }
+
+    async fn write_native_echo(data_dir: &std::path::Path, hook: &DeliveryHook) {
+        use crate::db::service::agent_setting_service::{
+            self, AgentDefaultInput, AgentSettingsUpdate,
+        };
+
+        let conn = &hook.runtime.conn;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let codex_home = data_dir.join("codex-home");
+        let sessions = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        agent_setting_service::ensure_defaults(
+            conn,
+            &[AgentDefaultInput {
+                agent_type: AgentType::Codex,
+                registry_id: "codex".into(),
+                default_sort_order: 0,
+            }],
+        )
+        .await
+        .unwrap();
+        agent_setting_service::update(
+            conn,
+            AgentType::Codex,
+            AgentSettingsUpdate {
+                enabled: true,
+                env_json: Some(json!({"CODEX_HOME": codex_home}).to_string()),
+                binding: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        conn.execute(sql(
+            "UPDATE conversation SET external_id=? WHERE id=?",
+            [
+                session_id.as_str().into(),
+                hook.binding.conversation_id.into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        let frame = render_operation_frame(&hook.id).unwrap();
+        std::fs::write(
+            sessions.join(format!("rollout-2026-12-11T00-00-00-{session_id}.jsonl")),
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": frame}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_chat_member_mention_checks_the_native_echo_before_disconnect() {
+        let (data, _ledger, hook, reserved, _lease) = handed_off_member_mention().await;
+        let runtime = &hook.runtime;
+        let conn = &runtime.conn;
+        let mut channel = runtime
+            .manager
+            .insert_test_connection_live("relay", AgentType::Codex, None, runtime.emitter.clone())
+            .await;
+        write_native_echo(data.path(), &hook).await;
+        mark_unconfirmed(runtime, &reserved).await.unwrap();
+        let row = receipts::Entity::find_by_id(&reserved.receipt_id)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, "delivery_unknown");
+        assert_eq!(row.reason_code.as_deref(), Some("ack_timeout"));
+        assert!(transcript_confirmation(conn, &row).await.unwrap().is_some());
+        let rev = state(conn, &row.room_id).await.unwrap().state_rev;
+
+        let monitor = monitor(runtime, "relay", &row, &hook);
+        tokio::pin!(monitor);
+        let resumed = tokio::select! {
+            _ = channel.recv() => panic!("unexpected ACP command or channel closure before final"),
+            result = &mut monitor => panic!("monitor stopped before the final: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(40), async {
+                loop {
+                    let current = receipts::Entity::find_by_id(&row.receipt_id).one(conn).await.unwrap().unwrap();
+                    if current.status == "running" {
+                        break current;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }) => result.expect("native echo should restore the receipt to running"),
+        };
+        assert_eq!(resumed.attempt_epoch, row.attempt_epoch);
+        assert_eq!(resumed.lease_fence, row.lease_fence);
+        assert!(resumed.confirmed_at.is_some());
+        assert!(resumed.reason_code.is_none());
+        assert!(resumed.expires_at.is_none());
+        assert!(state(conn, &row.room_id).await.unwrap().state_rev > rev);
+        let lease = leases::Entity::find_by_id(row.lease_ref.unwrap())
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(lease.released_at.is_none());
+        assert!(runtime.manager.group_chat_connection_open("relay").await);
+
+        hook.persist_final("terminal_agent_failure", None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), &mut monitor)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_unconfirmed_is_isolated_even_with_a_native_echo() {
+        use crate::acp::connection::ConnectionCommand;
+
+        let (data, _ledger, hook, reserved, _lease) = handed_off_member_mention().await;
+        let runtime = &hook.runtime;
+        let conn = &runtime.conn;
+        write_native_echo(data.path(), &hook).await;
+        assert!(hook.finish("rejected", None).await);
+        let row = receipts::Entity::find_by_id(&reserved.receipt_id)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.reason_code.as_deref(), Some("response_unconfirmed"));
+        assert!(transcript_confirmation(conn, &row).await.unwrap().is_some());
+
+        hook.confirm_received(Some(&row)).await.unwrap();
+        let after_echo = receipts::Entity::find_by_id(&row.receipt_id)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_echo.status, "delivery_unknown");
+        assert_eq!(after_echo.reason_code, row.reason_code);
+
+        let mut channel = runtime
+            .manager
+            .insert_test_connection_live("relay", AgentType::Codex, None, runtime.emitter.clone())
+            .await;
+        let monitor = monitor(runtime, "relay", &row, &hook);
+        tokio::pin!(monitor);
+        let command = tokio::select! {
+            command = channel.recv() => command,
+            result = &mut monitor => panic!("monitor stopped before isolation: {result:?}"),
+            _ = tokio::time::sleep(DELIVERY_UNKNOWN_GRACE + Duration::from_secs(10)) => {
+                panic!("monitor did not isolate the finished turn");
+            }
+        };
+        assert!(matches!(command, Some(ConnectionCommand::Disconnect)));
+        drop(channel);
+        tokio::time::timeout(Duration::from_secs(5), &mut monitor)
+            .await
+            .unwrap()
+            .unwrap();
+        let isolated = receipts::Entity::find_by_id(&row.receipt_id)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(isolated.status, "delivery_unknown");
+        assert_eq!(
+            isolated.reason_code.as_deref(),
+            Some("execution_isolation_unconfirmed")
+        );
+    }
+
+    #[tokio::test]
+    async fn ack_and_teardown_allow_only_one_winner() {
+        for (ack_first, expected_status) in [(true, "running"), (false, "delivery_unknown")] {
+            let (_data, _ledger, hook, reserved, _lease) = handed_off_member_mention().await;
+            let conn = &hook.runtime.conn;
+            mark_unconfirmed(&hook.runtime, &reserved).await.unwrap();
+            let row = receipts::Entity::find_by_id(&reserved.receipt_id)
+                .one(conn)
+                .await
+                .unwrap()
+                .unwrap();
+            if !ack_first {
+                assert!(hook.try_begin_ack_teardown());
+                hook.confirm_received(Some(&row)).await.unwrap();
+            }
+            hook.received(&row.receipt_id, ReceiptVia::UserMessageEcho).await;
+            assert_eq!(hook.try_begin_ack_teardown(), !ack_first);
+            let current = receipts::Entity::find_by_id(&row.receipt_id)
+                .one(conn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.status, expected_status, "ACK first: {ack_first}");
+        }
     }
 }

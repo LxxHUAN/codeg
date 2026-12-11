@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// **5** — Stage 10 again adds migrations before the last migration, so a
 /// v4 reader must reject the archive even when it knows `latest_migration`.
-pub const BACKUP_FORMAT_VERSION: u32 = 5;
+///
+/// **6** — Phase C adds an earlier migration while retaining the same latest
+/// migration name. A v5 reader must reject the archive before swapping data.
+pub const BACKUP_FORMAT_VERSION: u32 = 6;
 
 /// Magic discriminator stored in every manifest so a stray ZIP can't be
 /// mistaken for a codeg backup.

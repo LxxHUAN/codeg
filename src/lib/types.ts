@@ -9732,6 +9732,42 @@ export interface GroupChatContinueRoundRequest extends GroupChatSendRequest {
   expectedStateRev: string
 }
 
+export interface GroupChatMentionPolicy {
+  allowMemberMentions: boolean
+  maxMentionsPerPost: number
+  maxMentionHops: number
+  maxMemberTriggersPerRound: number
+  maxMemberTriggersPerRun: number
+}
+
+export interface GroupChatMentionPolicySnapshot {
+  stateRev: string
+  mentionPolicyRev: string
+  mentionEnableAfterSeq: string
+  policy: GroupChatMentionPolicy
+}
+
+export interface GroupChatSetMentionPolicyRequest extends Partial<GroupChatMentionPolicy> {
+  roomId: string
+  expectedMentionPolicyRev: string
+  allowMemberMentions: boolean
+}
+
+export interface GroupChatMentionRejection {
+  targetMemberId?: string | null
+  code: string
+  httpStatus: number
+}
+
+export interface GroupChatMentionRelay {
+  sourceMessageId: string
+  sourceSeq: string
+  sourceMemberId: string
+  sourceMemberName: string
+  hopDepth: number
+  maxHops: number
+}
+
 export interface GroupChatDeliveryReceipt {
   receiptId: string
   runId: string
@@ -9757,6 +9793,8 @@ export interface GroupChatDeliveryReceipt {
   contextFromSeq?: string | null
   contextThroughSeq?: string | null
   triggerSeq?: string | null
+  mentionSourceMessageId?: string
+  mentionFreeSummary?: boolean
   connectionId?: string | null
   blockingPrompts?: Partial<
     Pick<
@@ -9779,6 +9817,9 @@ export interface GroupChatMessage {
   messageId: string
   /** Member-authored MCP post; the turn's final projection has no postId. */
   postId?: string | null
+  mentionRelay?: GroupChatMentionRelay
+  mentionRejections?: GroupChatMentionRejection[]
+  mentionDeliveries?: GroupChatDeliveryReceipt[]
   roomId: string
   runId: string
   roundNo: string
@@ -9819,6 +9860,8 @@ export interface GroupChatMessagePage {
   lastPublicSeq: string
   stateRev: string
   bindingRev: string
+  mentionPolicy?: GroupChatMentionPolicySnapshot
+  memberMentionsAvailable?: boolean
   controlState: GroupChatControlState | null
   legacyHistoryRef: GroupChatLegacyHistoryRef | null
   sharedDirectory?: boolean

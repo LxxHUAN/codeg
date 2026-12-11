@@ -19,7 +19,9 @@ import {
   groupChatReadMessageSession,
   groupChatReadWikiFile,
   groupChatRebindFolder,
+  groupChatRequestSummary,
   groupChatSend,
+  groupChatSetMentionPolicy,
   groupChatStopRound,
   groupChatSyncTask,
   groupChatUpdateRoom,
@@ -45,7 +47,7 @@ vi.mock("@/lib/transport", () => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke }))
 
 it.each(["desktop", "web"] as const)(
-  "preserves Phase A envelopes and decimal cursors through %s",
+  "preserves timeline command envelopes and decimal revisions through %s",
   async (mode) => {
     const request = {
       roomId: "engineering",
@@ -71,6 +73,12 @@ it.each(["desktop", "web"] as const)(
       generation: "9007199254740994",
       requestId: "publish-1",
     }
+    const policy = {
+      roomId: request.roomId,
+      expectedMentionPolicyRev: "9007199254740997",
+      allowMemberMentions: true,
+      maxMentionHops: 3,
+    }
     const callList = [
       ["group_chat_send", { request }, () => groupChatSend(request)],
       [
@@ -79,6 +87,16 @@ it.each(["desktop", "web"] as const)(
         () => groupChatContinueRound(continueRequest),
       ],
       ["group_chat_list_messages", list, () => groupChatListMessages(list)],
+      [
+        "group_chat_set_mention_policy",
+        { request: policy },
+        () => groupChatSetMentionPolicy(policy),
+      ],
+      [
+        "group_chat_request_summary",
+        { request: publish },
+        () => groupChatRequestSummary(publish),
+      ],
       [
         "group_chat_publish_blind",
         { request: publish },

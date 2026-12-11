@@ -7124,19 +7124,23 @@ impl crate::acp::delegation::listener::ParentSessionLookup for ConnectionManager
         &self,
         parent_connection_id: &str,
     ) -> crate::acp::delegation::transport::GroupChatToolCapabilities {
-        let post = match self.active_group_chat_receipt(parent_connection_id).await {
-            None => false,
+        let (post, mention_member_ids) = match self.active_group_chat_receipt(parent_connection_id).await {
+            None => (false, false),
             Some(ActiveGroupChatReceipt::Delivery(receipt)) => match receipt.sink.timeline_hook() {
-                Some(hook) => hook.post_capability().await.unwrap_or_default(),
-                None => false,
+                Some(hook) => {
+                    let post = hook.post_capability().await.unwrap_or_default();
+                    (post, post && hook.mention_capability().await.unwrap_or_default())
+                }
+                None => (false, false),
             },
             Some(ActiveGroupChatReceipt::Delegation { grant, child_id, turn_key }) => {
-                grant.post_capability(child_id, &turn_key).await.unwrap_or_default()
+                let post = grant.post_capability(child_id, &turn_key).await.unwrap_or_default();
+                (post, post && grant.mention_capability().await.unwrap_or_default())
             }
         };
         crate::acp::delegation::transport::GroupChatToolCapabilities {
             post,
-            mention_member_ids: false,
+            mention_member_ids,
         }
     }
 
@@ -7152,7 +7156,13 @@ impl crate::acp::delegation::listener::ParentSessionLookup for ConnectionManager
                 }
             }
             Some(ActiveGroupChatReceipt::Delegation { grant, child_id, turn_key }) => {
-                return grant.post(child_id, &turn_key, input).await;
+                let runtime = self.manager.runtime_context.get().map(|(db, data_dir)| {
+                    crate::group_chat::room_run::GroupChatRuntime {
+                        conn: db.clone(), data_dir: data_dir.clone(),
+                        emitter: grant.emitter().clone(), manager: self.manager.clone_ref(), web: false,
+                    }
+                });
+                return grant.post(child_id, &turn_key, input, runtime).await;
             }
             None => {}
         }
@@ -9338,7 +9348,7 @@ mod tests {
         // while the original turn still owns the prompt gate.
         assert_eq!(send().await.unwrap(), Some(cid));
         assert!(commands.try_recv().is_err());
-        receipt.attempted().await.unwrap();
+        receipt.sink.timeline_hook().unwrap().handoff(None, |_| ()).await.unwrap();
         assert!(task().ends_with("Check evidence"));
         receipt.received(crate::acp::prompt_receipt::ReceiptVia::PromptResponse).await;
 

@@ -1,10 +1,14 @@
 "use client"
 
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
-import { groupChatListMessages } from "@/lib/api"
+import { groupChatGetDeliveryReceipts, groupChatListMessages } from "@/lib/api"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
 import { onTransportReady, subscribe } from "@/lib/platform"
-import type { GroupChatMessage, GroupChatMessagePage } from "@/lib/types"
+import type {
+  GroupChatDeliveryReceipt,
+  GroupChatMessage,
+  GroupChatMessagePage,
+} from "@/lib/types"
 
 const REFRESH_INTERVAL_MS = 2_000
 const ROOM_LIST_RETRY_DELAY_MS = 500
@@ -14,6 +18,7 @@ type TimelineView = {
   cacheEpoch: number
   items: readonly GroupChatMessage[]
   snapshot: GroupChatMessagePage | null
+  mentionReceipts: ReadonlyMap<string, GroupChatDeliveryReceipt>
   error: string | null
   unavailable: boolean
 }
@@ -22,6 +27,7 @@ const EMPTY_VIEW: TimelineView = {
   cacheEpoch: 0,
   items: [],
   snapshot: null,
+  mentionReceipts: new Map(),
   error: null,
   unavailable: false,
 }
@@ -47,6 +53,7 @@ export function useGroupChatTimeline(
     let timer: ReturnType<typeof setTimeout> | undefined
     let current = EMPTY_VIEW
     const seenIds = new Set<string>()
+    const retiredRuns = new Set<string>()
     const unsubscribers: (() => void)[] = []
 
     function clearTimer() {
@@ -57,6 +64,7 @@ export function useGroupChatTimeline(
     function invalidate() {
       current = { ...EMPTY_VIEW, cacheEpoch: current.cacheEpoch + 1 }
       seenIds.clear()
+      retiredRuns.clear()
     }
 
     async function read() {
@@ -104,12 +112,57 @@ export function useGroupChatTimeline(
             seenIds.add(message.messageId)
             return true
           })
+          let changes: Map<string, GroupChatDeliveryReceipt> | undefined
+          const oldRun = previous?.controlState
+          if (
+            oldRun &&
+            oldRun.runId !== next.controlState?.runId &&
+            oldRun.deliveries?.some(
+              (receipt) =>
+                receipt.mentionSourceMessageId &&
+                [
+                  "queued",
+                  "reserved",
+                  "sending",
+                  "running",
+                  "delivery_unknown",
+                ].includes(receipt.status)
+            )
+          )
+            retiredRuns.add(oldRun.runId)
+          const updates = [...(next.controlState?.deliveries ?? [])]
+          // A different runtime can close a run and open its successor between
+          // two reads. Reconcile that run once so its old source bubbles settle.
+          for (const runId of retiredRuns) {
+            if (document.hidden) break
+            try {
+              updates.push(
+                ...(await groupChatGetDeliveryReceipts(roomId, runId))
+              )
+              retiredRuns.delete(runId)
+            } catch {
+              // Retry on the next existing refresh.
+            }
+            if (disposed) return
+          }
+          for (const receipt of updates) {
+            if (!receipt.mentionSourceMessageId) continue
+            const prior = current.mentionReceipts.get(receipt.receiptId)
+            if (
+              prior?.status === receipt.status &&
+              prior.reasonCode === receipt.reasonCode
+            )
+              continue
+            changes ??= new Map(current.mentionReceipts)
+            changes.set(receipt.receiptId, receipt)
+          }
           current = {
             cacheEpoch: current.cacheEpoch,
             items: incoming.length
               ? [...current.items, ...incoming]
               : current.items,
             snapshot: next,
+            mentionReceipts: changes ?? current.mentionReceipts,
             error: null,
             unavailable: false,
           }

@@ -176,6 +176,7 @@ async fn mark_deleting(runtime: &GroupChatRuntime, id: &str) -> Result<bool, App
     let encoded = serde_json::to_string(&paths)
         .map_err(io::Error::from)
         .map_err(AppCommandError::io)?;
+    let gate = super::timeline::mention::lock_handoff(data_dir, id).await?;
     let tx = authority::writer(conn).await?;
     let current = authority::state_row(&tx, id).await?;
     if current.lifecycle == "deleted" {
@@ -191,6 +192,7 @@ async fn mark_deleting(runtime: &GroupChatRuntime, id: &str) -> Result<bool, App
         }
     }
     if current.lifecycle == "active" || current.delete_projects_json.is_none() {
+        super::timeline::revoke_mentions(&tx, id, None, "room_deleting").await?;
         tx.execute(sql(
             "UPDATE group_chat_room_state SET lifecycle = 'deleting',
              delete_projects_json = COALESCE(delete_projects_json, ?),
@@ -202,6 +204,8 @@ async fn mark_deleting(runtime: &GroupChatRuntime, id: &str) -> Result<bool, App
         authority::bump_projection(&tx).await?;
     }
     tx.commit().await.map_err(DbError::from)?;
+    drop(gate);
+    crate::acp::delegation::listener::notify_tools_changed();
     authority::project_best_effort(conn, data_dir).await;
     Ok(true)
 }

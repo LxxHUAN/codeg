@@ -201,6 +201,8 @@ import type {
   GroupChatControlState,
   GroupChatDeliveryReceipt,
   GroupChatListMessagesRequest,
+  GroupChatMentionPolicySnapshot,
+  GroupChatSetMentionPolicyRequest,
   GroupChatMessagePage,
   GroupChatBinding,
   GroupChatPromptContext,
@@ -8134,6 +8136,16 @@ export const groupChatContinueRound = (
   request: GroupChatContinueRoundRequest
 ): Promise<GroupChatSendResult> =>
   getTransport().call("group_chat_continue_round", { request })
+
+export const groupChatSetMentionPolicy = (
+  request: GroupChatSetMentionPolicyRequest
+): Promise<GroupChatMentionPolicySnapshot> =>
+  getTransport().call("group_chat_set_mention_policy", { request })
+
+export const groupChatRequestSummary = (
+  request: GroupChatRunControlRequest
+): Promise<GroupChatDeliveryReceipt> =>
+  getTransport().call("group_chat_request_summary", { request })
 
 export const groupChatGetDeliveryReceipts = (
   roomId: string,

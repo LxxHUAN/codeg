@@ -12560,6 +12560,8 @@ pub(crate) async fn spawn_with_conversation_selection(
 pub(crate) struct SpawnedConversationConnection {
     pub connection_id: String,
     pub bound: Result<(), AcpError>,
+    pub reused: bool,
+    pub group_chat_load_failure: Option<std::sync::Arc<std::sync::OnceLock<String>>>,
 }
 
 /// [`spawn_with_conversation_selection`] that hands the connection back even
@@ -12605,7 +12607,8 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
         client_config_values,
     )
     .await;
-    let connection_id = manager
+    let group_chat_load_failure = group_chat.as_ref().map(|_| Default::default());
+    let spawned = manager
         .spawn_agent_seeded(
             agent_type,
             working_dir,
@@ -12618,11 +12621,12 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
             crate::acp::connection::SpawnSeed {
                 group_chat,
                 group_chat_predecessor,
+                group_chat_load_failure: group_chat_load_failure.clone(),
                 ..Default::default()
             },
         )
-        .await?
-        .connection_id;
+        .await?;
+    let connection_id = spawned.connection_id;
     // Before returning, so a setter right after connect finds the binding.
     let bound = match group_conversation_id.or(selection.row_id) {
         Some(row_id) => {
@@ -12635,6 +12639,8 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
     Ok(SpawnedConversationConnection {
         connection_id,
         bound,
+        reused: spawned.reused,
+        group_chat_load_failure,
     })
 }
 

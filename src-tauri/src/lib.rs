@@ -2598,6 +2598,8 @@ mod tauri_app {
                 group_chat_commands::group_chat_send_receipt,
                 group_chat_commands::group_chat_send,
                 group_chat_commands::group_chat_continue_round,
+                group_chat_commands::group_chat_set_mention_policy,
+                group_chat_commands::group_chat_request_summary,
                 group_chat_commands::group_chat_get_delivery_receipts,
                 group_chat_commands::group_chat_list_messages,
                 group_chat_commands::group_chat_publish_blind,

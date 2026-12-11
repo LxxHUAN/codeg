@@ -12,6 +12,7 @@ use crate::{
     models::group_chat::{
         CollabWikiEntry, CollabWikiFilePreview, CreateGroupChatRoomRequest, GroupChatBinding,
         GroupChatContinueRequest, GroupChatDelivery, GroupChatListMessagesRequest, GroupChatRoom,
+        GroupChatMentionPolicySnapshot, GroupChatSetMentionPolicyRequest,
         GroupChatRunControlRequest, GroupChatRunStatus, GroupChatSendReceipt, GroupChatSendRequest,
         GroupChatSendResult, GroupChatTimelineControl, GroupChatTimelinePage,
         RebindGroupChatFolderRequest, RebindGroupChatFolderResponse, SyncGroupTaskRequest,
@@ -217,6 +218,26 @@ pub async fn group_chat_continue_round(
         Some((request.previous_run_id, request.expected_state_rev)),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn group_chat_set_mention_policy(
+    app: AppHandle,
+    request: GroupChatSetMentionPolicyRequest,
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
+) -> Result<GroupChatMentionPolicySnapshot, AppCommandError> {
+    group_chat::timeline::mention::set_policy(room_runtime(&app, &db, &manager)?, request).await
+}
+
+#[tauri::command]
+pub async fn group_chat_request_summary(
+    app: AppHandle,
+    request: GroupChatRunControlRequest,
+    db: tauri::State<'_, crate::db::AppDatabase>,
+    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
+) -> Result<GroupChatDelivery, AppCommandError> {
+    group_chat::timeline::request_summary(room_runtime(&app, &db, &manager)?, request).await
 }
 
 #[tauri::command]
