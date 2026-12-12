@@ -4104,7 +4104,7 @@ impl ConnectionManager {
                     let timeout_db = db.conn.clone();
                     let timeout_emitter = emitter.clone();
                     let timeout_key = turn_key.clone();
-                    tokio::spawn(async move {
+                    self.todo_turns.track_timeout(cid, async move {
                         if let Err(error) = super::todo_turn_queue::persist_context_timeout(
                             &timeout_db,
                             &timeout_emitter,
@@ -4115,7 +4115,9 @@ impl ConnectionManager {
                         .await
                         {
                             tracing::warn!(target: "codeg_lib::acp::manager", conversation_id = cid, turn_key = %timeout_key, %error, "TODO timeout receipt write failed");
+                            return false;
                         }
+                        true
                     });
                     omission = todo_service::TodoContextOmission::TimedOut;
                     true

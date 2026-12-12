@@ -29,6 +29,7 @@ pub enum PreviousTurn {
 }
 
 type Completion = watch::Receiver<Option<bool>>;
+type TurnCommit = (DatabaseConnection, EventEmitter, Option<CommittedTodoTurn>);
 
 #[derive(Debug, Default)]
 pub struct TodoTurnQueue {
@@ -194,19 +195,50 @@ impl TodoTurnQueue {
     fn enqueue(
         self: &Arc<Self>,
         cid: i32,
-        job: impl Future<Output = Option<(DatabaseConnection, EventEmitter, Option<CommittedTodoTurn>)>>
-            + Send
-            + 'static,
+        job: impl Future<Output = Option<TurnCommit>> + Send + 'static,
     ) {
-        let (finished, completion) = watch::channel(None);
-        let previous = self.tails.lock().unwrap().insert(cid, completion.clone());
-        let queue = Arc::clone(self);
-        tokio::spawn(async move {
+        self.schedule(cid, move |previous| async move {
             if let Some(previous) = previous {
                 wait(previous).await;
             }
             let committed = job.await;
-            finished.send_replace(Some(committed.is_some()));
+            (committed.is_some(), committed)
+        });
+    }
+
+    // A timeout receipt starts immediately, even if the preceding turn
+    // stalls. A cancelled prompt never enqueues a normal completion, so
+    // the receipt itself must keep the queue pending until both finish.
+    pub(super) fn track_timeout(
+        self: &Arc<Self>,
+        cid: i32,
+        receipt: impl Future<Output = bool> + Send + 'static,
+    ) {
+        self.schedule(cid, move |previous| async move {
+            let prior = async {
+                match previous {
+                    Some(previous) => wait(previous).await,
+                    None => true,
+                }
+            };
+            let (received, prior_ok) = tokio::join!(receipt, prior);
+            (received && prior_ok, None)
+        });
+    }
+
+    fn schedule<F>(
+        self: &Arc<Self>,
+        cid: i32,
+        start: impl FnOnce(Option<Completion>) -> F + Send + 'static,
+    ) where
+        F: Future<Output = (bool, Option<TurnCommit>)> + Send + 'static,
+    {
+        let (finished, completion) = watch::channel(None);
+        let previous = self.tails.lock().unwrap().insert(cid, completion.clone());
+        let queue = Arc::clone(self);
+        tokio::spawn(async move {
+            let (ok, committed) = start(previous).await;
+            finished.send_replace(Some(ok));
             {
                 let mut tails = queue.tails.lock().unwrap();
                 if tails
@@ -419,6 +451,27 @@ mod tests {
     use sea_orm::{ConnectionTrait, EntityTrait};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{oneshot, Notify};
+
+    #[tokio::test]
+    async fn cancelled_timeout_receipt_starts_now_and_remains_part_of_the_queue() {
+        let queue = Arc::new(TodoTurnQueue::default());
+        let db = fresh_in_memory_db().await.conn;
+        let release = queue.hold(1, db);
+        let previous = queue.tails.lock().unwrap()[&1].clone();
+        let (started, starting) = oneshot::channel();
+        let (finish, finishing) = oneshot::channel();
+        queue.track_timeout(1, async move {
+            started.send(()).unwrap();
+            finishing.await.unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), starting).await.unwrap().unwrap();
+        release.send(()).unwrap();
+        assert!(wait(previous).await);
+        assert_eq!(queue.wait_for_previous(1, Duration::ZERO).await, PreviousTurn::TimedOut);
+        assert_eq!(queue.wait_for_previous(2, Duration::ZERO).await, PreviousTurn::Ready);
+        finish.send(true).unwrap();
+        assert_eq!(queue.wait_for_previous(1, Duration::from_secs(3)).await, PreviousTurn::Ready);
+    }
 
     #[tokio::test]
     async fn todo_queue_keeps_db_order_during_retry_and_deduplicates_non_events() {
