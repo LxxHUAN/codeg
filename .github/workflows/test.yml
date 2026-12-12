@@ -200,6 +200,11 @@ jobs:
           printf '<!doctype html><html><body></body></html>\n' > out/index.html
 
       - name: cargo test
+        # A debug build retains a stack slot per awaited step in long
+        # personal-agent scenarios. Match their existing 16 MiB workers
+        # for libtest on every runner. No effect on release builds.
+        env:
+          RUST_MIN_STACK: "16777216"
         # Windows desktop test binaries link the Tauri runtime and can fail at
         # process load on GitHub-hosted runners before Rust tests start. Keep
         # compile coverage here; Linux/macOS desktop and Windows server cells

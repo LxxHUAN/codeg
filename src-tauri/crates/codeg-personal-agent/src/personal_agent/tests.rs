@@ -17137,8 +17137,12 @@ async fn three_not_nows_lower_a_rule_until_the_owner_puts_it_back() {
     assert!(super::rules::quiet_since(&primary.db, "failed").await.is_none(), "one not-now after the reset");
 }
 
-#[tokio::test]
-async fn dont_suggest_these_turns_the_rule_off_until_the_preferences_turn_it_on() {
+#[test]
+fn dont_suggest_these_turns_the_rule_off_until_the_preferences_turn_it_on() {
+    run_scenario(dont_suggest_these_turns_the_rule_off_until_the_preferences_turn_it_on_steps);
+}
+
+async fn dont_suggest_these_turns_the_rule_off_until_the_preferences_turn_it_on_steps() {
     let (host, w, _tmp) = hosted().await;
     let primary = host.primary();
     let worker = host.engine_for(Some(w)).await.unwrap();

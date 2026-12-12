@@ -613,8 +613,21 @@ impl TodoContextOmission {
     }
 }
 
-pub async fn mark_conversation_turn_omitted(db: &DatabaseConnection, conversation_id: i32, turn_key: &str, lineage_epoch: i64, cause: TodoContextOmission, advance: bool) -> Result<Option<CommittedTodoTurn>, DbError> {
+// Completion and the timeout receipt can run concurrently. In WAL mode
+// a deferred reader cannot promote a stale snapshot to a writer. Take
+// the SQLite writer slot before reading state, as persist_enable does,
+// without changing any row or holding the lock while parsing the reply.
+async fn begin_turn_write(db: &DatabaseConnection) -> Result<sea_orm::DatabaseTransaction, DbError> {
     let txn = db.begin().await?;
+    txn.execute_unprepared(
+        "UPDATE todo_conversation_state SET tracking_enabled = tracking_enabled WHERE 0",
+    )
+    .await?;
+    Ok(txn)
+}
+
+pub async fn mark_conversation_turn_omitted(db: &DatabaseConnection, conversation_id: i32, turn_key: &str, lineage_epoch: i64, cause: TodoContextOmission, advance: bool) -> Result<Option<CommittedTodoTurn>, DbError> {
+    let txn = begin_turn_write(db).await?;
     if cause == TodoContextOmission::TrackingDisabled && !is_conversation_todo_eligible(&txn, conversation_id).await? { return Ok(None); }
     let current = state::Entity::find_by_id(conversation_id).one(&txn).await?;
     if current.as_ref().map_or(1, |row| row.lineage_epoch) != lineage_epoch
@@ -641,7 +654,7 @@ pub async fn mark_conversation_turn_omitted(db: &DatabaseConnection, conversatio
 }
 
 pub async fn mark_conversation_turn_failed(db: &DatabaseConnection, meta: &PendingTodoTurnMeta, reason: &str) -> Result<Option<CommittedTodoTurn>, DbError> {
-    let txn = db.begin().await?;
+    let txn = begin_turn_write(db).await?;
     let current = state::Entity::find_by_id(meta.conversation_id).one(&txn).await?;
     let audit = if current.as_ref().is_some_and(|row| row.lineage_epoch == meta.lineage_epoch)
         // The shared insert keeps the first outcome, including context_wait_500ms.
@@ -867,8 +880,8 @@ async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pendin
 }
 
 pub async fn commit_conversation_turn_todo(db: &DatabaseConnection, meta: &PendingTodoTurnMeta, assistant_text: Option<&str>) -> Result<Option<CommittedTodoTurn>, DbError> {
-    let txn = db.begin().await?;
     let patch = assistant_text.and_then(todo_sync::extract_codeg_todo_block);
+    let txn = begin_turn_write(db).await?;
     let result = commit_turn_in(&txn, meta, patch, false).await?;
     txn.commit().await?;
     Ok(result)
@@ -1376,6 +1389,21 @@ mod tests {
     use crate::models::agent::AgentType;
     use crate::web::event_bridge::WebEventBroadcaster;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn turn_write_reserves_the_wal_writer_before_reading_any_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::db::test_helpers::fresh_wal_pool(temp.path()).await;
+        let first = begin_turn_write(&db.conn).await.unwrap();
+        let other = db.conn.begin().await.unwrap();
+        other.execute_unprepared("PRAGMA busy_timeout = 0").await.unwrap();
+        let probe = "UPDATE todo_conversation_state SET tracking_enabled = tracking_enabled WHERE 0";
+        let busy = other.execute_unprepared(probe).await.unwrap_err();
+        assert_eq!(crate::db::error::sqlite_extended_code(&busy).map(|n| n & 0xff), Some(5));
+        first.rollback().await.unwrap();
+        other.execute_unprepared(probe).await.unwrap();
+        other.rollback().await.unwrap();
+    }
 
     fn meta(cid: i32, key: &str, refs: HashMap<String, String>) -> PendingTodoTurnMeta {
         PendingTodoTurnMeta { conversation_id: cid, lineage_epoch: 1, turn_key: key.into(), first_prompt_title: Some("Fallback".into()), goal_ref_map: refs, ..Default::default() }

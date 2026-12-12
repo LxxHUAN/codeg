@@ -744,6 +744,7 @@ impl PersonalAgentEngine {
 
     /// [`Self::act_on_notice`], with the owner's words some answers carry:
     /// a reminder handed to the assistant (6.1).
+    #[codeg_macros::boxed_async]
     pub async fn act_on_notice_with(
         self: &Arc<Self>,
         notice_id: i32,

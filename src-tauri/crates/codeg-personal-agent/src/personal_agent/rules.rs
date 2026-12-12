@@ -568,6 +568,7 @@ impl EngineHost {
     }
 
     /// One look at every rule that is on.
+    #[codeg_macros::boxed_async]
     pub(super) async fn rules_tick_at(&self, now: DateTime<Utc>) {
         let Ok(Some(primary)) = svc::primary_bot(&self.db.conn).await else {
             return;
