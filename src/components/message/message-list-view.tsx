@@ -15,11 +15,14 @@ import {
 } from "react"
 import {
   isLiveTurnId,
-  selectTimelineTurns,
   useConversationRuntimeActions,
-  useConversationRuntimeStore,
   type ConversationTimelineTurn,
 } from "@/stores/conversation-runtime-store"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { useOptionalAuxPanelContext } from "@/contexts/aux-panel-context"
+import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
+import { useVisibleRuntimeSession } from "@/hooks/use-visible-runtime-session"
+import { useDocumentVisible } from "@/lib/document-visibility"
 import { isWindowedDetail } from "@/lib/turn-window"
 import { CompletedTurnContent } from "./completed-turn-content"
 import { ContextCompactionCard } from "./context-compaction-card"
@@ -49,6 +52,7 @@ import { LiveTurnStats } from "./live-turn-stats"
 import { LiveRunsChip, type LiveRunsList } from "./live-runs-chip"
 import { SlideSlot } from "./slide-slot"
 import { ModelLabelProvider } from "./model-label-context"
+import { TurnAgentProvider } from "./turn-agent-context"
 import { KnownInvocationsProvider } from "./known-invocations-context"
 import { RunningBackgroundAgentsProvider } from "./running-background-agents-context"
 import { DelegationStatusIndexProvider } from "./delegation-status-index-context"
@@ -68,6 +72,11 @@ import {
 } from "@/components/chat/agent-plan-overlay"
 import { SubAgentOverlay } from "@/components/chat/sub-agent-overlay"
 import { SessionViewerHost } from "@/components/message/session-viewer-host"
+import {
+  ExtensionSurfaceVisibleProvider,
+  ExtensionTimelineItems,
+} from "@/components/extensions/mounts/timeline-items"
+import { useExtensionUiEnabled } from "@/components/extensions/use-extension-ui"
 import { normalizeToolName } from "@/lib/tool-call-normalization"
 import { parseResumeTaskId } from "@/lib/codeg-mcp-tool"
 import {
@@ -231,6 +240,12 @@ interface MessageListViewProps {
    */
   userTurnHeader?: ((group: ResolvedMessageGroup) => string | null) | null
   /**
+   * Optional content under a user turn (extension traces: "rewritten by … ·
+   * View original", text an extension appended). Called at render time per
+   * user-role turn; MUST be pure — the thread is virtualized. `null` = nothing.
+   */
+  userTurnFooter?: ((group: ResolvedMessageGroup) => ReactNode) | null
+  /**
    * Quote a text selection made in this transcript into the conversation
    * composer. Enables the "quote" entry on the selection bubble; omitted on
    * read-only surfaces (sub-agent dialog, task transcripts), which then offer
@@ -376,6 +391,16 @@ export type ThreadRenderItem =
       /** The compaction call's id — the event's own name wherever the live
        *  and history channels agree on one (see `dedupeCompactionItems`). */
       callId?: string
+    }
+  | {
+      // The extensions' items of the conversation (plan §8.5
+      // `timelineItems`), one block after everything else. Appended last,
+      // after the thread's own flags are computed, and only while extensions
+      // are on: it is never a turn, never the tail, never a navigation
+      // target.
+      key: string
+      kind: "extension-timeline"
+      conversationId: number
     }
 
 /**
@@ -1355,6 +1380,8 @@ const UserMessageTaskButton = memo(function UserMessageTaskButton({
 export function markThreadTail(items: ThreadRenderItem[]): void {
   for (let idx = items.length - 1; idx >= 0; idx--) {
     const item = items[idx]
+    // The extensions' block renders after the thread, not in it.
+    if (item.kind === "extension-timeline") continue
     if (item.kind === "turn" && isEmptyTurnItem(item)) continue
     // Nor is a failed round's closing line where a fork lands: a tail fork
     // keeps everything up to the reply before it — the failure is nothing the
@@ -1761,17 +1788,20 @@ function LiveActivityBar({
   runs,
   onStopAsyncTask,
   agentName,
+  paused,
 }: {
   /** The running turn, `null` when none runs. */
   message: ComponentProps<typeof LiveTurnStats>["message"]
   runs: LiveRunsList
   onStopAsyncTask?: (taskId: string) => Promise<boolean>
   agentName?: string
+  paused?: boolean
 }) {
   if (!message && runs.count === 0) return <div className="h-8" />
   return (
     <LiveTurnStats
       message={message}
+      paused={paused}
       trailing={
         runs.count > 0 ? (
           <LiveRunsChip
@@ -1833,6 +1863,7 @@ export function MessageListView({
   onNewSession,
   insightsInSidebar = false,
   userTurnHeader = null,
+  userTurnFooter = null,
   onQuoteSelection,
   renderAskComposer,
   checksOpenInDrawer = false,
@@ -1848,17 +1879,64 @@ export function MessageListView({
   // Resolved once for the whole thread rather than per reply: the labels are a
   // property of the agent, not of any one turn.
   const modelLabel = useModelLabels(agentType)
-  // Subscribe to only this conversation's session + derived timeline. Another
-  // conversation's streaming token no longer re-renders this view; the timeline
-  // selector returns a reference-stable array (memoized per session object) so
-  // unrelated dispatches are inert here.
-  const session = useConversationRuntimeStore((s) =>
-    snapshot ? null : (s.byConversationId.get(conversationId) ?? null)
+  // Pause runtime store subscriptions while this transcript is off screen
+  // (inactive tab, covered workspace route, or minimized window) so background
+  // streaming sessions do not re-render hidden DOM trees. Keep feeding the
+  // store when this is the active tab and the visible Session Details side
+  // panel is displaying its live plan/navigator (e.g. while files are
+  // maximized beside the aux panel).
+  const hostHidden = useOverlayHostHidden()
+  const documentVisible = useDocumentVisible()
+  const auxPanel = useOptionalAuxPanelContext()
+  // `isOpen` is the user's choice, kept while a full-page route (tasks,
+  // automations) collapses the panel; it is only on screen on the
+  // conversations route.
+  const workbenchRoute = useOptionalWorkbenchRoute()
+  const sessionDetailsShowing =
+    insightsInSidebar &&
+    isActive &&
+    auxPanel !== null &&
+    auxPanel.isOpen &&
+    auxPanel.activeTab === "session_details" &&
+    (workbenchRoute === null || workbenchRoute.isConversations)
+  const surfaceVisible = documentVisible && isVisible && !hostHidden
+  const runtimeLive =
+    surfaceVisible || (documentVisible && isVisible && sessionDetailsShowing)
+
+  // Read-only snapshots never mix in live turns, even when this id is open.
+  const { session: runtimeSession, timelineTurns: runtimeTurns } =
+    useVisibleRuntimeSession(conversationId, !snapshot && runtimeLive)
+  const session = snapshot ? null : runtimeSession
+  // A tab that opened as a draft keeps its virtual (negative) id after the
+  // row exists; the backend files a session's rejections under the row's.
+  const dbConversationId = session?.dbConversationId ?? null
+  const turnAgent = useMemo(
+    () => ({
+      agentType,
+      conversationId:
+        dbConversationId ?? (conversationId > 0 ? conversationId : null),
+    }),
+    [agentType, conversationId, dbConversationId]
   )
+  // A held transcript takes everything that streamed meanwhile in the render
+  // that reveals it. Snap the thread down to that growth instead of springing
+  // through it on screen (it used to land, and the spring run, out of sight).
+  // Released two frames on, after the reveal's own layout and the row
+  // measurements that follow it.
+  const [snapOnReveal, setSnapOnReveal] = useState(false)
+  if (!runtimeLive && !snapOnReveal) setSnapOnReveal(true)
+  useEffect(() => {
+    if (!runtimeLive || !snapOnReveal) return
+    let inner = 0
+    const outer = requestAnimationFrame(() => {
+      inner = requestAnimationFrame(() => setSnapOnReveal(false))
+    })
+    return () => {
+      cancelAnimationFrame(outer)
+      cancelAnimationFrame(inner)
+    }
+  }, [runtimeLive, snapOnReveal])
   const liveMessage = session?.liveMessage ?? null
-  const runtimeTurns = useConversationRuntimeStore((s) =>
-    selectTimelineTurns(s, snapshot ? 0 : conversationId)
-  )
   const timelineTurns = useMemo<ConversationTimelineTurn[]>(
     () =>
       snapshot
@@ -2138,6 +2216,34 @@ export function MessageListView({
     mergedRunCache,
   ])
   const { threadItems, nonStreamingAdapted, lastAssistantRunning } = threadState
+  // What the virtualized thread draws: the thread, then — while extensions
+  // are on, for a saved conversation with something in it — the extensions'
+  // timeline items (an empty thread shows them under its empty state,
+  // `renderedEmptyState`). Everything else (tail, navigation, checks, jumps)
+  // reads `threadItems`, whose indexes this leaves as they are.
+  const extensionsShown = useExtensionUiEnabled()
+  const extensionTimelineId =
+    dbConversationId ?? (conversationId > 0 ? conversationId : null)
+  const renderedThreadItems = useMemo<ThreadRenderItem[]>(
+    () =>
+      extensionsShown && extensionTimelineId !== null && threadItems.length > 0
+        ? [
+            ...threadItems,
+            {
+              key: "extension-timeline",
+              kind: "extension-timeline",
+              conversationId: extensionTimelineId,
+            },
+          ]
+        : threadItems,
+    [extensionsShown, extensionTimelineId, threadItems]
+  )
+  // The extensions' timeline block stays mounted however far the view
+  // scrolls from it: mounted again, it would read its items afresh, draw
+  // nothing until they came, and boot every frame item over (their state
+  // lost).
+  const extensionTimelineRendered =
+    renderedThreadItems.length > threadItems.length
 
   // See `ReplyFoldState`. Derived during render rather than in an effect so a
   // send and the fold it causes land in the same commit — an effect would paint
@@ -2249,6 +2355,9 @@ export function MessageListView({
                 readOnly={snapshot != null}
                 todoConversationId={todoMessageConversationId}
               />
+              {item.group.role === "user" && userTurnFooter
+                ? userTurnFooter(item.group)
+                : null}
             </div>
           )
         }
@@ -2271,12 +2380,15 @@ export function MessageListView({
               />
             </div>
           )
+        case "extension-timeline":
+          return <ExtensionTimelineItems conversationId={item.conversationId} />
         default:
           return null
       }
     },
     [
       userTurnHeader,
+      userTurnFooter,
       fold.armed,
       fold.roundOpen,
       fold.epoch,
@@ -2301,6 +2413,18 @@ export function MessageListView({
         </div>
       ),
     [hideEmptyState, t]
+  )
+  const renderedEmptyState = useMemo(
+    () =>
+      extensionsShown && extensionTimelineId !== null ? (
+        <>
+          {emptyState}
+          <ExtensionTimelineItems conversationId={extensionTimelineId} />
+        </>
+      ) : (
+        emptyState
+      ),
+    [emptyState, extensionsShown, extensionTimelineId]
   )
 
   // Namespaced with `plan-` so this key can never equal `subAgentOverlayKey`
@@ -2364,16 +2488,16 @@ export function MessageListView({
     conversationId,
     insightsInSidebar
   )
-  const dbConversationId = session?.dbConversationId ?? conversationId
+  const focusConversationId = dbConversationId ?? conversationId
   const sourceFocus = useSyncExternalStore(
     subscribeTurnFocus,
     () => {
       const focus = peekConversationTurnFocus()
       return insightsInSidebar &&
         isActive &&
-        isVisible &&
+        surfaceVisible &&
         !snapshot &&
-        focus?.conversationId === dbConversationId &&
+        focus?.conversationId === focusConversationId &&
         focus.generation === getActiveTransportGeneration()
         ? focus
         : null
@@ -2446,7 +2570,7 @@ export function MessageListView({
     : null
   const locateEarlier = sourceFocus != null && sourceIndex == null
   const earlierOutline = useConversationOutline({
-    fetchId: dbConversationId,
+    fetchId: focusConversationId,
     offset: windowedDetail?.turns_offset ?? 0,
     prefixHash: windowedDetail?.prefix_hash ?? null,
     enabled: (navDemanded || locateEarlier) && earlierUserCount > 0,
@@ -2521,6 +2645,7 @@ export function MessageListView({
       scrollApiRef,
       smooth: chatAnimations,
       isVisible: isVisible && isActive,
+      held: !runtimeLive,
       loadOlderTurnsThrough,
     })
   const detailSettled =
@@ -2639,7 +2764,6 @@ export function MessageListView({
   // from the end, cheap enough for every batch; the store keeps the value
   // while it is unchanged.
   const roundRunning = replyStreaming || lastAssistantRunning
-  const liveStartedAt = liveMessage?.startedAt ?? null
   const runningUserTurn = useMemo(() => {
     if (!insightsInSidebar || !roundRunning) return null
     for (let i = timelineTurns.length - 1; i >= 0; i--) {
@@ -2648,16 +2772,10 @@ export function MessageListView({
     }
     return null
   }, [insightsInSidebar, roundRunning, timelineTurns])
-  const runningRound = useMemo<TranscriptRunningRound | null>(() => {
-    if (!runningUserTurn) return null
-    const sentAt = Date.parse(runningUserTurn.timestamp)
-    return {
-      turnId: runningUserTurn.id,
-      // The composer's live timer counts from the live reply's start; agree
-      // with it while one is streaming.
-      startedAt: liveStartedAt ?? (Number.isNaN(sentAt) ? null : sentAt),
-    }
-  }, [runningUserTurn, liveStartedAt])
+  const runningRound = useMemo<TranscriptRunningRound | null>(
+    () => (runningUserTurn ? { turnId: runningUserTurn.id } : null),
+    [runningUserTurn]
+  )
   const transcriptInsights = useMemo<TranscriptInsights | null>(
     () =>
       insightsInSidebar
@@ -2790,6 +2908,7 @@ export function MessageListView({
         runs={liveRunList}
         onStopAsyncTask={liveRuns?.onStopAsyncTask}
         agentName={liveRuns?.agentName}
+        paused={!surfaceVisible}
       />
     </SlideSlot>
   )
@@ -2897,7 +3016,7 @@ export function MessageListView({
         <MessageThread
           className="flex-1 min-h-0"
           resize={
-            !chatAnimations
+            !chatAnimations || snapOnReveal
               ? "instant"
               : shouldUseSmoothResize
                 ? "smooth"
@@ -2906,10 +3025,10 @@ export function MessageListView({
         >
           <AutoScrollOnSend signal={sendSignal} />
           <VirtualizedMessageThread
-            items={threadItems}
+            items={renderedThreadItems}
             getItemKey={getThreadItemKey}
             renderItem={renderThreadItem}
-            emptyState={emptyState}
+            emptyState={renderedEmptyState}
             scrollApiRef={scrollApiRef}
             hasOlder={hasOlderTurns}
             isLoadingOlder={loadingOlderTurns}
@@ -2919,6 +3038,7 @@ export function MessageListView({
             prependEpoch={session?.olderTurnsPrependEpoch ?? 0}
             prependScopeKey={conversationId}
             onViewportTopChange={navDemanded ? setViewportTop : undefined}
+            keepLastMounted={extensionTimelineRendered}
           />
           {/* Stacked, not overlapping: both pin to the thread's bottom centre,
           so the scroll button steps up while the pill is showing. */}
@@ -2992,9 +3112,13 @@ export function MessageListView({
             openInDrawer={checksOpenInDrawer}
           >
             <RunningBackgroundAgentsProvider value={runningBackgroundAgents}>
-              <KnownInvocationsProvider value={knownInvocations}>
-                {thread}
-              </KnownInvocationsProvider>
+              <TurnAgentProvider value={turnAgent}>
+                <KnownInvocationsProvider value={knownInvocations}>
+                  <ExtensionSurfaceVisibleProvider visible={surfaceVisible}>
+                    {thread}
+                  </ExtensionSurfaceVisibleProvider>
+                </KnownInvocationsProvider>
+              </TurnAgentProvider>
             </RunningBackgroundAgentsProvider>
           </MessageChecksProvider>
         </DelegationStatusIndexProvider>

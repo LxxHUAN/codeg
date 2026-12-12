@@ -15,7 +15,7 @@
 
 import { useState } from "react"
 import { useTranslations } from "next-intl"
-import { Brain, ChevronDown, ChevronUp, Sparkles } from "lucide-react"
+import { Brain, ChevronDown, ChevronRight, Sparkles } from "lucide-react"
 
 import { CompactDiff } from "@/components/diff/compact-diff"
 import { Button } from "@/components/ui/button"
@@ -34,10 +34,10 @@ import {
   type ChipTone,
   type OutcomeTone,
 } from "./outcome-line"
+import { CardActions } from "./ignored-actions"
 import {
   CardMessage,
   SHEET_TITLE,
-  SheetActions,
   SheetNote,
   SheetPart,
   str,
@@ -181,6 +181,7 @@ export function MemoryCard({ item }: { item: NoticeItem }) {
       actions={{ rowId: row.id, text: row.body || null, at: row.created_at }}
     >
       <CardMessage
+        tone="violet"
         data-pa-memory-card={tidy ? undefined : state}
         data-pa-tidy-card={tidy ? state : undefined}
         head={
@@ -269,7 +270,7 @@ export function MemoryCard({ item }: { item: NoticeItem }) {
             ) : null}
           </div>
         ) : null}
-        <SheetActions>
+        <CardActions rowId={row.id} waiting={tidy && state === "draft"}>
           {tidy && state === "draft" ? (
             <>
               <Button
@@ -310,10 +311,14 @@ export function MemoryCard({ item }: { item: NoticeItem }) {
             aria-expanded={showDiff}
             onClick={() => setShowDiff((v) => !v)}
           >
-            {showDiff ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
+            {showDiff ? (
+              <ChevronDown aria-hidden />
+            ) : (
+              <ChevronRight aria-hidden className="rtl:-scale-x-100" />
+            )}
             {showDiff ? t("hideDiff") : t("showDiff")}
           </Button>
-        </SheetActions>
+        </CardActions>
         {failed ? (
           <SheetNote>
             <p role="alert" className="break-words text-destructive">

@@ -13,6 +13,7 @@ import enMessages from "@/i18n/messages/en.json"
 import zhMessages from "@/i18n/messages/zh-CN.json"
 import type { DispatchInfo, TimelineRow } from "@/lib/types"
 import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
+import { mockClampLayout } from "@/test-layout"
 
 const api = vi.hoisted(() => ({
   // What a card's local Markdown images are read with.
@@ -38,8 +39,9 @@ vi.mock("@/lib/platform", () => ({
 vi.mock("sonner", () => ({ toast: toasts }))
 vi.mock("@/contexts/personal-agent-context", () => ({
   useBotId: () => null,
+  useLiveReply: (id: number | null | undefined) =>
+    id == null ? undefined : pa.liveReplies.get(id),
   usePersonalAgent: () => ({
-    liveReplies: pa.liveReplies,
     dispatchById: pa.dispatchById,
     snapshot: pa.snapshot,
     quoted: new Map(),
@@ -49,6 +51,7 @@ vi.mock("@/contexts/personal-agent-context", () => ({
 }))
 vi.mock("@/contexts/workbench-route-context", () => ({
   useWorkbenchRoute: () => ({ setRoute: vi.fn(), openConversations: vi.fn() }),
+  useOptionalWorkbenchRoute: () => null,
 }))
 vi.mock("@/contexts/tab-context", () => ({
   useTabActions: () => ({ openTab: vi.fn() }),
@@ -58,12 +61,17 @@ import { DispatchAttachments } from "./dispatch-attachments"
 import { EventCard } from "./event-card"
 import { MessageActions } from "./message-actions"
 import { buildMessageItems, type MessageItem } from "./message-items"
-import { bubbleCorners, MessageRow } from "./message-row"
+import {
+  bubbleCorners,
+  MessageRow,
+  PersonalTodoMessageContext,
+} from "./message-row"
 import { OwnerBubble } from "./owner-bubble"
 import { QuoteBar } from "./quote-bar"
-import { ReplyBubble, SaidBubble } from "./reply-bubble"
+import { PartBubble, ReplyBubble, SaidBubble } from "./reply-bubble"
 import {
   AGENT_SURFACE,
+  CardMessage,
   PageScopeContext,
   SHEET_ROW_HOVER,
   type PageScope,
@@ -312,6 +320,36 @@ describe("MessageRow", () => {
     expect(third.className).toContain("mt-1")
     // Under a divider, right there: the divider keeps the room.
     expect(second.className).toContain("[[data-pa-divider]+&]:mt-0")
+  })
+
+  it("gives a card that is the message a bubble's corners, holding a run together", () => {
+    const { container } = draw(
+      <>
+        <MessageRow rowId={1} side="start" gap="side" tail={false}>
+          <CardMessage head="One">
+            <CardMessage>inside</CardMessage>
+          </CardMessage>
+        </MessageRow>
+        <MessageRow rowId={2} side="start" gap="near" tail>
+          <CardMessage>two</CardMessage>
+        </MessageRow>
+      </>
+    )
+    const [held, inside, closing] = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-pa-card-message]")
+    )
+    expect(held.className.split(/\s+/)).toEqual(
+      expect.arrayContaining([
+        "rounded-[1.375rem]",
+        "rounded-tl-[0.375rem]",
+        "rounded-bl-[0.375rem]",
+      ])
+    )
+    expect(held.className.split(/\s+/)).not.toContain("rounded-xl")
+    expect(closing.className).toContain("rounded-tl-[0.375rem]")
+    expect(closing.className).not.toContain("rounded-bl-[0.375rem]")
+    // A card on a card keeps its own.
+    expect(inside.className).not.toContain("rounded-[1.375rem]")
   })
 
   it("puts a mark beside the bubble's foot, toward the middle of the list", () => {
@@ -795,7 +833,8 @@ describe("the bubbles", () => {
     expect(bubble.querySelector("[data-pa-reply-brief='brief']")).not.toBeNull()
     expect(card.hasAttribute("data-pa-bare")).toBe(true)
     expect(card.classList.contains("pa-agent-bubble")).toBe(false)
-    expect(card.className).toContain("mt-3")
+    // As far under the words as a message on its side under another.
+    expect(card.className).toContain("mt-1")
     expect(card.querySelector("[data-pa-run]")).not.toBeNull()
     // The frame the column's share, as a card's is.
     expect(
@@ -1305,14 +1344,24 @@ describe("the bubbles", () => {
     expect(head.textContent).not.toContain("Codex")
     expect(head.textContent).not.toContain("Aide")
     expect(head.textContent).toContain("Done")
-    // Done, and not a routine's: its menu makes it one (D1).
-    expect(head.querySelector("[data-pa-work-menu]")).not.toBeNull()
-    // On one card: the work its head, its result's gist under a hairline —
-    // the whole of it, nothing more to open.
+    // Done, and not a routine's: a button at its foot makes it one (D1),
+    // nothing on the head to press.
+    expect(head.querySelector("button")).toBeNull()
+    expect(
+      news.container.querySelector("[data-pa-event-actions] [data-pa-weekly]")
+    ).not.toBeNull()
+    // On one card: the work its head, its result's gist in the band under
+    // it, a hairline between — the whole of it, nothing more to open.
     const result = news.container.querySelector("[data-pa-result-text]")!
-    expect(result.previousElementSibling).toBe(head)
+    expect(result.closest("[data-pa-sheet-part]")?.previousElementSibling).toBe(
+      head
+    )
     expect(head.parentElement?.hasAttribute("data-pa-surface")).toBe(true)
-    expect(result.textContent).toBe("Added it.")
+    // What the work reported, under its label.
+    expect(result.textContent).toBe("Work reportAdded it.")
+    expect(result.querySelector("[data-pa-report]")?.textContent).toBe(
+      "Added it."
+    )
     expect(result.querySelector("[data-pa-show-text]")).toBeNull()
   })
 
@@ -1347,9 +1396,12 @@ describe("the bubbles", () => {
     expect(sheet.className).toContain("overflow-hidden")
     expect(workRow.getAttribute("data-pa-work")).toBe("head")
     expect(workRow.className).not.toContain("bg-(--pa-object)")
-    // The card's head: the faintest step under the pointer, not the wash
-    // a thing on the card takes.
-    expect(workRow.className).toContain(SHEET_ROW_HOVER)
+    // The card's head: its title band on the wash of its kind's colour,
+    // nothing to press on it — no step under the pointer.
+    expect(sheet.getAttribute("data-pa-card-tone")).toBe("sky")
+    expect(workRow.className).toContain("pa-card-head")
+    expect(workRow.tagName).toBe("DIV")
+    expect(workRow.className).not.toContain(SHEET_ROW_HOVER)
     expect(workRow.className).not.toContain("hover:bg-(--pa-object-hover)")
     cleanup()
     const pills = draw(
@@ -1469,9 +1521,7 @@ describe("the bubbles", () => {
     ) as Extract<MessageItem, { kind: "event" }>
     const { container } = draw(<EventCard item={item} />)
     const bubble = container.querySelector("[data-bubble]")!
-    // Folded to its gist (none here), opened to the whole of it.
-    expect(bubble.querySelector("h2")).toBeNull()
-    fireEvent.click(bubble.querySelector("[data-pa-show-text]")!)
+    // What the work reported, drawn as it reads (cut at a height).
     expect(bubble.querySelector("h2")?.textContent).toBe("Build: ok")
     expect(
       bubble.querySelector('[data-streamdown="strong"]')?.textContent
@@ -1519,12 +1569,16 @@ describe("the bubbles", () => {
       "event"
     ) as Extract<MessageItem, { kind: "event" }>
     const { container } = draw(<EventCard item={item} />)
-    const open = container.querySelector<HTMLButtonElement>("[data-pa-work]")!
-    expect(open.disabled).toBe(false)
-    expect(open.title).toBe("View session")
+    const head = container.querySelector<HTMLElement>("[data-pa-work]")!
     // How the work stood when the news came, not how it stands now.
-    expect(open.textContent).toContain("Done")
-    expect(open.textContent).not.toContain("Running")
+    expect(head.textContent).toContain("Done")
+    expect(head.textContent).not.toContain("Running")
+    // The head opens nothing: a button at the card's foot does.
+    expect(head.querySelector("button")).toBeNull()
+    const open = container.querySelector<HTMLButtonElement>(
+      "[data-pa-event-actions] [data-pa-work-open]"
+    )!
+    expect(open.textContent).toBe("View the work session")
     fireEvent.click(open)
     const ui = usePersonalAgentUi.getState()
     expect(ui.workOpen).toBe(true)
@@ -1587,10 +1641,9 @@ describe("the bubbles", () => {
       "event"
     ) as Extract<MessageItem, { kind: "event" }>
     const { container } = draw(<EventCard item={item} />)
-    const work = container.querySelector<HTMLButtonElement>("[data-pa-work]")!
-    expect(work.disabled).toBe(true)
-    expect(work.hasAttribute("title")).toBe(false)
-    expect(work.querySelector(".lucide-chevron-right")).toBeNull()
+    expect(container.querySelector("[data-pa-work]")).not.toBeNull()
+    expect(container.querySelector("[data-pa-work-open]")).toBeNull()
+    expect(container.querySelector(".lucide-arrow-up-right")).toBeNull()
   })
 
   it("says unread beside the owner's bubble, and nothing once it was read", () => {
@@ -1615,6 +1668,42 @@ describe("the bubbles", () => {
     )
     expect(read.container.querySelector("[data-pa-aside]")).toBeNull()
     expect(read.container.textContent).not.toContain("Read")
+  })
+
+  it("cuts a long message at the conversation page's height, with the way to show all of it", () => {
+    const short = draw(
+      <OwnerBubble
+        item={ownerItem(row(14, "owner", { body: "hi", status: "answered" }))}
+      />
+    )
+    expect(short.container.querySelector("[data-pa-show-text]")).toBeNull()
+    expect(
+      short.container.querySelector("[data-pa-owner-text]")
+    ).not.toHaveClass("collapsed-content-fade")
+    cleanup()
+    const restore = mockClampLayout(600, 240)
+    try {
+      const { container } = draw(
+        <OwnerBubble
+          item={ownerItem(
+            row(15, "owner", { body: "a long ask", status: "answered" })
+          )}
+        />
+      )
+      const text = container.querySelector("[data-pa-owner-text]")!
+      expect(text).toHaveClass("max-h-60", "collapsed-content-fade")
+      const toggle = screen.getByRole("button", { name: /Show more/ })
+      expect(toggle).toHaveAttribute("aria-expanded", "false")
+      expect(toggle).toHaveAttribute("aria-controls", text.id)
+      fireEvent.click(toggle)
+      expect(text).not.toHaveClass("max-h-60")
+      expect(screen.getByRole("button", { name: /Show less/ })).toHaveAttribute(
+        "aria-expanded",
+        "true"
+      )
+    } finally {
+      restore()
+    }
   })
 
   it("says a message never finished on a line under it, with the way to send it again", () => {
@@ -1818,13 +1907,20 @@ describe("no kind of work, no why this executor (R7)", () => {
 })
 
 describe("acceptance on the work handed out (7.5)", () => {
-  it("shows the assistant's acceptance criteria under its pill", () => {
+  it("shows what the work was handed under its pill: the owner's words, the notes, an update on its way", () => {
     pa.dispatchById = new Map([
       [
         5,
         dispatchInfo({
           state: "running",
-          done_when: "1. no blank screen\n2. the tests pass",
+          handoff: {
+            version: 2,
+            delivered_version: 1,
+            owner_excerpt: "首页加载太慢，看看怎么回事",
+            notes: "Probably the image loader",
+            sources: ["#83", "#88"],
+            pending: true,
+          },
         }),
       ],
     ])
@@ -1835,33 +1931,75 @@ describe("acceptance on the work handed out (7.5)", () => {
         ]}
       />
     )
-    const criteria = container.querySelector("[data-pa-done-when]")!
-    expect(criteria.textContent).toContain("Done when")
-    expect(criteria.textContent).toContain("1. no blank screen")
-    expect(criteria.textContent).toContain("2. the tests pass")
+    // Each under its label.
+    const handoff = container.querySelector("[data-pa-handoff]")!
+    expect(handoff.textContent).toContain("The owner's words")
+    expect(
+      container.querySelector("[data-pa-owner-words]")!.textContent
+    ).toContain("首页加载太慢")
+    expect(
+      container.querySelector("[data-pa-handoff-notes]")!.textContent
+    ).toContain("Probably the image loader")
+    expect(
+      container.querySelector("[data-pa-handoff-pending]")!.textContent
+    ).toBe("Requirement updated · on its way")
   })
 
-  it("reads the criteria off the card before the page has the dispatch, and not on a follow-up", () => {
+  it("shows a folder the owner mentioned in their words as its badge, not its link", () => {
+    pa.dispatchById = new Map([
+      [
+        5,
+        dispatchInfo({
+          state: "running",
+          handoff: {
+            version: 1,
+            owner_excerpt:
+              "再次在 [my-app](file:///Users/x/work/my-app) 下快速开发一个测试页面",
+            notes: null,
+            sources: ["#1"],
+          },
+        }),
+      ],
+    ])
+    const { container } = draw(
+      <DispatchAttachments
+        rows={[
+          row(20, "dispatch", { body: "Add a test page", dispatch_id: 5 }),
+        ]}
+      />
+    )
+    const words = container.querySelector("[data-pa-owner-words]")!
+    const badge = words.querySelector("[data-reference-badge]")!
+    expect(badge).toHaveAttribute("data-ref-type", "file")
+    expect(badge.textContent).toContain("my-app")
+    expect(words.textContent).not.toContain("file://")
+    expect(words.textContent).toContain("下快速开发一个测试页面")
+  })
+
+  it("reads the handoff off the card before the page has the dispatch, and not on a follow-up", () => {
     pa.dispatchById = new Map()
+    const handoff = {
+      version: 1,
+      owner_excerpt: "It builds",
+      notes: null,
+      sources: ["#1"],
+    }
     const { container } = draw(
       <DispatchAttachments
         rows={[
           row(20, "dispatch", {
             body: "Add a test page",
-            data: {
-              agent_type: "codex",
-              state: "queued",
-              done_when: "It builds",
-            },
+            data: { agent_type: "codex", state: "queued", handoff },
           }),
           row(21, "dispatch", {
             body: "Add a test page",
-            data: { followup: true, done_when: "It builds" },
+            data: { followup: true, handoff },
           }),
         ]}
       />
     )
-    expect(container.querySelectorAll("[data-pa-done-when]")).toHaveLength(1)
+    expect(container.querySelectorAll("[data-pa-handoff]")).toHaveLength(1)
+    expect(container.querySelector("[data-pa-handoff-pending]")).toBeNull()
   })
 
   it("says a check is the acceptance check of a round, and names no one, whatever an old card carries", () => {
@@ -1914,16 +2052,14 @@ describe("a result card and the reply that reports it (A1, A2)", () => {
   const eventOf = (rows: TimelineRow[]) =>
     itemOf(rows, "event") as Extract<MessageItem, { kind: "event" }>
 
-  it("says its gist and why it failed until a reply reports it, the whole a click away", () => {
+  it("says why it failed and what it reported, cut at a few lines", () => {
     const { container } = draw(<EventCard item={eventOf([card()])} />)
-    expect(container.querySelector("[data-pa-gist]")?.textContent).toBe(
-      "my-app is a demo."
-    )
-    expect(container.textContent).toContain("the model ran out of credit")
-    expect(container.querySelector("h2")).toBeNull()
-    fireEvent.click(container.querySelector("[data-pa-show-text]")!)
-    expect(container.querySelector("h2")?.textContent).toBe("Overview")
-    expect(container.querySelector("[data-pa-gist]")).toBeNull()
+    const report = container.querySelector("[data-pa-result-text]")!
+    expect(report.textContent).toContain("Work report")
+    expect(report.textContent).toContain("the model ran out of credit")
+    const text = report.querySelector("[data-pa-report]")!
+    expect(text.querySelector("h2")?.textContent).toBe("Overview")
+    expect(text.className).toContain("max-h-")
   })
 
   it("folds to a line once reported (D8), opened to the whole card and back, as left after a remount", () => {
@@ -2004,26 +2140,26 @@ describe("a result card and the reply that reports it (A1, A2)", () => {
     expect(container.querySelector("[data-pa-work]")).not.toBeNull()
   })
 
-  it("never cuts a gist that is all there is", () => {
+  it("shows no way to more of a report that is not cut", () => {
     const short = draw(
       <EventCard
         item={eventOf([card({ excerpt: "my-app is a demo.", note: null })])}
       />
     )
-    const gist = short.container.querySelector("[data-pa-gist]")!
-    expect(gist.className).not.toContain("line-clamp")
+    expect(short.container.querySelector("[data-pa-report]")?.textContent).toBe(
+      "my-app is a demo."
+    )
     expect(short.container.querySelector("[data-pa-show-text]")).toBeNull()
   })
 
-  it("opens to the whole text, not a preview cut again", () => {
+  it("keeps the whole report under its cut, the rest a click away once cut", () => {
     const long = Array.from({ length: 40 }, (_, i) => `Line ${i}.`).join("\n\n")
     const { container } = draw(
       <EventCard item={eventOf([card({ excerpt: long, gist: "Line 0." })])} />
     )
-    fireEvent.click(container.querySelector("[data-pa-show-text]")!)
-    const whole = container.querySelector("[data-pa-result]")!
-    expect(whole.className).not.toContain("max-h-")
-    expect(whole.textContent).toContain("Line 39.")
+    const report = container.querySelector("[data-pa-report]")!
+    expect(report.className).toContain("max-h-")
+    expect(report.textContent).toContain("Line 39.")
   })
 
   it("leads a check's evidence until a reply reports it", () => {
@@ -2034,9 +2170,14 @@ describe("a result card and the reply that reports it (A1, A2)", () => {
       evidence: "- a.txt:1 still says two",
       note: null,
     })
+    // A check's news is a line in the middle, its card a click away.
     const open = draw(<EventCard item={eventOf([check])} />)
-    expect(open.container.textContent).toContain("a.txt:1 still says two")
-    expect(open.container.querySelector("[data-pa-show-text]")).toBeNull()
+    expect(open.container.querySelector("[data-pa-event-card]")).toBeNull()
+    expect(open.container.textContent).toContain("Acceptance check")
+    fireEvent.click(open.container.querySelector("[data-pa-card-line-open]")!)
+    const sheet = document.querySelector("[data-pa-card-line-sheet]")!
+    expect(sheet.textContent).toContain("a.txt:1 still says two")
+    expect(sheet.querySelector("[data-pa-show-text]")).toBeNull()
     cleanup()
     const folded = draw(
       <EventCard
@@ -2050,11 +2191,28 @@ describe("a result card and the reply that reports it (A1, A2)", () => {
         ])}
       />
     )
-    expect(folded.container.textContent).not.toContain("a.txt:1")
-    expect(folded.container.querySelector("[data-pa-show-text]")).not.toBeNull()
+    fireEvent.click(folded.container.querySelector("[data-pa-card-line-open]")!)
+    const foldedSheet = document.querySelector("[data-pa-card-line-sheet]")!
+    expect(foldedSheet.textContent).not.toContain("a.txt:1")
+    expect(foldedSheet.querySelector("[data-pa-show-text]")).not.toBeNull()
   })
 
-  it("draws no quote over it: the way to what it answers ends its head's line, a button of its own", () => {
+  it("draws no time, quote or copy under a check's card in its line's bubble", () => {
+    const check = card({
+      check_for: 7,
+      check_round: 1,
+      verdict: "pass",
+      evidence: "- fine",
+      note: null,
+    })
+    const { container } = draw(<EventCard item={eventOf([check])} />)
+    fireEvent.click(container.querySelector("[data-pa-card-line-open]")!)
+    const sheet = document.querySelector("[data-pa-card-line-sheet]")!
+    expect(sheet.querySelector('[aria-label="Quote"]')).toBeNull()
+    expect(sheet.querySelector('[aria-label="Copy"]')).toBeNull()
+  })
+
+  it("draws no quote over it: the way to what it answers is a button at its foot", () => {
     const jumpTo = vi.fn()
     const { container } = draw(
       <EventCard item={eventOf([card({}, { reply_to: 5 })])} />,
@@ -2066,8 +2224,9 @@ describe("a result card and the reply that reports it (A1, A2)", () => {
         .querySelector("[data-bubble]")!
         .firstElementChild?.hasAttribute("data-pa-work")
     ).toBe(true)
+    expect(container.querySelector("[data-pa-work] button")).toBeNull()
     const source = container.querySelector<HTMLButtonElement>(
-      "[data-pa-work] [data-pa-work-source]"
+      "[data-pa-event-actions] [data-pa-work-source]"
     )!
     expect(source.textContent).toBe("Source")
     expect(source.closest("button")).toBe(source)
@@ -2088,7 +2247,7 @@ describe("a result card and the reply that reports it (A1, A2)", () => {
     expect(plain.container.querySelector("[data-pa-work-source]")).toBeNull()
   })
 
-  it("draws the news of a merge as the work's head with its commit, its text a click away (A5)", () => {
+  it("draws the news of a merge as the work's head with its commit, and what it reported (A5)", () => {
     const { container } = draw(
       <EventCard
         item={eventOf([
@@ -2107,13 +2266,12 @@ describe("a result card and the reply that reports it (A1, A2)", () => {
       "Work session · a325330"
     )
     expect(container.textContent).not.toContain("a325330e1f")
-    expect(container.querySelector("[data-pa-gist]")).toBeNull()
-    expect(container.textContent).not.toContain("And the test.")
-    fireEvent.click(container.querySelector("[data-pa-show-text]")!)
-    expect(container.textContent).toContain("And the test.")
+    expect(container.querySelector("[data-pa-report]")?.textContent).toContain(
+      "And the test."
+    )
   })
 
-  it("puts making it a routine in its head's menu, not a button under it (D1)", () => {
+  it("puts making it a routine in a button at its foot, not on its head (D1)", () => {
     pa.dispatchById = new Map([
       [
         40,
@@ -2130,19 +2288,20 @@ describe("a result card and the reply that reports it (A1, A2)", () => {
         item={eventOf([card({ state: "completed" }, { dispatch_id: 40 })])}
       />
     )
+    expect(container.querySelector("[data-pa-work] button")).toBeNull()
     expect(
-      container.querySelector("[data-pa-work] [data-pa-work-menu]")
-    ).not.toBeNull()
-    expect(container.querySelector("[data-pa-event-actions]")).toBeNull()
+      container.querySelector("[data-pa-event-actions] [data-pa-weekly]")
+        ?.textContent
+    ).toBe("Make it a routine…")
     cleanup()
-    // Read only: no menu.
+    // Read only: no button.
     const read = draw(
       <EventCard
         item={eventOf([card({ state: "completed" }, { dispatch_id: 40 })])}
       />,
       { readOnly: true }
     )
-    expect(read.container.querySelector("[data-pa-work-menu]")).toBeNull()
+    expect(read.container.querySelector("[data-pa-weekly]")).toBeNull()
   })
 
   it("names no one on its own work — not the agent it ran on — and the assistant whose it is when handed over, told apart by uid", () => {
@@ -2211,5 +2370,140 @@ describe("a quote of news or of a line between assistants (P6.3)", () => {
     fireEvent.click(quote.closest("button")!)
     expect(jumpTo).toHaveBeenCalledWith(61)
     pa.dispatchById = new Map()
+  })
+})
+
+describe("a turn laid out by step", () => {
+  afterEach(cleanup)
+
+  /** "Which one?" (step 1), a permission answered (step 2), "Then the
+   *  first" (step 3), a card (step 4), "Done" (step 5). */
+  function parts() {
+    const items = buildMessageItems([
+      row(10, "reply", {
+        batch_id: 7,
+        ordered: true,
+        body: "Done",
+        data: {
+          state: "done",
+          texts: [
+            { n: 1, text: "Which one?" },
+            { n: 3, text: "Then the first" },
+            { n: 5, text: "Done" },
+          ],
+          last_text_n: 5,
+        },
+      }),
+      row(11, "permission", {
+        batch_id: 7,
+        body: "Run tests",
+        turn_at: { reply: 10, n: 2 },
+        data: {
+          state: "answered",
+          option_id: "ok",
+          options: [{ option_id: "ok", name: "Allow once" }],
+        },
+      }),
+      row(12, "notice", {
+        body: "news",
+        data: { notice: "memory" },
+        turn_at: { reply: 10, n: 4 },
+      }),
+    ])
+    return items.filter(
+      (i): i is Extract<MessageItem, { kind: "part" }> => i.kind === "part"
+    )
+  }
+
+  it("draws an answer between the words it came between", () => {
+    const [first] = parts()
+    const { container } = draw(<PartBubble item={first} />)
+    const text = container.textContent ?? ""
+    const answer = text.indexOf("Allow once")
+    expect(answer).toBeGreaterThan(text.indexOf("Which one?"))
+    expect(text.indexOf("Then the first")).toBeGreaterThan(answer)
+    // Not the conclusion: no row of its own, nothing to quote.
+    expect(container.querySelector("[data-row-id='10']")).toBeNull()
+  })
+
+  it("keeps a question asked before a card answerable while the turn runs", () => {
+    const items = buildMessageItems([
+      row(10, "reply", {
+        batch_id: 7,
+        ordered: true,
+        data: {
+          state: "running",
+          texts: [
+            { n: 1, text: "Which?" },
+            { n: 4, text: "Meanwhile" },
+          ],
+        },
+      }),
+      row(11, "question", {
+        batch_id: 7,
+        ref_id: "q-1",
+        body: "Where first?",
+        turn_at: { reply: 10, n: 2 },
+        data: {
+          kind: "ask",
+          state: "pending",
+          questions: [
+            {
+              id: "q1",
+              question: "Where first?",
+              header: "Start",
+              multi_select: false,
+              options: [
+                { label: "The PR", description: "" },
+                { label: "Local changes", description: "" },
+              ],
+            },
+          ],
+        },
+      }),
+      row(12, "dispatch", {
+        batch_id: 7,
+        dispatch_id: 5,
+        body: "Work",
+        turn_at: { reply: 10, n: 3 },
+      }),
+    ])
+    const first = items.find(
+      (i): i is Extract<MessageItem, { kind: "part" }> =>
+        i.kind === "part" && !i.conclusion
+    )!
+    expect(first.members.map((r) => r.id)).toEqual([11])
+    draw(<PartBubble item={first} />, { liveRowId: 10 })
+    expect(
+      screen.getByRole("button", { name: /The PR/ }).hasAttribute("disabled")
+    ).toBe(false)
+  })
+
+  it("offers a single TODO action for an ordered reply at its conclusion", () => {
+    const [first, last] = parts()
+    draw(
+      <PersonalTodoMessageContext.Provider value={{ assistantId: 7 }}>
+        <div data-testid="earlier-part">
+          <PartBubble item={first} />
+        </div>
+        <div data-testid="conclusion">
+          <PartBubble item={last} />
+        </div>
+      </PersonalTodoMessageContext.Provider>
+    )
+    const action = screen.getByRole("button", {
+      name: enMessages.Todo.addMessage,
+    })
+    expect(screen.getByTestId("conclusion")).toContainElement(action)
+    expect(screen.getByTestId("earlier-part")).not.toContainElement(action)
+  })
+
+  it("draws the conclusion as the reply", () => {
+    const [, last] = parts()
+    expect(last.conclusion).toBe(true)
+    const { container } = draw(<PartBubble item={last} />)
+    expect(container.querySelector("[data-row-id='10']")).not.toBeNull()
+    expect(container.textContent).toContain("Done")
+    expect(container.textContent).not.toContain("Which one?")
   })
 })

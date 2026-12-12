@@ -76,7 +76,7 @@ function getSystemLocaleServerSnapshot(): string {
 let clientTimeZone: string | undefined
 
 function readClientTimeZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
 }
 
 function getTimeZoneSnapshot(): string {

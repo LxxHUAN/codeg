@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core"
+import { admittedOrThrow, readPromptOutcome } from "./extensions/acp-compat"
 import { getCurrentEffectiveAppLocale } from "./i18n"
 import type { PromptContextOptions, PromptRewindTarget } from "./api"
 import type {
@@ -133,7 +134,7 @@ export async function acpPrompt(
   trackTodoGoal?: boolean | null,
   options?: PromptContextOptions
 ): Promise<void> {
-  return invoke("acp_prompt", {
+  const raw = await invoke("acp_prompt", {
     connectionId,
     blocks,
     folderId,
@@ -143,6 +144,7 @@ export async function acpPrompt(
     trackTodoGoal: trackTodoGoal ?? null,
     ...options,
   })
+  admittedOrThrow(readPromptOutcome(raw))
 }
 
 export function ensureGroupChatBinding(
@@ -763,9 +765,17 @@ export async function gitNewBranch(
 export async function gitWorktreeAdd(
   path: string,
   branchName: string,
-  worktreePath: string
-): Promise<void> {
-  return invoke("git_worktree_add", { path, branchName, worktreePath })
+  worktreePath: string,
+  base?: string | null
+): Promise<string | null> {
+  // The path the worktree was created at (extensions plan §7.6). `base`:
+  // what the branch starts from; omitted = HEAD.
+  return invoke<string | null>("git_worktree_add", {
+    path,
+    branchName,
+    worktreePath,
+    base: base ?? null,
+  })
 }
 
 export async function gitCheckout(

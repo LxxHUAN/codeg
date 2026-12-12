@@ -1,4 +1,5 @@
-import { render, screen } from "@testing-library/react"
+import { act, render, screen } from "@testing-library/react"
+import { Profiler } from "react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest"
@@ -6,16 +7,45 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest"
 import enMessages from "@/i18n/messages/en.json"
 import type { SessionStats, TurnUsage } from "@/lib/types"
 
-// The connection store only supplies the LIVE context window; every test here
-// is about the token breakdown, which comes from the runtime store, so the
-// connection is permanently absent (a composer with no live agent attached).
+// The connection store only supplies the LIVE context window. Most tests here
+// are about the token breakdown, which comes from the runtime store, so the
+// connection is absent (a composer with no live agent attached) unless a test
+// sets one.
+const live = vi.hoisted(() => {
+  const state = {
+    conn: undefined as unknown,
+    listeners: new Set<() => void>(),
+  }
+  return {
+    state,
+    // Stable: the component's useCallback deps include it.
+    store: {
+      getConnection: () => state.conn,
+      subscribeKey: (_key: string, cb: () => void) => {
+        state.listeners.add(cb)
+        return () => state.listeners.delete(cb)
+      },
+    },
+  }
+})
 vi.mock("@/contexts/acp-connections-context", () => ({
-  useConnectionStore: () => ({
-    getConnection: () => undefined,
-    subscribeKey: () => () => {},
-  }),
+  useConnectionStore: () => live.store,
 }))
 vi.mock("@/contexts/tab-context", () => ({ useTabStore: vi.fn() }))
+// The account limits at the popover's end have their own tests; here only
+// what they are asked to show.
+const limits = vi.hoisted(() => ({
+  props: [] as Array<{ agentType: string; reportId?: string | null }>,
+}))
+vi.mock("@/components/usage-limits/composer-usage-limits", () => ({
+  ComposerUsageLimits: (props: {
+    agentType: string
+    reportId?: string | null
+  }) => {
+    limits.props.push(props)
+    return null
+  },
+}))
 vi.mock("@/stores/conversation-runtime-store", () => ({
   useConversationRuntimeStore: vi.fn(),
 }))
@@ -95,6 +125,8 @@ function valueFor(label: string): string {
 describe("ComposerContextUsage cache hit rate", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    live.state.conn = undefined
+    live.state.listeners.clear()
   })
 
   it("measures cache reads against everything that entered as context", async () => {
@@ -237,5 +269,101 @@ describe("ComposerContextUsage zeroed counters", () => {
     expect(valueFor(copy.usedMax)).toBe("2.8K / 180K")
     expect(valueFor(copy.input)).toBe("2.8K")
     expect(valueFor(copy.total)).toBe("2.8K")
+  })
+})
+
+describe("ComposerContextUsage live context window", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    live.state.conn = undefined
+    live.state.listeners.clear()
+  })
+
+  it("draws nothing again while only a streaming reply moves through the connection", () => {
+    // The store hands out a new connection on every event of a streaming
+    // reply; the ring reads only its `usage`. Read whole, it drew the ring
+    // and its popover again some forty times a second.
+    const used = { used: 50_000, size: 200_000 }
+    live.state.conn = { usage: used, liveMessage: null }
+    mockTabs.mockImplementation((sel: (s: { tabs: unknown[] }) => unknown) =>
+      sel({ tabs: [{ id: "tab-1", kind: "conversation", conversationId: 7 }] })
+    )
+    mockRuntime.mockImplementation(
+      (sel: (s: { byConversationId: Map<number, unknown> }) => unknown) =>
+        sel({ byConversationId: new Map() })
+    )
+    let draws = 0
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <Profiler id="usage" onRender={() => (draws += 1)}>
+          <ComposerContextUsage tabId="tab-1" />
+        </Profiler>
+      </NextIntlClientProvider>
+    )
+    const settled = draws
+    const emit = (conn: unknown) =>
+      act(() => {
+        live.state.conn = conn
+        for (const cb of live.state.listeners) cb()
+      })
+    emit({ usage: used, liveMessage: { id: "m", content: [] } })
+    emit({ usage: used, liveMessage: { id: "m", content: [{}] } })
+    expect(draws).toBe(settled)
+    expect(screen.getByRole("button").getAttribute("title")).toContain("25.0%")
+
+    // A new figure still reaches it.
+    emit({ usage: { used: 100_000, size: 200_000 }, liveMessage: null })
+    expect(draws).toBeGreaterThan(settled)
+    expect(screen.getByRole("button").getAttribute("title")).toContain("50.0%")
+  })
+})
+
+describe("ComposerContextUsage account limits", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    live.state.listeners.clear()
+    limits.props.length = 0
+    mockTabs.mockImplementation((sel: (s: { tabs: unknown[] }) => unknown) =>
+      sel({ tabs: [{ id: "tab-1", kind: "conversation", conversationId: 7 }] })
+    )
+    mockRuntime.mockImplementation(
+      (sel: (s: { byConversationId: Map<number, unknown> }) => unknown) =>
+        sel({ byConversationId: new Map() })
+    )
+  })
+
+  function renderWithAgent() {
+    return render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <ComposerContextUsage tabId="tab-1" agentType="claude_code" />
+      </NextIntlClientProvider>
+    )
+  }
+
+  it("asks for the report the session's own login draws on", async () => {
+    live.state.conn = {
+      usage: { used: 50_000, size: 200_000 },
+      liveMessage: null,
+      usageReportId: "claude:work",
+    }
+    renderWithAgent()
+    await openPopover()
+    expect(limits.props[limits.props.length - 1]).toEqual({
+      agentType: "claude_code",
+      reportId: "claude:work",
+    })
+  })
+
+  it("leaves the agent's configured account while the session has none", async () => {
+    live.state.conn = {
+      usage: { used: 50_000, size: 200_000 },
+      liveMessage: null,
+    }
+    renderWithAgent()
+    await openPopover()
+    expect(limits.props[limits.props.length - 1]).toEqual({
+      agentType: "claude_code",
+      reportId: null,
+    })
   })
 })

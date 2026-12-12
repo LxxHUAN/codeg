@@ -37,7 +37,7 @@ import {
 import {
   acpConnect,
   acpGetAgentStatus,
-  acpPrompt,
+  acpPromptOutcome,
   acpSetMode,
   acpSetConfigOption,
   acpSetComposerMode,
@@ -97,6 +97,7 @@ import type {
   SessionModeStateInfo,
   SessionUsageUpdateInfo,
   PromptCapabilitiesInfo,
+  PromptHandle,
   PromptInputBlock,
   RemoteControlInfo,
   ToolApprovalInfo,
@@ -140,6 +141,11 @@ import {
 } from "@/lib/acp-error-presentation"
 import { extractAppCommandError } from "@/lib/app-error"
 import { dismissNotification, notify, type NotifyAction } from "@/lib/notify"
+import {
+  admittedOrThrow,
+  PermissionAnswerRefusedError,
+  promptSendArgs,
+} from "@/lib/extensions/acp-compat"
 import type { SnapshotPatch } from "@/lib/snapshot-denormalize"
 import {
   appendLiveToolRawOutput,
@@ -184,6 +190,7 @@ import {
 } from "@/lib/conversation-attention"
 import { rememberModelLabels } from "@/lib/model-label-store"
 import { useActiveFolder } from "@/contexts/active-folder-context"
+import { noteTurnFailure } from "@/lib/usage-limits/turn-failures"
 
 /**
  * A session id we are willing to interpolate into a shell command we hand the
@@ -403,6 +410,13 @@ export interface ConnectionState {
    * 0.113.0). The backend keeps the same value for the snapshot.
    */
   remoteControl: RemoteControlInfo | null
+  /**
+   * The usage-limits report this session's own login draws on (its passive
+   * binding; an extension's `session.open.before` may have moved it off the
+   * configured account). Set by `usage_limits_report`, once per connection;
+   * absent or `null` while there is none. The composer's limits follow it.
+   */
+  usageReportId?: string | null
   liveMessage: LiveMessage | null
   pendingPermission: PendingPermission | null
   /** In-flight user prompt for the current turn — set from a `user_message`
@@ -928,11 +942,17 @@ type Action =
       /** `message` also streamed as reply text, which the line replaces
        *  (`SessionFailureRecord.echoed_in_reply`). */
       echoedInReply?: boolean
+      /** The failure record's category is `limit`. */
+      limit?: boolean
+      failedAt?: number
     }
   | {
       type: "CLAUDE_API_RETRY"
       contextKey: string
       retry: ClaudeApiRetryState | null
+      /** The retried failure's account, which also streamed as reply text
+       *  and is cut out of the live message (`turn_retrying.echoed_in_reply`). */
+      echoedText?: string
     }
   | {
       // A `session`-kind `error` event (see `routeAcpError`), localized.
@@ -968,6 +988,11 @@ type Action =
       type: "REMOTE_CONTROL"
       contextKey: string
       remoteControl: RemoteControlInfo | null
+    }
+  | {
+      type: "USAGE_LIMITS_REPORT"
+      contextKey: string
+      reportId: string
     }
   | {
       type: "EVENT_APPLIED"
@@ -1052,6 +1077,12 @@ const STREAM_FLUSH_BLOCK_CHARS = 16
  * window it pre-empts.
  */
 const STREAM_QUEUE_CAP = 256
+/**
+ * Backstop for the frame `tool_call_update` batches wait for. A visible page's
+ * frame comes first; a hidden page runs none, and the browser stretches this
+ * timer to its own hidden-page cadence instead.
+ */
+const TOOL_CALL_UPDATE_FLUSH_FALLBACK_MS = 250
 
 /**
  * What the next batch will re-render, in prose-equivalent characters, read off
@@ -1831,12 +1862,18 @@ function ensureLiveMessage(prev: LiveMessage | null): LiveMessage {
  * (Antigravity's citation notice) stays — and the block goes once nothing is
  * left. Returned as is (same reference) when there is no such occurrence.
  *
+ * With `continued` (a retry: the agent is about to be asked to continue, and
+ * its reply streams on into this block) what is left ends a paragraph, so the
+ * continued reply neither runs into the text before it nor lands on a line it
+ * would break (a closing code fence).
+ *
  * The backend's `drop_echoed_failure_text` (`acp/session_state.rs`) is the
  * same rule, so a snapshot and a watching client agree; keep them in step.
  */
 export function dropEchoedFailureText(
   content: LiveContentBlock[],
-  message: string
+  message: string,
+  continued = false
 ): LiveContentBlock[] {
   const account = message.trim()
   if (!account) return content
@@ -1854,7 +1891,8 @@ export function dropEchoedFailureText(
   if (at < 0) return content
   const before = block.text.slice(0, at).trimEnd()
   const after = block.text.slice(at + account.length).trimStart()
-  const rest = before && after ? `${before}\n\n${after}` : before || after
+  const joined = before && after ? `${before}\n\n${after}` : before || after
+  const rest = joined && continued ? `${joined.trimEnd()}\n\n` : joined
   return rest
     ? content.map((b, i) => (i === index ? { ...block, text: rest } : b))
     : content.filter((_, i) => i !== index)
@@ -2316,6 +2354,10 @@ function connectionsReducer(
         action.patch.supportsFork || current.supportsFork
       const mergedSupportsRewind =
         action.patch.supportsRewind || current.supportsRewind
+      // Fill-null like `modes`: set once per connection, by an event a
+      // refresh may have missed.
+      const mergedUsageReportId =
+        current.usageReportId ?? action.patch.usageReportId ?? null
       const mergedModes = current.modes ?? action.patch.modes
       const mergedConfigOptions =
         current.configOptions ?? action.patch.configOptions
@@ -2386,6 +2428,7 @@ function connectionsReducer(
           mergedSelectorsReady === current.selectorsReady &&
           mergedSupportsFork === current.supportsFork &&
           mergedSupportsRewind === current.supportsRewind &&
+          mergedUsageReportId === (current.usageReportId ?? null) &&
           mergedModes === current.modes &&
           mergedConfigOptions === current.configOptions &&
           mergedAvailableCommands === current.availableCommands &&
@@ -2407,6 +2450,7 @@ function connectionsReducer(
           selectorsReady: mergedSelectorsReady,
           supportsFork: mergedSupportsFork,
           supportsRewind: mergedSupportsRewind,
+          usageReportId: mergedUsageReportId,
           hasPrompted: mergedHasPrompted,
           sessionFailures: mergedSessionFailures,
           toolApprovals: mergedToolApprovals,
@@ -2470,6 +2514,7 @@ function connectionsReducer(
         composerModeId: action.patch.composerModeId,
         supportsFork: mergedSupportsFork,
         supportsRewind: mergedSupportsRewind,
+        usageReportId: mergedUsageReportId,
         hasPrompted: mergedHasPrompted,
         // Staleness is a current-state field (like status): apply the snapshot's
         // value on the fresh path. `configStaleDismissed` is client-local and
@@ -3421,6 +3466,12 @@ function connectionsReducer(
       if (conn.status !== "prompting") return state
       const message = action.message.trim()
       if (!message) return state
+      // Idempotent, so a reducer run twice notes it once.
+      noteTurnFailure(
+        message,
+        action.limit === true,
+        action.failedAt ?? Date.now()
+      )
       const prev = ensureLiveMessage(conn.liveMessage)
       const current = prev.content.find((block) => block.type === "turn_error")
       // One account per turn. The agent's own words win over codeg's verdict
@@ -3462,9 +3513,24 @@ function connectionsReducer(
     case "CLAUDE_API_RETRY": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
+      // The failure the agent is about to be asked to continue past told
+      // itself as reply text (Antigravity): the continued run's reply must
+      // not follow it. Same cut as `TURN_FAILED`'s, and as the backend's.
+      let liveMessage = conn.liveMessage
+      if (action.echoedText && liveMessage) {
+        const content = dropEchoedFailureText(
+          liveMessage.content,
+          action.echoedText,
+          true
+        )
+        if (content !== liveMessage.content) {
+          liveMessage = { ...liveMessage, content }
+        }
+      }
       const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
+        liveMessage,
         claudeApiRetry: action.retry,
       })
       return next
@@ -3594,6 +3660,14 @@ function connectionsReducer(
       if (!conn || conn.promptSuggestion === action.text) return state
       const next = new Map(state)
       next.set(action.contextKey, { ...conn, promptSuggestion: action.text })
+      return next
+    }
+
+    case "USAGE_LIMITS_REPORT": {
+      const conn = state.get(action.contextKey)
+      if (!conn || conn.usageReportId === action.reportId) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, usageReportId: action.reportId })
       return next
     }
 
@@ -3816,6 +3890,13 @@ export interface AcpActionsValue {
       expectedConnectionId?: string
       rewind?: PromptRewindTarget | null
       trackTodoGoal?: boolean | null
+      /** A held prompt (plan §7.3): the backend sends what it holds for this
+       *  handle; `blocks` are not sent. Never with `rewind`. */
+      promptHandle?: PromptHandle | null
+      /** Called right before the prompt goes to the backend (after the
+       *  selector changes it waits for): from then on a stop reaches its
+       *  admission. Not called when nothing is sent. */
+      onDispatch?: () => void
     }
   ): Promise<boolean>
   setMode(contextKey: string, modeId: string): Promise<void>
@@ -4197,6 +4278,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const vocabularyT = useTranslations("AgentVocabulary")
   const tChat = useTranslations("Folder.chat")
   const tFailure = useTranslations("Folder.chat.sessionFailure")
+  // Read through a ref by `respondPermission`, so its identity (and the
+  // actions bundle's) does not follow the translator's.
+  const tExtensions = useTranslations("extensions.F0")
+  const tExtensionsRef = useRef(tExtensions)
+  useEffect(() => {
+    tExtensionsRef.current = tExtensions
+  })
   const { activeFolder: folder } = useActiveFolder()
   const folderNameRef = useRef(folder?.name)
   useEffect(() => {
@@ -5518,33 +5606,48 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     }>
   >([])
   const toolCallUpdateRafId = useRef<number | null>(null)
+  // A hidden page runs no animation frames (a minimised or tray-hidden window,
+  // a background browser tab), so the frame alone would hold every update of a
+  // turn — and of the background work after it — until the window came back.
+  // The timer drains the batch anyway: the browser clamps it to about once a
+  // second while hidden, and a visible frame beats it.
+  const toolCallUpdateTimerId = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  )
 
-  const flushPendingToolCallUpdates = useCallback(() => {
-    if (pendingToolCallUpdates.current.length === 0) return
+  const cancelToolCallUpdateFlush = useCallback(() => {
     if (toolCallUpdateRafId.current !== null) {
       cancelAnimationFrame(toolCallUpdateRafId.current)
       toolCallUpdateRafId.current = null
     }
+    if (toolCallUpdateTimerId.current !== null) {
+      clearTimeout(toolCallUpdateTimerId.current)
+      toolCallUpdateTimerId.current = null
+    }
+  }, [])
+
+  const flushPendingToolCallUpdates = useCallback(() => {
+    if (pendingToolCallUpdates.current.length === 0) return
+    cancelToolCallUpdateFlush()
     const batch = pendingToolCallUpdates.current
     pendingToolCallUpdates.current = []
     dispatch({ type: "BATCH_TOOL_CALL_UPDATES", actions: batch })
-  }, [dispatch])
+  }, [cancelToolCallUpdateFlush, dispatch])
 
   const scheduleToolCallUpdateFlush = useCallback(() => {
     if (toolCallUpdateRafId.current !== null) return
-    toolCallUpdateRafId.current = requestAnimationFrame(() => {
-      toolCallUpdateRafId.current = null
+    const flush = () => {
+      cancelToolCallUpdateFlush()
       flushPendingToolCallUpdates()
-    })
-  }, [flushPendingToolCallUpdates])
-
-  useEffect(() => {
-    return () => {
-      if (toolCallUpdateRafId.current !== null) {
-        cancelAnimationFrame(toolCallUpdateRafId.current)
-      }
     }
-  }, [])
+    toolCallUpdateRafId.current = requestAnimationFrame(flush)
+    toolCallUpdateTimerId.current = setTimeout(
+      flush,
+      TOOL_CALL_UPDATE_FLUSH_FALLBACK_MS
+    )
+  }, [cancelToolCallUpdateFlush, flushPendingToolCallUpdates])
+
+  useEffect(() => cancelToolCallUpdateFlush, [cancelToolCallUpdateFlush])
 
   /**
    * Say so when the agent settled a config-option pick somewhere else.
@@ -5808,6 +5911,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       switch (e.type) {
         case "status_changed":
           flushStreamingQueue(contextKey)
+          // Updates still batched belong to the turn before this change — a
+          // late result of the last turn's tool must not open the next one.
+          flushPendingToolCallUpdates()
           if (e.status === "prompting") {
             // A new turn: the last one's failures are behind the user now,
             // and if this one fails, that is a new notification.
@@ -5882,18 +5988,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           scheduleToolCallUpdateFlush()
           break
         case "feedback_submitted": {
-          // A note that is ALREADY `delivered` when it is submitted was pushed
-          // into the running turn over the native `_session/steering` channel
-          // (`FeedbackItem::new_delivered` is that path's only producer). The
-          // agent has the text as a user message, so the transcript shows it
-          // as one: it closes the assistant turn at this point in the stream
-          // and the reply to it starts a new turn.
-          //
-          // A `pending` note is the cooperative `check_user_feedback` pull
-          // channel — the agent has not read it, and when it does it arrives
-          // as a tool result, never a user message. Those stay in the notes
-          // list above the composer, which is where a reload leaves them too.
-          if (e.item.status !== "delivered") break
+          // Native inputs are user messages. Some adapters acknowledge them
+          // at turn end; a pull note is only ever displayed as a note.
+          if (e.item.status !== "delivered" && e.item.status !== "sent") break
           flushStreamingQueue(contextKey)
           dispatch({
             type: "STEERING_MESSAGE",
@@ -6394,6 +6491,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             supported: e.supported,
           })
           break
+        case "usage_limits_report":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "USAGE_LIMITS_REPORT",
+            contextKey,
+            reportId: e.report_id,
+          })
+          break
         case "rewind_supported":
           flushStreamingQueue(contextKey)
           dispatch({
@@ -6461,6 +6566,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               fromAgent: own.length > 0,
               echoedInReply:
                 own.length > 0 && e.record.echoed_in_reply === true,
+              limit: e.record.category === "limit",
+              failedAt: Date.now(),
             })
           }
           if (quiet || !failureConn) break
@@ -6627,6 +6734,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               retryDelayMs: e.retry_delay_ms ?? null,
               reportsError: e.message.trim().length > 0,
             },
+            echoedText: e.echoed_in_reply ? e.message : undefined,
           })
           break
         }
@@ -8909,6 +9017,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         expectedConnectionId?: string
         rewind?: PromptRewindTarget | null
         trackTodoGoal?: boolean | null
+        promptHandle?: PromptHandle | null
+        onDispatch?: () => void
       }
     ) => {
       // Cut-off taken synchronously: only the setters already in flight.
@@ -8940,25 +9050,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
       lastActivityRef.current.set(contextKey, Date.now())
       try {
-        await acpPrompt(
-          conn.connectionId,
-          blocks,
-          opts?.folderId ?? null,
-          opts?.conversationId ?? null,
-          opts?.clientMessageId ?? null,
-          opts?.rewind ?? null,
-          opts?.trackTodoGoal ?? null,
-          opts?.internalContext === undefined &&
-            opts?.groupChatContext === undefined
-            ? undefined
-            : {
-                ...(opts.internalContext !== undefined
-                  ? { internalContext: opts.internalContext }
-                  : {}),
-                ...(opts.groupChatContext !== undefined
-                  ? { groupChatContext: opts.groupChatContext }
-                  : {}),
-              }
+        // `acpPrompt`'s contract (rejections included), plus the held prompt
+        // a rerouted send carries (`heldPromptOf`) and a handle to send.
+        const send = promptSendArgs(blocks, opts)
+        opts?.onDispatch?.()
+        admittedOrThrow(
+          await acpPromptOutcome(conn.connectionId, send.blocks, {
+            ...send.options,
+            trackTodoGoal: opts?.trackTodoGoal ?? null,
+            internalContext: opts?.internalContext,
+            groupChatContext: opts?.groupChatContext,
+          })
         )
       } catch (e) {
         // Same reasoning as `cancel`: the backend disowning this id proves the
@@ -9138,10 +9240,22 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
       try {
         lastActivityRef.current.set(contextKey, Date.now())
+        // Resolves when the card may go: the answer took effect, or the
+        // request is already gone (answered elsewhere, withdrawn, ended).
         await acpRespondPermission(conn.connectionId, requestId, optionId)
         dispatch({ type: "PERMISSION_CLEARED", contextKey, requestId })
       } catch (e) {
         console.error("[AcpConnections] respondPermission failed:", e)
+        if (e instanceof PermissionAnswerRefusedError) {
+          // The request is still open: the card stays, and the user learns
+          // why the answer did not take.
+          notify({
+            level: "warning",
+            key: `permission-refused:${contextKey}:${requestId}`,
+            title: tExtensionsRef.current("permission.answerRefused"),
+            description: e.reason,
+          })
+        }
         throw e
       }
     },

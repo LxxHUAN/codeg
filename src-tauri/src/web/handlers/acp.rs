@@ -15,6 +15,7 @@ use crate::acp::types::{
 use crate::app_error::{AppCommandError, AppErrorCode};
 use crate::app_state::AppState;
 use crate::commands::acp as acp_commands;
+use crate::commands::agent_skills as agent_skill_commands;
 use crate::commands::custom_agents as custom_agent_commands;
 use crate::commands::deepseek_settings as deepseek_settings_commands;
 use crate::models::agent::AgentType;
@@ -259,19 +260,23 @@ pub struct AcpPromptParams {
     /// An edited message's rewind (see the Tauri command of the same name).
     #[serde(default)]
     pub rewind: Option<crate::acp::rewind::RewindTarget>,
+    /// A queued prompt sent by the one-shot handle its admission left (plan
+    /// §7.3); `blocks` is then ignored (see the Tauri command).
+    #[serde(default)]
+    pub prompt_handle: Option<crate::acp::types::PromptHandle>,
 }
 
 pub async fn acp_prompt(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpPromptParams>,
-) -> Result<Json<()>, AppCommandError> {
+) -> Result<Json<crate::acp::types::PromptSendOutcome>, AppCommandError> {
     if let Some(id) = params.conversation_id {
         crate::group_chat::timeline::authorize_web_conversation(&state, id).await?;
     }
     crate::group_chat::timeline::authorize_web_connection(&state, &params.connection_id).await?;
     let sent = state
         .connection_manager
-        .send_user_prompt(
+        .send_user_prompt_with_handle(
             &state.db,
             &params.connection_id,
             params.blocks,
@@ -281,18 +286,17 @@ pub async fn acp_prompt(
             params.rewind,
             params.track_todo_goal,
             params.internal_context,
-            params
-                .group_chat_context
-                .map(|context| crate::group_chat::GroupChatPromptSource {
-                    data_dir: state.data_dir.clone(),
-                    context,
-                    web: true,
-                }),
+            params.group_chat_context.map(|context| crate::group_chat::GroupChatPromptSource {
+                data_dir: state.data_dir.clone(),
+                context,
+                web: true,
+            }),
             &state.data_dir,
             true,
+            params.prompt_handle,
         )
         .await;
-    sent.map_err(|e| {
+    let outcome = sent.map_err(|e| {
         if let Some(error) = e.command_error() {
             return error;
         }
@@ -310,13 +314,45 @@ pub async fn acp_prompt(
             AcpError::ConversationMoved { .. } => {
                 AppCommandError::new(AppErrorCode::InvalidInput, message)
             }
+            // A stale or foreign queued handle: expected, nothing was sent.
+            AcpError::PromptHandleRejected(_) => {
+                AppCommandError::new(AppErrorCode::InvalidInput, message)
+            }
             _ => AppCommandError::task_execution_failed(message),
         }
     })?;
     // A person typed this in a codeg window: a dispatch they write in is
-    // theirs from now on.
-    crate::personal_agent::note_owner_prompt(&params.connection_id, params.conversation_id);
-    Ok(Json(()))
+    // theirs from now on — once it went out.
+    if matches!(
+        outcome,
+        crate::acp::types::PromptSendOutcome::Admitted { .. }
+    ) {
+        crate::personal_agent::note_owner_prompt(&params.connection_id, params.conversation_id);
+    }
+    Ok(Json(outcome))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpGetPromptOriginalParams {
+    pub conversation_id: i32,
+    pub send_id: String,
+}
+
+/// "View original" for a prompt an extension rewrote (the Tauri command of
+/// the same name): `null` when the send id names nothing in the conversation.
+pub async fn acp_get_prompt_original(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpGetPromptOriginalParams>,
+) -> Result<Json<Option<crate::acp::types::PromptOriginal>>, AppCommandError> {
+    let original = acp_commands::acp_get_prompt_original_core(
+        &state.db,
+        params.conversation_id,
+        &params.send_id,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(original))
 }
 
 // --- Pattern A: Pure function handlers ---
@@ -361,7 +397,7 @@ pub struct AcpListAgentSkillsParams {
 pub async fn acp_list_agent_skills(
     Json(params): Json<AcpListAgentSkillsParams>,
 ) -> Result<Json<AgentSkillsListResult>, AppCommandError> {
-    let result = acp_commands::acp_list_agent_skills_with(
+    let result = agent_skill_commands::acp_list_agent_skills_with(
         params.agent_type,
         params.workspace_path,
         params.include_broken.unwrap_or(false),
@@ -375,7 +411,7 @@ pub async fn acp_list_agent_runtime_skills(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpListAgentSkillsParams>,
 ) -> Result<Json<AgentSkillsListResult>, AppCommandError> {
-    let result = acp_commands::acp_list_agent_runtime_skills_core(
+    let result = agent_skill_commands::acp_list_agent_runtime_skills_core(
         params.agent_type,
         params.workspace_path,
         &state.db,
@@ -397,7 +433,7 @@ pub struct AcpReadAgentSkillParams {
 pub async fn acp_read_agent_skill(
     Json(params): Json<AcpReadAgentSkillParams>,
 ) -> Result<Json<AgentSkillContent>, AppCommandError> {
-    let result = acp_commands::acp_read_agent_skill(
+    let result = agent_skill_commands::acp_read_agent_skill(
         params.agent_type,
         params.scope,
         params.skill_id,
@@ -426,7 +462,7 @@ pub async fn acp_save_agent_skill(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpSaveAgentSkillParams>,
 ) -> Result<Json<AgentSkillItem>, AppCommandError> {
-    let skill = acp_commands::acp_save_agent_skill_core(
+    let skill = agent_skill_commands::acp_save_agent_skill_core(
         &state.emitter,
         params.agent_type,
         params.scope,
@@ -459,14 +495,14 @@ pub struct AcpDeleteAgentSkillParams {
 pub async fn acp_delete_agent_skill(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpDeleteAgentSkillParams>,
-) -> Result<Json<acp_commands::SkillPageDeleteResult>, AppCommandError> {
-    let result = acp_commands::acp_delete_agent_skill_core(
+) -> Result<Json<agent_skill_commands::SkillPageDeleteResult>, AppCommandError> {
+    let result = agent_skill_commands::acp_delete_agent_skill_core(
         &state.emitter,
         params.agent_type,
         params.scope,
         params.skill_id,
         params.workspace_path,
-        acp_commands::SkillPageDeleteConfirm {
+        agent_skill_commands::SkillPageDeleteConfirm {
             preflight: params.preflight.unwrap_or(false),
             ack: params.ack,
         },
@@ -676,13 +712,13 @@ pub struct AcpRespondPermissionParams {
 pub async fn acp_respond_permission(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpRespondPermissionParams>,
-) -> Result<Json<()>, AppCommandError> {
+) -> Result<Json<crate::acp::ext_permission::PermissionSettlement>, AppCommandError> {
     let manager = &state.connection_manager;
-    manager
+    let settlement = manager
         .respond_permission(&params.connection_id, &params.request_id, &params.option_id)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
+    Ok(Json(settlement))
 }
 
 #[derive(Deserialize)]
@@ -2040,7 +2076,7 @@ mod tests {
 
     /// The editor reopens what it just saved from this response, so the web
     /// endpoint must return the saved item as the desktop command does.
-    #[cfg(not(windows))] // a home of its own: `skills::tests::with_hermetic_home`
+    #[cfg(not(windows))] // a home of its own: `skills::test_support::hermetic_home_vars`
     #[tokio::test]
     async fn skill_save_returns_the_item_the_web_editor_needs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2058,8 +2094,8 @@ mod tests {
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let state = Arc::new(AppState::new_for_test(db, tmp.path().join("data")));
         let home = tempfile::tempdir().unwrap();
-        let response = crate::skills::tests::with_hermetic_home(
-            home.path(),
+        let response = temp_env::async_with_vars(
+            crate::skills::test_support::hermetic_home_vars(home.path()),
             acp_save_agent_skill(Extension(state), Json(params)),
         )
         .await

@@ -87,6 +87,8 @@ export default async function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: APPEARANCE_INIT_SCRIPT }} />
         {/* Suppress benign ResizeObserver loop warnings (W3C spec §3.3) */}
         <script>{`window.addEventListener("error",function(e){if(e.message&&e.message.indexOf("ResizeObserver")!==-1){e.stopImmediatePropagation();e.preventDefault()}});window.onerror=function(m){if(typeof m==="string"&&m.indexOf("ResizeObserver")!==-1)return true}`}</script>
+        {/* Keep dictionaries in the client provider. Passing them here
+            serializes them into every route's HTML and RSC payloads. */}
         <AppI18nProvider initialLocale={initialLocale}>
           <ThemeProvider
             attribute="class"

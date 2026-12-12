@@ -143,6 +143,7 @@ const EXACT_TOOL_NAME_ALIASES: Record<string, string> = {
   get_delegation_status: "get_delegation_status",
   cancel_delegation: "cancel_delegation",
   resume_delegation: "resume_delegation",
+  steer_delegation: "steer_delegation",
   // codeg-mcp workbench companions (session lookup, work-task reporting, chat
   // authoring). Listed explicitly because the freeform `^task(\b|[_\s:-])` rule
   // below would otherwise collapse `task_progress` / `task_complete` into the
@@ -410,6 +411,49 @@ export function aliasToolInputKeys(
   return out ?? parsed
 }
 
+const CODEX_MCP_INPUT_KEYS: ReadonlySet<string> = new Set([
+  "server",
+  "tool",
+  "arguments",
+])
+
+/**
+ * Whether a parsed tool input is codex-acp's MCP call envelope `{server, tool,
+ * arguments}` (no other key): the live wire's input, where history keeps only
+ * `arguments`.
+ */
+export function isCodexMcpInput(parsed: Record<string, unknown>): boolean {
+  const { server, tool } = parsed
+  return (
+    typeof server === "string" &&
+    typeof tool === "string" &&
+    server.trim() !== "" &&
+    tool.trim() !== "" &&
+    Object.keys(parsed).every((key) => CODEX_MCP_INPUT_KEYS.has(key))
+  )
+}
+
+/**
+ * `mcp__<server>__<tool>` for a codex-acp MCP call: its input envelope, under
+ * the title codex-acp gives that same server and tool — `<server>: <tool>`
+ * from 2.13.0, `mcp.<server>.<tool>` before. The title is what makes it
+ * codex's: another agent's MCP tool may well take `{server, tool, arguments}`
+ * as its own arguments (a gateway), titled after itself. Else null.
+ */
+function codexMcpToolName(
+  parsed: Record<string, unknown>,
+  title: string | null | undefined
+): string | null {
+  if (!isCodexMcpInput(parsed)) return null
+  const server = String(parsed.server).trim()
+  const tool = String(parsed.tool).trim()
+  const spoken = (title ?? "").trim()
+  if (spoken !== `${server}: ${tool}` && spoken !== `mcp.${server}.${tool}`) {
+    return null
+  }
+  return `mcp__${server}__${tool}`
+}
+
 function inferFromInput(
   rawInput: string | null | undefined,
   kind: string | null | undefined,
@@ -419,6 +463,18 @@ function inferFromInput(
 
   const normalizedKind = normalizeToolName(kind ?? "")
   const normalizedTitle = normalizeToolName(title ?? "")
+  const parsed = tryParseInputObject(rawInput)
+
+  // codex-acp live MCP calls (`mcpToolCall`): rawInput is exactly
+  // `{server, tool, arguments}`. Resolve to `mcp__<server>__<tool>`, the name
+  // codex's rollout gives the call and the history parser keeps, instead of
+  // reading the title: 2.13.0 (#825) titles the call `<server>: <tool>`, which
+  // no MCP name rule reads, and the `mcp.<server>.<tool>` it sent before read
+  // as server `mcp`. Either way a reload drew a different row. Ahead of the
+  // patch sniff below, which would take an MCP call whose arguments quote a
+  // patch for `apply_patch`.
+  const codexMcp = parsed && codexMcpToolName(parsed, title)
+  if (codexMcp) return normalizeToolName(codexMcp)
 
   if (rawInput.includes("*** Begin Patch")) {
     return "apply_patch"
@@ -438,7 +494,6 @@ function inferFromInput(
     return "bash"
   }
 
-  const parsed = tryParseInputObject(rawInput)
   if (!parsed) return null
 
   // Cursor live MCP calls (`mcpToolCall`): rawInput carries the provider and
@@ -656,6 +711,7 @@ function normalizeUncached(toolName: string): string {
     return "get_delegation_status"
   if (/[^a-z0-9]cancel_delegation$/.test(canonical)) return "cancel_delegation"
   if (/[^a-z0-9]resume_delegation$/.test(canonical)) return "resume_delegation"
+  if (/[^a-z0-9]steer_delegation$/.test(canonical)) return "steer_delegation"
   if (/[^a-z0-9]create_goal$/.test(canonical)) return "create_goal"
   if (/[^a-z0-9]update_goal$/.test(canonical)) return "update_goal"
 
@@ -695,9 +751,10 @@ function normalizeUncached(toolName: string): string {
 // Canonical names of the codeg-mcp delegation companion tools. Their identity
 // must win over input-shape heuristics during live streaming (see
 // `inferLiveToolName`): most have a dedicated card renderer, and
-// `resume_delegation`'s `{task_id, reason}` input would otherwise be
-// misclassified by `inferFromInput` exactly like `cancel_delegation`'s
-// `{task_id}` (generic "task" tool).
+// `resume_delegation`'s `{task_id, reason}` and `steer_delegation`'s
+// `{task_id, message}` inputs would otherwise be misclassified by
+// `inferFromInput` exactly like `cancel_delegation`'s `{task_id}` (generic
+// "task" tool).
 const DELEGATION_COMPANION_TOOLS: ReadonlySet<string> = new Set([
   "delegate_to_agent",
   "continue_delegation",
@@ -705,6 +762,7 @@ const DELEGATION_COMPANION_TOOLS: ReadonlySet<string> = new Set([
   "get_delegation_status",
   "cancel_delegation",
   "resume_delegation",
+  "steer_delegation",
 ])
 
 // Built-in tools whose meta name outranks their input shape, for the same

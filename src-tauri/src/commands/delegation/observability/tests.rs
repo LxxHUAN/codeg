@@ -14,7 +14,7 @@ use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder
 use crate::models::AgentType;
 
 async fn execute(conn: &DatabaseConnection, sql: &str, values: impl IntoIterator<Item = Value>) {
-    conn.execute(Statement::from_sql_and_values(
+    conn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         sql,
         values,
@@ -289,7 +289,7 @@ async fn observability_maps_correlated_todo_deliveries_without_reconciling_them(
     let status = app
         .db
         .conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT status FROM todo_dispatch_receipt WHERE dispatch_id='lock'".to_owned(),
         ))

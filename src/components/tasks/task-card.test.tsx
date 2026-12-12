@@ -73,6 +73,7 @@ function renderCard(
     onEdit: noop,
     onSchedule: noop,
     onStopBackgroundWait: noop,
+    onGuide: noop,
     ...handlers,
   }
   return render(
@@ -110,6 +111,27 @@ describe("TaskCard review primary", () => {
 
     expect(screen.getByRole("button", { name: "Merge" })).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Complete" })).toBeNull()
+  })
+
+  it("offers the pull request right beside the merge", async () => {
+    const onDeliverPr = vi.fn()
+    renderCard(task({ files_changed: 3, additions: 20, deletions: 1 }), {
+      onDeliverPr,
+    })
+
+    const merge = screen.getByRole("button", { name: "Merge" })
+    const pr = screen.getByRole("button", { name: "Open pull request" })
+    // Next to it, before the round secondaries.
+    expect(merge.nextElementSibling).toBe(pr)
+    await userEvent.click(pr)
+    expect(onDeliverPr).toHaveBeenCalledTimes(1)
+  })
+
+  it("offers no pull request where there is nothing to merge", () => {
+    renderCard(task({ files_changed: 0 }))
+    expect(
+      screen.queryByRole("button", { name: "Open pull request" })
+    ).toBeNull()
   })
 
   it("says a queued task is waiting, and offers only the way out of the queue", async () => {
@@ -367,6 +389,42 @@ describe("TaskCard forge provenance", () => {
     const metaLine = screen.getByText("task/7").parentElement
     expect(metaLine).not.toBeNull()
     expect(metaLine?.contains(link)).toBe(false)
+  })
+})
+
+describe("TaskCard extension source", () => {
+  const fromJira = (url: string | null) =>
+    task({
+      ext_instance: "acme.jira",
+      ext_source: { label: "Jira", key: "WEB-142", url },
+    })
+
+  it("names the item an extension's task is about, out to it", async () => {
+    const onOpen = vi.fn()
+    renderCard(fromJira("https://acme.atlassian.net/browse/WEB-142"), {
+      onOpen,
+    })
+    const link = screen.getByRole("link", { name: "WEB-142 · Jira" })
+    expect(link).toHaveAttribute(
+      "href",
+      "https://acme.atlassian.net/browse/WEB-142"
+    )
+    await userEvent.click(link)
+    expect(openUrl).toHaveBeenCalledWith(
+      "https://acme.atlassian.net/browse/WEB-142"
+    )
+    expect(onOpen).not.toHaveBeenCalled()
+  })
+
+  it("names it without a link when the extension gave no address", () => {
+    renderCard(fromJira(null))
+    expect(screen.getByText("WEB-142 · Jira")).toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "WEB-142 · Jira" })).toBeNull()
+  })
+
+  it("draws no such row for any other task", () => {
+    renderCard(task())
+    expect(screen.queryByText(/WEB-142/)).toBeNull()
   })
 })
 

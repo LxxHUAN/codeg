@@ -562,13 +562,16 @@ pub async fn personal_agent_activity(
 #[derive(Debug, Deserialize)]
 pub struct ActivityDismissParams {
     pub mark: String,
+    /// The work the row is of, ignored with it.
+    #[serde(default)]
+    pub hand: Option<pa::HandIgnore>,
 }
 
 pub async fn personal_agent_activity_dismiss(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<ActivityDismissParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    pa::personal_agent_activity_dismiss_core(&state.db, params.mark).await?;
+    pa::personal_agent_activity_dismiss_core(&state.db, params.mark, params.hand).await?;
     Ok(Json(()))
 }
 
@@ -1090,9 +1093,11 @@ pub struct RespondPermissionParams {
 
 pub async fn personal_agent_respond_permission(
     Json(params): Json<RespondPermissionParams>,
-) -> Result<Json<()>, AppCommandError> {
-    pa::personal_agent_respond_permission_core(params.bot_id, params.request_id, params.option_id).await?;
-    Ok(Json(()))
+) -> Result<Json<crate::acp::ext_permission::PermissionSettlement>, AppCommandError> {
+    let settlement =
+        pa::personal_agent_respond_permission_core(params.bot_id, params.request_id, params.option_id)
+            .await?;
+    Ok(Json(settlement))
 }
 
 #[derive(Deserialize)]

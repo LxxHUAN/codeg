@@ -36,11 +36,11 @@ import { MessageRow } from "./message-row"
 import { MutedNote, MuteKindButton } from "./mute-kind"
 import { OutcomeLine, type OutcomeTone } from "./outcome-line"
 import { asDraft, precheckWords, RoutineWhen } from "./routine-bits"
+import { CardActions } from "./ignored-actions"
 import {
   CardMessage,
   num,
   SHEET_TITLE,
-  SheetActions,
   SheetNote,
   SheetPart,
   str,
@@ -197,6 +197,7 @@ export function RoutineCard({ item }: { item: NoticeItem }) {
       }}
     >
       <CardMessage
+        tone="teal"
         data-pa-routine-card={what}
         data-pa-routine-card-state={state}
         head={
@@ -268,7 +269,7 @@ export function RoutineCard({ item }: { item: NoticeItem }) {
           </SheetPart>
         ) : null}
         {acts ? (
-          <SheetActions>
+          <CardActions rowId={row.id} waiting={open}>
             {(what === "made" || what === "changed") && state === "made" ? (
               <>
                 <Button
@@ -386,7 +387,7 @@ export function RoutineCard({ item }: { item: NoticeItem }) {
                 </Button>
               </>
             ) : null}
-          </SheetActions>
+          </CardActions>
         ) : null}
         {str(data, "muted") || failed || error ? (
           <SheetNote>

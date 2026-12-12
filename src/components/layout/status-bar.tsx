@@ -10,6 +10,7 @@ import { StatusBarWebService } from "@/components/layout/status-bar-web-service"
 import { CommandDropdown } from "@/components/layout/command-dropdown"
 import { StatusBarSrn } from "@/components/layout/status-bar-srn"
 import { GlobalDelegationDrawer } from "@/components/delegation/global-delegation-drawer"
+import { StatusBarExtensions } from "@/components/extensions/status-bar-items"
 import { useIsMobile } from "@/hooks/use-mobile"
 
 export function StatusBar() {
@@ -25,11 +26,14 @@ export function StatusBar() {
     // crowd the stats out.
     return (
       <div className="h-8 shrink-0 border-t border-border ws-chrome-border ws-surface-muted px-3 flex items-center justify-between text-xs text-muted-foreground">
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 items-center gap-3">
           <StatusBarSrn compact />
           <StatusBarStats />
         </div>
         <div className="flex items-center gap-3">
+          {/* Extensions' items lead the right cluster, so the built-in ones
+              keep the edge. Nothing while extensions are off. */}
+          <StatusBarExtensions compact />
           <StatusBarUpdate />
           <GlobalDelegationDrawer />
           <CommandDropdown />
@@ -77,6 +81,9 @@ export function StatusBar() {
         <StatusBarStats />
       </div>
       <div className="flex items-center gap-4">
+        {/* Extensions' items (plan deltas D53): left of the built-in right
+            items, which keep the edge. Nothing while extensions are off. */}
+        <StatusBarExtensions />
         <StatusBarUpdate />
         <StatusBarTasks />
         <GlobalDelegationDrawer />

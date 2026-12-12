@@ -8,6 +8,7 @@ import {
   TokenSpan,
   useHighlightedTokens,
 } from "@/components/ai-elements/code-block"
+import { ShimmerText } from "@/components/ui/shimmer-text"
 import { useElapsedLabel } from "@/hooks/use-elapsed-label"
 import { useTruncation } from "@/hooks/use-truncation"
 import { normalizeCommandOutput } from "@/lib/activity/command"
@@ -193,14 +194,15 @@ function CommandLabel({
   // command's lines — the command is atop the panel.
   return (
     <span className="flex min-w-0 items-baseline gap-2 overflow-hidden">
-      <span
+      <ShimmerText
+        active={live}
         className={cn(
           "shrink-0 font-medium",
-          live ? "activity-shimmer" : "text-activity-secondary"
+          !live && "text-activity-secondary"
         )}
       >
         {step.tool.kind === "monitor" ? t("row.monitor") : t("row.command")}
-      </span>
+      </ShimmerText>
       {command.description ? (
         <span dir="auto" className="min-w-0 truncate text-activity-secondary">
           {command.description}
@@ -287,7 +289,7 @@ function ScriptCalls({ calls }: { calls: CodeModeCall[] }) {
               "shrink-0",
               call.status === "error"
                 ? "text-destructive"
-                : call.status === "running"
+                : call.status === "running" || call.status === "interrupted"
                   ? "text-muted-foreground"
                   : "text-emerald-500"
             )}
@@ -296,7 +298,9 @@ function ScriptCalls({ calls }: { calls: CodeModeCall[] }) {
               ? "✕"
               : call.status === "running"
                 ? "…"
-                : "✓"}
+                : call.status === "interrupted"
+                  ? "⊘"
+                  : "✓"}
           </span>
           <span className="shrink-0 text-foreground">{call.tool}</span>
           <span className="min-w-0 truncate text-activity-secondary">
@@ -725,16 +729,14 @@ export const CommandGroupRow = memo(function CommandGroupRow({
         />
       )}
     >
-      <span
-        className={cn(
-          "font-medium",
-          live ? "activity-shimmer" : "text-activity-secondary"
-        )}
+      <ShimmerText
+        active={live}
+        className={cn("font-medium", !live && "text-activity-secondary")}
       >
         {live || awaited
           ? t("row.runningCommands", { count: steps.length })
           : t("row.ranCommands", { count: steps.length })}
-      </span>
+      </ShimmerText>
     </ActivityRow>
   )
 })

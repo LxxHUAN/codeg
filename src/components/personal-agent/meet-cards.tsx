@@ -78,6 +78,11 @@ import {
 } from "./settings/use-projects"
 import { useSettingsPatch } from "./settings/use-settings"
 import {
+  CardIgnoreButton,
+  IgnoredFold,
+  useCardIgnored,
+} from "./ignored-actions"
+import {
   CardMessage,
   num,
   SheetActions,
@@ -125,6 +130,7 @@ function MeetFrame({
       actions={{ rowId: row.id, text, at: row.created_at }}
     >
       <CardMessage
+        tone="rose"
         data-pa-notice={str(row.data, "state") ?? "open"}
         data-pa-meet={str(row.data, "purpose") ?? str(row.data, "notice")}
         head={
@@ -185,6 +191,8 @@ export function MeetNameCard({ item }: { item: NoticeItem }) {
   const offeredName = str(data, "name") || tPage("title")
   const noticeId = Number(row.ref_id)
   const [unfolded, setUnfolded] = useState(false)
+  // Ignored as it stands: its questions folded away.
+  const ignored = useCardIgnored(row.id)
   const questions: QuestionSpec[] = [
     {
       id: "call",
@@ -202,6 +210,27 @@ export function MeetNameCard({ item }: { item: NoticeItem }) {
     },
   ]
 
+  const stepper = (
+    <Stepper
+      questions={questions}
+      disabled={readOnly}
+      onAnswer={async (picks) => {
+        await personalAgentChoiceAnswer(
+          noticeId,
+          {
+            answers: picks.map((p) =>
+              p.text.trim() ? { text: p.text.trim() } : { key: p.keys[0] }
+            ),
+          },
+          botId
+        )
+      }}
+      onSkip={async () => {
+        await personalAgentChoiceAnswer(noticeId, { answers: [] }, botId)
+      }}
+    />
+  )
+
   if (state === "open") {
     return (
       <MeetFrame
@@ -210,26 +239,16 @@ export function MeetNameCard({ item }: { item: NoticeItem }) {
         heading={t("heading")}
         text={row.body}
       >
-        <SheetPart>
-          <Stepper
-            questions={questions}
-            disabled={readOnly}
-            onAnswer={async (picks) => {
-              await personalAgentChoiceAnswer(
-                noticeId,
-                {
-                  answers: picks.map((p) =>
-                    p.text.trim() ? { text: p.text.trim() } : { key: p.keys[0] }
-                  ),
-                },
-                botId
-              )
-            }}
-            onSkip={async () => {
-              await personalAgentChoiceAnswer(noticeId, { answers: [] }, botId)
-            }}
-          />
-        </SheetPart>
+        {ignored ? (
+          <IgnoredFold contentClassName="min-w-0">{stepper}</IgnoredFold>
+        ) : (
+          <SheetPart>
+            {stepper}
+            <div className="mt-2 flex empty:hidden">
+              <CardIgnoreButton rowId={row.id} />
+            </div>
+          </SheetPart>
+        )}
       </MeetFrame>
     )
   }
@@ -253,6 +272,7 @@ export function MeetNameCard({ item }: { item: NoticeItem }) {
       actions={{ rowId: row.id, text: line, at: row.created_at }}
     >
       <CardMessage
+        tone="rose"
         data-pa-notice={state}
         data-pa-meet="meet"
         head={

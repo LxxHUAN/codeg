@@ -68,6 +68,17 @@ vi.mock("@/components/token-usage/token-usage-page", () => {
 vi.mock("@/components/token-usage/token-usage-page-title", () => ({
   TokenUsagePageTitle: () => <div>TITLE tokenUsage</div>,
 }))
+vi.mock("@/components/token-usage/token-usage-chrome-actions", () => ({
+  TokenUsageChromeActions: () => <div>ACTIONS tokenUsage</div>,
+}))
+vi.mock("@/components/usage-limits/usage-limits-page", () => {
+  loaders.imported("usageLimits")
+  return { UsageLimitsPage: () => <div>PAGE usageLimits</div> }
+})
+vi.mock("@/components/usage-limits/usage-limits-chrome", () => ({
+  UsageLimitsPageTitle: () => <div>TITLE usageLimits</div>,
+  UsageLimitsChromeActions: () => <div>ACTIONS usageLimits</div>,
+}))
 vi.mock("@/components/canvas/canvas-page", () => {
   loaders.imported("canvas")
   return {
@@ -84,6 +95,16 @@ vi.mock("@/components/personal-agent/personal-agent-page", () => ({
 }))
 vi.mock("@/components/harness/harness-chrome-actions", () => ({
   HarnessChromeActions: () => <div>ACTIONS harness</div>,
+}))
+vi.mock("@/components/extensions/extension-page", () => {
+  loaders.imported("extension")
+  return { ExtensionPage: () => <div>PAGE extension</div> }
+})
+vi.mock("@/components/extensions/extension-page-chrome", () => ({
+  ExtensionPageTitle: () => <div>TITLE extension</div>,
+}))
+vi.mock("@/components/extensions/page-actions", () => ({
+  ExtensionChromeActions: () => <div>ACTIONS extension</div>,
 }))
 vi.mock("@/components/harness/harness-page", () => {
   loaders.imported("harness")
@@ -118,8 +139,10 @@ const FULL_PAGE_ROUTES: WorkbenchRouteId[] = [
   "groupChat",
   "forge",
   "tokenUsage",
+  "usageLimits",
   "canvas",
   "harness",
+  "extension",
 ]
 
 function Go({ to }: { to: WorkbenchRouteId }) {
@@ -272,10 +295,28 @@ describe("workbench route registry", () => {
   })
 
   it("renders the active route's actions in the window chrome", () => {
-    renderWorkbench(["harness", "tasks", "groupChat", "todo", "canvas"])
+    renderWorkbench([
+      "harness",
+      "tasks",
+      "groupChat",
+      "todo",
+      "tokenUsage",
+      "usageLimits",
+      "canvas",
+      "extension",
+    ])
 
     fireEvent.click(screen.getByText("go harness"))
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS harness")
+
+    // Token usage keeps a way to the limits page that switches cannot hide.
+    fireEvent.click(screen.getByText("go tokenUsage"))
+    expect(screen.getByTestId("actions").textContent).toBe("ACTIONS tokenUsage")
+    // …and the limits page one back to the dashboard.
+    fireEvent.click(screen.getByText("go usageLimits"))
+    expect(screen.getByTestId("actions").textContent).toBe(
+      "ACTIONS usageLimits"
+    )
 
     fireEvent.click(screen.getByText("go tasks"))
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS tasks")
@@ -285,6 +326,9 @@ describe("workbench route registry", () => {
 
     fireEvent.click(screen.getByText("go todo"))
     expect(screen.getByTestId("actions").textContent).toBe("ACTIONS todo")
+    // An extension page: the page's own header actions (API 1.3).
+    fireEvent.click(screen.getByText("go extension"))
+    expect(screen.getByTestId("actions").textContent).toBe("ACTIONS extension")
 
     // Control: a route with nothing of its own leaves the slot empty.
     fireEvent.click(screen.getByText("go canvas"))

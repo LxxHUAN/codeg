@@ -2450,6 +2450,59 @@
       "loadFailed": "Impossible de charger les paramètres"
     }
   },
+  "PrTextGeneration": {
+    "generate": "Générer le titre et la description de la pull request",
+    "generateMr": "Générer le titre et la description de la merge request",
+    "stop": "Arrêter la génération ({seconds} s)",
+    "unavailable": "Indisponible pour le moment",
+    "settings": "Paramètres de génération du titre et de la description",
+    "replaceConfirm": "Remplacer ce que vous avez écrit par un titre et une description générés ?",
+    "replace": "Remplacer",
+    "generatedBy": "Rédigé par {agent}",
+    "notes": {
+      "commentsUnavailable": "les commentaires des issues n'ont pas pu être lus",
+      "diffTrimmed": "le diff a été raccourci",
+      "contextTrimmed": "certains commentaires ou tours ont été omis"
+    },
+    "toasts": {
+      "failed": "Impossible de générer le titre et la description",
+      "openSettings": "Paramètres"
+    },
+    "errors": {
+      "noChanges": "Aucune modification à décrire.",
+      "noAgent": "Aucun agent pour la rédiger. Choisissez-en un dans les paramètres de génération.",
+      "emptyAnswer": "La réponse de l'agent ne contenait pas de titre.",
+      "cancelled": "La génération a été arrêtée.",
+      "notInReview": "La tâche n'est plus en revue.",
+      "ranAgain": "La tâche s'est relancée depuis l'ouverture de cette boîte de dialogue. Fermez-la puis rouvrez-la.",
+      "worktreeGone": "Le worktree de la tâche n'existe plus, il n'y a donc aucune modification à lire."
+    },
+    "dialog": {
+      "title": "Génération du texte de pull request",
+      "description": "Le bouton de génération de la boîte de livraison d'une tâche fait rédiger par un agent le titre et la description de la pull request à partir de la tâche, des issues d'origine, du déroulé de ses tours et de ses modifications. Il s'exécute dans une session à part qui n'apparaît jamais dans votre liste de sessions ; vous relisez le résultat avant toute publication.",
+      "scope": "Portée",
+      "scopeGlobal": "Tous les dossiers (valeurs globales)",
+      "scopeGlobalHint": "Les dossiers sans paramètres propres utilisent ces valeurs globales.",
+      "source": "Configuration",
+      "sourceGlobal": "Valeurs globales",
+      "sourceCustom": "Personnalisée",
+      "sourceGlobalFollow": "Suit les paramètres globaux : leurs changements s'appliquent ici automatiquement.",
+      "sourceCustomHint": "Enregistre les paramètres propres à ce dossier ; il ne suit plus les valeurs globales.",
+      "pinAgent": "Utiliser un agent précis",
+      "pinAgentHint": "Cet agent rédige tous les titres et descriptions, avec les options ci-dessous.",
+      "followSessionHint": "Désactivé : l'agent qui a exécuté la tâche les rédige avec les mêmes options, sinon l'agent par défaut du dossier.",
+      "includeIssueComments": "Lire les commentaires des issues",
+      "includeIssueCommentsHint": "Pour une tâche créée à partir d'issues, lit aussi leurs derniers commentaires sur la forge, avec le compte de la tâche.",
+      "autoGenerate": "Générer à l'ouverture",
+      "autoGenerateHint": "Rédige le titre et la description dès qu'une boîte de livraison qui ouvre une pull request s'affiche avec une description vide.",
+      "instructions": "Instructions",
+      "instructionsHint": "Ajoutées à chaque demande, et prioritaires sur les règles intégrées (comme suivre le modèle du dépôt).",
+      "instructionsPlaceholder": "p. ex. Écrire en français. Mettre le numéro de ticket dans le titre. Lister les étapes de migration.",
+      "save": "Enregistrer",
+      "cancel": "Annuler",
+      "loadFailed": "Impossible de charger les paramètres"
+    }
+  },
   "MergePage": {
     "title": "Résoudre les conflits",
     "invalidFolderId": "ID de dossier invalide",
@@ -2784,7 +2837,7 @@
       "noActiveSessionHint": "Ouvrez une session ou démarrez-en une nouvelle pour voir ici ses détails, son plan et ses messages.",
       "draftTitle": "Nouvelle session",
       "draftWaiting": "En attente du premier message",
-      "draftHint": "Dès l'envoi du premier message, l'identifiant de la session, le plan de l'agent et la navigation des messages s'afficheront ici.",
+      "draftHint": "Dès l'envoi du premier message, l'identifiant de la session, le plan de l'agent et la navigation des messages s'afficheront ici, et vous pourrez poser des questions sur la session.",
       "title": "Détails de la session",
       "subtitle": "Métadonnées de la session et utilisation des tokens",
       "fieldTitle": "Titre",
@@ -2830,8 +2883,10 @@
       "converted": "Convertie en conversation normale",
       "convertFailed": "Impossible de convertir la conversation",
       "drawerTitle": "Conversation de question",
-      "drawerDescription": "Une conversation annexe ouverte depuis une sélection de cette conversation",
-      "pendingFirstMessage": "Votre question attend que l’agent soit prêt. Recommencez pour l’abandonner."
+      "drawerDescription": "Une conversation annexe posant une question sur cette conversation",
+      "pendingFirstMessage": "Votre question attend que l’agent soit prêt. Recommencez pour l’abandonner.",
+      "askThis": "Poser une question sur cette session…",
+      "askThisPlaceholder": "Poser une question sur cette session…"
     },
     "checkConversations": {
       "title": "Conversations de vérification",
@@ -4618,7 +4673,6 @@
         "expand": "Développer",
         "currentMessage": "Message actuel",
         "scrollToCurrent": "Faire défiler jusqu’au message actuel (#{ordinal})",
-        "running": "En cours",
         "total": "{count, plural, one {# message} other {# messages}}"
       },
       "replyArtifacts": {
@@ -4674,6 +4728,8 @@
         "createWorkTaskNoTitle": "Création d’une tâche",
         "resumeDelegation": "Reprise de la tâche {task}",
         "resumeDelegationNoId": "Reprise d'une tâche déléguée",
+        "steerDelegation": "Pilotage de la tâche déléguée : {message}",
+        "steerDelegationNoMessage": "Pilotage d'une tâche déléguée",
         "promptLabel": "Instruction",
         "attachmentsLabel": "Pièces jointes",
         "ackRecorded": "Enregistré dans la tâche",
@@ -4745,6 +4801,7 @@
         "compacted": "Contexte compacté",
         "compactedTokens": "Contexte compacté · {before} → {after} tokens",
         "failed": "Échec de la compaction du contexte",
+        "cancelled": "Compression du contexte annulée",
         "summary": "Résumé",
         "triggerManual": "Déclenchée manuellement",
         "triggerAutomatic": "Déclenchée automatiquement",
@@ -5842,6 +5899,8 @@
         "skipped": "{count} fichier(s) existant(s) ont été conservés",
         "refused": "{count} base(s) de sessions n'ont pas été réécrites",
         "refusedHint": "Elles proviennent d'une sauvegarde ancienne qui stockait la base et son journal d'écriture anticipée séparément, et rien ne prouve qu'ils se correspondent. Tes bases existantes n'ont pas été touchées — restaure vers un dossier annexe pour récupérer les fichiers bruts.",
+        "unsupportedNames": "{count} fichier(s) n'ont pas été restaurés, car leurs noms ne sont pas utilisables sur ce système",
+        "unsupportedNamesHint": "Ils ont été sauvegardés sur un autre système d'exploitation, dont les noms de fichiers admettent des caractères que celui-ci refuse (comme \\ ou :). Tout le reste est restauré normalement.",
         "restartNow": "Redémarrer maintenant",
         "later": "Plus tard"
       }
@@ -5983,7 +6042,8 @@
         "corrupted": "L'archive de sauvegarde est corrompue.",
         "unknownFormat": "Ce fichier n'est pas une sauvegarde codeg reconnue.",
         "newerVersion": "Cette sauvegarde a été créée par codeg {backupVersion}, plus récent que cette version ({appVersion}).",
-        "alreadyPending": "Une restauration est déjà préparée. Redémarrez pour l'appliquer avant d'en préparer une autre."
+        "alreadyPending": "Une restauration est déjà préparée. Redémarrez pour l'appliquer avant d'en préparer une autre.",
+        "unsupportedNames": "Plus de {limit} fichiers de cette sauvegarde ont des noms inutilisables sur ce système : elle ne peut pas être restaurée ici."
       }
     },
     "error": {
@@ -6060,7 +6120,7 @@
       "hint": "Permet à un agent de confier une sous-tâche autonome à un autre agent, qui l'exécute dans sa propre session et rend compte. Le reste — profondeur d'imbrication, agent chargé de l'exécuter — se règle dans la section juste au-dessus."
     },
     "feedback": {
-      "label": "Retour en direct",
+      "label": "Retour en direct (Pilotage)",
       "short": "Ajoute des notes sans interrompre le tour.",
       "hint": "Envoyez des notes et corrections à un agent pendant qu'il travaille. Si l'agent prend en charge l'insertion instantanée, votre note est insérée immédiatement dans le tour en cours ; sinon, l'agent reçoit un outil pour consulter vos retours — ces agents ne le consultent généralement que si vous le mentionnez dans votre prompt, par exemple ajoutez « vérifie régulièrement mon feedback en direct » à votre message."
     },
@@ -6751,6 +6811,35 @@
     "actionRespondHint": "Ouvre la conversation pour traiter la demande d'autorisation, la question ou le plan de l'agent",
     "actionStopBackgroundWait": "Arrêter d'attendre",
     "actionStopBackgroundWaitHint": "Clore la tâche maintenant sans attendre son travail en arrière-plan ; ce qui tourne encore est arrêté",
+    "actionGuide": "Guider",
+    "actionGuideHint": "Envoyer à l'agent en cours des informations supplémentaires ou une correction, sans arrêter la tâche",
+    "guideDialogDescription": "Envoyé tout de suite dans la session propre de la tâche : dans le tour actuel de l'agent s'il peut l'y prendre, sinon ce tour est arrêté et il part comme un nouveau tour. La tâche continue.",
+    "guidePlaceholder": "Ajoutez des informations ou corrigez le cap…",
+    "guideSentSteered": "Remis dans le tour actuel de l'agent",
+    "guideSentNewTurn": "Envoyé à l'agent comme nouveau tour — la tâche continue",
+    "guideStateOtherRun": "La tâche a depuis lancé une nouvelle exécution — ces consignes visaient la précédente. Les envoyer à l'exécution en cours ?",
+    "guideStateStarting": "La tâche démarre une nouvelle exécution — envoyez dans un instant. Votre texte est conservé.",
+    "guideStateWaiting": "La tâche a été remise en file et n'a pas encore démarré. Ces consignes accompagneront sa prochaine exécution comme note ajoutée.",
+    "guideStateReview": "L'agent a terminé son tour et la tâche est à valider. Vous pouvez envoyer ces consignes pour poursuivre.",
+    "guideStateMergeQueued": "La tâche est à valider et dans la file de fusion. Quittez la file de fusion pour la poursuivre.",
+    "guideStateMerging": "La tâche est en cours de fusion, rien ne peut être envoyé pour l'instant. Votre texte est conservé.",
+    "guideStateFailed": "La tâche a échoué. Vous pouvez envoyer ces consignes comme note pour réessayer.",
+    "guideStateCanceled": "La tâche a été annulée. Vous pouvez envoyer ces consignes comme note pour la remettre en file.",
+    "guideStateDone": "La tâche est terminée, les consignes ne l'atteignent plus. Votre texte est conservé — copiez-le pour l'utiliser ailleurs.",
+    "guideStateArchived": "La tâche est archivée, les consignes ne l'atteignent plus. Votre texte est conservé — copiez-le pour l'utiliser ailleurs.",
+    "guideStateGone": "La tâche n'est plus sur le tableau, les consignes ne l'atteignent plus. Votre texte est conservé — copiez-le pour l'utiliser ailleurs.",
+    "guideSendCurrentRun": "Envoyer à l'exécution en cours",
+    "guideSendNote": "Ajouter à la prochaine exécution",
+    "guideSendFollowUp": "Envoyer pour poursuivre",
+    "guideSendRetry": "Envoyer et réessayer",
+    "guideSendRequeue": "Envoyer et remettre en file",
+    "guideSentFollowUp": "Envoyé pour poursuivre",
+    "guideSentRetry": "Envoyé pour réessayer",
+    "guideSentRequeue": "Remise en file — les consignes accompagneront sa prochaine exécution",
+    "guideSentNote": "Ajouté aux notes de la prochaine exécution",
+    "guideCopy": "Copier le texte",
+    "guideCopied": "Copié",
+    "guideClose": "Fermer",
     "awaitingInputHint": "L'agent est en pause et attend que vous traitiez une demande d'autorisation, répondiez à une question ou examiniez un plan. Répondez dans la conversation et la tâche reprendra d'elle-même.",
     "actionRetry": "Réessayer",
     "actionRequeue": "Remettre en file",
@@ -6839,6 +6928,7 @@
     "phaseReturn": "Relance",
     "phaseMerge": "Fusion",
     "phaseCompact": "Compactage du contexte",
+    "phaseGuide": "Indication",
     "titleLabel": "Titre",
     "titlePlaceholder": "Que faut-il faire ?",
     "promptLabel": "Description de la tâche",
@@ -6961,6 +7051,7 @@
     "detailInfo": "Détails",
     "detailBranch": "Branche",
     "detailSource": "Source",
+    "detailExtSourceBy": "Créée par l'extension {extension}",
     "detailMergeCommit": "Commit de fusion",
     "detailChanges": "Modifications",
     "detailScheduled": "Démarrage prévu",
@@ -6994,6 +7085,8 @@
     "eventContextCompact": "Compactage du contexte",
     "eventBackgroundWait": "Attente du travail en arrière-plan",
     "eventBackgroundWaitEnd": "Fin de l'attente en arrière-plan",
+    "eventGuide": "Indication",
+    "eventGuideAssistant": "Indication de votre assistant",
     "eventUserAction": "Action utilisateur",
     "eventDiffStat": "Instantané des changements",
     "eventForgeWriteback": "Commentaire publié sur l'élément",
@@ -7019,10 +7112,27 @@
     "deliverPrClosesFixed": "Figée à la première livraison de cette tâche — pour la changer, modifiez la description de la pull request sur la forge.",
     "deliverPrClosesFixedMr": "Figée à la première livraison de cette tâche — pour la changer, modifiez la description de la merge request sur la forge.",
     "deliverPrRemoteLoading": "Lecture du dépôt distant du projet…",
-    "deliverPrRemoteFailed": "Impossible de lire le dépôt distant du projet. Réessayez dans un instant.",
-    "deliverPrRemoteUnsupported": "L'origin de ce projet n'est pas sur GitHub, GitLab ou Gitea : il n'y a nulle part où ouvrir une pull request.",
+    "deliverPrRemoteMissingDescription": "Ce projet n'a pas encore de dépôt distant origin : impossible d'ouvrir une pull request.",
+    "deliverPrRemoteUnsupportedDescription": "L'origin de ce projet est sur {host}, que codeg ne reconnaît pas comme GitHub, GitLab ou Gitea : impossible d'ouvrir une pull request.",
+    "deliverPrRemoteFailedDescription": "Impossible de lire le dépôt distant du projet : pas encore de pull request possible.",
+    "deliverPrRemoteStepAddOrigin": "Ajoutez un origin dans le dossier du projet :",
+    "deliverPrRemoteSetUrlHint": "Un origin existe déjà mais pointe ailleurs ? Utilisez",
+    "deliverPrRemoteStepAddAccount": "Si {host} est un GitHub, GitLab ou Gitea auto-hébergé, ajoutez-lui un compte dans les réglages Contrôle de version.",
+    "deliverPrRemoteStepCheckGit": "Vérifiez que le dossier du projet existe toujours et que git fonctionne.",
+    "deliverPrRemoteStepRecheck": "Revenez ici — la vérification se relance d'elle-même — ou cliquez sur « Vérifier à nouveau ».",
+    "deliverPrRemoteOpenSettings": "Ouvrir les réglages Contrôle de version",
+    "deliverPrRemoteUrlPlaceholder": "url-du-depot",
+    "deliverPrRemoteChecking": "Vérification…",
+    "deliverPrRemoteCopy": "Copier « {command} »",
+    "deliverPrClose": "Fermer",
+    "deliverPrRemoteRecheck": "Vérifier à nouveau",
     "deliverPrTitleLabel": "Titre de la pull request",
     "deliverPrTitleLabelMr": "Titre de la merge request",
+    "deliverPrBodyLabel": "Description de la pull request",
+    "deliverPrBodyLabelMr": "Description de la merge request",
+    "deliverPrBodyPlaceholder": "Ce qui a changé, pourquoi, et comment c'est vérifié. Laissez vide pour n'utiliser que les références ajoutées par codeg.",
+    "deliverPrBodyPreview": "Aperçu de la description complète",
+    "deliverPrBodyPreviewMr": "Aperçu de la description complète",
     "deliverPrDraft": "Ouvrir en brouillon",
     "deliverPrMarkDone": "Marquer la tâche comme terminée après la livraison",
     "deliverPrKeepOpenHint": "La tâche reste à valider. Après un nouveau tour, livrer à nouveau pousse vers la même pull request.",
@@ -8054,7 +8164,8 @@
       "mcp": "MCP",
       "skills": "Compétences",
       "plugins": "Plugins",
-      "packs": "Packs de compétences"
+      "packs": "Packs de compétences",
+      "extensions": "Extensions"
     },
     "updatesAvailable": "{count, plural, one {# mise à jour disponible} other {# mises à jour disponibles}}",
     "updateCheck": {
@@ -8090,7 +8201,8 @@
         "mcp": "MCP",
         "prompt": "Prompts",
         "assistant": "Assistants",
-        "plugin": "Plugins"
+        "plugin": "Plugins",
+        "extension": "Extensions"
       },
       "kind": {
         "skill": "Compétence",
@@ -8099,6 +8211,7 @@
         "assistant": "Assistant",
         "connector": "Connecteur",
         "plugin": "Plugin",
+        "extension": "Extension",
         "unknown": "Type inconnu"
       },
       "filters": {
@@ -9744,6 +9857,9 @@
         "keep": "Le garder"
       }
     },
+    "extensions": {
+      "refresh": "Relire les extensions"
+    },
     "skillInstall": {
       "actions": {
         "install": "Installer",
@@ -10630,7 +10746,7 @@
       "taskNotStarted": "Cette tâche n'a pas encore commencé. Sa conversation s'affichera ici dès qu'elle démarrera.",
       "taskGone": "Tâche introuvable — elle a peut-être été supprimée.",
       "retry": "Réessayer",
-      "handTo": "Confier à {name}",
+      "handTo": "Confier à l'assistant",
       "viewSession": "Voir la session",
       "merge": "Fusionner",
       "mergeTo": "Fusionner dans {base}",
@@ -10641,7 +10757,7 @@
       "openPr": "Ouvrir la PR",
       "openMr": "Ouvrir la MR",
       "nudge": "Relancer",
-      "rehand": "Le confier de nouveau à {name}",
+      "rehand": "Le confier de nouveau à l'assistant",
       "toast": {
         "retried": "Relancé",
         "handed": "Confié à {name}",
@@ -11244,7 +11360,7 @@
         },
         "rule_repeat": {
           "title": "Une demande répétée",
-          "hint": "À ce nombre de demandes similaires en 30 jours, propose d’en faire une routine.",
+          "hint": "Quand une demande similaire revient sur ce nombre de jours différents en 30 jours, propose d’en faire une routine.",
           "on": "Activé",
           "off": "Désactivé"
         },
@@ -11291,8 +11407,8 @@
           "hint": "Jours avant la carte de sujet en sommeil"
         },
         "rule_repeat_count": {
-          "title": "Demandes avant de proposer une routine",
-          "hint": "Demandes avant de proposer une routine"
+          "title": "Jours de demande avant de proposer une routine",
+          "hint": "Jours de demande avant de proposer une routine"
         },
         "brief": {
           "title": "Point du matin",
@@ -11653,7 +11769,9 @@
       "resent": "Renvoyé",
       "merged": "Intégré à la réponse en cours",
       "received": "Reçu",
-      "mentioned": "Vous avez mentionné « {keyword} » — rappel : {text}"
+      "mentioned": "Vous avez mentionné « {keyword} » — rappel : {text}",
+      "showMore": "Afficher plus",
+      "showLess": "Afficher moins"
     },
     "quote": {
       "you": "Vous",
@@ -11730,11 +11848,19 @@
     },
     "dispatchCard": {
       "continue": "Suite : {title}",
+      "guidedSteered": "Indiqué (dans le tour en cours) : {title}",
+      "guidedNewTurn": "Indiqué (comme tour suivant) : {title}",
+      "guidedRunNote": "Noté pour son exécution : {title}",
       "notSent": "Non envoyé",
       "more": "{count} de plus",
       "doneWhen": "Terminé quand",
       "check": "Vérification de validation",
-      "checkRound": "Vérification de validation · tour {round}"
+      "checkRound": "Vérification de validation · tour {round}",
+      "ownerWords": "Les mots du propriétaire",
+      "notes": "Notes",
+      "handoffPending": "Exigence mise à jour · en cours d'envoi",
+      "staleResult": "Terminé sur une version antérieure de l'exigence",
+      "followupText": "Relance"
     },
     "event": {
       "acceptanceEvidence": "Éléments de la recette",
@@ -11743,8 +11869,9 @@
       "more": "Tout afficher",
       "less": "Réduire",
       "source": "Source",
-      "showText": "Afficher l’original",
-      "hideText": "Masquer l’original",
+      "report": "Compte rendu",
+      "ignored": "Ignoré",
+      "showActions": "Afficher les actions",
       "fold": "Réduire",
       "makeRoutine": "En faire une routine…",
       "note": {
@@ -11758,6 +11885,12 @@
         "failed": "La relance automatique a échoué : {error}",
         "asked": "On t'a demandé s'il fallait le relancer",
         "exhausted": "{max, plural, one {Déjà relancé # fois — à toi de décider} other {Déjà relancé # fois — à toi de décider}}"
+      },
+      "line": {
+        "report": "Compte rendu : {title}",
+        "check": "Vérification de validation : {title}",
+        "checkRound": "Vérification de validation · tour {round} : {title}",
+        "accepted": "Validation : {verdict}"
       }
     },
     "overview": {
@@ -11907,7 +12040,7 @@
       "from": "Message de <peer></peer>",
       "sentToName": "Message envoyé à {name}",
       "fromName": "Message de {name}",
-      "exchanged": "{count, plural, one {# message échangé} other {# messages échangés}} avec {names}",
+      "exchanged": "{count, plural, one {# message échangé} other {# messages échangés}} avec <names></names>",
       "state": {
         "stopped": "repris",
         "looped": "arrêté : tournait en rond",
@@ -12072,7 +12205,7 @@
         "suggested": "Suggestion : créer un nouvel assistant",
         "dismissed": "Non créé",
         "undone": "Annulé",
-        "open": "Ouvrir",
+        "open": "Ouvrir sa conversation",
         "undoOne": "Annuler",
         "undoneOne": "Annulé",
         "quote": "Vous avez dit : « {quote} »",
@@ -12150,16 +12283,16 @@
       "compact": "Range son contexte",
       "dispatch": "Confie le travail à {target}",
       "dispatchSome": "Confie du travail",
-      "followup": "Relance #{id}",
+      "followup": "Relance {work}",
       "followupSome": "Fait une relance",
-      "stop": "Arrête #{id}",
+      "stop": "Arrête {work}",
       "stopSome": "Arrête un travail",
       "message": "Pose une question à {target}",
       "messageSome": "Pose une question à un autre assistant",
       "awaitingReply": "Attend la réponse de {name}",
       "needsAnswer": "Besoin de votre réponse",
       "needsApproval": "Besoin de votre approbation",
-      "workPrefix": "#{id} {title} : {activity}",
+      "workPrefix": "{work} : {activity}",
       "notes": "Note les points du jour avant le rangement"
     },
     "did": {
@@ -12183,12 +12316,12 @@
       "searchSome": "A fait une recherche",
       "commit": "A fait un commit : {target}",
       "commitPlain": "A fait un commit",
-      "dispatch": "A confié à {target} : #{id}",
-      "dispatchPlain": "A confié #{id}",
+      "dispatch": "A confié à {target} : {work}",
+      "dispatchPlain": "A confié {work}",
       "dispatchSome": "A confié du travail",
-      "followup": "A relancé #{id}",
+      "followup": "A relancé {work}",
       "followupSome": "A fait une relance",
-      "stop": "A arrêté #{id}",
+      "stop": "A arrêté {work}",
       "stopSome": "A arrêté un travail",
       "message": "A envoyé un message à {target}",
       "messageSome": "A envoyé un message",
@@ -12303,7 +12436,7 @@
       "diff": "<add>+{added}</add> <del>−{removed}</del>, {files, plural, one {# fichier} other {# fichiers}}",
       "diffOnly": "<add>+{added}</add> <del>−{removed}</del>",
       "viewPr": "Voir la PR",
-      "openSession": "Ouvrir la conversation",
+      "openSession": "Voir la session de travail",
       "stop": "Arrêter",
       "prOpened": "PR ouverte",
       "prNotTracked": "codeg ne la surveille pas",
@@ -12347,7 +12480,7 @@
       },
       "suggestion": "{name} penche pour : {suggestion}",
       "reason": "Pourquoi : {reason}",
-      "openSession": "Ouvrir la session",
+      "openSession": "Voir la session de travail",
       "answer": {
         "skipped": "ignorée",
         "empty": "aucune réponse",
@@ -12464,8 +12597,45 @@
       "queued": "en file pour la fusion",
       "routineRunning": "En cours",
       "routineLast": "Dernière exécution : {outcome}",
-      "fold": "Masquer les détails",
-      "unfold": "Afficher les détails",
+      "routineKind": "Routine",
+      "routineOn": "Active",
+      "routineRecent": "{count, plural, one {Dernière exécution} other {# dernières exécutions}}",
+      "routineWhat": "Ce qu'elle fait",
+      "more": "Plus d'actions",
+      "act": {
+        "stopWork": "Arrêter le travail",
+        "undoDone": "Annuler « fait »",
+        "undoChange": "Annuler la modification",
+        "runNow": "Lancer maintenant",
+        "pauseRoutine": "Mettre la routine en pause",
+        "resumeRoutine": "Reprendre la routine",
+        "deleteRoutine": "Supprimer la routine"
+      },
+      "openWhat": {
+        "task": "Tâche du tableau",
+        "session": "Sa session",
+        "work": "Session de travail",
+        "message": "Message d'origine",
+        "assistant": "Conversation de l'assistant",
+        "routine": "Modifier la routine"
+      },
+      "kindTask": "Tâche à faire",
+      "views": {
+        "check": "Vérification de recette",
+        "reminder": "Carte de rappel",
+        "pr": "Page de la pull request",
+        "mr": "Page de la merge request"
+      },
+      "detailsWhat": {
+        "work": "Détails du travail",
+        "matter": "Détails du sujet",
+        "runs": "Historique des exécutions",
+        "other": "Détails"
+      },
+      "detailsRan": "Exécuté par",
+      "detailsError": "Erreur",
+      "detailsMatter": "Le sujet",
+      "detailsOnDone": "Une fois fait",
       "viewReminder": "Voir le rappel",
       "viewCheck": "Voir la session de recette",
       "openTask": "Ouvrir la tâche",
@@ -12501,8 +12671,8 @@
         "review_slow": "{days} j en attente de revue"
       },
       "stop": {
-        "task": "Arrêter",
-        "turn": "Arrêter le tour de {name}"
+        "task": "Arrêter le travail",
+        "turn": "Arrêter ce tour"
       },
       "ask": {
         "approvePlan": "Approuver le plan",
@@ -12519,7 +12689,10 @@
       "back": {
         "line": "Depuis l’activité · {count, plural, one {# autre vous attend} other {# autres vous attendent}}",
         "go": "Revenir à l’activité"
-      }
+      },
+      "ignored": "Ignoré",
+      "showActions": "Afficher ses boutons",
+      "hideActions": "Masquer ses boutons"
     },
     "today": {
       "title": "Aujourd’hui",
@@ -12788,7 +12961,7 @@
       "revise": "Renvoyer tel quel",
       "accept": "Valider",
       "recheck": "Vérifier à nouveau",
-      "openTask": "Ouvrir la tâche",
+      "openTask": "Voir la session de travail",
       "accepted": "Validé",
       "revised": "Renvoyé pour modification",
       "void": "L'arbre de travail a changé pendant la vérification — ce tour est annulé",
@@ -12803,7 +12976,10 @@
       "historyAccepted": "Tour {round} : validé",
       "historyAsked": "Tour {round} : soumis à vous",
       "historyChanged": "Tour {round} : validé, puis l'arbre de travail a changé",
-      "historyOpen": "Tour {round} : en cours"
+      "historyOpen": "Tour {round} : en cours",
+      "acceptedUnverified": "Accepté sans vérification",
+      "staleHandoff": "Ne s'applique plus — l'exigence a été mise à jour",
+      "recheckPending": "La mise à jour du propriétaire est en route vers le travail ; elle sera revérifiée automatiquement à son arrivée."
     },
     "forge": {
       "heading": {
@@ -12849,6 +13025,7 @@
         "draft": "C'est un brouillon",
         "after_acceptance": "La PR a des commits après son acceptation",
         "not_accepted": "Son acceptation n'est pas validée",
+        "requirement_updated": "L'exigence a été mise à jour après son acceptation",
         "not_delivered": "codeg n'a pas livré la version acceptée dans cette PR",
         "checks_unreadable": "codeg ne peut pas lire ses vérifications",
         "checks_partial": "Certaines vérifications sont illisibles",
@@ -12864,7 +13041,7 @@
       "look": "Voir",
       "again": "Refaire",
       "letBe": "Laisser tel quel",
-      "open": "Ouvrir"
+      "open": "Voir sur {site}"
     },
     "pr": {
       "event": {
@@ -13089,7 +13266,7 @@
           "run_now": "l'exécuter maintenant",
           "edit": "la modifier"
         },
-        "repeatBody": "Vous avez demandé quelque chose de semblable {count} fois en 30 jours.",
+        "repeatBody": "Vous avez demandé quelque chose de semblable sur {count} jours différents en 30 jours.",
         "pausedWorkAgent": "L'agent avec lequel il travaille est inutilisable : non installé ou désactivé.",
         "pausedFailures": "Elle a échoué trois fois d'affilée.",
         "trial": "Son exécution d'essai a commencé.",
@@ -13104,7 +13281,8 @@
         "open": "Ouvrir les routines",
         "confirm": "Routine à confirmer",
         "confirmChange": "Changement de routine à confirmer",
-        "setWorkAgent": "Choisir l'agent pour son travail"
+        "setWorkAgent": "Choisir l'agent pour son travail",
+        "pausedUpgrade": "En pause lors de la mise à jour : les données de l'assistant ont été effacées. Reprenez-la si elle est toujours utile."
       },
       "more": "Plus d'actions"
     },
@@ -13204,7 +13382,7 @@
           "hours": "heures",
           "minutes": "min",
           "days": "jours",
-          "times": "demandes"
+          "requestDays": "jours"
         },
         "failed": {
           "title": "Échec dont personne ne s’occupe",
@@ -13236,7 +13414,7 @@
         },
         "repeat": {
           "title": "Une demande répétée",
-          "hint": "À ce nombre de demandes similaires en 30 jours, propose d’en faire une routine."
+          "hint": "Quand une demande similaire revient sur ce nombre de jours différents en 30 jours, propose d’en faire une routine."
         },
         "suggest": {
           "title": "Suggestions des assistants",
@@ -13525,18 +13703,18 @@
     },
     "matter": {
       "act": {
-        "done": "Fait",
+        "done": "Marquer comme fait",
         "doneThis": "Fait pour cette fois",
         "doneEarly": "Fait en avance",
         "skipThis": "Passer cette fois",
         "merged": "Fusionnée",
         "ack": "Compris",
-        "snooze": "Reporter",
+        "snooze": "Me le rappeler plus tard",
         "setTime": "Fixer une heure",
         "in15m": "Dans 15 min",
         "in1h": "Dans 1 heure",
         "tomorrow": "Demain matin",
-        "handOver": "Confier à {name}",
+        "handOver": "Confier à l'assistant",
         "answer": "Répondre",
         "drop": "Plus besoin",
         "stop": "Ne plus rappeler",
@@ -13953,5 +14131,904 @@
       "rateLimited": "SRN a demandé à Codeg d'attendre avant de réessayer.",
       "server": "SRN a répondu par une erreur."
     }
+  },
+  "UsageLimits": {
+    "tabLimits": "Limites",
+    "readoutLabel": "Afficher les limites en",
+    "readoutUsed": "Utilisé",
+    "readoutLeft": "Restant",
+    "updatedAgo": "Mis à jour {ago}",
+    "refreshAll": "Tout actualiser",
+    "refresh": "Actualiser",
+    "refreshManual": "Vérifier maintenant (actualise le quota une fois chez Google)",
+    "refreshWaitSeconds": "Vérifié il y a un instant. Actualisez à nouveau dans {seconds} s.",
+    "refreshWaitMinutes": "Vérifié il y a un instant. Actualisez à nouveau dans {minutes} min.",
+    "settingsTitle": "Réglages des limites",
+    "badgeProvider": "Fournisseur de modèles",
+    "badgeLive": "En direct",
+    "badgeManual": "Actualisation manuelle",
+    "usedBy": "Utilisé par {agents}",
+    "boundBy": "Associé à {agents}",
+    "agentSeparator": ", ",
+    "window": {
+      "session": "5 heures",
+      "interval": "Intervalle actuel",
+      "weekly": "Hebdomadaire",
+      "monthly": "Mensuel",
+      "monthlySpend": "Usage supplémentaire ce mois-ci"
+    },
+    "percentUsed": "{pct} % utilisé",
+    "percentLeft": "{pct} % restant",
+    "resetInHours": "réinitialisé dans {hours} h {minutes} min",
+    "resetInMinutes": "réinitialisé dans {minutes} min",
+    "resetAt": "réinitialisé {time}",
+    "resetSoon": "réinitialisation imminente",
+    "balance": "Solde",
+    "toppedUp": "Rechargé",
+    "granted": "Offert",
+    "spendMonth": "Dépensé ce mois-ci",
+    "spendToday": "Aujourd’hui",
+    "spendWeek": "Cette semaine",
+    "extraUsage": "Usage supplémentaire",
+    "credits": "Crédits",
+    "resetCredits": "{count, plural, one {# crédit de réinitialisation disponible} other {# crédits de réinitialisation disponibles}}",
+    "problem": {
+      "notSignedIn": "Aucune connexion trouvée là où l’agent la garde. Connectez-vous, puis actualisez.",
+      "expired": "La connexion a expiré. Elle sera renouvelée à la prochaine exécution de {agent}.",
+      "rejected": "Les identifiants ont été refusés ({status}). Reconnectez-vous, puis actualisez.",
+      "rateLimited": "Le point d’accès d’utilisation est limité ; nouvel essai après {time}.",
+      "rateLimitedOver": "Le point d’accès d’utilisation a été limité ; actualisez pour réessayer.",
+      "noSubscription": "Cette connexion n’a pas de limites d’abonnement à afficher.",
+      "noSubscriptionWith": "Aucune limite d’abonnement à afficher : {message}",
+      "outdated": "Passez à la version {version} ou plus récente pour voir les limites.",
+      "failed": "Impossible de lire les limites : {message}"
+    },
+    "staleSince": "Chiffres de {ago}.",
+    "fetching": "Vérification…",
+    "notFetched": "Pas encore vérifié.",
+    "notFetchedManual": "Appuyez sur actualiser pour vérifier. Chaque vérification actualise le quota une fois chez Google.",
+    "naTitle": "Aucune limite disponible",
+    "na": {
+      "apiKey": "Utilise une clé d’API ou une passerelle ({var}), pas les limites d’abonnement",
+      "providerWithoutBalance": "Associé au fournisseur de modèles « {name} », sans point d’accès de solde vérifié",
+      "providerWithoutKey": "Associé au fournisseur de modèles « {name} », sans clé définie",
+      "providerEndpointRefused": "Le fournisseur de modèles « {name} » n’est pas en HTTPS sur son port par défaut, sa clé n’est donc pas envoyée",
+      "noSource": "Aucun point d’accès d’utilisation disponible pour l’instant",
+      "unknownAuth": "Pas connecté avec Google, ou la méthode de connexion est illisible",
+      "customHome": "Son dossier est déplacé ({var}), ce que la commande d’utilisation ne peut pas suivre"
+    },
+    "agentOff": "Désactivé dans les réglages des limites",
+    "disabledTitle": "La vérification des limites est désactivée",
+    "disabledHint": "Activez-la dans les réglages des limites pour voir les limites d’abonnement de chaque agent.",
+    "openSettings": "Ouvrir les réglages des limites",
+    "noneTitle": "Aucun compte à vérifier",
+    "noneHint": "codeg ne peut lire les limites d’aucun agent activé ; les raisons sont ci-dessous.",
+    "masterTitle": "Vérifier les limites d’abonnement",
+    "masterHint": "Lit les connexions que les agents gardent sur cette machine et demande les limites à chaque fournisseur. Les identifiants ne servent qu’au backend de codeg sur cette machine : ni enregistrés ni envoyés.",
+    "intervalTitle": "Actualiser toutes les",
+    "intervalHint": "Actualisation automatique uniquement quand l’onglet Limites ou le résumé de la barre d’état est visible. L’endpoint de limites de Claude est strictement limité : au plus toutes les 15 minutes.",
+    "intervalOption": "{minutes} min",
+    "agentsTitle": "Par agent",
+    "agentsHint": "Pour un agent désactivé, ni ses identifiants ne sont lus ni ses limites vérifiées.",
+    "agentSubscription": "Abonnement",
+    "agentProvider": "Fournisseur de modèles · {name}",
+    "done": "Terminé",
+    "resetLine": "La limite se réinitialise à {time} ({relative})",
+    "resetLineSession": "La limite de 5 heures se réinitialise à {time} ({relative})",
+    "resetLineWeekly": "La limite hebdomadaire se réinitialise à {time} ({relative})",
+    "relHours": "dans {hours} h {minutes} min",
+    "relMinutes": "dans {minutes} min",
+    "viewLimits": "Voir les limites",
+    "summaryTitle": "Limites de l’abonnement",
+    "summaryLabel": "Limites de l’abonnement — ouvrir la page des limites",
+    "openLimitsPage": "Ouvrir la page des limites",
+    "viewAllLimits": "Voir toutes les limites",
+    "composerReset": "{window} · réinitialisation à {time}",
+    "statusBarTitle": "Afficher un résumé dans la barre d’état",
+    "statusBarHint": "Affiche les deux fenêtres de limite les plus tendues."
+  },
+  "extensions": {
+    "F0": {
+      "experimental": {
+        "title": "Expérimental",
+        "description": "Fonctionnalités encore en développement. Elles peuvent changer ou disparaître dans les prochaines versions.",
+        "extensions": {
+          "title": "Extensions",
+          "description": "Installer des extensions qui ajoutent des panneaux, des commandes, des hooks et des outils pour les agents. Activé par défaut ; le désactiver arrête toutes les extensions."
+        },
+        "saveFailed": "Impossible d’enregistrer le réglage"
+      },
+      "permission": {
+        "answerRefused": "La réponse n’a pas été acceptée"
+      },
+      "panel": {
+        "unavailable": "Ce panneau n’est pas disponible pour le moment.",
+        "needsNewerCodeg": "Ce panneau nécessite une version plus récente de Codeg."
+      }
+    },
+    "FR": {
+      "loading": "Chargement du panneau…",
+      "loadFailed": "Impossible de charger ce panneau",
+      "retry": "Réessayer",
+      "revoked": "Ce panneau a été fermé, car l’extension a été désactivée, mise à jour ou rechargée.",
+      "openInBrowser": {
+        "title": "Ouvrez cet espace de travail dans un navigateur",
+        "description": "Sous Windows, la fenêtre de bureau ne peut pas encore afficher ce panneau d’extension pour un espace de travail distant. Ouvrez l’espace de travail dans un navigateur pour l’utiliser."
+      },
+      "stalled": {
+        "title": "Ce panneau ne s'est pas connecté à Codeg",
+        "description": "Sa page n'a pas ouvert sa connexion à Codeg en {seconds} secondes. Un panneau qui n'utilise pas cette connexion peut ignorer ce message.",
+        "proxyHint": "Si Codeg est derrière un proxy d'authentification (comme Cloudflare Access), le proxy bloque peut-être les fichiers du panneau. Laissez passer sans la connexion du proxy les requêtes GET vers {path} : chacune porte son propre jeton d'accès de courte durée, et les réponses sont isolées dans un bac à sable.",
+        "dismiss": "Masquer"
+      },
+      "openUrl": {
+        "title": "Ouvrir ce lien ?",
+        "description": "{name} veut ouvrir cette adresse en dehors de Codeg :",
+        "always": "Toujours autoriser l’ouverture de {origin}",
+        "open": "Ouvrir",
+        "cancel": "Annuler",
+        "rememberFailed": "Impossible de mémoriser ce site ; la question sera reposée la prochaine fois"
+      }
+    },
+    "U1": {
+      "common": {
+        "cancel": "Annuler",
+        "done": "Terminé",
+        "loading": "Chargement…"
+      },
+      "section": {
+        "search": {
+          "label": "Rechercher des extensions",
+          "placeholder": "Rechercher par nom ou id"
+        },
+        "install": {
+          "button": "Installer une extension",
+          "fromSource": "Installer depuis une source…",
+          "fromSourceHint": "npm · GitHub · dossier · URL",
+          "devFolder": "Charger un dossier local (développement)…",
+          "sources": "Sources d’extensions…",
+          "sourcesHint": "Index · registre"
+        },
+        "groups": {
+          "official": "Centre officiel des extensions",
+          "selfInstalled": "Installées par vous",
+          "dev": "Développement local"
+        },
+        "empty": {
+          "title": "Aucune extension pour l’instant",
+          "hint": "Installez-en une depuis une source, chargez un dossier que vous développez ou trouvez-en une dans Découvrir.",
+          "discover": "Parcourir Découvrir"
+        },
+        "noMatch": "Aucune extension ne correspond à « {query} »",
+        "pick": "Choisissez une extension pour voir ses détails",
+        "loadFailed": "Impossible de lire les extensions.",
+        "refreshFailed": "Impossible de relire les extensions : {message}",
+        "unsupported": "Ce backend Codeg ne prend pas encore en charge les extensions. Mettez-le à jour pour les utiliser.",
+        "retry": "Réessayer"
+      },
+      "row": {
+        "version": "v{version}",
+        "updateTo": "Mise à jour vers {version}",
+        "updateAvailable": "Mise à jour disponible",
+        "devLink": "Développement local"
+      },
+      "rowActions": {
+        "confirmDev": "Examiner",
+        "repair": "Configurer",
+        "restart": "Redémarrer",
+        "reinstall": "Réinstaller",
+        "update": "Mettre à jour"
+      },
+      "source": {
+        "official": "Centre officiel des extensions",
+        "approved": "Vérifiée et approuvée par Codeg",
+        "notApproved": "Codeg a retiré son approbation",
+        "notReviewed": "Non vérifiée officiellement",
+        "npm": "Depuis npm",
+        "github": "Depuis GitHub",
+        "directory": "Depuis un dossier local",
+        "archive": "Depuis un lien",
+        "index": "Depuis l’index {name}",
+        "dev": "Développement local",
+        "other": "Depuis {kind}"
+      },
+      "srnStatus": {
+        "label": "Centre officiel",
+        "notChecked": "Pas encore vérifié",
+        "ok": "Normal",
+        "itemUnavailable": "Retirée du centre officiel",
+        "revisionWithdrawn": "Le centre officiel a retiré cette révision",
+        "approvalWithdrawn": "Le centre officiel a retiré son approbation",
+        "consentMismatch": "Ses autorisations diffèrent de celles du centre officiel",
+        "advisory": "Le centre officiel recommande de la désactiver (avis {id})",
+        "shownOnly": "À titre d’information : Codeg ne l’arrête pas pour autant"
+      },
+      "status": {
+        "pendingCleanup": "Suppression…",
+        "switching": "Changement en cours…",
+        "switchingTo": "Mise à jour vers {version}…",
+        "stopping": "Arrêt…",
+        "needsNewerCodeg": "Nécessite Codeg {required}",
+        "unsupportedPlatform": "Indisponible sur cette plateforme",
+        "pausedForDevLink": "En pause · un lien de développement tourne à la place",
+        "disabled": "Désactivée",
+        "settingsNeedRepair": "Prête dès que ses réglages sont remplis",
+        "needsNode": "Nécessite Node.js {required}",
+        "needsNodeFound": "Nécessite Node.js {required} (trouvé : {found})",
+        "errored": "Erreur : {message}",
+        "unknown": "État inconnu",
+        "on": "Activée"
+      },
+      "runtime": {
+        "notRunning": "Arrêtée",
+        "idle": "En attente, démarre au besoin",
+        "starting": "Démarrage…",
+        "running": "En cours d’exécution",
+        "restarting": "Redémarrage (tentative {attempt})",
+        "stopping": "Arrêt…",
+        "errored": "Erreur : {message}",
+        "needsNode": "Nécessite Node.js {required}",
+        "needsNodeFound": "Nécessite Node.js {required} (trouvé : {found})",
+        "unknown": "État inconnu"
+      },
+      "mode": {
+        "resident": "Résidente",
+        "onDemand": "À la demande"
+      },
+      "highImpact": {
+        "label": "À surveiller",
+        "runsCode": "Exécute du code",
+        "answersPermissions": "Peut répondre aux autorisations",
+        "rewritesPrompts": "Peut réécrire les prompts",
+        "addsAgentTools": "Ajoute des outils aux agents"
+      },
+      "capabilities": {
+        "conversationsRead": "Lire les conversations",
+        "conversationsWrite": "Démarrer des conversations et envoyer des prompts",
+        "permissionsRespond": "Répondre aux demandes d’autorisation",
+        "foldersRead": "Lire les dossiers et leur état git",
+        "tasksRead": "Lire les tâches du tableau",
+        "tasksWrite": "Créer, démarrer et annuler des tâches du tableau",
+        "automationsRead": "Lire les automatisations",
+        "automationsWrite": "Exécuter et modifier les automatisations",
+        "notify": "Envoyer des notifications",
+        "agentsRead": "Lire la liste des agents",
+        "usageRead": "Lire l’utilisation",
+        "hooksSession": "Hook : avant l’ouverture d’une session",
+        "hooksPrompt": "Hook : avant l’envoi d’un prompt",
+        "hooksPermission": "Hook : demandes d’autorisation",
+        "hooksHostTool": "Hook : avant l’écriture de fichiers ou l’ouverture de terminaux",
+        "eventsSession": "Événements : sessions",
+        "eventsTurn": "Événements : tours",
+        "eventsTool": "Événements : appels d’outils",
+        "eventsPermission": "Événements : demandes et réponses d’autorisation",
+        "eventsTask": "Événements : tâches du tableau",
+        "eventsAutomation": "Événements : exécutions d’automatisations",
+        "eventsGit": "Événements : commits et pushs",
+        "eventsConversation": "Événements : changements de conversation",
+        "timelineWrite": "Ajouter des éléments à la chronologie des conversations",
+        "hooksWorkspace": "Hook : avant la création de worktrees, l’ouverture de dossiers ou la création de conversations",
+        "eventsWorkspace": "Événements : espaces de travail, worktrees et nouvelles conversations"
+      },
+      "hooks": {
+        "sessionOpen": "Avant l’ouverture d’une session : peut activer ou désactiver ses serveurs MCP et ajouter des instructions",
+        "prompt": "Avant l’envoi d’un prompt : peut réécrire, compléter ou bloquer les prompts, y compris ceux que vous tapez",
+        "permission": "Demandes d’autorisation : peut autoriser ou refuser des actions de l’agent à votre place",
+        "hostTool": "Avant l’écriture de fichiers ou l’ouverture de terminaux : peut arrêter ce que Codeg fait pour l’agent",
+        "worktreeCreate": "Avant la création d’un worktree : peut le placer ailleurs ou l’empêcher",
+        "workspaceOpen": "Avant l’ouverture d’un dossier : peut ouvrir un autre chemin ou l’empêcher",
+        "conversationCreate": "Avant la création d’une conversation : peut lui donner un titre"
+      },
+      "surfaces": {
+        "runtime": "Un processus en arrière-plan",
+        "frameUi": "Panneaux web",
+        "mcp": "Serveurs MCP",
+        "agents": "Agents",
+        "tools": "Outils pour les agents"
+      },
+      "grants": {
+        "none": "Elle ne demande rien d’autre que d’afficher ce qu’elle apporte.",
+        "capabilities": "Autorisations",
+        "hooks": "Hooks",
+        "events": "Événements",
+        "execution": "S’exécute comme",
+        "mcp": "Serveurs MCP",
+        "agents": "Agents",
+        "tools": "Outils pour les agents",
+        "envKeys": "Environnement : {keys}",
+        "eventItem": "Événement {name}",
+        "mcpItem": "Serveur MCP {id}",
+        "agentItem": "Agent {id}",
+        "toolItem": "Outil {id}",
+        "otherItem": "Une autre autorisation"
+      },
+      "grantChanges": {
+        "added": "Ajouté",
+        "changed": "Modifié",
+        "removed": "Retiré",
+        "newHighImpact": "Nouvelles capacités à surveiller",
+        "none": "Les autorisations sont les mêmes ; le code a changé."
+      },
+      "actions": {
+        "more": "Plus",
+        "restart": "Redémarrer",
+        "checkUpdates": "Rechercher des mises à jour",
+        "update": "Mettre à jour",
+        "replaceSource": "Remplacer la source…",
+        "uninstall": "Désinstaller…",
+        "unlink": "Délier",
+        "upToDate": "Déjà à jour ({version})",
+        "previewFailed": "Impossible de préparer l’aperçu",
+        "noRecordedSource": "Aucune source enregistrée pour la réinstaller.",
+        "enableFailed": "Impossible d’activer l’extension",
+        "disableFailed": "Impossible de désactiver l’extension",
+        "restartFailed": "Impossible de redémarrer l’extension",
+        "replaceMismatch": "Cette source contient {found}, pas {expected}. Rien n’a été modifié.",
+        "disable": "Désactiver",
+        "enable": "Activer",
+        "manage": "Gérer",
+        "reinstall": "Réinstaller…"
+      },
+      "detail": {
+        "back": "Extensions",
+        "loadFailed": "Impossible de lire cette extension.",
+        "source": "Source",
+        "integrity": {
+          "treeHash": "Empreinte de l’arbre {hash}"
+        },
+        "updates": {
+          "checking": "Vérification…",
+          "failed": "La vérification a échoué : {message}",
+          "never": "Pas encore vérifié",
+          "pinned": "Fixée sur une version exacte : aucune mise à jour n’est proposée",
+          "notChecked": "Cette source n’est pas vérifiée pour les mises à jour",
+          "checkedAt": "Vérifié {time}"
+        },
+        "grants": "Ce qu’elle peut faire",
+        "grantsHint": "Ce que vous avez accepté à l’installation",
+        "contrib": {
+          "title": "Apports",
+          "none": "Rien à l’écran : elle travaille en arrière-plan.",
+          "panel": "Panneau « {title} »",
+          "frameNote": "{where} · panneau web",
+          "placement": {
+            "workspace": "Panneau latéral de l’espace de travail",
+            "page": "Pleine page"
+          },
+          "nav": "Entrée de barre latérale « {title} »",
+          "navBadge": "Avec un badge de compteur",
+          "command": "Commande « {title} »",
+          "tools": "{count, plural, one {# outil pour les agents} other {# outils pour les agents}}",
+          "statusBar": "{count, plural, one {# élément de barre d’état} other {# éléments de barre d’état}}",
+          "mcp": "Serveur MCP {id}",
+          "agent": "Agent « {name} »",
+          "theme": "Thème « {title} »",
+          "terminalTheme": "Couleurs de terminal « {title} »",
+          "quickMessage": "Message rapide « {title} »",
+          "automation": "Modèle d’automatisation « {title} »",
+          "settings": "{count, plural, one {# réglage} other {# réglages}}",
+          "darkOnly": "Mode sombre uniquement",
+          "lightOnly": "Mode clair uniquement",
+          "hint": "Ce qu’elle ajoute à Codeg"
+        },
+        "data": "Données",
+        "installedAt": "Installée",
+        "review": "Vérification",
+        "allowedSites": {
+          "label": "Sites autorisés",
+          "hint": "Ses panneaux ouvrent les liens vers ces sites sans demander.",
+          "remove": "Ne plus autoriser {origin}",
+          "removeFailed": "Impossible de retirer le site"
+        },
+        "channel": "Canal",
+        "reviewed": "Vérifiée officiellement",
+        "noReadme": "Cette extension n’a pas de description.",
+        "info": "Version et origine"
+      },
+      "install": {
+        "title": "Installer une extension",
+        "sourceLabel": "Source",
+        "placeholder": "npm:@scope/nom, github:owner/repo, un chemin de dossier ou l’URL d’une archive",
+        "recognizing": "Reconnaissance…",
+        "preview": "Aperçu",
+        "previewing": "Préparation de l’aperçu…",
+        "previewFailed": "Cette source ne peut pas être prévisualisée",
+        "githubAnonymous": "Aucun compte GitHub n’est connecté pour cet hôte : l’accès est anonyme et limité, et les dépôts privés nécessitent un compte.",
+        "githubProblem": "Le compte GitHub de cet hôte est inutilisable : {problem}",
+        "kinds": {
+          "npm": "Paquet npm",
+          "github": "GitHub · branche par défaut",
+          "githubRef": "GitHub · {ref}",
+          "dir": "Dossier local",
+          "archive": "URL d’archive",
+          "srn": "Centre officiel des extensions",
+          "index": "Entrée d’index",
+          "other": "Source"
+        },
+        "notes": {
+          "npmExact": "Une version exacte : aucune mise à jour ne sera proposée.",
+          "npmTag": "Installe « {tag} » et propose des mises à jour quand il évolue.",
+          "githubDefault": "Pas de ref : un codeg-extension.zip de la dernière release est utilisé s’il existe, sinon le dernier commit de la branche par défaut. Les nouveaux commits sont proposés comme mises à jour.",
+          "githubRef": "Installe exactement cette ref.",
+          "dir": "Le dossier est copié comme instantané ; ses modifications ultérieures n’affectent pas la copie installée. Pour l’utiliser pendant que vous le modifiez, chargez-le comme dossier de développement.",
+          "archive": "L’empreinte du téléchargement est fixée à l’installation.",
+          "archivePinned": "Le téléchargement doit correspondre à l’empreinte donnée."
+        },
+        "formats": {
+          "title": "Ce que vous pouvez écrire",
+          "npm": "npm:@scope/pkg, npm:@scope/pkg@1.2.3, npm:pkg@next, ou un nom de paquet sans préfixe",
+          "github": "github:owner/repo[/sous-dossier][#ref], ou une adresse https://github.com/owner/repo/tree/…",
+          "dir": "Un chemin absolu sur la machine où tourne le backend de Codeg ; il est copié comme instantané",
+          "archive": "https://…/x.zip ou .tgz (http fonctionne aussi), avec #sha256=… en option"
+        }
+      },
+      "preview": {
+        "title": {
+          "install": "Installer {title}",
+          "update": "Mettre à jour {title}",
+          "replaceSource": "Remplacer la source de {title}",
+          "reinstall": "Réinstaller {title}"
+        },
+        "confirm": {
+          "install": "Installer",
+          "update": "Accepter et mettre à jour",
+          "replaceSource": "Accepter et remplacer",
+          "reinstall": "Réinstaller"
+        },
+        "notNow": "Pas maintenant",
+        "repreview": "Prévisualiser à nouveau",
+        "source": "Source",
+        "replace": {
+          "title": "Source",
+          "from": "Actuelle",
+          "to": "Nouvelle",
+          "keeps": "Ses données, ses réglages et ses réglages secrets sont conservés. Les réglages conservés sont vérifiés par la nouvelle version ; s’ils ne conviennent pas et ne peuvent pas être migrés, l’extension attend que vous les remplissiez à nouveau."
+        },
+        "versionChange": "Version {from} → {to}",
+        "agreeAgain": "Vous devez accepter à nouveau : les autorisations ou le code ont changé. Sinon, la version actuelle reste.",
+        "runsCode": {
+          "title": "Exécute du code.",
+          "body": "Elle lance des processus sur la machine où tourne le backend de Codeg, sous votre identité. Codeg ne répond à ses appels que dans le cadre des autorisations ci-dessous, mais ce n’est pas un bac à sable : ses processus accèdent à tout ce à quoi vous accédez. N’installez que des sources de confiance."
+        },
+        "attention": "À surveiller",
+        "changes": "Changements d’autorisations",
+        "grants": "Autorisations demandées",
+        "notes": "Notes",
+        "fingerprint": "Empreinte de consentement {hash}",
+        "failed": "Elle n’a pas été installée.",
+        "refused": {
+          "previewExpired": "L’aperçu a expiré. Prévisualisez à nouveau.",
+          "consentMismatch": "Ce qui serait installé n’est plus ce que vous avez vu. Prévisualisez à nouveau.",
+          "recordChanged": "L’extension a changé depuis l’aperçu. Prévisualisez à nouveau.",
+          "selectorMoved": "La source a changé depuis l’aperçu, rien n’a donc été installé. Prévisualisez à nouveau.",
+          "busy": "Une autre modification de cette extension est en cours. Réessayez dans un instant."
+        },
+        "installed": "{title} est installée",
+        "updated": "{title} est mise à jour en {version}",
+        "settingsNeedRepair": "{title} est installée. Remplissez ses réglages pour commencer à l’utiliser.",
+        "updatedNeedsSettings": "{title} est mise à jour en {version}. Vérifiez ses réglages pour continuer à l’utiliser."
+      },
+      "uninstall": {
+        "title": "Désinstaller {title} ?",
+        "removes": "Ses fichiers, ses données, ses réglages et ses réglages secrets sont supprimés.",
+        "removesWithSize": "Ses fichiers, ses données ({size}), ses réglages et ses réglages secrets sont supprimés.",
+        "afterwards": "Ses entrées de barre latérale et ses panneaux disparaissent aussitôt. Les sessions en cours qui appellent ses outils reçoivent « l’extension est désactivée, démarrez une nouvelle session » ; les anciennes sessions restent lisibles.",
+        "confirm": "Désinstaller",
+        "failed": "Elle n’a pas été désinstallée.",
+        "done": "{title} est désinstallée"
+      },
+      "settings": {
+        "autoAnswer": "Répondre automatiquement aux autorisations",
+        "autoAnswerHint": "Permet à cette extension de répondre à votre place aux demandes d’autorisation des agents (son hook et permissions/respond comptent tous deux). Désactivé : ses réponses ne s’appliquent jamais et les demandes vous parviennent comme d’habitude. Fourni par Codeg.",
+        "autoAnswerFailed": "Impossible de modifier les réponses automatiques aux autorisations",
+        "noOtherSettings": "Elle n’a pas d’autres réglages.",
+        "fromCodeg": "Fourni par Codeg"
+      },
+      "logs": {
+        "runtimeWithPid": "{runtime} · pid {pid}",
+        "filter": "Afficher",
+        "all": "Tout",
+        "warnings": "Avertissements",
+        "errors": "Erreurs",
+        "follow": "Suivre",
+        "copy": "Copier",
+        "copied": "Lignes copiées",
+        "copyFailed": "Impossible de copier les lignes",
+        "label": "Lignes du journal",
+        "empty": "Aucune ligne pour l’instant.",
+        "gap": "Des lignes antérieures ont été abandonnées : seules les plus récentes sont conservées.",
+        "failed": "Impossible de lire les journaux.",
+        "retention": "Les 500 dernières lignes (256 Ko) sont gardées en mémoire et écrites aussi dans le journal de Codeg."
+      },
+      "sources": {
+        "title": "Sources d’extensions",
+        "description": "Enregistrées sur ce backend et partagées par toutes les fenêtres qui y sont connectées.",
+        "loadFailed": "Impossible de lire les sources d’extensions.",
+        "refreshFailed": "Impossible de récupérer l’index",
+        "removeFailed": "Impossible de retirer l’index",
+        "indexes": {
+          "title": "Index",
+          "hint": "Ils apparaissent dans le choix de source de Découvrir",
+          "none": "Aucun index ajouté.",
+          "insecure": "Non chiffré",
+          "fetched": "{count, plural, one {# extension} other {# extensions}} · {time}",
+          "notFetched": "Pas encore récupéré",
+          "fetchFailed": "Échec de la récupération : {message}",
+          "refresh": "Récupérer {name} à nouveau",
+          "remove": "Retirer {name}",
+          "urlLabel": "URL de l’index",
+          "placeholder": "https://…/index.json",
+          "add": "Ajouter",
+          "addFailed": "L’index n’a pas été ajouté."
+        },
+        "npm": {
+          "title": "npm",
+          "registry": "Registre",
+          "default": "Par défaut",
+          "saveRegistry": "Enregistrer",
+          "useDefault": "Utiliser celui par défaut",
+          "registryFailed": "Impossible de changer le registre",
+          "token": "Jeton",
+          "tokenSet": "Défini",
+          "tokenNotSet": "Non défini",
+          "setToken": "Définir…",
+          "clearToken": "Effacer",
+          "saveToken": "Enregistrer",
+          "tokenFailed": "Impossible de changer le jeton",
+          "hint": "Un miroir peut manquer certaines versions ; si l’une est introuvable, revenez au registre officiel. Le jeton est conservé dans le trousseau propre à Codeg, pas dans celui d’une extension."
+        },
+        "github": {
+          "title": "GitHub",
+          "none": "Aucun hôte GitHub pour l’instant.",
+          "signedIn": "Connecté en tant que {username}",
+          "anonymous": "Non connecté · accès anonyme",
+          "problem": "Le compte est inutilisable : {problem}",
+          "hint": "Les comptes se gèrent dans Réglages › Gestion de versions.",
+          "manage": "Gérer"
+        }
+      },
+      "dev": {
+        "title": "Charger un dossier local (développement)",
+        "relinkTitle": "Les autorisations de l’extension en développement ont changé",
+        "folder": "Dossier",
+        "placeholder": "/chemin/vers/mon-extension",
+        "browse": "Choisir un dossier",
+        "localHint": "Un dossier de cet ordinateur.",
+        "serverHint": "Un chemin sur la machine où tourne le backend de Codeg.",
+        "explain": "Charger un dossier exécute le code qu’il contient. Il redémarre quand les fichiers changent, sans redemander ; on ne vous redemande que si ses autorisations changent.",
+        "next": "Continuer",
+        "reading": "Lecture de ce que demande le dossier…",
+        "trust": "Vous acceptez d’exécuter le code de ce dossier. Ses données et secrets sont conservés à part sous {instance} et ne sont pas sauvegardés.",
+        "pausesInstalled": "La copie installée ({version}) est mise en pause tant que le dossier est lié, et reprend quand il est délié.",
+        "changes": "Ce qui a changé",
+        "stoppedUntilConfirmed": "Tant que vous ne confirmez pas, cette extension en développement reste arrêtée. Les nouveaux outils n’atteignent que les nouvelles sessions.",
+        "changedAgain": "Les autorisations ont encore changé. Relisez-les.",
+        "trustAndLoad": "Faire confiance et charger",
+        "confirm": "Confirmer",
+        "linked": "{instance} est chargée. Elle se recharge quand le dossier change.",
+        "pausedNote": "La copie installée est en pause jusqu’à ce que vous déliiez le dossier.",
+        "failed": "Le dossier n’a pas été chargé.",
+        "consentRequired": "Ses autorisations ont changé : confirmez pour la relancer",
+        "unlinked": "Le dossier est délié",
+        "unlinkedResumes": "Le dossier est délié. La copie installée de cette extension, s’il y en a une, fonctionne à nouveau.",
+        "unlinkFailed": "Impossible de délier le dossier"
+      },
+      "discover": {
+        "source": "Source",
+        "official": "Officiel",
+        "kind": "Extension",
+        "fromIndex": "Depuis {name}",
+        "installed": "Installée {version}",
+        "install": "Installer",
+        "update": "Mettre à jour",
+        "noVersion": "Cette entrée n’a aucune version à installer",
+        "entries": "Extensions de {name}",
+        "empty": "Cet index ne contient aucune extension.",
+        "noMatch": "Aucune extension de cet index ne correspond à la recherche.",
+        "loadFailed": "Impossible de lire cet index.",
+        "switchOff": "Activez « Expérimental : Extensions » dans Réglages › Général pour installer des extensions.",
+        "catalogOff": "Sur ce Codeg, seul le centre officiel des extensions est fermé. Les extensions d’un index, de npm, de GitHub, d’un lien ou d’un dossier local peuvent toujours être installées.",
+        "searchLabel": "Rechercher dans cet index",
+        "searchPlaceholder": "Rechercher des extensions dans cet index",
+        "manage": "Gérer"
+      },
+      "channel": {
+        "official": "Centre officiel des extensions de Codeg",
+        "npm": "npm",
+        "github": "GitHub",
+        "directory": "Un dossier de cet ordinateur",
+        "archive": "Un lien de téléchargement",
+        "index": "Index d’extensions {name}",
+        "dev": "Un dossier de développement (lié)"
+      },
+      "badge": {
+        "needsConsent": "À confirmer",
+        "on": "Activée",
+        "running": "En cours",
+        "idle": "En attente",
+        "starting": "Démarrage",
+        "restarting": "Redémarrage",
+        "stopping": "Arrêt",
+        "errored": "Erreur",
+        "needsNode": "Node.js requis",
+        "unknown": "Inconnu",
+        "disabled": "Désactivée",
+        "needsSettings": "À configurer",
+        "needsNewerCodeg": "Mettre à jour Codeg",
+        "unsupported": "Non prise en charge",
+        "paused": "En pause",
+        "cleaning": "Nettoyage",
+        "updating": "Mise à jour"
+      },
+      "version": {
+        "title": "Version",
+        "devHint": "La version du dossier ; rechargée à chaque enregistrement",
+        "devNoCheck": "Pas de vérification des mises à jour",
+        "updating": "Mise à jour en cours",
+        "available": "Mise à jour disponible",
+        "latest": "À jour",
+        "pinned": "Version fixée",
+        "current": "Actuelle",
+        "next": "Nouvelle version",
+        "newer": "Plus récente",
+        "installedOn": "Installée le {date}",
+        "updateHint": "Avant la mise à jour, vous verrez si les autorisations changent.",
+        "updateTo": "Mettre à jour vers v{version}…",
+        "update": "Mettre à jour…",
+        "revision": "Publication {revision}"
+      },
+      "strip": {
+        "resident": "Processus résident",
+        "onDemand": "Démarre à la demande",
+        "pid": "pid {pid}",
+        "watching": "Se recharge quand le dossier change",
+        "idleHint": "Démarre quand il le faut et s’arrête après un moment d’inactivité",
+        "noCode": "N’exécute pas de code",
+        "disabledHint": "Ses panneaux, entrées de barre latérale, outils et hooks sont retirés ; réglages et données conservés",
+        "disabledNoCodeHint": "Ce qu’elle ajoute est retiré ; réactivez-la pour le retrouver",
+        "needsSettings": "Il manque des réglages pour fonctionner",
+        "needsSettingsHint": "Remplissez les réglages obligatoires et enregistrez ; elle démarrera seule",
+        "fill": "Remplir"
+      },
+      "tabs": {
+        "about": "À propos",
+        "settings": "Réglages",
+        "grants": "Autorisations et contributions",
+        "logs": "Journaux"
+      }
+    },
+    "U3": {
+      "devName": "{name} (développement)",
+      "commandFailed": "{name} n’a pas pu exécuter la commande",
+      "palette": {
+        "title": "Palette de commandes",
+        "placeholder": "Saisissez une commande ou le nom d’une extension…",
+        "empty": "Aucune commande correspondante",
+        "extensionCommands": "Commandes des extensions",
+        "keybindingClash": "En conflit avec un raccourci intégré, inactif"
+      },
+      "badge": {
+        "attention": "{count, plural, one {# élément demande votre attention} other {# éléments demandent votre attention}}",
+        "error": "{count, plural, one {# erreur} other {# erreurs}}"
+      },
+      "nav": {
+        "group": "Extensions"
+      },
+      "page": {
+        "untitled": "Extension",
+        "unavailable": "Cette page n’est pas disponible pour le moment."
+      },
+      "notify": {
+        "open": "Ouvrir",
+        "openFailed": "Impossible de l’ouvrir"
+      }
+    },
+    "U4": {
+      "loading": "Chargement des paramètres…",
+      "loadFailed": "Impossible de charger les paramètres : {message}",
+      "retry": "Réessayer",
+      "noSettings": "Cette extension n’a aucun paramètre.",
+      "repair": {
+        "title": "Terminez les réglages",
+        "hint": "Remplissez les champs ci-dessous et enregistrez. L’extension démarre dès que ses réglages sont complets."
+      },
+      "issueAt": "{key} : {message}",
+      "changed": "Les paramètres ont changé depuis l’ouverture du formulaire. Il affiche maintenant les paramètres actuels ; vérifiez-les et enregistrez de nouveau.",
+      "fixFields": "Corrigez les champs signalés avant d’enregistrer.",
+      "saveFailed": "Impossible d’enregistrer les paramètres : {message}",
+      "resetFailed": "Impossible de rétablir les valeurs par défaut : {message}",
+      "busy": "Une autre modification est encore en cours d’enregistrement.",
+      "choose": "Choisir…",
+      "actions": {
+        "save": "Enregistrer",
+        "reset": "Rétablir les valeurs par défaut",
+        "cancel": "Annuler",
+        "close": "Fermer"
+      },
+      "range": {
+        "between": "{min}–{max}",
+        "atLeast": "Au moins {min}",
+        "atMost": "Au plus {max}"
+      },
+      "type": {
+        "string": "texte",
+        "number": "nombre",
+        "integer": "nombre entier",
+        "boolean": "valeur activée ou désactivée"
+      },
+      "problem": {
+        "notAnObject": "Les paramètres enregistrés n’ont pas un format valide.",
+        "unknownKey": "Ce paramètre n’existe plus ; l’enregistrement le supprime.",
+        "secretInValues": "Un secret a été enregistré comme valeur ordinaire ; l’enregistrement le supprime.",
+        "wrongType": "Saisissez une valeur de type {type}.",
+        "notAllowed": "Choisissez l’une des valeurs proposées.",
+        "belowMin": "Doit être au moins {min}.",
+        "aboveMax": "Doit être au plus {max}.",
+        "required": "Obligatoire.",
+        "secretRequired": "Obligatoire. Définissez une valeur.",
+        "notANumber": "Saisissez un nombre.",
+        "notAnInteger": "Saisissez un nombre entier."
+      },
+      "secret": {
+        "badge": "Secret",
+        "set": "Défini",
+        "notSet": "Non défini",
+        "setAction": "Définir…",
+        "replace": "Remplacer…",
+        "clear": "Effacer",
+        "setLabel": "Définir {title}",
+        "clearLabel": "Effacer {title}",
+        "dialogTitle": "Définir {title}",
+        "dialogHint": "La valeur est stockée de façon sécurisée et ne sera plus jamais affichée.",
+        "inputLabel": "Valeur",
+        "cancel": "Annuler",
+        "confirm": "Enregistrer",
+        "failed": "Impossible d’enregistrer le secret : {message}"
+      },
+      "saved": "Enregistré"
+    },
+    "U5": {
+      "loading": "Chargement du panneau…",
+      "empty": "Rien à afficher pour le moment.",
+      "problem": {
+        "title": "Impossible d’afficher ce panneau",
+        "invalid": "Sa mise en page n’est pas dans un format que Codeg sait dessiner.",
+        "invalidElement": "Sa mise en page n’est pas dans un format que Codeg sait dessiner : l’élément « {element} » est mal formé ou désigne un élément absent.",
+        "forbidden": "Il accède à une propriété protégée : {path}",
+        "cycle": "Ses éléments se contiennent les uns les autres en boucle.",
+        "tooManyElements": "Il compte plus de {max} éléments.",
+        "overBudget": "Le dessiner demanderait trop de travail (limite : {max} étapes).",
+        "crashed": "Il s’est arrêté sur une erreur.",
+        "loadFailed": "Le code du panneau n’a pas pu être chargé. Si Codeg vient d’être mis à jour, rechargez la fenêtre.",
+        "retry": "Réessayer",
+        "reload": "Recharger la fenêtre"
+      },
+      "notice": {
+        "forbidden": "Une mise à jour a été refusée : elle accède à une propriété protégée ({path}).",
+        "overBudget": "Une mise à jour n’a pas été affichée : dessiner le panneau demanderait trop de travail.",
+        "dismiss": "Fermer"
+      },
+      "action": {
+        "invalid": "Il manque des informations à l’action du panneau",
+        "failed": "L’action du panneau a échoué",
+        "unavailable": "Impossible d’ouvrir cet élément ici",
+        "noComposer": "Aucune zone de message à remplir",
+        "copied": "Copié",
+        "copyFailed": "Impossible de copier",
+        "unsupportedUrl": "Impossible d’ouvrir ce lien",
+        "launchTooLarge": "Les données de lancement du panneau sont trop volumineuses (4 Ko au maximum)",
+        "launchFailed": "Ce panneau ne peut pas être ouvert ici"
+      },
+      "confirm": {
+        "confirm": "Confirmer",
+        "cancel": "Annuler"
+      }
+    },
+    "U6": {
+      "fromExtension": "D’une extension",
+      "themeGroupTitle": "Des extensions",
+      "terminalColors": {
+        "sectionTitle": "Couleurs du terminal",
+        "sectionDescription": "Les couleurs du texte et du fond du terminal. Les extensions peuvent ajouter des jeux de couleurs.",
+        "label": "Jeu de couleurs du terminal",
+        "follow": "Suivre le thème de l’interface"
+      },
+      "darkOnly": "Sombre uniquement",
+      "lightOnly": "Clair uniquement",
+      "darkOnlyHint": "{title} ne stylise que le mode sombre. En mode clair, les couleurs de Codeg sont utilisées.",
+      "lightOnlyHint": "{title} ne stylise que le mode clair. En mode sombre, les couleurs de Codeg sont utilisées.",
+      "switchToDark": "Passer en mode sombre",
+      "switchToLight": "Passer en mode clair"
+    },
+    "X3": {
+      "sentBy": "Envoyé par l’extension {name}",
+      "rewrittenBy": "Réécrit par l’extension {names}",
+      "viewOriginal": "Voir l’original",
+      "originalTitle": "Ce que vous avez saisi",
+      "originalLoading": "Chargement…",
+      "originalUnavailable": "L’original n’est plus disponible.",
+      "appendedBy": "Contexte ajouté par l’extension {name}",
+      "denied": "Une extension a empêché l’envoi de ce message",
+      "deniedBy": "L’extension « {name} » a empêché l’envoi de ce message",
+      "deniedKept": "Votre message est de retour dans la zone de saisie.",
+      "steerDenied": "Une extension a empêché l’envoi de ce message",
+      "noteDenied": "Une extension a empêché l’envoi de cette note",
+      "answerRefused": "La réponse n’a pas été acceptée : {reason}",
+      "resendFailed": "Impossible de renvoyer la note"
+    },
+    "B1": {
+      "slashFailed": "{extension} n’a pas pu exécuter /{name}",
+      "commandFailed": "{extension} n’a pas pu exécuter la commande",
+      "panelUnavailable": "Le panneau de {extension} n’est pas disponible",
+      "searchPlaceholder": "Rechercher",
+      "searching": "Recherche…",
+      "searchEmpty": "Aucun résultat",
+      "searchFailed": "La recherche a échoué",
+      "attachFailed": "{extension} n’a pas pu joindre l’élément",
+      "moreActions": "Actions des extensions"
+    },
+    "B2": {
+      "timeline": {
+        "label": "Éléments d'extensions",
+        "unavailable": "Cet élément vient de l'extension {name}, qui n'est pas activée pour le moment.",
+        "unsupported": "L'extension {name} ne peut pas afficher cet élément pour le moment."
+      },
+      "tool": {
+        "shownBy": "Affiché par l'extension {name}",
+        "showOriginal": "Afficher l'original",
+        "showExtension": "Afficher la vue de l'extension"
+      }
+    },
+    "B3": {
+      "actionFailed": "L’action de l’extension n’a pas abouti",
+      "panelUnavailable": "Ce panneau d’extension n’est pas disponible pour le moment",
+      "actionsMenu": "Actions des extensions",
+      "moreActions": "Autres actions des extensions"
+    },
+    "B4": {
+      "view": {
+        "heading": "Vue de la barre latérale",
+        "conversations": "Discussions"
+      },
+      "badge": {
+        "label": "{title} : {text}"
+      }
+    },
+    "B5": {
+      "openWith": "Ouvrir avec",
+      "openedWith": "Ouvrir avec : {viewer}",
+      "codegView": "Éditeur Codeg",
+      "fromExtension": "De l’extension {name}",
+      "loading": "Chargement du fichier…",
+      "unavailable": "Ce visualiseur n’est pas disponible pour le moment. Choisissez l’éditeur Codeg pour continuer à travailler sur le fichier.",
+      "loadFailed": "Codeg n’a pas pu lire ou enregistrer ce fichier, le visualiseur ne peut donc pas l’afficher. Choisissez l’éditeur Codeg pour voir pourquoi."
+    },
+    "B6": {
+      "fromExtension": "De l’extension {name}",
+      "choose": "Choisir…",
+      "loading": "Chargement…",
+      "noOptions": "Aucune option",
+      "searchPlaceholder": "Rechercher…",
+      "noResults": "Aucun résultat",
+      "resultsLabel": "Résultats pour {title}",
+      "chosen": "Choisi : {title}",
+      "optionsFailed": "Impossible de charger les options : {message}",
+      "applyFailed": "Impossible d’appliquer le choix : {message}",
+      "startsFrom": "Part de {ref}",
+      "startFromHead": "Partir de HEAD à la place"
+    },
+    "B7": {
+      "fromExtension": "De l’extension {name}",
+      "unnamedSource": "Utilisation de l’extension"
+    },
+    "SK": {
+      "authoringSkill": {
+        "name": "Écriture d'extensions",
+        "description": "Apprend à l'agent à écrire des extensions Codeg avec le SDK, puis à les vérifier et les charger avec codeg-cli.",
+        "usage": "Tapez /codeg-extension-authoring suivi de ce que l'extension doit faire, par exemple /codeg-extension-authoring un élément de la barre d'état qui compte les commandes bloquées aujourd'hui. Dans Codex, utilisez $codeg-extension-authoring. L'agent vérifie son travail avec codeg-cli extension validate et le charge avec codeg-cli extension dev, qui demande que l'Accès en ligne de commande soit activé. Un agent dispose de la compétence dans les conversations commencées après son activation.",
+        "nameTaken": "Une compétence à vous nommée codeg-extension-authoring bloque. Renommez-la dans Compétences › Gérées par Codeg pour utiliser celle qui est intégrée."
+      }
+    },
+    "W1": {}
   }
 }

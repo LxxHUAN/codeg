@@ -5,6 +5,7 @@ import { type ComponentType } from "react"
 import { useHarnessView } from "@/contexts/harness-view-context"
 import type { HarnessSectionId } from "@/lib/harness-sections"
 import { DiscoverSection } from "./discover/discover-section"
+import { ExtensionsSection } from "./extensions/extensions-section"
 import { harnessPanelId, harnessTabId } from "./harness-section-nav"
 import { HarnessInstallDialogs } from "./install/harness-install-dialogs"
 import { McpSection } from "./mcp/mcp-section"
@@ -18,6 +19,7 @@ const SECTION_VIEWS: Record<HarnessSectionId, ComponentType> = {
   skills: SkillsSection,
   plugins: PluginsSection,
   packs: PacksSection,
+  extensions: ExtensionsSection,
 }
 
 /**
