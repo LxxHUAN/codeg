@@ -182,18 +182,26 @@ pub fn parse_goal_markdown(raw: &str) -> Result<ParsedTodoMarkdown, DbError> {
     let mut description = Vec::new();
     let mut subgoals = Vec::new();
     let mut section = 0;
-    let mut has_sections = false;
     for line in body.lines() {
         match line.trim() {
-            "## 目标描述" => { section = 1; has_sections = true; continue; }
-            "## 小目标清单" => { section = 2; has_sections = true; continue; }
-            "## 关联资料" => { section = 3; has_sections = true; continue; }
+            "## 目标描述" => { section = 1; continue; }
+            "## 小目标清单" => { section = 2; continue; }
+            "## 关联资料" => { section = 3; continue; }
             _ => {}
         }
-        if section == 1 { description.push(line); }
-        else if section == 2 { subgoals.push(line); }
-        else if !has_sections && (line.trim_start().starts_with("- [ ]") || line.trim_start().starts_with("- [x]") || line.trim_start().starts_with("> ")) { subgoals.push(line); }
-        else if !has_sections { description.push(line); }
+        match section {
+            0 => {
+                let content = line.trim_start();
+                if content.starts_with("- [ ]") || content.starts_with("- [x]") || content.starts_with("> ") {
+                    subgoals.push(line);
+                } else {
+                    description.push(line);
+                }
+            }
+            1 => description.push(line),
+            2 => subgoals.push(line),
+            _ => {}
+        }
     }
     Ok(ParsedTodoMarkdown {
         title,

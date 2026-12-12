@@ -849,7 +849,7 @@ pub async fn claim_agent_session(
     let result = Entity::update_many()
         .col_expr(
             Column::ExternalId,
-            sea_orm::sea_query::Expr::value(session_id).into(),
+            Expr::value(session_id),
         )
         .filter(Column::Id.eq(conversation_id))
         .filter(Column::FolderId.eq(folder_id))

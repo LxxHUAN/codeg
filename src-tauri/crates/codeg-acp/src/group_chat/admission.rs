@@ -253,7 +253,7 @@ pub async fn acp_connect_target(
             let session_matches = saved_session.is_none_or(|saved| session_id == Some(saved));
             let matched_session = saved_session.is_some() && session_matches;
             if let Some(mut owned) = RoomAcpTarget::from_row(conn, data_dir, row) {
-                let _lock = owned.pin_for_connection(working_dir).await?;
+                owned.pin_for_connection(working_dir).await?;
                 if !agent_matches || !session_matches {
                     return Err(AcpError::GroupChatSessionChanged);
                 }
@@ -272,7 +272,7 @@ pub async fn acp_connect_target(
             .await
             .map_err(|error| command_error(error.into()))?;
         if let Some(mut owned) = row.and_then(|row| RoomAcpTarget::from_row(conn, data_dir, row)) {
-            let _lock = owned.pin_for_connection(working_dir).await?;
+            owned.pin_for_connection(working_dir).await?;
             if id.is_some_and(|id| id > 0 && id != owned.conversation_id) {
                 return Err(AcpError::GroupChatSessionChanged);
             }

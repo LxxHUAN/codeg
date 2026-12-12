@@ -1467,7 +1467,7 @@ impl ConnectionManager {
         {
             let mut reuse = true;
             if let Some(target) = &seed.group_chat {
-                let _room = target
+                target
                     .lock_for_working_dir(working_dir_path.as_deref())
                     .await?;
                 let state = self
@@ -3069,8 +3069,7 @@ impl ConnectionManager {
         &self,
         db: &AppDatabase,
         conn_id: &str,
-        folder: i32,
-        conversation: i32,
+        (folder, conversation): (i32, i32),
         text: String,
         dispatch_id: String,
         web_data_dir: Option<PathBuf>,
@@ -6939,8 +6938,11 @@ impl ConnectionManager {
                 &emitter,
                 AcpEvent::FeedbackSubmitted { item: item.clone() },
                 |s| {
-                    let open =
-                        s.turn_in_flight && admitted_turn.is_none_or(|t| t == s.turns_completed);
+                    // Internal group steering can target a specific turn even
+                    // when no extension admission hook is installed.
+                    let open = s.turn_in_flight
+                        && expect_turns_completed.is_none_or(|t| t == s.turns_completed)
+                        && admitted_turn.is_none_or(|t| t == s.turns_completed);
                     if open {
                         if let Some(admitted) = kept {
                             prompt_admission::retain_pending_feedback(conn_id, &item_id, admitted);
@@ -11235,13 +11237,11 @@ mod tests {
         // while the original turn still owns the prompt gate.
         assert_eq!(send().await.unwrap().into_result().unwrap(), Some(cid));
         assert!(commands.try_recv().is_err());
-        receipt
-            .sink
-            .timeline_hook()
-            .unwrap()
-            .handoff(None, |_| ())
-            .await
-            .unwrap();
+        // Structured user prompts use the room send lease. The driver's
+        // timeline handoff is only for member deliveries.
+        assert!(receipt.sink.holds_room_send_lease());
+        assert!(receipt.sink.timeline_hook().is_none());
+        receipt.attempted().await.unwrap();
         assert!(task().ends_with("Check evidence"));
         receipt
             .received(crate::acp::prompt_receipt::ReceiptVia::PromptResponse)
@@ -11524,8 +11524,7 @@ mod tests {
             .send_todo_continuation_prompt(
                 &db,
                 conn,
-                folder,
-                cid,
+                (folder, cid),
                 "Continue revising".into(),
                 "dispatch".into(),
                 None,
@@ -12124,12 +12123,18 @@ mod tests {
             .expect_err("must be refused");
         }
 
-        // Check the rows directly, including any hidden orphan the UI would omit.
+        // A refused bind soft-deletes the unannounced row. Inspect every
+        // row, including those that a sidebar query would hide.
         use sea_orm::EntityTrait;
-        let listed = crate::db::entities::conversation::Entity::find()
+        let rows = crate::db::entities::conversation::Entity::find()
             .all(&db.conn)
             .await
             .expect("list");
+        for row in rows.iter().filter(|row| row.id != holder.id) {
+            assert!(row.deleted_at.is_some(), "refused bind left a live row");
+            assert!(row.external_id.is_none(), "refused bind stole the session");
+        }
+        let listed: Vec<_> = rows.iter().filter(|row| row.deleted_at.is_none()).collect();
         assert_eq!(
             listed.len(),
             1,

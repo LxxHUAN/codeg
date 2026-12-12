@@ -808,7 +808,7 @@ fn spawn_markdown(db: &DatabaseConnection, ids: HashSet<String>, emitter: Option
 
 pub enum CommittedTodoTurn {
     Goal {
-        event: TodoConversationTurnEventItem,
+        event: Box<TodoConversationTurnEventItem>,
         changed: HashSet<String>,
         web_data_dir: Option<std::path::PathBuf>,
     },
@@ -851,14 +851,14 @@ async fn record_turn_diagnostic(
         omitted_count: Set(meta.omitted_count), created_at: Set(Utc::now()),
         ..Default::default()
     }.insert(txn).await?;
-    Ok(CommittedTodoTurn::Goal { event: item(row, None), changed: HashSet::new(), web_data_dir: None })
+    Ok(CommittedTodoTurn::Goal { event: Box::new(item(row, None)), changed: HashSet::new(), web_data_dir: None })
 }
 
 #[cfg(test)]
 async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: PendingTodoTurnMeta, assistant_text: Option<&str>, emitter: &EventEmitter) -> Result<Option<TodoConversationTurnEventItem>, DbError> {
     Ok(commit_conversation_turn_todo(db, &meta, assistant_text).await?.and_then(|committed| {
         let item = match &committed {
-            CommittedTodoTurn::Goal { event, .. } => Some(event.clone()),
+            CommittedTodoTurn::Goal { event, .. } => Some(event.as_ref().clone()),
             CommittedTodoTurn::Suggestion(_) => None,
         };
         committed.after_commit(db, emitter);
@@ -1201,7 +1201,7 @@ async fn commit_turn_in(
         created_at: Set(Utc::now()),
         ..Default::default()
     }.insert(txn).await?;
-    Ok(Some(CommittedTodoTurn::Goal { event: item(row, None), changed, web_data_dir: meta.web_data_dir.clone() }))
+    Ok(Some(CommittedTodoTurn::Goal { event: Box::new(item(row, None)), changed, web_data_dir: meta.web_data_dir.clone() }))
 }
 
 struct SettledMutations {

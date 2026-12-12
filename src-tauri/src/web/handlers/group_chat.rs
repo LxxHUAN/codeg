@@ -638,7 +638,8 @@ mod tests {
             1
         );
         let Json(room) = create(&nested).await.unwrap();
-        assert!(Path::new(&room.collab_dir).starts_with(nested.join("Team_wiki")));
+        assert!(Path::new(&room.collab_dir).canonicalize().unwrap()
+            .starts_with(nested.join("Team_wiki").canonicalize().unwrap()));
         assert_eq!(room.wiki_location, GroupChatWikiLocation::ProjectTeamWiki);
         let id = room.folder_id.expect("path-only rooms get a folder");
         assert!(!folder_service::is_open(&state.db.conn, id).await.unwrap());
@@ -673,8 +674,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bound.folder_id, Some(folder.id));
-        assert_eq!(bound.workspace_path.as_deref(), registered.to_str());
-        assert!(Path::new(&bound.collab_dir).starts_with(registered.join("Team_wiki")));
+        assert_eq!(
+            Path::new(bound.workspace_path.as_deref().unwrap()).canonicalize().unwrap(),
+            registered.canonicalize().unwrap()
+        );
+        assert!(Path::new(&bound.collab_dir).canonicalize().unwrap()
+            .starts_with(registered.join("Team_wiki").canonicalize().unwrap()));
         assert_eq!(bound.lead.persona.as_deref(), Some("Reviewer"));
         assert_eq!(bound.collab_rules.as_deref(), Some("check evidence"));
 
@@ -687,7 +692,8 @@ mod tests {
             let Json(room) = create(json!({"customWikiDir": base})).await.unwrap();
             assert_eq!(room.wiki_location, GroupChatWikiLocation::CustomDir);
             assert_eq!(room.workspace_path, None);
-            assert!(Path::new(&room.collab_dir).starts_with(&base));
+            assert!(Path::new(&room.collab_dir).canonicalize().unwrap()
+                .starts_with(base.canonicalize().unwrap()));
         }
     }
 
@@ -719,10 +725,17 @@ mod tests {
         )
         .await
         .unwrap();
-        folder_service::remove_folder(&state.db.conn, outside.to_str().unwrap())
+        // A Windows temp path can have an 8.3 alias. Unregister the actual
+        // folder saved by the desktop call, then verify the precondition.
+        let saved = legacy.workspace_path.as_deref().unwrap();
+        assert_eq!(Path::new(saved).canonicalize().unwrap(), outside.canonicalize().unwrap());
+        folder_service::remove_folder(&state.db.conn, saved)
             .await
             .unwrap();
 
+        let registered = folder_service::list_all_folder_details(&state.db.conn).await.unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(Path::new(&registered[0].path).canonicalize().unwrap(), root.canonicalize().unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/api", listener.local_addr().unwrap());
         let token = "group-chat-binding-test";
@@ -785,7 +798,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .all(|folder| Path::new(&folder.path) == root));
+            .all(|folder| Path::new(&folder.path).canonicalize().unwrap() == root.canonicalize().unwrap()));
         assert_eq!(read_state_rev().await, initial_state_rev);
         let authorized = post(&room.id, &target).await.unwrap();
         assert_eq!(authorized.status(), axum::http::StatusCode::OK);

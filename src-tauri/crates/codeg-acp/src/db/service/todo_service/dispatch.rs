@@ -32,12 +32,19 @@ use super::{markdown, policy, require_goal, require_version, save_goal, subgoals
 
 mod delivery;
 
+pub type SendTodo = fn(
+    i32,
+    uuid::Uuid,
+    String,
+    bool,
+) -> futures::future::BoxFuture<'static, Result<(), AppCommandError>>;
+
 /// The upper layers provide assistant and task operations at startup.
 /// A database-only process cannot deliver a prompt to a personal agent.
 pub struct DispatchHooks {
     pub workdir_of_bot: fn(&Path, &personal_agent::Model) -> std::path::PathBuf,
     pub announce_created_task: fn(&EventEmitter, &crate::models::WorkTaskInfo),
-    pub send_todo: fn(i32, uuid::Uuid, String, bool) -> futures::future::BoxFuture<'static, Result<(), AppCommandError>>,
+    pub send_todo: SendTodo,
 }
 
 static HOOKS: std::sync::OnceLock<DispatchHooks> = std::sync::OnceLock::new();

@@ -376,7 +376,7 @@ async fn chat_prompt(
     }
     if row.channel()? == TodoDispatchChannel::ContinueConversation {
         runtime.manager.send_todo_continuation_prompt(
-            &db, &id, conversation.folder_id, conversation.id, prompt, row.dispatch_id.clone(),
+            &db, &id, (conversation.folder_id, conversation.id), prompt, row.dispatch_id.clone(),
             runtime.web.then(|| runtime.data_dir.clone()),
         ).await.map_err(acp_error)?;
     } else {

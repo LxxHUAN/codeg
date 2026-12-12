@@ -89,7 +89,7 @@ impl ExecutionIdentity {
         if !reap {
             return Ok(false);
         }
-        if let Err(error) = kill_tree::blocking::kill_tree(self.pid) {
+        if let Err(error) = crate::process_tree::blocking::kill_tree(self.pid) {
             tracing::warn!(target: "codeg_lib::acp::execution_identity", pid = self.pid, %error, "Could not terminate orphaned ACP process tree");
         }
         wait(500)

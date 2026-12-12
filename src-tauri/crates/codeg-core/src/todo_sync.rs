@@ -95,7 +95,7 @@ fn parent_index(blocks: &[SubgoalBlock], reference: &str, refs: &HashMap<String,
     let expected_title = titles.get(reference).and_then(|(gid, title)| (gid == goal_id).then_some(title));
     let idx = refs.get(reference).and_then(|(gid, idx)| (gid == goal_id).then_some(*idx));
     if let Some(idx) = idx {
-        if matches!(blocks.get(idx), Some(SubgoalBlock::Task { text, .. }) if expected_title.map_or(true, |title| normalize_title(text) == normalize_title(title))) {
+        if matches!(blocks.get(idx), Some(SubgoalBlock::Task { text, .. }) if expected_title.is_none_or(|title| normalize_title(text) == normalize_title(title))) {
             return Some(idx);
         }
     }
@@ -479,7 +479,10 @@ mod tests {
         NewSubgoal { title: title.into(), description: description.map(str::to_owned), children }
     }
 
-    fn maps() -> (HashMap<String, (String, usize)>, HashMap<String, (String, String)>) {
+    type SubgoalIndices = HashMap<String, (String, usize)>;
+    type SubgoalTitles = HashMap<String, (String, String)>;
+
+    fn maps() -> (SubgoalIndices, SubgoalTitles) {
         (
             HashMap::from([("S1".into(), ("g1".into(), 0)), ("S2".into(), ("g1".into(), 2))]),
             HashMap::from([("S1".into(), ("g1".into(), "Parent A".into())), ("S2".into(), ("g1".into(), "Parent B".into()))]),
@@ -585,7 +588,8 @@ mod tests {
         active.locked_fields = vec!["title".into(), "description_md".into()];
         let linked = goal("linked", "Linked");
         let recent = goal("recent", "Recent");
-        let (prompt, meta) = build_todo_prompt_suffix(Some(&active), &[linked.clone()], &[linked, recent]);
+        let candidates = [linked, recent];
+        let (prompt, meta) = build_todo_prompt_suffix(Some(&active), &candidates[..1], &candidates);
         assert!(prompt.contains("[G1] Main (active) locked=title,description_md"));
         assert!(prompt.contains("[S1] [ ] Plan"));
         assert!(prompt.contains("[S2]   [x] Draft"));

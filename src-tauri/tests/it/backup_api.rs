@@ -108,10 +108,11 @@ async fn export_download_upload_inspect_stage_roundtrip() {
         .await;
     assert_eq!(stage.status_code(), 200, "stage: {:?}", stage.text());
     assert_eq!(stage.json::<Value>()["needsRestart"], json!(true));
-    assert!(data_dir
-        .path()
-        .join(".codeg-restore-pending.json")
-        .is_file());
+    // Legacy clients must never mistake a v7 restore for their own format.
+    let pending = data_dir.path().join(".codeg-restore-pending-v7.json");
+    let legacy = data_dir.path().join(".codeg-restore-pending.json");
+    assert!(pending.is_file());
+    assert!(!legacy.exists());
 
     // 6. The prepared source is released on a successful stage.
     let released = server
@@ -131,10 +132,8 @@ async fn export_download_upload_inspect_stage_roundtrip() {
         .await;
     assert_eq!(discarded.status_code(), 200, "{:?}", discarded.text());
     assert_eq!(discarded.json::<Value>(), json!(true));
-    assert!(!data_dir
-        .path()
-        .join(".codeg-restore-pending.json")
-        .exists());
+    assert!(!pending.exists());
+    assert!(!legacy.exists());
 }
 
 #[tokio::test]

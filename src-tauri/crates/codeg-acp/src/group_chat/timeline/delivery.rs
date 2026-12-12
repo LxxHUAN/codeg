@@ -1119,14 +1119,12 @@ async fn monitor(
             return Ok(());
         }
         let connection_open = runtime.manager.group_chat_connection_open(connection).await;
-        if run.state == "stopping" {
-            if stopping_since.is_none() {
-                stopping_since = Some(Instant::now());
-                runtime
-                    .manager
-                    .cancel_group_chat_foreground(connection, &run.run_id)
-                    .await;
-            }
+        if run.state == "stopping" && stopping_since.is_none() {
+            stopping_since = Some(Instant::now());
+            runtime
+                .manager
+                .cancel_group_chat_foreground(connection, &run.run_id)
+                .await;
         }
         let stop_overdue =
             stopping_since.is_some_and(|started| started.elapsed() >= Duration::from_secs(5));
