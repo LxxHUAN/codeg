@@ -3583,6 +3583,13 @@ pub fn non_empty_capped(body: String) -> Option<String> {
     (!trimmed.trim().is_empty()).then(|| truncate_str(trimmed, TOOL_OUTPUT_CAP))
 }
 
+fn sanitized_input(mut text: String) -> Option<String> {
+    if super::sanitize_text(&mut text) && text.trim().is_empty() {
+        return None;
+    }
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6301,10 +6308,4 @@ mod tests {
         );
         assert!(subagent_launches(dir.path(), "../escape").is_empty());
     }
-}
-fn sanitized_input(mut text: String) -> Option<String> {
-    if super::sanitize_text(&mut text) && text.trim().is_empty() {
-        return None;
-    }
-    Some(text)
 }

@@ -1054,6 +1054,7 @@ async fn open_connection(services: &HostServices, launch: &LaunchRequest) -> Ext
         Some(launch.conversation_id),
         None,
         BTreeMap::new(),
+        &services.data_dir,
     )
     .await
     .map_err(launch_error)

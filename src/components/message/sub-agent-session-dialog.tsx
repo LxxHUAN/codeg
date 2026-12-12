@@ -44,6 +44,7 @@ import {
 import type { DelegationIdentity } from "@/hooks/use-delegation-card-model"
 import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import { toErrorMessage } from "@/lib/app-error"
+import { snapshotImageRoot } from "@/lib/markdown-local-image"
 import type { DbConversationDetail } from "@/lib/types"
 
 interface Props {
@@ -170,6 +171,7 @@ function ScopedTranscript({
     <MessageListView
       conversationId={conversationId}
       snapshot={result.detail}
+      imageRoot={snapshotImageRoot(result.detail.summary)}
       agentType={result.detail.summary.agent_type}
       availableCommands={[]}
     />

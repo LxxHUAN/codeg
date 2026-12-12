@@ -343,10 +343,14 @@ pub async fn start(cx: &MethodContext<'_>, params: StartTaskParams) -> ExtResult
     ensure_task(cx, id).await?;
     // On its own task: a call dropped half-way (request timeout, revocation,
     // `$/cancelRequest`) must not cut the engine's transition short.
+    let web = matches!(
+        &cx.deps.services.emitter,
+        crate::web::event_bridge::EventEmitter::WebOnly { .. }
+    );
     let call = spawn_engine_call(
         cx,
         "tasks/start",
-        async move { work_task_start_core(id).await },
+        async move { work_task_start_core(id, web).await },
     )?;
     finish_engine_call("tasks/start", call.await)
 }
@@ -1362,6 +1366,10 @@ mod tests {
             source_meta: None,
             delivery: None,
             personal_agent_dispatch_id: None,
+            goal_id: None,
+            subgoal_id: None,
+            goal_title_snapshot: None,
+            todo_dispatch_id: None,
             writeback_drafts: None,
             ext_instance: None,
             ext_source: None,

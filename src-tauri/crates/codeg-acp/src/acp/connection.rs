@@ -1742,7 +1742,8 @@ pub struct AgentConnection {
     /// no-op save (identical values) stays silent. Starts equal to
     /// `config_fingerprint`.
     pub last_observed_fingerprint: String,
-    pub(crate) workbuddy_no_auto_launch: Option<bool>,
+    /// The WorkBuddy launch setting captured with this connection's config.
+    pub workbuddy_no_auto_launch: Option<bool>,
     /// Key a WorkBuddy resume by its requested ID until SessionStarted gives it
     /// an authoritative ID. This lets concurrent resumes reuse a slow bridge.
     pub(crate) workbuddy_resume_session_id: Option<String>,

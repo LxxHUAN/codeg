@@ -1074,35 +1074,6 @@ mod extensions {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use super::{command_names, route, GROUP_COMMANDS};
-
-    #[test]
-    fn every_command_is_listed_in_exactly_one_group() {
-        let mut seen = HashSet::new();
-        for &commands in GROUP_COMMANDS {
-            for name in command_names(commands) {
-                assert!(
-                    name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()),
-                    "{name:?} is not a command name"
-                );
-                assert!(seen.insert(name), "command `{name}` is listed twice");
-            }
-        }
-        assert_eq!(route().len(), seen.len());
-        assert_eq!(route().get("browser_capabilities"), Some(&0));
-    }
-
-    #[test]
-    fn command_names_are_the_paths_last_segments() {
-        let names: Vec<_> = command_names("crate :: a :: b, c :: d,").collect();
-        assert_eq!(names, ["b", "d"]);
-    }
-}
-
 mod fork_rooms {
     command_group! {
         crate::commands::group_chat::group_chat_list_rooms,
@@ -1172,5 +1143,34 @@ mod fork_todo {
         crate::commands::todo::todo_export_markdown,
         crate::commands::todo::todo_import_markdown,
         crate::commands::todo::todo_sync_markdown_now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::{command_names, route, GROUP_COMMANDS};
+
+    #[test]
+    fn every_command_is_listed_in_exactly_one_group() {
+        let mut seen = HashSet::new();
+        for &commands in GROUP_COMMANDS {
+            for name in command_names(commands) {
+                assert!(
+                    name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()),
+                    "{name:?} is not a command name"
+                );
+                assert!(seen.insert(name), "command `{name}` is listed twice");
+            }
+        }
+        assert_eq!(route().len(), seen.len());
+        assert_eq!(route().get("browser_capabilities"), Some(&0));
+    }
+
+    #[test]
+    fn command_names_are_the_paths_last_segments() {
+        let names: Vec<_> = command_names("crate :: a :: b, c :: d,").collect();
+        assert_eq!(names, ["b", "d"]);
     }
 }

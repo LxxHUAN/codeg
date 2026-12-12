@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
+import { snapshotImageRoot } from "@/lib/markdown-local-image"
 
 const read = (path: string) => readFileSync(join(process.cwd(), path), "utf8")
 
@@ -35,6 +36,8 @@ const SURFACES = [
   "src/components/conversations/conversation-detail-panel.tsx",
   "src/components/canvas/canvas-conversation-surface.tsx",
   "src/components/message/live-transcript-view.tsx",
+  "src/components/group-chat/group-chat-timeline.tsx",
+  "src/components/message/sub-agent-session-dialog.tsx",
 ]
 
 describe("MessageListView image root", () => {
@@ -45,6 +48,24 @@ describe("MessageListView image root", () => {
       read(path).includes("<MessageListView")
     )
     expect(mounts.sort()).toEqual([...SURFACES].sort())
+  })
+
+  it("uses the recorded directory for a moved snapshot, even in a bound room", () => {
+    const summary = { folder_id: 7, origin_cwd: "/original" }
+    const room = { folderId: 7, workspacePath: "/current" }
+    expect(snapshotImageRoot(summary)).toBe("/original")
+    expect(snapshotImageRoot(summary, room)).toBe("/original")
+  })
+
+  it("only uses a room workspace while the snapshot belongs to that folder", () => {
+    const summary = { folder_id: 7 }
+    const room = { folderId: 7, workspacePath: "/current" }
+    expect(snapshotImageRoot(summary, room)).toBe("/current")
+    expect(snapshotImageRoot(summary, { ...room, folderId: 8 })).toBeUndefined()
+    expect(
+      snapshotImageRoot(summary, { ...room, folderId: null })
+    ).toBeUndefined()
+    expect(snapshotImageRoot(summary)).toBeUndefined()
   })
 
   it.each(SURFACES)("%s passes an imageRoot", (path) => {

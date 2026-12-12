@@ -1267,10 +1267,6 @@ pub async fn resume_open_runs(runtime: GroupChatRuntime) {
     }
 }
 
-#[cfg(test)]
-#[path = "room_run_tests.rs"]
-mod tests;
-
 pub trait RoomContext {
     fn room_runtime(&self) -> GroupChatRuntime;
 }
@@ -1280,3 +1276,7 @@ impl<T: RoomContext> RoomContext for std::sync::Arc<T> {
         self.as_ref().room_runtime()
     }
 }
+
+#[cfg(test)]
+#[path = "room_run_tests.rs"]
+mod tests;

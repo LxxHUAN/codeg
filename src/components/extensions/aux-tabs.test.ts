@@ -164,6 +164,7 @@ describe("useExtensionAuxTabs", () => {
       "git_log",
       "automations",
       "tasks",
+      "todo",
       "issues",
       "pull_requests",
     ]
@@ -185,6 +186,7 @@ describe("useExtensionAuxTabs", () => {
       "git_log",
       "automations",
       "tasks",
+      "todo",
       "issues",
       "pull_requests",
     ])
@@ -199,6 +201,7 @@ describe("useExtensionAuxTabs", () => {
       "git_log",
       "automations",
       "tasks",
+      "todo",
       "issues",
       "pull_requests",
       NOTES,
