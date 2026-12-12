@@ -13709,7 +13709,11 @@ pub async fn acp_prompt(
     db: State<'_, crate::db::AppDatabase>,
     manager: State<'_, ConnectionManager>,
 ) -> Result<crate::acp::types::PromptSendOutcome, AcpError> {
-    let data_dir = app.path().app_data_dir().map(|p| crate::paths::resolve_effective_data_dir(&p)).map_err(|e| crate::app_error::AppCommandError::configuration_missing(e.to_string()))?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map(|p| crate::paths::resolve_effective_data_dir(&p))
+        .map_err(|e| crate::app_error::AppCommandError::configuration_missing(e.to_string()))?;
     let group_chat = group_chat_context.map(|context| crate::group_chat::GroupChatPromptSource {
         data_dir: data_dir.clone(),
         context,
@@ -13717,8 +13721,19 @@ pub async fn acp_prompt(
     });
     let outcome = manager
         .send_user_prompt_with_handle(
-            &db, &connection_id, blocks, folder_id, conversation_id, client_message_id,
-            rewind, track_todo_goal, internal_context, group_chat, &data_dir, false, prompt_handle,
+            &db,
+            &connection_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            client_message_id,
+            rewind,
+            track_todo_goal,
+            internal_context,
+            group_chat,
+            &data_dir,
+            false,
+            prompt_handle,
         )
         .await?;
 

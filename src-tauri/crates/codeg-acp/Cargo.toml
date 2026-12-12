@@ -72,6 +72,7 @@ tauri-plugin-global-shortcut = { workspace = true, optional = true }
 windows-sys = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+sha1 = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]

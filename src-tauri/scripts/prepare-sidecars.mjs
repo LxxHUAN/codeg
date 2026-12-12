@@ -186,7 +186,9 @@ function buildForLocalStage(cargoArgs) {
     }
   }
   if (built.size !== BIN_NAMES.length) {
-    die(`cargo did not report all sidecar executables for codeg ${codeg.version}`)
+    die(
+      `cargo did not report all sidecar executables for codeg ${codeg.version}`
+    )
   }
   return { built, packageVersion: codeg.version }
 }

@@ -184,7 +184,7 @@ pub(super) async fn delegation_handoff_sources(
            WHERE d.room_id IS NULL ORDER BY d.created_at, d.task_id"#,
         [segment_id.into(), bot_id.into()],
     );
-    db.query_all(query)
+    db.query_all_raw(query)
         .await?
         .into_iter()
         .map(|row| {
@@ -204,7 +204,10 @@ fn handoff_text(row: &timeline::Model, data: &Value) -> Option<String> {
     if data.get("marker")?.as_str()? != "segment_start" || sources.is_empty() {
         return None;
     }
-    Some(format!("{}\nDelegation handoff sources: {}", row.body, data["handoff_sources"]))
+    Some(format!(
+        "{}\nDelegation handoff sources: {}",
+        row.body, data["handoff_sources"]
+    ))
 }
 
 pub(super) async fn segment_handoff_line(
@@ -216,7 +219,8 @@ pub(super) async fn segment_handoff_line(
         .filter(timeline::Column::Kind.eq(TimelineKind::Marker))
         .order_by_asc(timeline::Column::Id)
         .one(db)
-        .await.ok()??;
+        .await
+        .ok()??;
     Some(super::cards::RecentLine {
         id: marker.id,
         who: "codeg",
@@ -285,9 +289,7 @@ pub(super) fn timeline_doc(row: &timeline::Model, folder: Option<i32>) -> Vec<Ne
             Some(text) => ("codeg", text),
             None => return Vec::new(),
         },
-        TimelineKind::Permission | TimelineKind::Exchange => {
-            return Vec::new()
-        }
+        TimelineKind::Permission | TimelineKind::Exchange => return Vec::new(),
     };
     split(NewDoc {
         source: TIMELINE,
@@ -859,7 +861,8 @@ pub async fn read_sessions(
     let total = stale.len();
     let conn = &db.conn;
     let mut parsed = stream::iter(stale.into_iter().map(|(id, at)| async move {
-        let detail = crate::commands::conversation_ops::get_folder_conversation_core(conn, id).await;
+        let detail =
+            crate::commands::conversation_ops::get_folder_conversation_core(conn, id).await;
         (id, at, detail)
     }))
     .buffered(PARSE_CONCURRENCY);
@@ -1562,15 +1565,23 @@ mod tests {
             "conversation_id": 47, "turn_key": "conn:turn:3", "task_id": "task-1",
             "tool_use_id": "call-1"
         }]);
-        let handoff = row(TimelineKind::Marker, "Switched sessions", Some(json!({
-            "marker": "segment_start", "handoff_sources": sources
-        })));
+        let handoff = row(
+            TimelineKind::Marker,
+            "Switched sessions",
+            Some(json!({
+                "marker": "segment_start", "handoff_sources": sources
+            })),
+        );
         let doc = one(timeline_doc(&handoff, None));
         assert_eq!(doc.row_id, Some(handoff.id));
         assert!(doc.body.contains("conn:turn:3") && doc.body.contains("task-1"));
-        let ordinary = row(TimelineKind::Marker, "Started", Some(json!({
-            "marker": "segment_start", "handoff_sources": []
-        })));
+        let ordinary = row(
+            TimelineKind::Marker,
+            "Started",
+            Some(json!({
+                "marker": "segment_start", "handoff_sources": []
+            })),
+        );
         assert!(timeline_doc(&ordinary, None).is_empty());
     }
 

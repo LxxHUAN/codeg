@@ -17,7 +17,6 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub use codeg_core::group_chat::paths::*;
 use crate::{
     app_error::{AppCommandError, AppErrorCode},
     commands::conversation_ops::{detect_git_branch, emit_conversation_upsert},
@@ -36,8 +35,9 @@ use crate::{
     todo_fs::safe_relative,
     web::event_bridge::EventEmitter,
 };
+pub use codeg_core::group_chat::paths::*;
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use crate::commands::conversation_ops::create_group_chat_conversation_core;
 
 mod admission;
@@ -50,7 +50,7 @@ mod send;
 pub mod timeline;
 pub use admission::{acp_connect_target, owned_acp_target, RoomAcpTarget};
 pub use binding::{rebind_folder, resume_pending_rebindings};
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub use deletion::delete_room_with_cleanup;
 pub use deletion::resume_pending_deletions;
 pub use room_run::{
@@ -303,10 +303,7 @@ fn create_room(
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-fn room_request(
-    title: &str,
-    workspace: Option<&Path>,
-) -> CreateGroupChatRoomRequest {
+fn room_request(title: &str, workspace: Option<&Path>) -> CreateGroupChatRoomRequest {
     let template = builtin_team();
     CreateGroupChatRoomRequest {
         blind_default: false,
@@ -473,7 +470,7 @@ fn setup_new_wiki(
     result
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub async fn update_room(
     data_dir: &Path,
     id: &str,
@@ -493,7 +490,7 @@ pub async fn update_room(
     .await
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 fn update_room_locked(
     dir: &Path,
     id: &str,
@@ -634,7 +631,7 @@ pub async fn get_group_chat_binding(
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn ensure_group_chat_binding_inner(
     conn: DatabaseConnection,
     emitter: EventEmitter,
@@ -752,7 +749,7 @@ async fn ensure_group_chat_binding_inner(
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn persist_binding(
     dir: PathBuf,
     room_id: String,
@@ -818,7 +815,7 @@ async fn existing_binding(
     }))
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn reset_room_binding(dir: &Path, id: &str, deleted_id: i32) -> Result<(), AppCommandError> {
     let id = id.to_owned();
     with_registry(dir, move |dir| {
@@ -877,7 +874,7 @@ pub async fn claim_agent_session(
     Ok(result.rows_affected == 1)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn discard_unpublished_binding(
     conn: &DatabaseConnection,
     room_id: &str,
@@ -956,7 +953,7 @@ async fn discard_unpublished_binding(
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub fn sync_task(
     data_dir: &Path,
     request: SyncGroupTaskRequest,
@@ -964,7 +961,7 @@ pub fn sync_task(
     sync_task_with_roots(data_dir, request, None)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub fn sync_task_with_roots(
     data_dir: &Path,
     request: SyncGroupTaskRequest,
@@ -1056,12 +1053,12 @@ pub async fn list_wiki_entries_core(
     .await
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub fn list_wiki_entries(data_dir: &Path, room_id: &str) -> Result<Vec<CollabWikiEntry>, DbError> {
     list_wiki_entries_with_roots(data_dir, room_id, None)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub fn list_wiki_entries_with_roots(
     data_dir: &Path,
     room_id: &str,
@@ -1070,7 +1067,7 @@ pub fn list_wiki_entries_with_roots(
     list_wiki_entries_using(data_dir, room_id, registered_roots, scan_wiki_entries)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 fn list_wiki_entries_using(
     data_dir: &Path,
     room_id: &str,
@@ -1141,7 +1138,7 @@ fn scan_wiki_entries(root: PathBuf) -> Result<Vec<CollabWikiEntry>, DbError> {
     Ok(entries)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub fn read_wiki_file(
     data_dir: &Path,
     room_id: &str,
@@ -1150,7 +1147,7 @@ pub fn read_wiki_file(
     read_wiki_file_with_roots(data_dir, room_id, relative_path, None)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub fn read_wiki_file_with_roots(
     data_dir: &Path,
     room_id: &str,
@@ -1246,7 +1243,7 @@ fn lock_rooms(dir: &Path) -> Result<File, DbError> {
 // Wiki/task and send-receipt changes share a room lock, including across
 // runtimes. When both locks are needed, acquire the room lock first. Hold
 // .rooms.lock only to read or replace the room registry.
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 fn room_lock_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!(".room-{}.lock", room_key(id)))
 }
@@ -1258,7 +1255,7 @@ fn try_lock_bounded(file: &File) -> Result<(), DbError> {
     wait_for_lock_sync(|| file.try_lock())
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 fn try_lock_shared_bounded(file: &File) -> Result<(), DbError> {
     wait_for_lock_sync(|| file.try_lock_shared())
 }
@@ -1298,7 +1295,7 @@ async fn wait_for_lock(file: File, timeout: Duration) -> Result<File, DbError> {
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn lock_registered_room(
     data_dir: &Path,
     id: &str,
@@ -1310,7 +1307,7 @@ async fn lock_registered_room(
     Ok((dir, lock))
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn open_registered_room_for_mutation(
     data_dir: &Path,
     id: &str,
@@ -1322,7 +1319,7 @@ async fn open_registered_room_for_mutation(
     Ok((dir, file))
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn with_registry<T: Send + 'static>(
     dir: &Path,
     operation: impl FnOnce(&Path) -> Result<T, DbError> + Send + 'static,
@@ -1340,7 +1337,7 @@ async fn with_registry<T: Send + 'static>(
     .await
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn open_room_for_mutation(dir: &Path, id: &str) -> Result<File, AppCommandError> {
     let path = room_lock_path(dir, id);
     let check = path.clone();
@@ -1352,7 +1349,7 @@ async fn open_room_for_mutation(dir: &Path, id: &str) -> Result<File, AppCommand
     run_blocking(move || open_lock_file(&path)).await
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 async fn read_room(dir: &Path, id: &str) -> Result<GroupChatRoom, AppCommandError> {
     let id = id.to_owned();
     with_registry(dir, move |dir| {
@@ -1364,11 +1361,8 @@ async fn read_room(dir: &Path, id: &str) -> Result<GroupChatRoom, AppCommandErro
     .await
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn lock_delegation_room(
-    data_dir: &Path,
-    room_id: &str,
-) -> Result<File, AppCommandError> {
+#[cfg(test)]
+pub async fn lock_delegation_room(data_dir: &Path, room_id: &str) -> Result<File, AppCommandError> {
     let (dir, file) = open_delegation_room_lock(data_dir, room_id).await?;
     let lock = wait_for_lock(file, ROOM_LOCK_WAIT)
         .await
@@ -1385,7 +1379,7 @@ fn delegation_room_gone(error: AppCommandError) -> AppCommandError {
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub async fn open_delegation_room_lock(
     data_dir: &Path,
     room_id: &str,
@@ -1395,7 +1389,7 @@ pub async fn open_delegation_room_lock(
         .map_err(delegation_room_gone)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub async fn locked_delegation_room_wiki(
     dir: &Path,
     room_id: &str,
@@ -1428,7 +1422,7 @@ pub async fn authorize_room(
         .map_err(delegation_room_gone)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 fn require_active(room: &GroupChatRoom) -> Result<(), DbError> {
     if room.deleting {
         return Err(DbError::RoomDeleting);
@@ -1454,7 +1448,7 @@ async fn verify_live_binding(
     .ok_or_else(|| command_error(DbError::GroupChatSessionChanged))
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 fn open_registered_room_lock(dir: &Path, id: &str) -> Result<File, DbError> {
     let path = room_lock_path(dir, id);
     // Existing rooms from earlier versions may not have a lock file yet.
@@ -1465,7 +1459,7 @@ fn open_registered_room_lock(dir: &Path, id: &str) -> Result<File, DbError> {
     open_lock_file(&path)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 fn lock_room(dir: &Path, id: &str) -> Result<File, DbError> {
     let file = open_lock_file(&room_lock_path(dir, id))?;
     try_lock_bounded(&file)?;
@@ -1538,7 +1532,8 @@ pub fn restored_room_workspace(
     let [id, "workspaces", saved_room, "group-chats", _] = parts.as_slice() else {
         return Ok(None);
     };
-    if *saved_room != room_id || id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if *saved_room != room_id || id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Ok(None);
     }
     let root = rooms_dir(data_dir, true)?;
@@ -1550,7 +1545,7 @@ fn existing_rooms_dir(data_dir: &Path, id: &str) -> Result<PathBuf, DbError> {
     missing(rooms_dir(data_dir, false))?.ok_or_else(|| room_not_found(id))
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 fn find_room(dir: &Path, id: &str) -> Result<GroupChatRoom, DbError> {
     let _lock = lock_rooms(dir)?;
     authority::read_test_projection(dir)?

@@ -3048,19 +3048,22 @@ describe("ZCode runtime configuration", () => {
 })
 
 describe("Agent-owned authentication configuration", () => {
-  it.each(["minimax_code", "workbuddy"] as const)("%s has no generic API settings", (agentType) => {
-    expect(importantEnvKeysByAgent(agentType)).toEqual({
-      apiBaseUrl: [],
-      apiKey: [],
-      model: [],
-    })
-    expect(importantFieldsFor(agentType)).toEqual({
-      apiBaseUrl: false,
-      apiKey: false,
-      model: false,
-    })
-    expect(
-      patchEnvByImportantKey(agentType, "KEEP=value", "apiKey", "secret")
-    ).toBe("KEEP=value")
-  })
+  it.each(["minimax_code", "workbuddy"] as const)(
+    "%s has no generic API settings",
+    (agentType) => {
+      expect(importantEnvKeysByAgent(agentType)).toEqual({
+        apiBaseUrl: [],
+        apiKey: [],
+        model: [],
+      })
+      expect(importantFieldsFor(agentType)).toEqual({
+        apiBaseUrl: false,
+        apiKey: false,
+        model: false,
+      })
+      expect(
+        patchEnvByImportantKey(agentType, "KEEP=value", "apiKey", "secret")
+      ).toBe("KEEP=value")
+    }
+  )
 })

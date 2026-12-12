@@ -54,7 +54,9 @@ pub trait PromptReceiptSink: Send + Sync {
         None
     }
 
-    async fn room_handoff_fence(&self) -> Result<Option<sea_orm::DatabaseTransaction>, crate::app_error::AppCommandError> {
+    async fn room_handoff_fence(
+        &self,
+    ) -> Result<Option<sea_orm::DatabaseTransaction>, crate::app_error::AppCommandError> {
         Ok(None)
     }
 
@@ -108,6 +110,17 @@ impl std::fmt::Debug for PromptReceipt {
 }
 
 impl PromptReceipt {
+    /// A delivery receipt outside a group room. Only room admission attaches
+    /// a room source and the eventual handle for its run.
+    pub fn new(op_id: String, sink: Arc<dyn PromptReceiptSink>) -> Self {
+        Self {
+            op_id,
+            sink,
+            room_source: None,
+            room_run: None,
+        }
+    }
+
     pub async fn attempted(&self) -> Result<(), String> {
         self.sink.attempted(&self.op_id).await
     }

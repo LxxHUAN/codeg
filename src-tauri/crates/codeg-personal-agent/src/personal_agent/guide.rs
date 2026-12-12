@@ -708,10 +708,10 @@ impl PersonalAgentEngine {
             return TurnEnd::Settle(Some(g));
         }
         self.open_round_with(conn_id, id, Some(g.op_id.clone())).await;
-        let receipt = crate::acp::prompt_receipt::PromptReceipt {
-            op_id: g.op_id.clone(),
-            sink: self.clone(),
-        };
+        let receipt = crate::acp::prompt_receipt::PromptReceipt::new(
+            g.op_id.clone(),
+            self.clone(),
+        );
         let head = format!("{PA_GUIDE_HEAD}\n\n{}", g.text);
         let sent = self
             .manager

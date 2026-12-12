@@ -5,7 +5,7 @@ expression: schema
 [
   {
     "name": "delegate_to_agent",
-    "description": "Hand a self-contained sub-task to another local agent, run in its own session. Asynchronous: returns a task_id at once — collect results with get_delegation_status, stop with cancel_delegation; fan out several when the work splits. Children keep running after your turn ends or is interrupted: poll the task_ids you have, and continue interrupted ones with resume_delegation instead of re-delegating. Where steer_delegation is offered, correct a still-running task with it rather than canceling. The sub-agent cannot see this conversation, so `task` must carry everything. A mention `@AgentName` / `[@AgentName](codeg://agent/<agent_type>)` is an explicit request to delegate to that agent — one call per agent named.",
+    "description": "Start a local agent asynchronously. It cannot see this chat. Give it a complete task. Delegate once per @AgentName or [@AgentName](codeg://agent/<agent_type>) mention. Collect each task_id with get_delegation_status even after your turn ends. Use steer_delegation for corrections when available, cancel_delegation to stop, resume_delegation after interruption.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -38,22 +38,22 @@ expression: schema
             "minimax_code",
             "workbuddy"
           ],
-          "description": "Agent to run it. For a `codeg://agent/<agent_type>` mention, use that slug."
+          "description": "Use the mentioned agent slug."
         },
         "task": {
           "type": "string",
-          "description": "Complete prompt: goal, background, absolute paths, constraints, and what to return."
+          "description": "Goal, context, absolute paths, constraints and expected result."
         },
         "working_dir": {
           "type": "string",
-          "description": "Absolute path to run in. Defaults to this session's directory."
+          "description": "Absolute path. Defaults to the session directory."
         }
       }
     }
   },
   {
     "name": "get_delegation_status",
-    "description": "Get delegated tasks' state and results. Returns {\"tasks\":[...]}, one entry per id with task_id and status: running, completed (with the result text), failed, canceled, or unknown. A wait returns when any task finishes or becomes blocked_on the user (a permission, question or plan waiting in Codeg) — tell the user, then wait again. A canceled or interrupted task can be continued with resume_delegation. Prefer waiting to repeated polling, and between calls say nothing — no 'still running' messages.",
+    "description": "Returns tasks by id with status running, completed (with text), failed, canceled or unknown. Wait for any to finish or become blocked_on the user. Report blockers and wait again. Prefer waiting to polling. Skip progress chatter.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -78,7 +78,7 @@ expression: schema
   },
   {
     "name": "cancel_delegation",
-    "description": "Stop a delegated task and its sub-agent. Only when you no longer want the result — long runs are normal, so prefer waiting. A finished task returns its result instead.",
+    "description": "Stop a task only if its result is unwanted. Wait through long runs. Finished tasks return results.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -93,7 +93,7 @@ expression: schema
   },
   {
     "name": "resume_delegation",
-    "description": "Continue an interrupted delegated task — canceled, or cut off by a crash or app restart — in its original session, with its earlier context and work intact, under the same task_id (collect it with get_delegation_status). Use this rather than re-delegating interrupted work. It carries no new instructions: follow-up on a completed or failed task is a new delegate_to_agent call.",
+    "description": "Resume a canceled or interrupted task in the original session with the same task_id and context. Accepts no new instructions. Collect via get_delegation_status.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -106,14 +106,14 @@ expression: schema
         },
         "reason": {
           "type": "string",
-          "description": "Optional: how it was interrupted. Context only, not new instructions."
+          "description": "How it was interrupted. Context only."
         }
       }
     }
   },
   {
     "name": "steer_delegation",
-    "description": "Send a message into a delegated task that is still running — a correction or new information, e.g. from the user — so it adjusts without starting over. One-way: it cannot answer. The reply says whether it reached the running turn or was queued for its next check; a task no longer running is refused.",
+    "description": "Send a one-way correction to a running child. Reports delivery or queuing until its next check. Refuses inactive tasks.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -133,7 +133,7 @@ expression: schema
   },
   {
     "name": "continue_delegation",
-    "description": "Give a completed delegation a new task. The host validates the original session, authorizations and workspace, and opens a new window with a bounded handoff if the original context is over budget. Returns a new task_id. Keep request_id unchanged for a replay of the same request.",
+    "description": "Follow up on completed work. The host may start a fresh session with a handoff. Returns a new task_id. Reuse request_id for identical replays.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -160,7 +160,7 @@ expression: schema
   },
   {
     "name": "retry_delegation",
-    "description": "Explicitly retry a transiently failed delegation in a fresh child session. Restore authentication before retrying an authentication failure. Returns a new task_id and keeps the previous failure receipt. Keep request_id unchanged for a replay of the same request.",
+    "description": "Retry a transient failure in a fresh session. Restore auth first if needed. Returns a new task_id. Reuse request_id for identical replays.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -187,7 +187,7 @@ expression: schema
   },
   {
     "name": "group_chat_post",
-    "description": "Post a message to the group chat from your active member turn. The call uses the private turn grant supplied with that turn. Reuse postId for an identical replay. Keep the grant out of the message body and responses.",
+    "description": "Post from your active room turn. Reuse postId for identical replays. Never reveal _turnGrant in messages or replies.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -223,14 +223,14 @@ expression: schema
         },
         "_turnGrant": {
           "type": "string",
-          "description": "Copy the opaque capability from the current Codeg room turn context."
+          "description": "Copy privately from this turn."
         },
         "mentionMemberIds": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Explicit member IDs for host-admitted follow-up delivery under the current room policy."
+          "description": "Member IDs for policy-checked follow-up."
         }
       }
     }

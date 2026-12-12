@@ -4416,7 +4416,7 @@ function matchGroupChatHistory(
   let allCovered = true
   let hasSupplement = false
   const supplemented: MessageTurn[] = []
-  const useDiskReply = (prompt: MessageTurn, reply: MessageTurn[]) => {
+  const appendDiskReply = (prompt: MessageTurn, reply: MessageTurn[]) => {
     hasSupplement = true
     supplemented.push(
       prompt,
@@ -4473,7 +4473,7 @@ function matchGroupChatHistory(
     const unambiguous = prompt.id === localPrompt.id || !unmatchedRepeat
     allCovered &&= Boolean(covered && unambiguous)
     if (covered && diskReply && diskReply !== localReply && unambiguous) {
-      useDiskReply(localPrompt, diskRound)
+      appendDiskReply(localPrompt, diskRound)
     } else {
       supplemented.push(...localRound)
     }
@@ -4500,7 +4500,7 @@ function matchGroupChatHistory(
       assistantReplyText(reply)
     ) {
       recoveredId = pending.id
-      useDiskReply(pending, reply)
+      appendDiskReply(pending, reply)
       holdPending = false
     } else {
       holdPending = true

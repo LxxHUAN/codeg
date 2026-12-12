@@ -169,7 +169,7 @@ impl RoomFixture {
         group_chat::authority::ensure(db, &self.app.data_dir)
             .await
             .unwrap();
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "UPDATE group_chat_room_state SET state_rev = ?, updated_at = ? WHERE room_id = ?",
             [
@@ -180,7 +180,7 @@ impl RoomFixture {
         ))
         .await
         .unwrap();
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "INSERT INTO room_run (room_id, run_id, generation, cycle_root_id, created_at)
              VALUES (?, ?, ?, ?, ?)",
@@ -201,7 +201,7 @@ impl RoomFixture {
             .app
             .db
             .conn
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "SELECT s.state_rev, r.state FROM room_run r
                  JOIN group_chat_room_state s ON s.room_id = r.room_id
@@ -246,7 +246,7 @@ impl RoomFixture {
             self.app
                 .db
                 .conn
-                .execute(Statement::from_sql_and_values(
+                .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     "INSERT INTO delegation_task (
                         task_id, parent_conversation_id, parent_turn_key, agent_type, room_id,
@@ -275,7 +275,7 @@ impl RoomFixture {
     }
 
     async fn delegation_audit(&self, task: &str) -> QueryResult {
-        self.app.db.conn.query_one(Statement::from_sql_and_values(
+        self.app.db.conn.query_one_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "SELECT status, result_text, generation, stop_reason, error_code FROM delegation_task
              WHERE task_id = ? AND room_id = ?",

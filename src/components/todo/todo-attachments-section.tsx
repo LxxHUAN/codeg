@@ -316,6 +316,7 @@ export function TodoAttachmentsSection({
           {preview && (
             <div className="max-h-[60vh] overflow-auto">
               {preview.kind === "image" && preview.dataUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element -- The local attachment is already a data URL.
                 <img
                   src={preview.dataUrl}
                   alt={preview.name}

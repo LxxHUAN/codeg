@@ -162,7 +162,9 @@ test("the real desktop launch gate blocks spawn and explicit 0 allows it", async
       "E_SERVER_PROOF_INVALID",
       "E_HANDSHAKE_TIMEOUT",
     ]) {
-      const failure = Object.assign(new Error(`Broker error: ${code}`), { code })
+      const failure = Object.assign(new Error(`Broker error: ${code}`), {
+        code,
+      })
       await assert.rejects(
         connectOrStartDesktop(() => Promise.reject(failure), launch, signal),
         (error) => error === failure

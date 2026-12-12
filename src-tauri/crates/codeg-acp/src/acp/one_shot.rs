@@ -108,7 +108,7 @@ pub fn is_one_shot_owner(owner_window_label: &str) -> bool {
 ///   whole second request that would carry the entire prompt again.
 ///
 /// `None` for every other agent: none of them takes such options.
-pub fn session_meta(
+pub(crate) fn session_meta(
     agent_type: AgentType,
     kind: OneShotKind,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {

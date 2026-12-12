@@ -286,11 +286,13 @@ pub async fn acp_prompt(
             params.rewind,
             params.track_todo_goal,
             params.internal_context,
-            params.group_chat_context.map(|context| crate::group_chat::GroupChatPromptSource {
-                data_dir: state.data_dir.clone(),
-                context,
-                web: true,
-            }),
+            params
+                .group_chat_context
+                .map(|context| crate::group_chat::GroupChatPromptSource {
+                    data_dir: state.data_dir.clone(),
+                    context,
+                    web: true,
+                }),
             &state.data_dir,
             true,
             params.prompt_handle,

@@ -53,7 +53,7 @@ pub async fn resume_pending_deletions(
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 pub async fn delete_room_with_cleanup(
     conn: DatabaseConnection,
     emitter: EventEmitter,

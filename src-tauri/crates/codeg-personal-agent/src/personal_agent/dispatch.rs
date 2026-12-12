@@ -4245,12 +4245,10 @@ impl PersonalAgentEngine {
         };
         // Sent under its operation id: the round's message id too.
         self.open_round_with(&conn_id, d.id, Some(op_id.to_string())).await;
-        let receipt = crate::acp::prompt_receipt::PromptReceipt {
-            op_id: op_id.to_string(),
-            sink: self.clone(),
-            room_source: None,
-            room_run: None,
-        };
+        let receipt = crate::acp::prompt_receipt::PromptReceipt::new(
+            op_id.to_string(),
+            self.clone(),
+        );
         let sent = self
             .manager
             .send_prompt_with_receipt(

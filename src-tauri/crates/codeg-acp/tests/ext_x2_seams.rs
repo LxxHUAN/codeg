@@ -878,7 +878,16 @@ async fn admission_each_source_carries_its_origin() {
     // The entry points that fix their source.
     conn.set_turn(false).await;
     conn.mgr
-        .send_personal_agent_prompt(&conn.db, &conn.id, vec![text("pa")], None, None, None)
+        .send_personal_agent_prompt(
+            &conn.db,
+            &conn.id,
+            vec![text("pa")],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
         .await
         .expect("sent");
     assert_eq!(last_input(h).origin, Origin::Assistant);
@@ -1727,10 +1736,7 @@ async fn admission_receipt_is_delivered_with_extension_frames_attached() {
             None,
             Some("pa-msg".into()),
             vec![text(&operation)],
-            PromptReceipt {
-                op_id: "pa-0123abc".into(),
-                sink: Arc::new(NoReceipts),
-            },
+            PromptReceipt::new("pa-0123abc".into(), Arc::new(NoReceipts)),
             PromptSource::assistant(),
         )
         .await
