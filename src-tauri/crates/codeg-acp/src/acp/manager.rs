@@ -11057,7 +11057,7 @@ mod tests {
             todo::UpdateConversationTodoStateRequest,
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(crate::db::test_helpers::real_temp_root()).unwrap();
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let path = temp.path().to_path_buf();
         let folder_id = crate::db::test_helpers::seed_folder(&db, path.to_str().unwrap()).await;
@@ -16186,7 +16186,7 @@ mod tests {
                 let s = state.read().await;
                 assert!(s.feedback.is_empty());
                 assert!(s.recent_events_retained_after(0).iter().any(|event| matches!(
-                    &event.payload, AcpEvent::FeedbackConsumed { ids, .. } if ids == &[item.id.clone()]
+                    &event.payload, AcpEvent::FeedbackConsumed { ids, .. } if ids == std::slice::from_ref(&item.id)
                 )));
             } else {
                 assert_eq!(item.status, FeedbackStatus::Pending);

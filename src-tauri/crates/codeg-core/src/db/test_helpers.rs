@@ -13,6 +13,14 @@ use crate::db::service::{conversation_service, folder_service};
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 
+/// The Wiki tests need an actual directory for their root. The OS temp
+/// path may contain a symlink (/var on macOS) or a Windows 8.3 alias.
+/// Resolve only the fixture parent so links created by tests stay intact.
+pub fn real_temp_root() -> std::path::PathBuf {
+    let base = std::env::temp_dir().canonicalize().expect("resolve temp path");
+    codeg_base::paths::simplify_verbatim_path(&base)
+}
+
 /// On-disk SQLite DB mirroring `init_database` essentials. Backup tests need a
 /// real file because `VACUUM INTO` against a `sqlite::memory:` pool routes the
 /// snapshot to a separate, empty connection.

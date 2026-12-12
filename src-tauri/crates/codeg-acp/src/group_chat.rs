@@ -2144,7 +2144,10 @@ mod tests {
     use crate::models::group_chat::{GroupChatMode, SingleExecPolicy};
     use serde_json::json;
     use std::{sync::Barrier, thread};
-    use tempfile::tempdir;
+
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        tempfile::tempdir_in(crate::db::test_helpers::real_temp_root())
+    }
 
     fn create_room(
         data_dir: &Path,

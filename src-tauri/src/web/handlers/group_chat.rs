@@ -647,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn group_chat_create_room_resolves_folder_ids_and_checks_custom_web_roots() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(crate::db::test_helpers::real_temp_root()).unwrap();
         let data = temp.path().join("data");
         let registered = temp.path().join("registered");
         let nested = registered.join("nested");
@@ -823,7 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn group_chat_web_checks_allowed_roots_again_before_accessing_a_saved_wiki() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(crate::db::test_helpers::real_temp_root()).unwrap();
         let data = temp.path().join("data");
         let outside = temp.path().join("desktop-wiki");
         let db = db::test_helpers::fresh_in_memory_db().await;

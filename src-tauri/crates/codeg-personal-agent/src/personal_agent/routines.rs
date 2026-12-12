@@ -1375,7 +1375,9 @@ impl PersonalAgentEngine {
             _ => "The owner ran it now.".to_string(),
         };
         let id = run.id;
-        self.start_run(r, run, false, facts).await;
+        // Manual and trial runs are nested in a tool or notice future.
+        // Keep their full dispatch state off the caller's stack.
+        Box::pin(self.start_run(r, run, false, facts)).await;
         rsvc::get_run(&self.db.conn, id)
             .await
             .map_err(|e| e.to_string())?
@@ -1449,7 +1451,7 @@ impl PersonalAgentEngine {
         .await;
         match r.kind {
             RoutineKind::Brain => self.wake_for_run(&r, &run, seq, &facts).await,
-            RoutineKind::Dispatch => self.dispatch_for_run(&r, &run, seq).await,
+            RoutineKind::Dispatch => Box::pin(self.dispatch_for_run(&r, &run, seq)).await,
         }
         self.emit(PersonalAgentChange::Routine { id: r.id });
     }
@@ -1733,7 +1735,7 @@ impl PersonalAgentEngine {
             resolved: Some(vec![contract]),
             ..Default::default()
         };
-        let valid = match self.validate_dispatch(&req).await {
+        let valid = match Box::pin(self.validate_dispatch(&req)).await {
             Ok(v) => v,
             Err(e) => {
                 self.run_failed(r, run.id, &e).await;
@@ -1771,15 +1773,14 @@ impl PersonalAgentEngine {
             }
             return;
         }
-        match self
-            .record_dispatch(
-                valid,
-                DispatchAuth::Routine {
-                    run_id: run.id,
-                    label: json!({ "id": r.id, "title": r.title, "seq": seq }),
-                },
-            )
-            .await
+        match Box::pin(self.record_dispatch(
+            valid,
+            DispatchAuth::Routine {
+                run_id: run.id,
+                label: json!({ "id": r.id, "title": r.title, "seq": seq }),
+            },
+        ))
+        .await
         {
             Ok(made) => {
                 let _ = rsvc::update_run(

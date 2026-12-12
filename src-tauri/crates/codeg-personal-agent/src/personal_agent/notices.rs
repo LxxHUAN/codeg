@@ -718,7 +718,7 @@ impl PersonalAgentEngine {
         action: &str,
         text: Option<String>,
     ) -> Result<TimelineRow, super::refusal::Refusal> {
-        self.act_on_notice_seen(notice_id, action, text, None).await
+        Box::pin(self.act_on_notice_seen(notice_id, action, text, None)).await
     }
 
     /// [`Self::act_on_notice_worded`]; a reminder card's answer from a
@@ -840,15 +840,13 @@ impl PersonalAgentEngine {
             .await?;
         // Phase two: run it under the card's own operation id.
         let ran = match &proposal {
-            ProposalAction::Dispatch { request, lineage } => match self
-                .validate_dispatch(request)
+            ProposalAction::Dispatch { request, lineage } => match Box::pin(self.validate_dispatch(request))
                 .await
                 .map(|mut v| {
                     v.lineage = lineage.clone();
                     v
                 }) {
-                Ok(valid) => match self
-                    .record_dispatch(valid, DispatchAuth::Card { notice_id })
+                Ok(valid) => match Box::pin(self.record_dispatch(valid, DispatchAuth::Card { notice_id }))
                     .await
                     .map_err(|e| self.for_the_owner(e))
                 {
