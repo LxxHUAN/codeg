@@ -142,7 +142,13 @@ pub(super) fn without_executors(mut data: Value) -> Value {
 }
 
 /// Answer a call already known to come from the personal agent.
+// A tool can await an entire dispatch or forge operation. Keep the
+// largest branch out of the future carried by every caller of the router.
 async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> ToolOutcome {
+    Box::pin(answer_inner(engine, tool, args)).await
+}
+
+async fn answer_inner(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> ToolOutcome {
     let db = &engine.db;
     // Whose records the call reads and writes: the calling assistant's only.
     let bot = engine.bot().await;
@@ -412,19 +418,13 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
         "automation_status" => engine.automation_status_call().await,
         "pr_status" => engine.pr_status_call(&args).await,
         "forge_comment" => {
-            engine
-                .forge_act_call(super::forge_acts::ForgeAction::Comment, &args)
-                .await
+            Box::pin(engine.forge_act_call(super::forge_acts::ForgeAction::Comment, &args)).await
         }
         "issue_close" => {
-            engine
-                .forge_act_call(super::forge_acts::ForgeAction::Close, &args)
-                .await
+            Box::pin(engine.forge_act_call(super::forge_acts::ForgeAction::Close, &args)).await
         }
         "pr_merge" => {
-            engine
-                .forge_act_call(super::forge_acts::ForgeAction::Merge, &args)
-                .await
+            Box::pin(engine.forge_act_call(super::forge_acts::ForgeAction::Merge, &args)).await
         }
         // A watched pull request's comments, handed to its task (7.4).
         "pr_feedback_forward" => engine.pr_feedback_forward_call(&args).await,

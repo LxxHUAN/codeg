@@ -6122,6 +6122,24 @@ fn change(key: &str, value: serde_json::Value) -> SettingChange {
     }
 }
 
+/// Long debug scenarios retain a slot for each awaited step. Construct
+/// the future on a worker with the same stack as the other multi-step
+/// tests below, and propagate any panic to the test harness.
+fn run_scenario<F: std::future::Future<Output = ()> + 'static>(steps: fn() -> F) {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(steps())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// A tool call, its `quote` taken as the owner's typed words (the tests of
 /// that check use [`call_tool_checked`]).
 async fn call_tool(engine: &Arc<PersonalAgentEngine>, name: &str, args: serde_json::Value) -> super::tools::ToolOutcome {
@@ -6698,8 +6716,12 @@ async fn when_the_agents_options_cannot_be_read_nothing_is_made() {
     assert_eq!(made.bot.work_agent_type, "gemini");
 }
 
-#[tokio::test]
-async fn bot_create_on_the_owners_word_makes_it_and_the_card_undoes_it() {
+#[test]
+fn bot_create_on_the_owners_word_makes_it_and_the_card_undoes_it() {
+    run_scenario(bot_create_on_the_owners_word_makes_it_and_the_card_undoes_it_steps);
+}
+
+async fn bot_create_on_the_owners_word_makes_it_and_the_card_undoes_it_steps() {
     let (engine, _tmp) = ready().await;
     let out = call_tool(&engine, "bot_create", json!({ "name": "CI fixer", "quote": "make one that fixes CI" })).await;
     assert!(!out.ok && out.text.contains("persona"), "{}", out.text);
@@ -14617,11 +14639,17 @@ mod against_a_forge {
         let data = tmp.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let data = data.to_string_lossy().to_string();
-        temp_env::async_with_vars([("CODEG_DATA_DIR", Some(data.as_str()))], f()).await;
+        // Avoid moving the whole multi-step scenario through the
+        // environment guard's state machine on the test thread.
+        temp_env::async_with_vars([("CODEG_DATA_DIR", Some(data.as_str()))], Box::pin(f())).await;
     }
 
-    #[tokio::test]
-    async fn a_comment_goes_out_once_even_when_its_answer_is_lost() {
+    #[test]
+    fn a_comment_goes_out_once_even_when_its_answer_is_lost() {
+        run_scenario(a_comment_goes_out_once_even_when_its_answer_is_lost_steps);
+    }
+
+    async fn a_comment_goes_out_once_even_when_its_answer_is_lost_steps() {
         let (engine, tmp) = configured().await;
         let state: Shared = Arc::new(StdMutex::new(Forge { head: "abc".into(), ..Default::default() }));
         let tmp_ref = &tmp;
@@ -21940,8 +21968,12 @@ async fn nothing_new_no_tidy_up_and_with_it_off_none_at_all() {
 /// was, the card a draft — applied whole, or let go. A draft the memory
 /// moved past is stale: nothing of it applied, and the next night tidies
 /// again.
-#[tokio::test]
-async fn a_tidy_up_to_see_first_is_a_draft_applied_whole_or_stale() {
+#[test]
+fn a_tidy_up_to_see_first_is_a_draft_applied_whole_or_stale() {
+    run_scenario(a_tidy_up_to_see_first_is_a_draft_applied_whole_or_stale_steps);
+}
+
+async fn a_tidy_up_to_see_first_is_a_draft_applied_whole_or_stale_steps() {
     let (host, _w, _tmp) = hosted().await;
     let primary = host.primary();
     primary.boot().await;

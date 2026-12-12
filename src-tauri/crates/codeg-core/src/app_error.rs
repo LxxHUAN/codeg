@@ -142,8 +142,10 @@ pub struct AppCommandError {
     pub i18n_key: Option<String>,
     /// Optional named parameters substituted into the localized template.
     /// All values are pre-stringified so the wire format stays JSON-safe.
+    /// Browser failures also carry a separate agent outcome. Keep absent
+    /// parameters pointer-sized in the shared command error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub i18n_params: Option<BTreeMap<String, String>>,
+    pub i18n_params: Option<Box<BTreeMap<String, String>>>,
 }
 
 impl AppCommandError {
@@ -174,7 +176,7 @@ impl AppCommandError {
     pub fn with_i18n(mut self, key: impl Into<String>, params: BTreeMap<String, String>) -> Self {
         self.i18n_key = Some(key.into());
         if !params.is_empty() {
-            self.i18n_params = Some(params);
+            self.i18n_params = Some(Box::new(params));
         }
         self
     }

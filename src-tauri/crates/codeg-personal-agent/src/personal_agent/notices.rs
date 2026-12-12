@@ -784,7 +784,7 @@ impl PersonalAgentEngine {
             // A round of acceptance (7.5).
             NoticeKind::Acceptance => return self.act_on_acceptance(&notice, action).await,
             // What an assistant does on a forge (7.4).
-            NoticeKind::Forge => return self.act_on_forge(&notice, action).await,
+            NoticeKind::Forge => return Box::pin(self.act_on_forge(&notice, action)).await,
             NoticeKind::Pr => return self.act_on_pr(&notice, action).await,
             // A routine made, changed, suggested, offered or paused (6.9).
             NoticeKind::Routine => return Box::pin(self.act_on_routine(&notice, action)).await,
