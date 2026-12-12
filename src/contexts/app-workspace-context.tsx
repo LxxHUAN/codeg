@@ -75,9 +75,13 @@ export function AppWorkspaceProvider({ children }: AppWorkspaceProviderProps) {
           } else if (change.kind === "deleted") {
             store.applyConversationRemove(change.id)
           } else {
-            store.updateConversationLocal(change.id, {
-              status: change.status,
-            })
+            if (change.sidebar_hidden) {
+              store.hideConversationFromSidebar(change.id)
+            } else {
+              store.updateConversationLocal(change.id, {
+                status: change.status,
+              })
+            }
             syncOpenViewerDetail(change.id)
           }
         }

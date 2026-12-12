@@ -3,7 +3,7 @@
 /**
  * Inline card for the codeg-mcp *workbench* companion tools — `get_session_info`,
  * `task_progress`, `task_complete`, `create_automation`, `create_work_task` and
- * `resume_delegation`.
+ * `resume_delegation` and `steer_delegation`.
  *
  * One collapsed line framed around what the agent was actually doing ("读取会话
  * #2122", "进度：tests passing", "任务完成 · 成功"), with a status badge and an
@@ -29,6 +29,7 @@ import {
   CircleCheckBig,
   ClipboardList,
   RotateCcw,
+  Send,
   Signpost,
 } from "lucide-react"
 
@@ -41,13 +42,13 @@ import {
 } from "@/lib/codeg-mcp-tool"
 import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
 import { MessageResponse } from "@/components/ai-elements/message"
-import { Shimmer } from "@/components/ai-elements/shimmer"
 import {
   RowChevron,
   RowFigure,
 } from "@/components/message/activity/activity-row"
 import { StatusFigure } from "@/components/message/activity/step-visuals"
 import { StatusBadge } from "@/components/message/delegation-status-badge"
+import { ShimmerText } from "@/components/ui/shimmer-text"
 
 interface Props {
   /** Canonical tool name — selects the label, icon and argument to state. */
@@ -72,6 +73,7 @@ export const CODEG_MCP_TOOL_ICONS: Record<
   create_automation: CalendarClock,
   create_work_task: ClipboardList,
   resume_delegation: RotateCcw,
+  steer_delegation: Send,
 }
 
 /** The panel's Markdown blocks: the report and the result share one look,
@@ -164,6 +166,10 @@ export function CodegMcpToolCard({
         return model.detail
           ? t("resumeDelegation", { task: model.detail })
           : t("resumeDelegationNoId")
+      case "steer_delegation":
+        return model.detail
+          ? t("steerDelegation", { message: model.detail })
+          : t("steerDelegationNoMessage")
     }
   }, [t, tool, model])
 
@@ -173,10 +179,13 @@ export function CodegMcpToolCard({
   const resultText = model.resultText?.trim() ?? ""
   const prompt = model.prompt?.trim() ?? ""
   const attachments = model.attachments
-  // The progress message / completion summary, which the row cuts off at one
-  // line — the panel is where it can be read whole.
+  // The progress message / completion summary / message sent to a sub-agent,
+  // which the row cuts off at one line — the panel is where it can be read
+  // whole.
   const report =
-    tool === "task_progress" || tool === "task_complete"
+    tool === "task_progress" ||
+    tool === "task_complete" ||
+    tool === "steer_delegation"
       ? (model.detail ?? "")
       : ""
   const ack = model.ack
@@ -200,15 +209,16 @@ export function CodegMcpToolCard({
     // label is in the light ink of the delegation checks it sits among.
     <>
       <span className="flex min-w-0 items-start gap-1">
-        <span
+        <ShimmerText
+          active={isRunning}
           title={label}
           className={cn(
             "min-w-0 truncate font-medium",
-            isRunning ? "activity-shimmer" : "text-muted-foreground"
+            !isRunning && "text-muted-foreground"
           )}
         >
           {label}
-        </span>
+        </ShimmerText>
         {expandable ? <RowChevron open={expanded} /> : null}
       </span>
       {isError ? (
@@ -225,17 +235,16 @@ export function CodegMcpToolCard({
           isError ? "text-destructive" : "text-muted-foreground"
         )}
       />
-      <span
-        title={label}
-        className="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
-      >
-        {isRunning ? (
-          <Shimmer as="span" duration={1} shineColor="var(--primary)">
-            {label}
-          </Shimmer>
-        ) : (
-          label
-        )}
+      {/* The label as wide as its words, in the room it fills: a running
+          label's light crosses its box. */}
+      <span className="flex min-w-0 flex-1">
+        <ShimmerText
+          active={isRunning}
+          title={label}
+          className="min-w-0 truncate text-xs font-medium text-foreground"
+        >
+          {label}
+        </ShimmerText>
       </span>
       <StatusBadge status={model.status} />
       {expandable &&

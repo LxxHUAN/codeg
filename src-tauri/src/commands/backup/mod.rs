@@ -9,6 +9,9 @@
 pub mod archive;
 pub mod core;
 pub mod crypto;
+/// The extensions' part: their snapshot, and their private data restored
+/// owner-only (extensions plan §10.3).
+pub mod extensions;
 pub mod external;
 pub mod manifest;
 pub mod restore;
@@ -20,6 +23,7 @@ use std::collections::BTreeMap;
 use crate::app_error::{
     AppCommandError, BACKUP_I18N_KEY_CANCELLED, BACKUP_I18N_KEY_CORRUPTED,
     BACKUP_I18N_KEY_DISK_SPACE, BACKUP_I18N_KEY_NEWER_VERSION, BACKUP_I18N_KEY_UNKNOWN_FORMAT,
+    BACKUP_I18N_KEY_UNSUPPORTED_NAMES,
 };
 
 /// Map an I/O error to a friendlier "out of disk space" error when it is an
@@ -53,6 +57,17 @@ pub(crate) fn corrupted_error() -> AppCommandError {
         .with_i18n(BACKUP_I18N_KEY_CORRUPTED, BTreeMap::new())
 }
 
+/// More than `limit` of the archive's file names cannot be file names on this
+/// system (a Linux backup restored on Windows), too many to skip.
+pub(crate) fn too_many_unsupported_names_error(limit: usize) -> AppCommandError {
+    let mut params = BTreeMap::new();
+    params.insert("limit".to_string(), limit.to_string());
+    AppCommandError::invalid_input(format!(
+        "More than {limit} files in this backup have names this system cannot use"
+    ))
+    .with_i18n(BACKUP_I18N_KEY_UNSUPPORTED_NAMES, params)
+}
+
 /// The backup was taken by a newer app version whose schema we can't represent.
 pub(crate) fn newer_version_error(backup_version: &str, app_version: &str) -> AppCommandError {
     let mut params = BTreeMap::new();
@@ -78,7 +93,7 @@ mod tauri_commands {
     use tauri::{AppHandle, Manager, State};
 
     use crate::app_error::AppCommandError;
-    use crate::db::AppDatabase;
+    use crate::db::{AppDatabase, DatabaseOwner};
     use crate::web::event_bridge::EventEmitter;
     use crate::workspace_transfer::WorkspaceTransferManager;
 
@@ -179,20 +194,17 @@ mod tauri_commands {
     pub async fn backup_restore_stage(
         source_id: String,
         external_mode: Option<ExternalRestoreMode>,
-        db: State<'_, AppDatabase>,
+        owner: State<'_, DatabaseOwner>,
         transfer: State<'_, Arc<WorkspaceTransferManager>>,
         connections: State<'_, crate::acp::manager::ConnectionManager>,
         app: AppHandle,
     ) -> Result<StagedRestore, AppCommandError> {
-        // `db` is taken so a restore can't race in-flight DB work; the swap
-        // itself happens on next startup before any connection opens.
-        let _ = &db;
         let data_dir = resolve_data_dir(&app)?;
         let zip = resolve_prepared_zip(&data_dir, &source_id)?;
         let (op_id, cancel) = transfer.register_transfer().await;
         let emitter = EventEmitter::from_app(&app);
         let result =
-            stage_restore_core(&zip, &data_dir, &emitter, &op_id, &cancel).await;
+            stage_restore_core(&zip, &data_dir, &emitter, &op_id, &cancel, Some(&owner.id)).await;
         transfer.finish_transfer(&op_id).await;
         let mut staged = result?;
         // Dispatched here, not inside the engine: this is the layer that can
@@ -240,11 +252,13 @@ mod tauri_commands {
     #[tauri::command]
     pub async fn backup_rollback(
         snapshot_id: String,
+        owner: State<'_, DatabaseOwner>,
         app: AppHandle,
     ) -> Result<String, AppCommandError> {
         let data_dir = resolve_data_dir(&app)?;
+        let owner_id = owner.id.clone();
         tokio::task::spawn_blocking(move || {
-            super::restore::rollback_to_snapshot_core(&data_dir, &snapshot_id)
+            super::restore::rollback_to_snapshot_core(&data_dir, &snapshot_id, Some(&owner_id))
         })
         .await
         .map_err(|e| {

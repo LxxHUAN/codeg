@@ -115,12 +115,34 @@ beforeEach(() => {
 })
 
 describe("DelegationSettingsSection", () => {
+  it("saves the follow-up rollout only after the user changes it and presses Save", async () => {
+    mockGetDelegationSettings.mockResolvedValue(
+      settings({ enabled: true, followupToolsEnabled: false })
+    )
+    mockSetDelegationSettings.mockImplementation(async (patch) =>
+      settings(patch)
+    )
+    renderWithIntl()
+    await loaded()
+    const followup = screen.getByLabelText("Delegation follow-up tools")
+    expect(followup).toHaveAttribute("data-state", "unchecked")
+    fireEvent.click(followup)
+    expect(mockSetDelegationSettings).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    await waitFor(() =>
+      expect(mockSetDelegationSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ followupToolsEnabled: true })
+      )
+    )
+  })
   /** The status-bar codeg-mcp popover flips `enabled` on its own, and Save here
    * submits the whole record. A form left open across such a toggle must adopt
    * it, or changing only the depth limit would switch delegation back off. */
   it("adopts a remote enable instead of reverting it on save", async () => {
     mockGetDelegationSettings.mockResolvedValue(settings({ enabled: false }))
-    mockSetDelegationSettings.mockImplementation(async (v) => v)
+    mockSetDelegationSettings.mockImplementation(async (patch) =>
+      settings(patch)
+    )
     renderWithIntl()
     await loaded()
     const toggle = screen.getByLabelText("Enable delegation")
@@ -140,7 +162,9 @@ describe("DelegationSettingsSection", () => {
   /** ...but a switch the user already moved keeps their pending value. */
   it("keeps a pending local edit when a remote write lands", async () => {
     mockGetDelegationSettings.mockResolvedValue(settings({ enabled: false }))
-    mockSetDelegationSettings.mockImplementation(async (v) => v)
+    mockSetDelegationSettings.mockImplementation(async (patch) =>
+      settings(patch)
+    )
     renderWithIntl()
     await loaded()
     const toggle = screen.getByLabelText("Enable delegation")
@@ -216,7 +240,9 @@ describe("DelegationSettingsSection", () => {
 
   it("saves the completed-result cache budget (MB); 0 means unlimited", async () => {
     mockGetDelegationSettings.mockResolvedValue(settings({ enabled: true }))
-    mockSetDelegationSettings.mockImplementation(async (next) => next)
+    mockSetDelegationSettings.mockImplementation(async (patch) =>
+      settings(patch)
+    )
 
     renderWithIntl()
     await loaded()
@@ -239,7 +265,9 @@ describe("DelegationSettingsSection", () => {
     mockGetDelegationSettings.mockResolvedValue(
       settings({ enabled: true, completed_cache_max_mb: 256 })
     )
-    mockSetDelegationSettings.mockImplementation(async (next) => next)
+    mockSetDelegationSettings.mockImplementation(async (patch) =>
+      settings(patch)
+    )
 
     renderWithIntl()
     await loaded()
@@ -262,7 +290,9 @@ describe("DelegationSettingsSection", () => {
     // Depth input is disabled while `enabled` is false (the production
     // default), so this flow explicitly opts in.
     mockGetDelegationSettings.mockResolvedValue(settings({ enabled: true }))
-    mockSetDelegationSettings.mockImplementation(async (next) => next)
+    mockSetDelegationSettings.mockImplementation(async (patch) =>
+      settings(patch)
+    )
 
     renderWithIntl()
     await loaded()

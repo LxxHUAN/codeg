@@ -32,6 +32,9 @@ vi.mock("@/components/layout/status-bar-srn", () => ({
 vi.mock("@/components/layout/status-bar-web-service", () => ({
   StatusBarWebService: () => <span data-testid="web-service" />,
 }))
+vi.mock("@/components/delegation/global-delegation-drawer", () => ({
+  GlobalDelegationDrawer: () => <span data-testid="delegation-entry" />,
+}))
 
 import { StatusBar } from "./status-bar"
 
@@ -51,6 +54,7 @@ describe("StatusBar", () => {
     render(<StatusBar />)
     expect(screen.getByTestId("web-service")).toBeInTheDocument()
     expect(screen.getByTestId("mcp-service")).toBeInTheDocument()
+    expect(screen.getByTestId("delegation-entry")).toBeInTheDocument()
     expect(
       screen
         .getAllByTestId(/^(mcp|web)-service$/)

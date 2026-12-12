@@ -27,7 +27,12 @@ describe("isAgentLikeToolName", () => {
   })
 
   it("matches the delegation companion tools across host naming conventions", () => {
-    for (const tool of ["get_delegation_status", "cancel_delegation"]) {
+    for (const tool of [
+      "get_delegation_status",
+      "cancel_delegation",
+      "continue_delegation",
+      "retry_delegation",
+    ]) {
       // Bare canonical form (live-streaming path, post-inferLiveToolName)
       expect(isAgentLikeToolName(tool)).toBe(true)
       // Claude Code style (current + legacy server names)
@@ -60,6 +65,7 @@ describe("isAgentLikeToolName", () => {
       "create_automation",
       "create_work_task",
       "resume_delegation",
+      "steer_delegation",
     ]) {
       expect(isAgentLikeToolName(tool)).toBe(true)
       expect(isAgentLikeToolName(`mcp__codeg-mcp__${tool}`)).toBe(true)

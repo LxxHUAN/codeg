@@ -139,6 +139,7 @@ import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
 import { BotAvatar } from "./bot-avatar"
 import { ExchangeSheet } from "./exchange-sheet"
 import { useMatterError } from "./matter-text"
+import { MessageCornersContext, useMessageCorners } from "./message-corners"
 import { usePaCardScope } from "./pa-card-scope"
 import { PanelMoreRow } from "./panel-section"
 import {
@@ -277,9 +278,9 @@ function repliesTo(label: string, name: string): boolean {
 }
 
 /** A button's words that end in a number — "打开任务 #5", "Open task
- *  #5": on a list's row, whose own line already names what it opens, the
- *  number again only crowds the button. Its words without it, when
- *  anything is left. */
+ *  #5", or an assistant's own mark for its work, "d5" / "i5": on a list's
+ *  row, whose own line already names what it opens, the number again only
+ *  crowds the button. Its words without it, when anything is left. */
 function withoutNumber(label: string): string {
   // Walked back from its end once — a pattern with spaces on both sides of
   // the number would backtrack over a long label with none.
@@ -295,8 +296,19 @@ function withoutNumber(label: string): string {
   const end = i
   skip(digit)
   if (i === end) return label
-  skip(space)
-  if (i === 0 || (label[i - 1] !== "#" && label[i - 1] !== "＃")) return label
+  // A dispatch's or a matter's letter, a word of its own ("d5", not "Covid5").
+  const letter =
+    i > 0 &&
+    (label[i - 1] === "d" || label[i - 1] === "i") &&
+    (i === 1 ||
+      // The whole character before it: one of two code units, maybe.
+      !/[\p{L}\p{N}\p{M}_]/u.test(
+        Array.from(label.slice(Math.max(0, i - 3), i - 1)).pop() ?? ""
+      ))
+  if (!letter) {
+    skip(space)
+    if (i === 0 || (label[i - 1] !== "#" && label[i - 1] !== "＃")) return label
+  }
   i--
   skip(space)
   if (i > 0 && (label[i - 1] === "(" || label[i - 1] === "（")) i--
@@ -447,6 +459,8 @@ const CardDepth = createContext(0)
  *  the card's gap), so it reads as that part's. A card inside it is one
  *  thing on it: the list items' wash, tighter, with a smaller title. */
 const OUTER_CARD = cn(
+  // Its header on the faint wash a codeg card's head has (globals.css).
+  "pa-outer-card",
   // A bubble's room (`p-3`) from its edges, so it lines up with one.
   "gap-3 py-3",
   "[&>[data-slot=card-header]]:px-3 [&>[data-slot=card-content]]:px-3",
@@ -457,6 +471,9 @@ const OUTER_CARD = cn(
   "has-[>[data-slot=card-header]]:pt-0",
   "[&>[data-slot=card-header]]:flex [&>[data-slot=card-header]]:flex-col [&>[data-slot=card-header]]:gap-1 [&>[data-slot=card-header]]:py-3",
   "[&>[data-slot=card-header]]:border-b [&>[data-slot=card-header]]:border-border/60",
+  // Its corners the card's: the json-render card clips nothing, so its
+  // header's wash (globals.css) would square off the rounded top.
+  "[&>[data-slot=card-header]]:rounded-t-[inherit]",
   "[&>[data-slot=card-header]>[data-slot=card-title]]:text-sm [&>[data-slot=card-header]>[data-slot=card-title]]:leading-5",
   "[&_[data-slot=card-content]_:is(h1,h2,h3,h4)]:mt-0",
   "[&>[data-slot=card-content]>:is(h1,h2,h3,h4):not(:first-child)]:mt-2",
@@ -470,16 +487,25 @@ const INNER_CARD = cn(
 
 function PaCardBox(ctx: BaseComponentProps<ShadcnProps<"Card">>) {
   const depth = useContext(CardDepth)
+  // The reply's card is a piece of its message: a bubble's corners, as the
+  // message's other pieces have (none out of a message: its own).
+  const corners = useMessageCorners()
   const { props } = ctx
   return (
     <CardDepth.Provider value={depth + 1}>
-      <PlainCard
-        {...ctx}
-        props={{
-          ...props,
-          className: cn(depth === 0 ? OUTER_CARD : INNER_CARD, props.className),
-        }}
-      />
+      <MessageCornersContext.Provider value={null}>
+        <PlainCard
+          {...ctx}
+          props={{
+            ...props,
+            className: cn(
+              depth === 0 ? OUTER_CARD : INNER_CARD,
+              depth === 0 && corners,
+              props.className
+            ),
+          }}
+        />
+      </MessageCornersContext.Provider>
     </CardDepth.Provider>
   )
 }
@@ -560,8 +586,13 @@ function useRepeatFold(
   const toggle =
     folding &&
     (open ? repeat.index === total - 1 : repeat.index === LIST_SHOWN - 1) ? (
+      // The list's width, whatever its container lines its children up
+      // by: the hairline over it runs under the rows' whole width.
       <div
-        className={cn("flex", ruled ? "border-t border-border/60 pt-1.5" : "")}
+        className={cn(
+          "flex w-full",
+          ruled ? "border-t border-border/60 pt-1.5" : ""
+        )}
       >
         <PanelMoreRow
           aria-expanded={open}
@@ -630,12 +661,25 @@ const PaItemCard: ComponentRegistry[string] = ({ element, children }) => {
   )
 }
 
+const PlainCollapsible = jsonRenderComponents.Collapsible
+
+/** A section the owner opens: its lists all there once it is open — not
+ *  folded a second time under the fold they opened. */
+function PaCollapsible(ctx: BaseComponentProps<ShadcnProps<"Collapsible">>) {
+  return (
+    <ListFolds.Provider value={null}>
+      <PlainCollapsible {...ctx} />
+    </ListFolds.Provider>
+  )
+}
+
 const registry: ComponentRegistry = {
   ...defineRegistry(jsonRenderCatalog, {
     components: {
       ...jsonRenderComponents,
       Button: PaButton,
       Card: PaCardBox,
+      Collapsible: PaCollapsible,
       Link: PaLink,
       Text: PaText,
     },

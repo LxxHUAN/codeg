@@ -3,9 +3,10 @@ import { createInterface } from "node:readline"
 const MAX_MESSAGE_LENGTH = 4 * 1024 * 1024
 
 export class WorkBuddyStartupError extends Error {
-  constructor(message, acpCode = -32603) {
+  constructor(message, acpCode = -32603, data) {
     super(message)
     this.acpCode = acpCode
+    this.data = data
   }
 }
 
@@ -33,7 +34,11 @@ export async function runAcpRelay(input, output, openConnection) {
     const message = startupError
       ? error.message
       : "WorkBuddy 的本地会话连接失败。"
-    publish({ jsonrpc: "2.0", id, error: { code, message } })
+    publish({
+      jsonrpc: "2.0",
+      id,
+      error: { code, message, data: startupError ? error.data : undefined },
+    })
   }
 
   input.once("end", disconnect)

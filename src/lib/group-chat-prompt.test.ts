@@ -4,11 +4,9 @@ import type {
   AdaptedMessage,
   AdaptedToolCallPart,
 } from "@/lib/adapters/ai-elements-adapter"
-import type { AgentType, GroupChatRoom, GroupMemberSpec } from "@/lib/types"
+import type { GroupChatRoom, GroupMemberSpec } from "@/lib/types"
 import * as toolNames from "@/lib/tool-call-normalization"
 import {
-  buildConvergeNowFeedback,
-  buildGroupChatInternalContext,
   createDefaultMemberSpec,
   createRoundProjectionCache,
   extractRoundProjections,
@@ -17,6 +15,7 @@ import {
   isSupportedGroupLeadAgent,
   parseRoundRoleHeader,
   resolveEffectiveSinglePolicy,
+  resolveGroupChatMentions,
 } from "./group-chat-prompt"
 
 const lead: GroupMemberSpec = {
@@ -56,6 +55,7 @@ const room: GroupChatRoom = {
   id: "release",
   title: "Release review",
   mode: "group",
+  bindingRev: "0",
   lead,
   members: [author, reviewer],
   collabDir: String.raw`D:\Team Workspace\.codeg\collab\release`,
@@ -140,122 +140,51 @@ describe("group chat execution policy", () => {
   )
 })
 
-describe("group chat orchestration prompts", () => {
-  it("assigns actual agents and defines the round and Wiki protocol in group mode", () => {
-    const prompt = buildGroupChatInternalContext({
-      ...room,
-      lead: { ...room.lead, persona: "Facilitate with evidence" },
-      members: [{ ...author, persona: "Check design boundaries" }, reviewer],
+describe("group chat mentions and defaults", () => {
+  it("keeps a picked ID even when the body names a different current member", () => {
+    expect(
+      resolveGroupChatMentions("@Reviewer inspect", room.members, ["removed"])
+    ).toEqual({
+      memberIds: ["removed"],
+      ambiguous: false,
     })
-
-    for (const fragment of [
-      room.title,
-      room.collabDir,
-      String.raw`D:\Team Workspace\.codeg\collab\release\task.md`,
-      String.raw`D:\Team Workspace\.codeg\collab\release\index.md`,
-      lead.name,
-      author.id,
-      author.name,
-      author.role,
-      author.agentType,
-      "Design、Types",
-      "人设 Facilitate with evidence",
-      "人设 Check design boundaries",
-      "专长与人设带入任务说明",
-      reviewer.name,
-      "盲评隔离",
-      "跨轮接力仅传 task.md、index.md",
-      "禁止拼接或重复复述全文",
-      "delegate_to_agent",
-      "[Round #N | Role: <member_id>] 固定放在 task 首行",
-      "1~2 句给出核心结论",
-      "artifacts/r{N}-{member_id}.md",
-      "独立实体产物写入 outputs/",
-      "仅在 index.md 登记路径指针",
-      "软预算上限为 4 轮",
-      "立即收束",
-      "从第 1 轮开始",
-    ]) {
-      expect(prompt).toContain(fragment)
-    }
-    expect(prompt).toContain("按需决定分工与派发")
-    expect(prompt).not.toContain("## 用户请求")
-    expect(prompt).not.toContain(author.promptMd)
-    expect(prompt).not.toContain("### [Round")
   })
 
-  it("requires named members and accounts for an unavailable member", () => {
-    const prompt = buildGroupChatInternalContext(room, {
-      isFirstTurn: false,
-      mentionMemberIds: ["reviewer", "absent", "author", "reviewer"],
-    })
-    expect(prompt).toContain("【强制点名约束】")
-    expect(prompt).toContain("@Reviewer（reviewer）")
-    expect(prompt).toContain("@Author（author）")
-    expect(prompt.match(/@Reviewer/g)).toHaveLength(1)
-    expect(prompt).toContain("@absent（成员不可用）")
-    expect(prompt).toContain("必须向这些被点名成员派发任务")
-    expect(prompt).toContain("必须明确向用户说明原因")
-    expect(prompt).toContain("从下一个未使用的轮次编号继续")
+  it("treats a bare name shared with the lead as ambiguous", () => {
+    expect(
+      resolveGroupChatMentions(
+        "@Reviewer inspect",
+        room.members,
+        [],
+        "Reviewer"
+      )
+    ).toEqual({ memberIds: [], ambiguous: true })
   })
 
-  it.each(["claude_code", "workbuddy"])(
-    "injects role cards and delegates with the single lead agent %s",
-    (agentType: AgentType) => {
-      const prompt = buildGroupChatInternalContext({
-        ...room,
-        mode: "team",
-        lead: { ...lead, agentType },
-      })
-      expect(prompt).toContain("单 Agent 专家团")
-      expect(prompt).toContain(lead.promptMd)
-      expect(prompt).toContain(author.promptMd)
-      expect(prompt).toContain(reviewer.promptMd)
-      expect(prompt).toContain(`agent_type 使用 ${agentType}`)
-      expect(prompt).toContain("delegate_to_agent")
-    }
-  )
-
-  it("runs Codex hybrid teams in stages in the main session", () => {
-    const prompt = buildGroupChatInternalContext({ ...room, mode: "team" })
-    expect(prompt).toContain("WorkBuddy SOP")
-    expect(prompt).toContain("### [Round #N | Role: <member_id>]")
-    expect(prompt).toContain(author.promptMd)
-    expect(prompt).toContain("每轮结束更新协作 Wiki")
-    expect(prompt).not.toContain("delegate_to_agent")
+  it("matches complete names and treats file labels and longer words as plain text", () => {
+    const members = [
+      { ...author, name: "开发" },
+      { ...reviewer, name: "开发 审查" },
+    ]
+    expect(
+      resolveGroupChatMentions(
+        "请@开发，先看文件。参见 [草稿 @开发 审查](file:///repo/draft.md)；@开发 审查员",
+        members,
+        []
+      )
+    ).toEqual({ memberIds: ["author"], ambiguous: false })
   })
 
-  it("uses the shared rules and keeps the protocol when the rules are customized", () => {
-    const groupRules = getDefaultGroupChatCollabRules("group", "in_session", 4)
+  it("keeps the shared defaults public and describes the configured team policy", () => {
+    const groupRules = getDefaultGroupChatCollabRules("group", "sub_acp", 4)
     const teamRules = getDefaultGroupChatCollabRules("team", "in_session", 7)
-    expect(buildGroupChatInternalContext(room)).toContain(groupRules)
+    expect(groupRules).not.toContain("默认盲评隔离")
+    expect(groupRules).toContain("软预算上限为 4 轮")
     expect(teamRules).toContain("在主会话内分阶段")
     expect(teamRules).toContain("软预算上限为 7 轮")
     expect(getDefaultGroupChatCollabRules("team", "sub_acp", 5)).toContain(
       "角色卡"
     )
-    const custom = buildGroupChatInternalContext({
-      ...room,
-      maxRounds: 2,
-      collabRules: "先检查验收材料。",
-    })
-    expect(custom).toContain("先检查验收材料。")
-    expect(custom).toContain("软预算上限为 2 轮")
-    expect(custom).toContain(room.collabDir)
-    expect(custom).toContain("[Round #N | Role: <member_id>]")
-    expect(custom).toContain("delegate_to_agent")
-    expect(custom).toContain("get_delegation_status")
-    expect(custom).not.toContain("盲评隔离")
-  })
-
-  it("builds high-priority feedback that uses only results already returned", () => {
-    const feedback = buildConvergeNowFeedback(room)
-    expect(feedback).toContain("立即收束 · 最高优先级")
-    expect(feedback).toContain(room.title)
-    expect(feedback).toContain("停止新派发和新角色阶段")
-    expect(feedback).toContain("停止等待仍在运行的成员")
-    expect(feedback).toContain(`${room.collabDir}\\index.md`)
-    expect(feedback).toContain("仍未完成的事项")
   })
 })
 

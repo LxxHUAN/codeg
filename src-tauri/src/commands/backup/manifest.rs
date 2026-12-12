@@ -13,8 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped only on an incompatible change to the archive layout / manifest
-/// shape. Restores reject any archive whose `format_version` exceeds this.
+/// Bumped when an older reader cannot safely restore the archive or database.
+/// Restores reject any archive whose `format_version` exceeds this.
 ///
 /// **2** — the archive gained the codeg-owned sections beyond `uploads`
 /// (`acp-transcripts/`, `pets/`, `skills/`, …) and one self-contained file per
@@ -26,7 +26,25 @@ use serde::{Deserialize, Serialize};
 /// fix. Bumping turns that into an up-front "this backup is newer than this
 /// version of codeg" refusal. Reading OLDER archives is unaffected; the gate
 /// is `manifest.format_version > BACKUP_FORMAT_VERSION`.
-pub const BACKUP_FORMAT_VERSION: u32 = 2;
+///
+/// **3** — `group-chats/` travels with the database, preserving internal Wikis
+/// and legacy room data that earlier readers would silently discard.
+///
+/// **4** — Stage 9 added migrations before the previous last migration.
+/// The unchanged `latest_migration` cannot tell a v3 reader to refuse the DB.
+///
+/// **5** — Stage 10 again adds migrations before the last migration, so a
+/// v4 reader must reject the archive even when it knows `latest_migration`.
+///
+/// **6** — Phase C adds an earlier migration while retaining the same latest
+/// migration name. A v5 reader must reject the archive before swapping data.
+///
+/// **7** — The TODO audit v2 and tombstone migration fills an earlier reserved
+/// slot. A v6 reader must reject the archive even with a known latest migration.
+/// The merged schema also keeps this floor: upstream knows the last extension
+/// migration but lacks the TODO and room history. Earlier v7 readers on the
+/// fork reject the merged archive by its new latest migration.
+pub const BACKUP_FORMAT_VERSION: u32 = 7;
 
 /// Magic discriminator stored in every manifest so a stray ZIP can't be
 /// mistaken for a codeg backup.

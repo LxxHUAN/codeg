@@ -5,16 +5,23 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react"
-import { NextIntlClientProvider, type AbstractIntlMessages } from "next-intl"
+import {
+  NextIntlClientProvider,
+  useTranslations,
+  type AbstractIntlMessages,
+} from "next-intl"
 import { Direction } from "radix-ui"
 import { getFallbackMessages, getMessagesForLocale } from "@/i18n/messages"
 import {
   fromIntlLocale,
   getSystemLocaleCandidates,
+  isAppLocale,
   LANGUAGE_COOKIE_KEY,
   LANGUAGE_MODE_COOKIE_KEY,
   LANGUAGE_SETTINGS_STORAGE_KEY,
@@ -38,6 +45,17 @@ interface AppI18nContextValue {
 const AppI18nContext = createContext<AppI18nContextValue | null>(null)
 const LANGUAGE_SETTINGS_UPDATED_EVENT = "app://language-settings-updated"
 
+interface LocaleAttempt {
+  locale: AppLocale
+  attemptId: number
+  messages?: AbstractIntlMessages | null
+}
+
+const englishBundle = {
+  locale: "en" as AppLocale,
+  messages: getFallbackMessages(),
+}
+
 function subscribeSystemLocale(onStoreChange: () => void) {
   if (typeof window === "undefined") return () => {}
 
@@ -58,7 +76,7 @@ function getSystemLocaleServerSnapshot(): string {
 let clientTimeZone: string | undefined
 
 function readClientTimeZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
 }
 
 function getTimeZoneSnapshot(): string {
@@ -92,10 +110,10 @@ function persistLanguageSettings(settings: SystemLanguageSettings) {
   if (typeof window === "undefined") return
 
   try {
-    window.localStorage.setItem(
-      LANGUAGE_SETTINGS_STORAGE_KEY,
-      JSON.stringify(settings)
-    )
+    const value = JSON.stringify(settings)
+    if (window.localStorage.getItem(LANGUAGE_SETTINGS_STORAGE_KEY) !== value) {
+      window.localStorage.setItem(LANGUAGE_SETTINGS_STORAGE_KEY, value)
+    }
   } catch {
     // Ignore write failures (e.g. disabled storage).
   }
@@ -120,6 +138,30 @@ export function useAppI18n() {
   return context
 }
 
+const localeDirection = (locale: AppLocale) => (locale === "ar" ? "rtl" : "ltr")
+
+function DocumentLocale({ locale }: { locale: AppLocale }) {
+  useLayoutEffect(() => {
+    document.documentElement.lang = toIntlLocale(locale)
+    document.documentElement.dir = localeDirection(locale)
+  }, [locale])
+  return null
+}
+
+function LanguageRetry({ onRetry }: { onRetry: () => void }) {
+  const t = useTranslations("SystemSettings")
+  const label = t("appLanguage")
+  const retry = t("retry")
+  return (
+    <div className="pointer-events-none fixed end-3 bottom-[calc(env(safe-area-inset-bottom)+2.5rem)] z-40 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 text-sm text-foreground shadow-md [&>button]:pointer-events-auto [&>button]:underline">
+      <span role="status">{label}</span>
+      <button type="button" aria-label={`${label} ${retry}`} onClick={onRetry}>
+        {retry}
+      </button>
+    </div>
+  )
+}
+
 interface AppI18nProviderProps {
   children: React.ReactNode
   initialLocale?: IntlLocale
@@ -135,10 +177,15 @@ export function AppI18nProvider({
       mode: "manual",
       language: initialAppLocale,
     })
+  const settingsEpoch = useRef(0)
+  const [hasAcceptedSettings, setHasAcceptedSettings] = useState(false)
   const [languageSettingsLoaded, setLanguageSettingsLoaded] = useState(false)
-  const [messages, setMessages] =
-    useState<AbstractIntlMessages>(getFallbackMessages)
-  const [messagesLocale, setMessagesLocale] = useState<AppLocale>("en")
+  const [appliedBundle, setAppliedBundle] = useState(englishBundle)
+  const [hasBooted, setHasBooted] = useState(false)
+  const [attempt, setAttempt] = useState<LocaleAttempt>({
+    locale: "en",
+    attemptId: 0,
+  })
 
   const timeZone = useSyncExternalStore(
     subscribeTimeZone,
@@ -157,25 +204,40 @@ export function AppI18nProvider({
   )
 
   const setLanguageSettings = useCallback(
-    (settings: SystemLanguageSettings) => {
+    (settings: SystemLanguageSettings, persist = true) => {
       const normalized = normalizeLanguageSettings(settings)
-      setLanguageSettingsState(normalized)
-      persistLanguageSettings(normalized)
+      settingsEpoch.current += 1
+      setLanguageSettingsState((current) =>
+        current.mode === normalized.mode &&
+        current.language === normalized.language
+          ? current
+          : normalized
+      )
+      setHasAcceptedSettings(true)
+      if (persist) persistLanguageSettings(normalized)
     },
     []
   )
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (typeof window === "undefined") return
 
     const onStorage = (event: StorageEvent) => {
       if (event.key !== LANGUAGE_SETTINGS_STORAGE_KEY || !event.newValue) return
 
       try {
-        const next = normalizeLanguageSettings(
-          JSON.parse(event.newValue) as SystemLanguageSettings
+        const storage = window.localStorage
+        if (
+          event.storageArea !== storage ||
+          storage.getItem(LANGUAGE_SETTINGS_STORAGE_KEY) !== event.newValue
         )
-        setLanguageSettingsState(next)
+          return
+        const next = JSON.parse(event.newValue) as SystemLanguageSettings | null
+        if (
+          (next?.mode === "system" || next?.mode === "manual") &&
+          isAppLocale(next.language)
+        )
+          setLanguageSettings(next, false)
       } catch {
         // Ignore malformed storage payloads.
       }
@@ -187,16 +249,18 @@ export function AppI18nProvider({
     let cancelled = false
 
     void import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<SystemLanguageSettings>(
+      .then(({ listen }) => {
+        if (cancelled) return
+        return listen<SystemLanguageSettings>(
           LANGUAGE_SETTINGS_UPDATED_EVENT,
           (event) => {
             if (cancelled) return
             setLanguageSettings(event.payload)
           }
         )
-      )
+      })
       .then((dispose) => {
+        if (!dispose) return
         if (cancelled) {
           disposeTauriListener(dispose, "I18nProvider.languageSettings")
           return
@@ -214,16 +278,18 @@ export function AppI18nProvider({
     }
   }, [setLanguageSettings])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let cancelled = false
+    const epoch = settingsEpoch.current
 
     getSystemLanguageSettings()
       .then((settings) => {
-        if (cancelled) return
+        if (cancelled || settingsEpoch.current !== epoch) return
         setLanguageSettings(settings)
       })
       .catch((err) => {
-        console.error("[i18n] load language settings failed:", err)
+        if (!cancelled && settingsEpoch.current === epoch)
+          console.error("[i18n] load language settings failed:", err)
       })
       .finally(() => {
         if (!cancelled) {
@@ -241,10 +307,11 @@ export function AppI18nProvider({
     [languageSettings, systemLocaleCandidates]
   )
 
+  const canPersistCookies = languageSettingsLoaded || hasAcceptedSettings
   useEffect(() => {
-    if (!languageSettingsLoaded) return
+    if (!canPersistCookies) return
     persistLanguageCookies(languageSettings, appLocale)
-  }, [appLocale, languageSettings, languageSettingsLoaded])
+  }, [appLocale, languageSettings, canPersistCookies])
 
   // Push the resolved locale to the system tray menu (Tauri only). The
   // tray was built once at app startup with whatever was persisted then,
@@ -261,37 +328,52 @@ export function AppI18nProvider({
       })
   }, [appLocale])
 
-  useEffect(() => {
-    if (appLocale === messagesLocale) {
-      return
-    }
+  const { locale, attemptId, messages: loadedMessages } = attempt
+  const failedAttempt = locale === appLocale && loadedMessages === null
+  if (languageSettingsLoaded && locale !== appLocale) {
+    setAttempt({ locale: appLocale, attemptId: attemptId + 1 })
+    if (appLocale === "en") setAppliedBundle(englishBundle)
+  } else if (loadedMessages && appliedBundle.locale !== locale) {
+    setAppliedBundle({ locale, messages: loadedMessages })
+  } else if (
+    !hasBooted &&
+    languageSettingsLoaded &&
+    (appliedBundle.locale === appLocale || failedAttempt)
+  ) {
+    setHasBooted(true)
+  }
+
+  useLayoutEffect(() => {
+    if (locale === "en" || locale === appliedBundle.locale) return
     let cancelled = false
-
-    getMessagesForLocale(appLocale)
-      .then((nextMessages) => {
-        if (!cancelled) {
-          setMessages(nextMessages)
-          setMessagesLocale(appLocale)
-        }
-      })
+    const settle = (messages: AbstractIntlMessages | null) => {
+      if (cancelled) return
+      setAttempt((current) =>
+        current.locale === locale && current.attemptId === attemptId
+          ? { ...current, messages }
+          : current
+      )
+    }
+    getMessagesForLocale(locale)
+      .then(settle)
       .catch((err) => {
+        if (cancelled) return
         console.error("[i18n] load locale messages failed:", err)
+        settle(null)
       })
-
     return () => {
       cancelled = true
     }
-  }, [appLocale, messagesLocale])
+  }, [locale, attemptId, appliedBundle.locale])
 
-  const localeReady = appLocale === messagesLocale
-  const appReady = languageSettingsLoaded && localeReady
+  const retryMessages = () =>
+    setAttempt((current) =>
+      current === attempt ? { locale, attemptId: attemptId + 1 } : current
+    )
+
+  const { locale: messagesLocale, messages } = appliedBundle
   const activeIntlLocale = toIntlLocale(messagesLocale)
-  const dir = activeIntlLocale === "ar" ? "rtl" : "ltr"
-
-  useEffect(() => {
-    document.documentElement.lang = activeIntlLocale
-    document.documentElement.dir = dir
-  }, [activeIntlLocale, dir])
+  const dir = localeDirection(messagesLocale)
 
   const contextValue = useMemo<AppI18nContextValue>(
     () => ({
@@ -315,7 +397,11 @@ export function AppI18nProvider({
             so in Arabic whatever sits inside a tab (switches, rows, menus)
             stays left-to-right while the page around it is right-to-left. */}
         <Direction.DirectionProvider dir={dir}>
-          {appReady ? children : <AppBootLoading />}
+          <DocumentLocale locale={messagesLocale} />
+          {hasBooted && failedAttempt && (
+            <LanguageRetry onRetry={retryMessages} />
+          )}
+          {hasBooted ? children : <AppBootLoading />}
         </Direction.DirectionProvider>
       </NextIntlClientProvider>
     </AppI18nContext.Provider>

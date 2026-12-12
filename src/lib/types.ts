@@ -1,3 +1,5 @@
+import type { InstanceId, Origin } from "@/lib/extensions/types.gen"
+
 /** The built-in agents codeg ships hand-written support for. */
 export type BuiltinAgentType =
   | "claude_code"
@@ -67,12 +69,21 @@ export type AppErrorCode =
   | "window_operation_failed"
   | "task_execution_failed"
   | "todo_version_conflict"
+  | "room_deleting"
+  | "room_lock_timeout"
+  | "binding_rev_conflict"
+  | "idempotency_conflict"
+  | "room_rebinding"
+  | "room_task_owned"
+  | "session_busy"
   | (string & {})
 
 export interface AppCommandError {
   code: AppErrorCode
   message: string
   detail?: string | null
+  data?: Record<string, unknown>
+  retryable?: boolean | null
   /** Optional dotted i18n key used to render a localized message. */
   i18n_key?: string | null
   /** Optional named parameters substituted into the localized template. */
@@ -227,6 +238,11 @@ export type ContentBlock =
       status?: ToolCallStatus | null
       /** Real tool/page name when this card is not Codex image generation. */
       label?: string | null
+      /**
+       * Text an ordinary tool returned next to its image. Never a prompt: that
+       * is `revised_prompt`, which only image generation sets.
+       */
+      output_text?: string | null
     }
   | {
       type: "tool_use"
@@ -362,6 +378,23 @@ export interface MessageTurn {
    * Absent on turns that came from the parser to begin with — those already ARE
    * `turn-N` — so read it as `turn.source_turn_id ?? turn.id`. */
   source_turn_id?: string | null
+  /** The send id of a prompt an extension rewrote (plan §7.3 "display"),
+   *  read back from its `send-ref` frame by the parser. Only on user turns,
+   *  and only when the frame survived; the original is looked up by it
+   *  (`acp_get_prompt_original`). */
+  send_id?: string | null
+  /** Text an extension appended that the agent's history kept as plain text
+   *  (its adapter did not keep the frame), lifted out of the user turn and
+   *  shown under it as "added by the extension". */
+  extension_appended?: ExtensionAppendedText[]
+}
+
+/** One piece of `MessageTurn.extension_appended` (Rust
+ *  `ExtensionAppendedText`). */
+export interface ExtensionAppendedText {
+  /** The extension's instance id (`acme.board`, `dev:acme.board`). */
+  extension: InstanceId
+  text: string
 }
 
 export interface ConversationDetail {
@@ -588,6 +621,8 @@ export interface DbConversationSummary {
   status: string
   /** Mirrors `conversation.kind` — drives sidebar visibility and grouping. */
   kind: ConversationKind
+  /** Room-owned conversations are available in the room and omitted from the main sidebar. */
+  sidebar_hidden?: boolean
   model: string | null
   git_branch: string | null
   external_id: string | null
@@ -639,7 +674,7 @@ export interface DbConversationSummary {
 export type ConversationChange =
   | { kind: "upsert"; summary: DbConversationSummary }
   | { kind: "deleted"; id: number }
-  | { kind: "status"; id: number; status: string }
+  | { kind: "status"; id: number; status: string; sidebar_hidden?: boolean }
 
 export const CONVERSATION_CHANGED_EVENT = "conversation://changed"
 
@@ -718,6 +753,57 @@ export const BROWSER_TOOLS_SETTINGS_CHANGED_EVENT =
  *  keys, the status-bar codeg-mcp popover writes only `enabled`. Mirrors the
  *  Rust `DELEGATION_SETTINGS_CHANGED_EVENT`. */
 export const DELEGATION_SETTINGS_CHANGED_EVENT = "delegation-settings://changed"
+
+export type DelegationObservabilityStatus =
+  | "running"
+  | "queued"
+  | "waiting_lock"
+  | "blocked_approval"
+  | "failed_retryable"
+  | "completed"
+  | "failed"
+  | "canceled"
+
+export type DelegationObservabilityKind =
+  | "delegation"
+  | "followup"
+  | "todo_dispatch"
+
+export interface DelegationObservabilityQuery {
+  limit?: number
+  offset?: number
+  status?: DelegationObservabilityStatus
+}
+
+export interface DelegationObservabilityItem {
+  id: string
+  kind: DelegationObservabilityKind
+  status: DelegationObservabilityStatus
+  folderId: number | null
+  projectName: string | null
+  agentType: AgentType | null
+  parentConversationId: number | null
+  childConversationId: number | null
+  sourceTurnKey: string | null
+  roomId: string | null
+  concurrencyUsed: number | null
+  concurrencyLimit: number | null
+  degradationReason: string | null
+  errorSummary: string | null
+  updatedAt: string
+}
+
+export interface DelegationObservabilityPage {
+  items: DelegationObservabilityItem[]
+  summary: {
+    running: number
+    queued: number
+    waitingLock: number
+    blockedApproval: number
+    failedRetryable: number
+  }
+  nextOffset: number | null
+}
 
 /** Payload for the global `tabs://changed` side-channel that keeps every
  *  client's open-tab set in sync across desktop + browsers. Mirrors the Rust
@@ -1099,7 +1185,7 @@ export type ConversationStatus =
   | "completed"
   | "cancelled"
 
-/** Mirrors Rust `ConversationKind` (src-tauri/src/db/entities/conversation.rs).
+/** Mirrors Rust `ConversationKind` (src-tauri/crates/codeg-db-schema/src/db/entities/conversation.rs).
  *  `loop` rows belong to the Loop Engineering workbench and never appear in
  *  the sidebar list; `delegate` rows nest under their parent's tool-call view;
  *  `personal` rows are the personal agent's own session segments, shown on its
@@ -1117,7 +1203,7 @@ export type ConversationKind =
   | "ask"
   | "check"
 
-/** Mirrors Rust `FolderKind` (src-tauri/src/db/entities/folder.rs).
+/** Mirrors Rust `FolderKind` (src-tauri/crates/codeg-db-schema/src/db/entities/folder.rs).
  *  `personal` is the personal agent's working directory: hidden everywhere,
  *  like `chat`. `loop_worktree` is reserved for M2+ — add it here when the
  *  variant lands. */
@@ -1634,6 +1720,9 @@ export type PermissionAnswerOrigin =
   | { kind: "assistant"; bot_id: number }
   /** The owner answering such a plan approval on an assistant's page. */
   | { kind: "assistant_page" }
+  /** An extension's permission hook or `permissions/respond` (only while the
+   *  "Experimental: Extensions" switch is on). */
+  | { kind: "extension"; instance: InstanceId }
 
 /** Who answered a question or a plan approval (Rust `AnswerOrigin`). */
 export type AnswerOrigin =
@@ -2118,6 +2207,20 @@ export interface TimelineRow {
   seen_at: string | null
   created_at: string
   updated_at: string
+  /** A reply laid out by step: what its turn wrote while it ran says where
+   *  (`turn_at`). Absent or `false` on a reply from before, and on every
+   *  other row. */
+  ordered?: boolean
+  /** Where it was written in a turn that was running: that turn's reply
+   *  row and the step it was on. */
+  turn_at?: TurnAt | null
+}
+
+/** Where a row was written in a running turn: a text with ordinal `n` was
+ *  written before it, a step after `n` comes after it. */
+export interface TurnAt {
+  reply: number
+  n: number
 }
 
 /** What the owner did with one button of a card in an assistant's reply
@@ -2289,6 +2392,22 @@ export interface ThreadView {
   dispatches: ThreadDispatch[]
 }
 
+/** What a dispatch was handed: its bundle of the owner's words, as far as
+ *  it goes and as far as its work has it. */
+export interface DispatchHandoff {
+  version: number
+  delivered_version?: number | null
+  /** The owner's own words, the first of them, cut. */
+  owner_excerpt: string | null
+  /** With no words of the owner's: what codeg has the work do, cut. */
+  task_excerpt?: string | null
+  notes: string | null
+  /** The inputs it came from (#83, m4, …). */
+  sources: string[]
+  /** Added to since its work last got it: on its way. */
+  pending?: boolean
+}
+
 export interface DispatchInfo {
   id: number
   mode: DispatchMode
@@ -2319,8 +2438,8 @@ export interface DispatchInfo {
   /** How many of its work's questions and plan approvals its assistant
    *  answered for the owner (7.3.1). */
   answered_for_you: number
-  /** What done looks like, as its assistant wrote it (7.5). */
-  done_when?: string | null
+  /** What it was handed: the owner's words and the assistant's notes. */
+  handoff?: DispatchHandoff | null
   /** Its latest round of acceptance, when it has one (7.5). */
   acceptance?: AcceptanceInfo | null
   /** For a check codeg sent out: the dispatch it checks, and which round. */
@@ -2427,6 +2546,7 @@ export type ForgeRefusalCode =
   | "draft"
   | "after_acceptance"
   | "not_accepted"
+  | "requirement_updated"
   | "not_delivered"
   | "checks_unreadable"
   | "checks_partial"
@@ -3600,6 +3720,13 @@ export interface PersonalAgentActivity {
   /** Open cards on the timeline the owner ignored as they stand: waiting
    *  on nobody. Left out by an older codeg. */
   ignored_cards?: number[]
+  /** What the assistant's own prompts among `ignored_cards` were asked
+   *  under (a permission's request id, a question's, a plan approval's).
+   *  Left out by an older codeg. */
+  ignored_prompts?: string[]
+  /** The work (dispatch ids) the owner ignored that still stands as it did
+   *  then: its card says it was. Left out by an older codeg. */
+  ignored_work?: number[]
   dispatches: DispatchInfo[]
   day_start: string
   day_end: string
@@ -4103,12 +4230,16 @@ export interface StepLine {
   exit_code?: number
   hits?: number
   dispatch_id?: number
+  /** That dispatch's board task: what the owner knows it by. */
+  work_task_id?: number
+  /** That dispatch's title: what work with no board task is shown by. */
+  work_title?: string
 }
 
 export interface BotActivity {
   step: StepLine
   /** The handed-out work it is from (its brain at rest). */
-  work?: { dispatch_id: number; title: string }
+  work?: { dispatch_id: number; work_task_id?: number; title: string }
   /** The brain's turn: picks the wording that rotates. */
   turn?: number
 }
@@ -4124,6 +4255,9 @@ export interface BotHandWork {
   ladder: Ladder
   /** Its pull request, watched. */
   pr: PrFacts | null
+  /** The owner ignored it as it stands (its row waiting on them, or its
+   *  card): still on its hands, not a line that waits on them. */
+  ignored?: boolean
 }
 
 export interface BotAwaitedReply {
@@ -4215,6 +4349,8 @@ export interface BotImpact {
   workers?: { bot_id: number; name: string }[]
   running: {
     dispatch_id: number
+    /** Its board task: what the owner knows it by. */
+    work_task_id: number | null
     title: string
     mode: DispatchMode
     state: DispatchState
@@ -4587,6 +4723,10 @@ export interface WorkTask {
   id: number
   folder_id: number
   title: string
+  goal_id?: string | null
+  subgoal_id?: string | null
+  goal_title_snapshot?: string | null
+  todo_dispatch_id?: string | null
   // Serialized from an opaque JSON column; guard against a null parse fallback.
   config: WorkTaskConfig | null
   status: WorkTaskStatus
@@ -4661,6 +4801,13 @@ export interface WorkTask {
    *  the task is accepted. Absent = no draft: the comment is then the outcome
    *  line alone. */
   writeback_drafts?: Record<string, string> | null
+  /** The extension instance that created this task with `tasks/create`
+   *  (`acme.jira`, `dev:acme.jira`). Absent = not an extension's task. Such a
+   *  task never merges unattended; otherwise it is a plain local task. */
+  ext_instance?: string | null
+  /** What the creating extension said the task is about (`WEB-142 · Jira`).
+   *  Display only (mirrors Rust WorkTaskExtSource). */
+  ext_source?: WorkTaskExtSource | null
   /** Latest agent_progress milestone OF THIS GENERATION — present on live
    *  (preparing/running/awaiting/merging) rows only. Scoped by run_seq, so a
    *  merge in flight never narrates the work round it is landing. */
@@ -4683,6 +4830,16 @@ export interface WorkTask {
   started_at: string | null
   settled_at: string | null
   finished_at: string | null
+}
+
+/** What an extension said a task it created is about: an item in another
+ *  system, linking to it when `url` is given. Checked by the extension gateway
+ *  (label ≤ 40 characters, key ≤ 80, an http(s) url ≤ 2 KB). Mirrors Rust
+ *  `WorkTaskExtSource`. */
+export interface WorkTaskExtSource {
+  label: string
+  key: string
+  url?: string | null
 }
 
 /** What a run held open past its turn's end is waiting for. */
@@ -5396,6 +5553,11 @@ export interface WorkTaskPreflight {
   run_id?: string | null
 }
 
+/** How guidance sent to a running task went out (`workTaskGuide`) — at once
+ *  either way: `steered` — into the agent's current turn; `new_turn` — as a
+ *  new turn on the session, the running one stopped for it. */
+export type WorkTaskGuideDelivery = "steered" | "new_turn"
+
 /** One append-only timeline entry ("how the task advanced"). */
 export interface WorkTaskEvent {
   id: number
@@ -5413,6 +5575,11 @@ export interface WorkTaskDraft {
 }
 
 // Independent TODO panel DTOs. These use the backend's camelCase serde contract.
+export interface TodoSubgoalIdentity {
+  id: string
+  ordinal: number
+}
+
 export interface TodoAttachmentInfo {
   id: string
   goalId: string
@@ -5435,9 +5602,11 @@ export interface TodoGoalDetail {
   lockedFields?: string[]
   rev?: number
   writeVersion?: number
+  writeVersionDecimal?: string
   linkedConversationIds?: number[]
   descriptionMd: string
   subgoalsMd: string
+  subgoals?: TodoSubgoalIdentity[]
   status: string
   priority: string
   folderId: number | null
@@ -5495,6 +5664,7 @@ export interface UpdateTodoGoalRequest {
   title?: string
   descriptionMd?: string
   subgoalsMd?: string
+  subgoalIdentities?: TodoSubgoalIdentity[]
   status?: string
   priority?: string
   folderId?: number | null
@@ -5540,6 +5710,54 @@ export interface TodoTurnOpSummary {
   detail: string
 }
 
+export interface TodoAuditGoalSnapshot {
+  id: string
+  title: string
+  descriptionMd: string
+  subgoalsMd: string
+  status: string
+  priority?: string | null
+  lockedFields: string[]
+  folderId: number | null
+  linkedConversationIds: number[]
+}
+
+export interface TodoAuditSnapshot {
+  activeGoalId: string | null
+  goals: TodoAuditGoalSnapshot[]
+  createdGoalIds?: string[]
+}
+
+export type TodoReviewState = "pending" | "reviewed" | "dismissed"
+
+export interface TodoReviewTurnEventsRequest {
+  items: {
+    eventId: string
+    signature: string
+    state: TodoReviewState
+  }[]
+  pendingOnly?: boolean
+}
+
+export interface TodoReviewTurnEventsResult {
+  updated: string[]
+  skipped: { eventId: string; reason: string }[]
+}
+
+export interface TodoGoalTombstoneResult {
+  status: "available" | "expired" | "not_found"
+  tombstone?: {
+    goalId: string
+    folderId: number | null
+    title: string
+    status: string
+    snapshot: TodoAuditGoalSnapshot
+    deletedAt: string
+    expiresAt: string
+    deletedBy: string | null
+  } | null
+}
+
 export interface TodoConversationTurnEventItem {
   conversationTitle?: string | null
   id: string
@@ -5552,9 +5770,137 @@ export interface TodoConversationTurnEventItem {
   summary: string
   ops: TodoTurnOpSummary[]
   skippedLocked: string[]
+  omittedCount?: number
   revertedAt: string | null
   createdAt: string
+  schemaVersion?: number
+  beforeSnapshot?: TodoAuditSnapshot | null
+  afterSnapshot?: TodoAuditSnapshot | null
+  contextOmitted?: { reason: string; count: number } | null
+  skippedLockedPreview?: { goalId: string; field: string; value: string }[]
+  sourceTurnKey?: string | null
+  reviewState?: TodoReviewState
+  reviewedAt?: string | null
+  reviewedBy?: string | null
+  reviewSignature?: string | null
+  signature?: string
+  goalIdSnapshot?: string | null
+  folderId?: number | null
+  folderName?: string | null
+  roomId?: string | null
+  riskFlags?: string[]
 }
+
+export type TodoPolicyMode = "inherit" | "track" | "off"
+
+export interface TodoConversationPolicy {
+  enabled: boolean
+  mode: TodoPolicyMode
+  origin: string
+  ownerFolderId: number | null
+  ownerSource:
+    | "explicit_user"
+    | "room_or_dispatch_regular_project"
+    | "linked_goal_project"
+    | "unassigned_bucket"
+  effect: "sync" | "suggest" | "reference" | "off"
+  canTrack: boolean
+  canAddMessage: boolean
+  activeGoalId?: string | null
+}
+
+export interface TodoPolicyRelease {
+  enabled: boolean
+}
+
+export const TODO_POLICY_CHANGED_EVENT = "todo://policy-changed"
+
+export interface TodoSuggestion {
+  id: string
+  conversationId: number
+  roomId: string
+  memberId: string
+  turnKey: string
+  goalId: string | null
+  relation: string
+  summary: string
+  status: "pending" | "adopted" | "dismissed"
+  createdAt: string
+  resolvedAt: string | null
+}
+
+export interface TodoSuggestionQuery {
+  roomId?: string
+  goalId?: string
+}
+
+export interface TodoSuggestionChangedPayload {
+  roomId: string
+  goalId: string | null
+}
+
+export const TODO_SUGGESTION_CHANGED_EVENT = "todo://suggestion-changed"
+
+export interface SetTodoRoomPolicyRequest {
+  roomId: string
+  mode: TodoPolicyMode
+  goalId?: string | null
+}
+
+export type TodoAddMessageRequest =
+  | { conversationId: number; title?: string; text: string }
+  | { roomId: string; messageId: string }
+  | { assistantId: number | null; personalRowId: number }
+
+export interface TodoAssignGoalsRequest {
+  goalIds: string[]
+  folderId: number
+}
+
+export type TodoDispatchDestination =
+  | {
+      channel: "continue_conversation"
+      target: { conversationId: number; changeDescription: string }
+    }
+  | {
+      channel: "new_conversation"
+      target: { folderId?: number | null; agentType?: AgentType }
+    }
+  | { channel: "work_task"; target: { folderId: number } }
+  | { channel: "assistant"; target: { assistantId: number } }
+
+export interface TodoReopenGoalRequest {
+  goalId: string
+  subgoalId?: string
+  expectedWriteVersion: string
+}
+
+export type TodoDispatchRequest = TodoReopenGoalRequest &
+  TodoDispatchDestination & {
+    idempotencyKey: string
+    reopen: boolean
+    attachmentIds: string[]
+  }
+
+export type TodoDispatchReceipt = TodoDispatchDestination & {
+  dispatchId: string
+  idempotencyKey: string
+  goalId: string
+  subgoalId: string | null
+  goalTitleSnapshot: string
+  writeVersion: string
+  attachmentIds: string[]
+  status: "pending" | "sending" | "sent" | "failed" | "delivery_unknown"
+  conversationId: number | null
+  workTaskId: number | null
+  assistantMessageId?: number | null
+  roomId?: string | null
+  reasonCode: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export const TODO_DISPATCH_CHANGED_EVENT = "todo://dispatch-changed"
 
 export interface TodoConversationContext {
   conversationId: number
@@ -5563,6 +5909,7 @@ export interface TodoConversationContext {
   activeGoalId: string | null
   linkedGoals: TodoGoalSummary[]
   recentEvents: TodoConversationTurnEventItem[]
+  policy?: TodoConversationPolicy
 }
 
 export interface UpdateConversationTodoStateRequest {
@@ -5626,6 +5973,8 @@ export interface ImportTodoMarkdownRequest {
   markdown: string
   folderId: number | null
   mdSyncPath: string | null
+  goalId?: string
+  expectedWriteVersion?: number
 }
 export interface SyncTodoMarkdownRequest {
   mdSyncPath: string | null
@@ -5826,6 +6175,156 @@ export interface TokenUsageFacets {
   models: string[]
   data_start: string | null
   data_end: string | null
+}
+
+// ─── Usage limits (src-tauri/crates/codeg-acp/src/usage_limits/model.rs) ───
+
+export type UsageSource =
+  | "claude"
+  | "codex"
+  | "antigravity"
+  | "deep_seek"
+  | "zhipu"
+  | "mini_max"
+  | "open_router"
+  | "kimi"
+  | "grok"
+  | "cursor"
+  | "gemini"
+  | "opencode"
+  | "pi"
+  /** An extension's usage source; `UsageReport.extension` says which. */
+  | "extension"
+
+export type UsageWindowKind = "session" | "weekly" | "monthly" | "other"
+
+export interface UsageWindow {
+  /** `five_hour` / `weekly` / `weekly_model:{name}` / `weekly_surface:{name}`
+   *  / `monthly` / `monthly_spend` / vendor-specific. */
+  id: string
+  kind: UsageWindowKind
+  /** English fallback; the page translates by `id` / `kind`. */
+  label: string
+  /** Model, group or surface the window is about, shown as is. */
+  scope_label: string | null
+  /** 0–100. */
+  used_percent: number
+  resets_at: string | null
+  duration_mins: number | null
+  /** Non-empty when only these models draw on the window. */
+  model_scope: string[]
+}
+
+export type BalanceUnit =
+  | { kind: "currency"; code: string }
+  | { kind: "credits" }
+
+export interface UsageBalance {
+  id: string
+  label: string
+  unit: BalanceUnit
+  used: number | null
+  remaining: number | null
+  limit: number | null
+  topped_up: number | null
+  granted: number | null
+}
+
+export interface UsageFigures {
+  windows: UsageWindow[]
+  balances: UsageBalance[]
+  reset_credits: number | null
+}
+
+export type UsageProblem =
+  | { kind: "not_signed_in" }
+  | { kind: "expired"; expires_at: string | null; refreshed_by: AgentType }
+  | { kind: "rejected"; status: number }
+  | { kind: "rate_limited"; until: string }
+  | { kind: "no_subscription"; message: string | null }
+  | { kind: "outdated"; min_version: string }
+  | { kind: "failed"; message: string }
+
+export type UsageState =
+  | ({ kind: "available" } & UsageFigures)
+  | { kind: "unavailable"; problem: UsageProblem; last: UsageFigures | null }
+  | { kind: "not_fetched" }
+
+export interface UsageReport {
+  id: string
+  source: UsageSource
+  provider_name: string | null
+  account_label: string | null
+  plan_label: string | null
+  agents: AgentType[]
+  state: UsageState
+  checked_at: string | null
+  succeeded_at: string | null
+  /** Last figures a running session reported on its own. */
+  live_at: string | null
+  refresh: "auto" | "manual"
+  retry_at: string | null
+  /** The minimum interval after the last read: a refresh pressed before this
+   *  does nothing. */
+  next_read_at: string | null
+  fetching: boolean
+  /** The latest times a session of this account was turned away by a
+   *  limit: the window each hit and when it resets. Newest last. */
+  rejections: {
+    /** The conversation whose turn was turned away. */
+    conversation_id: number | null
+    window_id: string
+    resets_at: string | null
+    at: string
+  }[]
+  /** The extension and the source an extension's report comes from;
+   *  absent for every built-in report. */
+  extension?: UsageReportExtension | null
+}
+
+/** Which extension's which `usageSources` entry a report comes from. */
+export interface UsageReportExtension {
+  /** The extension instance (`acme.usage`, `dev:acme.usage`). */
+  instance: string
+  /** The source's id in the manifest. */
+  source: string
+}
+
+export type UsageNotApplicable =
+  | { kind: "api_key"; var: string }
+  | { kind: "provider_without_balance"; provider_name: string }
+  | { kind: "provider_without_key"; provider_name: string }
+  | { kind: "provider_endpoint_refused"; provider_name: string }
+  | { kind: "no_source" }
+  | { kind: "unknown_auth" }
+  | { kind: "custom_home"; var: string }
+
+export type AgentUsageStatus =
+  | { kind: "report"; report_id: string }
+  | { kind: "not_applicable"; reason: UsageNotApplicable }
+  | { kind: "off" }
+
+export interface AgentUsageRow {
+  agent_type: AgentType
+  status: AgentUsageStatus
+}
+
+export interface UsageLimitsSettings {
+  enabled: boolean
+  interval_mins: number
+  disabled_agents: AgentType[]
+  /** The tightest windows in the status bar. */
+  status_bar: boolean
+}
+
+export interface UsageLimitsSnapshot {
+  /** The backend process's run; revisions compare only within one. */
+  generation: string
+  /** Rises with every snapshot the backend produces. */
+  revision: number
+  settings: UsageLimitsSettings
+  reports: UsageReport[]
+  agents: AgentUsageRow[]
 }
 
 export interface TokenUsageSyncStatus {
@@ -6055,12 +6554,15 @@ export type AcpEvent =
       type: "turn_complete"
       session_id: string
       stop_reason: string
+      origin?: "agent_initiated" | "agent_initiated_superseded"
     }
   | {
       // Synthetic notification-only event (chat-channel "user message" push).
       // The frontend reducer has no case for it — it is consumed backend-side.
       type: "user_prompt_sent"
       text_preview: string
+      /** Present only on a prompt an extension sent through the host API. */
+      origin?: Origin
     }
   | {
       type: "session_started"
@@ -6127,6 +6629,13 @@ export type AcpEvent =
       supported: boolean
     }
   | {
+      /** The usage-limits report this session's own login draws on (its
+       *  passive binding). The composer shows that report's limits instead
+       *  of the agent's configured account's. Sent once, when there is one. */
+      type: "usage_limits_report"
+      report_id: string
+    }
+  | {
       /** Whether the agent offers `_session/rewind`, behind a sent message's
        *  "edit and resend" (claude-agent-acp 0.112.0, codex-acp 2.12.0). */
       type: "rewind_supported"
@@ -6191,6 +6700,10 @@ export type AcpEvent =
       attempt?: number
       max_retries?: number
       retry_delay_ms?: number
+      // `message` also streamed as reply text, which the reducers cut out of
+      // the live message (Antigravity, before codeg asks it to continue past
+      // a transient failure — same rule as `SessionFailureRecord.echoed_in_reply`).
+      echoed_in_reply?: boolean
     }
   | {
       // JetBrains AIR typed session failure upsert
@@ -6394,7 +6907,12 @@ export type AcpEvent =
       type: "user_message"
       message_id: string
       blocks: UserMessageBlock[]
+      /** Present only on a prompt an extension sent through the host API;
+       *  absent means "not an extension". */
+      origin?: Origin
     }
+  /** An extension rewrote that prompt: its copy shows `display` instead. */
+  | PromptRewrittenEvent
   /**
    * The user submitted a live-feedback note while the agent is mid-turn (the
    * `check_user_feedback` steering path). Broadcast so every client viewing
@@ -6414,6 +6932,7 @@ export type AcpEvent =
       ids: string[]
       delivered_at: string
     }
+  | { type: "feedback_failed"; id: string; message: string }
   /**
    * An agent called `ask_user_question`: a blocking multiple-choice prompt the
    * user must answer. Broadcast so every client renders the interactive card
@@ -6630,7 +7149,7 @@ export interface ActiveDelegationState {
 }
 
 /** Lifecycle of a live-feedback note (mirror of Rust `FeedbackStatus`). */
-export type FeedbackStatus = "pending" | "delivered"
+export type FeedbackStatus = "pending" | "sent" | "delivered" | "failed"
 
 /**
  * A user-submitted live-feedback ("steering") note (mirror of Rust
@@ -6642,6 +7161,7 @@ export interface FeedbackItem {
   text: string
   created_at: string
   status: FeedbackStatus
+  delivery_error?: string | null
   delivered_at?: string | null
   /** What the user actually sent, when the note carried more than plain text
    *  (image attachments). Absent for a text-only note — every pull-channel one,
@@ -6652,6 +7172,97 @@ export interface FeedbackItem {
    *  words about an image. Backend-projected by `user_blocks_from_prompt`
    *  after hydration, the same shape `user_message` broadcasts. */
   blocks?: UserMessageBlock[] | null
+  /** Set when an extension rewrote the note before it went out (extensions
+   *  plan §7.3): `text`/`blocks` are then the approved copy. Absent for every
+   *  note no extension rewrote. */
+  rewrite?: FeedbackRewrite | null
+}
+
+/** How an extension rewrote a feedback note (Rust `FeedbackRewrite`). The
+ *  person's own text rides the note: a note has no stored original to ask
+ *  `acp_get_prompt_original` for. */
+export interface FeedbackRewrite {
+  send_id: string
+  /** The rewriting extension instances, in chain order. */
+  extensions: InstanceId[]
+  /** What the person wrote. */
+  original: string
+}
+
+/** An opaque one-time prompt admission handle (Rust `PromptHandle`). Only the
+ *  backend mints one; send it back as `acp_prompt`'s `promptHandle`. */
+export type PromptHandle = string
+
+/** The visible copy of an admitted prompt (Rust `PromptDisplayCopy`). */
+export interface PromptDisplayCopy {
+  text: string
+  blocks: UserMessageBlock[]
+}
+
+/** A prompt or note that was admitted but not consumed (Rust
+ *  `PromptReroute`). `handle: null`: nothing was admitted — resend the
+ *  caller's own draft, as before extensions. */
+export interface PromptReroute {
+  handle: PromptHandle | null
+  display: PromptDisplayCopy
+}
+
+/** An extension refused a prompt (Rust `PromptDenial`). Nothing changed. */
+export interface PromptDenial {
+  reason: string
+  /** The refusing extension's instance id. */
+  extension?: InstanceId | null
+  /** What the person wrote, for the composer to take back (CCR X3-3): only
+   *  for a send by a held prompt's handle, whose queue row showed the
+   *  approved display copy. Absent for every other refusal. */
+  original?: PromptDisplayCopy | null
+  /** Not refused but stopped: the connection was cancelled while the
+   *  extensions admitted the send (plan §7.1, §7.3). Nothing went out; the
+   *  draft goes back without a refusal notice. Absent for every refusal. */
+  cancelled?: boolean
+}
+
+/** What `acp_prompt` answers (Rust `PromptSendOutcome`). With the
+ *  "Experimental: Extensions" switch off only `admitted` occurs. */
+export type PromptSendOutcome =
+  | { kind: "admitted"; conversationId: number | null }
+  | ({ kind: "rerouted" } & PromptReroute)
+  | ({ kind: "denied" } & PromptDenial)
+
+/** What `submit_session_feedback` answers (Rust `FeedbackSubmitOutcome`).
+ *  `rerouted` stands for every case that used to fail with `NoActiveTurn`. */
+export type FeedbackSubmitOutcome =
+  | { kind: "submitted"; item: FeedbackItem }
+  | ({ kind: "rerouted" } & PromptReroute)
+  | ({ kind: "denied" } & PromptDenial)
+
+/** What `acp_respond_permission` and `personal_agent_respond_permission`
+ *  answer (Rust `PermissionSettlement`). Only `settled` means the answer took
+ *  effect; `invalidState` keeps the request open (an extension's answer that
+ *  may not settle it — never a person's). */
+export type PermissionSettlement =
+  | { kind: "settled" }
+  | { kind: "invalidState"; reason: string }
+  | { kind: "notFound" }
+
+/** `prompt_rewritten` on the connection event stream (an `AcpEvent`): an
+ *  extension rewrote a prompt; the optimistic copy with `message_id` shows
+ *  `display` instead. Live only — a reloaded history finds the rewrite by the
+ *  turn's `send_id`. */
+export interface PromptRewrittenEvent {
+  type: "prompt_rewritten"
+  message_id: string
+  display: PromptDisplayCopy
+  send_id: string
+  extensions: InstanceId[]
+}
+
+/** What `acp_get_prompt_original` answers for a rewritten prompt (Rust
+ *  `PromptOriginal`): the text the user sent and the extensions that rewrote
+ *  it, in chain order. */
+export interface PromptOriginal {
+  original: string
+  extensions: InstanceId[]
 }
 
 /** Snapshot of the most recent ACP runtime error. */
@@ -6911,6 +7522,8 @@ export interface LiveSessionSnapshot {
   fork_supported: boolean
   /** See the `rewind_supported` event. Omitted when false. */
   rewind_supported?: boolean
+  /** See the `usage_limits_report` event. Omitted when there is none. */
+  usage_report_id?: string | null
   available_commands: AvailableCommandInfo[]
   selectors_ready: boolean
   /** The composer's pending mode pick (see the `composer_mode_changed`
@@ -6949,6 +7562,9 @@ export interface ConnectionInfo {
   id: string
   agent_type: AgentType
   status: ConnectionStatus
+  connection_features_rev?: string | null
+  delegation_enabled?: boolean
+  delegation_tools_supported?: boolean
 }
 
 // Live connection bound to a conversation, returned by
@@ -7014,6 +7630,8 @@ export interface AcpAgentInfo {
   sort_order: number
   installed_version: string | null
   env: Record<string, string>
+  /** The effective host/agent setting, supplied only for WorkBuddy. */
+  workbuddy_no_auto_launch?: boolean
   /**
    * The RESOLVED `CODEG_ACP_HOST_TOOLS` verdict: whether the next launch hands
    * the `fs/*` + `terminal/*` channels — and, with them, codeg-mcp's delegation
@@ -7063,6 +7681,12 @@ export interface AcpAgentInfo {
    *  `data:image/…;base64,…` URL. Always null for built-ins, which ship
    *  hand-drawn marks in `agent-icon.tsx`. */
   icon_url: string | null
+  /**
+   * The extension instance contributing this agent (`acme.board`, or
+   * `dev:acme.board` for a development link); absent for every other agent.
+   * Such an agent's `distribution_type` is `"extension"`.
+   */
+  extension?: InstanceId
 }
 
 /** Parsed sandbox / approval keys from ~/.codex/config.toml. Serialized
@@ -8041,6 +8665,34 @@ export interface GeneratedCommitMessage {
   agent_type: AgentType
   /** The settings the run used want the message committed right away. */
   auto_commit: boolean
+}
+
+/** How a task's pull request title and description are written
+ *  (`work_task::pr_text` on the backend): globally, or for one project
+ *  folder, whose own settings replace the global ones whole. */
+export interface PrTextSettings {
+  /** The agent that writes them, with every option it offers picked. `null`
+   *  follows the agent the task ran with. */
+  agent: AssistantAgentConfig | null
+  /** Standing instructions, e.g. "write in Chinese". */
+  instructions: string
+  /** Read the latest comments of the issues the task came from. */
+  include_issue_comments: boolean
+  /** Write one as a delivery dialog opens with an empty description. */
+  auto_generate: boolean
+}
+
+/** Something the generation's context could not include in full. */
+export type PrTextNote =
+  | "commentsUnavailable"
+  | "diffTrimmed"
+  | "contextTrimmed"
+
+export interface GeneratedPrText {
+  title: string
+  body: string
+  agent_type: AgentType
+  notes: PrTextNote[]
 }
 
 export interface GitRemote {
@@ -9501,13 +10153,17 @@ export interface GroupChatRoom {
   members: GroupMemberSpec[]
   folderId?: number | null
   workspacePath?: string | null
+  bindingRev: string
   collabDir: string
   wikiLocation?: GroupChatWikiLocation
+  wikiWorkspacePath?: string | null
   collabRules?: string | null
   maxRounds: number
   singleExecPolicy: SingleExecPolicy
+  blindDefault?: boolean
   workbuddyTeamId?: string | null
   conversationId?: number | null
+  deleting?: boolean
   createdAt: string
   updatedAt: string
 }
@@ -9524,6 +10180,210 @@ export interface GroupChatBinding {
 export interface GroupChatPromptContext {
   roomId: string
   taskContent: string
+  expectedBindingRev?: string
+  mentionMemberIds?: string[]
+}
+
+export interface GroupChatFolderTarget {
+  folderId?: number
+  path?: string
+}
+
+export interface GroupChatRebindFolderRequest {
+  roomId: string
+  requestId: string
+  expectedBindingRev: string
+  target: GroupChatFolderTarget
+}
+
+export interface GroupChatRebindFolderResponse {
+  operationId: string
+  bindingRev: string
+  stateRev: string
+  status: "committed" | "projected"
+  room: GroupChatRoom
+}
+
+export interface GroupChatRunControlRequest {
+  roomId: string
+  runId: string
+  generation: string
+  requestId: string
+}
+
+export interface GroupChatRunSnapshot {
+  runId: string
+  generation: string
+  stateRev: string
+  state: "active" | "collecting" | "stopping" | "completed" | "stopped"
+  remainingCount: number
+}
+
+export interface GroupChatControlState extends GroupChatRunSnapshot {
+  blindState: "off" | "private" | "published" | "void"
+  blindDeadlineAt?: string | null
+  blindCompleted: number
+  blindTotal: number
+  deliveries?: GroupChatDeliveryReceipt[]
+}
+
+export interface GroupChatSendRequest {
+  roomId: string
+  clientMessageId: string
+  text: string
+  mentionMemberIds?: string[]
+  blind?: boolean
+  expectedBindingRev: string
+}
+
+export interface GroupChatContinueRoundRequest extends GroupChatSendRequest {
+  previousRunId: string
+  expectedStateRev: string
+}
+
+export interface GroupChatMentionPolicy {
+  allowMemberMentions: boolean
+  maxMentionsPerPost: number
+  maxMentionHops: number
+  maxMemberTriggersPerRound: number
+  maxMemberTriggersPerRun: number
+}
+
+export interface GroupChatMentionPolicySnapshot {
+  stateRev: string
+  mentionPolicyRev: string
+  mentionEnableAfterSeq: string
+  policy: GroupChatMentionPolicy
+}
+
+export interface GroupChatSetMentionPolicyRequest extends Partial<GroupChatMentionPolicy> {
+  roomId: string
+  expectedMentionPolicyRev: string
+  allowMemberMentions: boolean
+}
+
+export interface GroupChatMentionRejection {
+  targetMemberId?: string | null
+  code: string
+  httpStatus: number
+}
+
+export interface GroupChatMentionRelay {
+  sourceMessageId: string
+  sourceSeq: string
+  sourceMemberId: string
+  sourceMemberName: string
+  hopDepth: number
+  maxHops: number
+}
+
+export interface GroupChatDeliveryReceipt {
+  receiptId: string
+  runId: string
+  targetMemberId: string
+  requestId: string
+  status:
+    | "queued"
+    | "reserved"
+    | "sending"
+    | "running"
+    | "completed"
+    | "not_sent"
+    | "rejected"
+    | "delivery_unknown"
+    | "canceled"
+    | "failed"
+    | "canceled_policy"
+    | "rejected_budget"
+  reasonCode?: string | null
+  turnKey?: string | null
+  bindingRev: string
+  sessionEpoch?: string | null
+  contextFromSeq?: string | null
+  contextThroughSeq?: string | null
+  triggerSeq?: string | null
+  mentionSourceMessageId?: string
+  mentionFreeSummary?: boolean
+  connectionId?: string | null
+  blockingPrompts?: Partial<
+    Pick<
+      LiveSessionSnapshot,
+      "pending_permission" | "pending_question" | "pending_plan_approval"
+    >
+  > | null
+}
+
+export interface GroupChatSendResult {
+  messageId: string
+  seq: string
+  runId: string
+  generation: string
+  stateRev: string
+  deliveries: GroupChatDeliveryReceipt[]
+}
+
+export interface GroupChatMessage {
+  messageId: string
+  /** Member-authored MCP post; the turn's final projection has no postId. */
+  postId?: string | null
+  mentionRelay?: GroupChatMentionRelay
+  mentionRejections?: GroupChatMentionRejection[]
+  mentionDeliveries?: GroupChatDeliveryReceipt[]
+  roomId: string
+  runId: string
+  roundNo: string
+  seq: string
+  visibility: "public" | "private" | "void"
+  senderKind: "user" | "member" | "system"
+  memberId?: string | null
+  senderSnapshot: { name?: string }
+  agentType?: AgentType | null
+  kind: "chat" | "progress" | "handoff" | "summary"
+  bodyMd: string
+  mentionMemberIds: string[]
+  sourceConversationId?: number | null
+  sourceTurnKey?: string | null
+  replyToSeq?: string | null
+  clientMessageId?: string | null
+  createdAt: string
+  publishedAt?: string | null
+}
+
+export interface GroupChatListMessagesRequest {
+  roomId: string
+  afterSeq?: string
+  limit?: number
+  knownStateRev?: string
+}
+
+export interface GroupChatLegacyHistoryRef {
+  conversationId: number
+  externalId?: string | null
+  messageCount: number | null
+}
+
+export interface GroupChatMessagePage {
+  items: GroupChatMessage[]
+  nextAfterSeq: string
+  hasMore: boolean
+  lastPublicSeq: string
+  stateRev: string
+  bindingRev: string
+  mentionPolicy?: GroupChatMentionPolicySnapshot
+  memberMentionsAvailable?: boolean
+  controlState: GroupChatControlState | null
+  legacyHistoryRef: GroupChatLegacyHistoryRef | null
+  sharedDirectory?: boolean
+  resetRequired?: boolean
+}
+
+export interface GroupChatPreview {
+  roomId: string
+  runId?: string
+  memberId: string
+  turnKey: string
+  chunkSeq: string
+  bodyMd: string
 }
 
 export interface GroupChatSendReceipt {
@@ -9549,6 +10409,7 @@ export interface CreateGroupChatRoomRequest {
   customWikiDir?: string | null
   collabRules?: string | null
   maxRounds?: number
+  blindDefault?: boolean
   singleExecPolicy?: SingleExecPolicy
   workbuddyTeamId?: string | null
 }
@@ -9556,8 +10417,8 @@ export interface CreateGroupChatRoomRequest {
 export interface UpdateGroupChatRoomRequest {
   title?: string
   maxRounds?: number
+  blindDefault?: boolean
   singleExecPolicy?: SingleExecPolicy
-  conversationId?: number
   lead?: GroupMemberSpec
   members?: GroupMemberSpec[]
   /** Omit or pass null to keep the current rules. An empty string restores defaults. */

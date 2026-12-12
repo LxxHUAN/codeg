@@ -9,6 +9,7 @@ import { useTranslations } from "next-intl"
 import { RefreshCw, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import {
@@ -51,16 +52,20 @@ export function CollabWikiPanel({
   onTab,
   savingRoom,
   onSaveRoom,
+  onOpenProjectFolder,
+  mentionSettings,
 }: {
   onClose: () => void
   room: GroupChatRoom
-  revision: number
+  revision: string | number
   selected: string | null
   onSelect: (path: string) => void
   tab: string
   onTab: (tab: string) => void
   savingRoom: boolean
   onSaveRoom: (request: UpdateGroupChatRoomRequest) => Promise<boolean>
+  onOpenProjectFolder?: () => void
+  mentionSettings?: React.ReactNode
 }) {
   const t = useTranslations()
   const [refresh, setRefresh] = useState(0)
@@ -359,6 +364,34 @@ export function CollabWikiPanel({
           </form>
         </TabsContent>
         <TabsContent value="rules">
+          {onOpenProjectFolder && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mb-2"
+              disabled={saving}
+              onClick={onOpenProjectFolder}
+            >
+              {t("GroupChat.workspace")}
+            </Button>
+          )}
+          {room.mode === "group" && (
+            <label className="mb-3 flex items-center justify-between gap-2 text-xs">
+              <span>{t("GroupChat.blindModeDefault")}</span>
+              <Switch
+                checked={room.blindDefault ?? false}
+                disabled={saving}
+                onCheckedChange={(blindDefault) =>
+                  void runSettingsAction("rules", async () => {
+                    if (await onSaveRoom({ blindDefault })) {
+                      setNotice({ tab: "rules" })
+                    }
+                  })
+                }
+              />
+            </label>
+          )}
           <form
             className="space-y-2"
             onSubmit={(event) => {
@@ -432,6 +465,9 @@ export function CollabWikiPanel({
               </Button>
             </div>
           </form>
+          {mentionSettings && (
+            <div className="mt-3 border-t pt-2">{mentionSettings}</div>
+          )}
         </TabsContent>
         {notice?.tab === tab &&
           (notice.error ? (

@@ -98,10 +98,18 @@ pub struct AppState {
     pub update_state: crate::update::AppUpdateStateHandle,
     /// Headless `codeg-cli` runs. Built in both runtimes at startup; its
     /// routes are served under `/api` and on the loopback listener.
-    pub cli_runs: Arc<crate::cli_run::CliRunService>,
+    pub cli_runs: Arc<crate::cli_run::service::CliRunService>,
     /// The loopback listener and discovery file the CLIs of this machine
     /// come in by, and the setting that turns them on and off.
-    pub cli_access: Arc<crate::cli_run::CliAccess>,
+    pub cli_access: Arc<crate::cli_run::listener::CliAccess>,
+    /// "Experimental: Extensions", live: read from the database once at
+    /// startup, moved by `set_experimental_feature`. The extension host
+    /// keeps a clone of the same switch.
+    pub extensions_switch: crate::commands::experimental::ExtensionsSwitch,
+    /// The extension system of this process (`crate::extensions`): built at
+    /// startup with `extensions_switch`, dormant while it is off. On the
+    /// desktop the same host is also `manage`d as `Arc<ExtensionHost>`.
+    pub extensions: Arc<crate::extensions::ExtensionHost>,
 }
 
 pub fn default_system_op_lock() -> Arc<tokio::sync::Mutex<()>> {
@@ -135,6 +143,7 @@ pub fn build_delegation_stack(
     connection_manager: &ConnectionManager,
     db_conn: sea_orm::DatabaseConnection,
     data_dir: PathBuf,
+    database_owner: Option<&crate::db::DatabaseOwner>,
 ) -> (
     Arc<DelegationBroker>,
     Arc<TokenRegistry>,
@@ -154,6 +163,7 @@ pub fn build_delegation_stack(
         ConnectionManagerEventEmitter, DelegationEventEmitter,
     };
     use crate::acp::delegation::listener::default_socket_path;
+    use crate::acp::delegation::ledger::DelegationLedger;
     use crate::acp::delegation::live_reply::{
         ChildLiveReplyLookup, ConnectionManagerLiveReplyLookup,
     };
@@ -161,11 +171,17 @@ pub fn build_delegation_stack(
     use crate::acp::delegation::spawner::ConnectionSpawner;
     use crate::acp::manager::ConnectionManagerSpawner;
 
+    connection_manager.install_runtime_context(db_conn.clone(), data_dir.clone());
     let cm_arc = Arc::new(connection_manager.clone_ref());
     let db_arc = Arc::new(AppDatabase {
         conn: db_conn.clone(),
     });
     let assistants_dir = data_dir.clone();
+    let ledger = DelegationLedger::new(db_conn.clone(), data_dir.clone());
+    let ledger = match database_owner {
+        Some(owner) => ledger.with_database_owner(owner),
+        None => ledger,
+    };
     let spawner = Arc::new(ConnectionManagerSpawner {
         manager: cm_arc.clone(),
         db: db_arc.clone(),
@@ -177,7 +193,7 @@ pub fn build_delegation_stack(
         db: db_arc.clone(),
     })
         as Arc<dyn crate::acp::connection::AgentAvailabilityLookup>;
-    let assistants = Arc::new(crate::acp::delegation::assistants::DbAssistantLookup {
+    let assistants = Arc::new(crate::personal_agent::assistant_lookup::DbAssistantLookup {
         db: db_arc.clone(),
         data_dir: assistants_dir,
     }) as Arc<dyn crate::acp::delegation::assistants::AssistantLookup>;
@@ -192,6 +208,7 @@ pub fn build_delegation_stack(
         as Arc<dyn DelegationEventEmitter>;
     let broker = Arc::new(
         DelegationBroker::with_writers(spawner, depth_lookup, meta_writer, event_emitter)
+            .with_ledger(ledger)
             .with_status_lookup(status_lookup)
             .with_live_reply_lookup(live_reply_lookup)
             .with_assistants(assistants),
@@ -247,13 +264,31 @@ impl AppState {
         use crate::acp::{EventBusMetrics, InternalEventBus};
         use crate::web::event_bridge::WebEventBroadcaster;
 
-        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let broadcaster =
+            Arc::new(WebEventBroadcaster::new().with_conversation_database(db.conn.clone()));
         let metrics = Arc::new(EventBusMetrics::default());
         let acp_event_bus = Arc::new(InternalEventBus::new(metrics));
         let emitter = EventEmitter::web_only(broadcaster.clone(), acp_event_bus.clone());
 
         let connection_manager = default_connection_manager();
-        let cli_runs = crate::cli_run::CliRunService::new(
+        let terminal_manager = default_terminal_manager();
+        let chat_channel_manager = default_chat_channel_manager();
+        // Off, as in a database nobody turned it on in; a test turns it on
+        // with `state.extensions_switch.set(true)` (the host follows it).
+        let extensions_switch = crate::commands::experimental::ExtensionsSwitch::default();
+        let extensions = crate::extensions::ExtensionHost::new(
+            crate::extensions::HostServices::new(
+                &db,
+                emitter.clone(),
+                acp_event_bus.clone(),
+                &connection_manager,
+                &chat_channel_manager,
+                &terminal_manager,
+                data_dir.clone(),
+            ),
+            extensions_switch.clone(),
+        );
+        let cli_runs = crate::cli_run::service::CliRunService::new(
             &db,
             &connection_manager,
             emitter.clone(),
@@ -261,7 +296,7 @@ impl AppState {
             data_dir.clone(),
             crate::cli_run::wire::RuntimeKind::Server,
         );
-        let cli_access = crate::cli_run::CliAccess::new(cli_runs.clone(), data_dir.clone());
+        let cli_access = crate::cli_run::listener::CliAccess::new(cli_runs.clone(), data_dir.clone());
         let (
             delegation_broker,
             delegation_tokens,
@@ -272,18 +307,19 @@ impl AppState {
             chat_authoring_config,
             browser_tools_config,
             computer_tools_config,
-        ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone());
+        ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone(), None);
+        delegation_broker.install_room_event_emitter(emitter.clone());
 
         Self {
             db,
             connection_manager,
-            terminal_manager: default_terminal_manager(),
+            terminal_manager,
             event_broadcaster: broadcaster,
             acp_event_bus,
             emitter,
             data_dir,
             web_server_state: crate::web::WebServerState::new(),
-            chat_channel_manager: default_chat_channel_manager(),
+            chat_channel_manager,
             workspace_transfer: Arc::new(
                 crate::workspace_transfer::WorkspaceTransferManager::new_for_tests(
                     std::time::Duration::from_secs(60),
@@ -304,6 +340,24 @@ impl AppState {
             update_state: default_update_state(),
             cli_runs,
             cli_access,
+            extensions_switch,
+            extensions,
         }
     }
+}
+use crate::group_chat::room_run::{RoomContext, GroupChatRuntime};
+impl From<&AppState> for GroupChatRuntime {
+    fn from(state: &AppState) -> Self {
+        Self {
+            conn: state.db.conn.clone(),
+            emitter: state.emitter.clone(),
+            manager: state.connection_manager.clone_ref(),
+            data_dir: state.data_dir.clone(),
+            web: false,
+        }
+    }
+}
+
+impl RoomContext for AppState {
+    fn room_runtime(&self) -> GroupChatRuntime { self.into() }
 }

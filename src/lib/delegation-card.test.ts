@@ -3,6 +3,9 @@ import { describe, expect, it, vi } from "vitest"
 import { ALL_AGENT_TYPES } from "@/lib/types"
 import {
   coerceAssistantId,
+  delegationAdmissionReason,
+  handoffSources,
+  selectDelegationHandoffTurn,
   isAffirmedResume,
   isCodeModeDelegationCall,
   isCodeModeDelegationInput,
@@ -13,6 +16,174 @@ import {
   parseToolOutput,
   resolveDelegationStatus,
 } from "./delegation-card"
+import type { DbConversationDetail, MessageTurn } from "./types"
+
+describe("delegation handoff", () => {
+  const anchor = {
+    conversation_id: 5,
+    turn_key: "conn:turn:0",
+    task_id: "task-a",
+    tool_use_id: "delegate-a",
+  }
+  const prompt = (id: string): MessageTurn => ({
+    id,
+    role: "user",
+    timestamp: "",
+    blocks: [{ type: "text", text: id }],
+  })
+  const tool = (id: string, name: string, callId: string): MessageTurn => ({
+    id,
+    role: "assistant",
+    timestamp: "",
+    blocks: [
+      {
+        type: "tool_use",
+        tool_name: name,
+        tool_use_id: callId,
+        input_preview: null,
+      },
+      {
+        type: "tool_result",
+        tool_use_id: callId,
+        output_preview: '{"task_id":"task-a"}',
+        is_error: false,
+      },
+    ],
+  })
+  const detail = {
+    summary: { id: 5 },
+    turns: [
+      prompt("before"),
+      prompt("source"),
+      tool("call", "delegate_to_agent", "delegate-a"),
+      prompt("later"),
+      tool("check", "get_delegation_status", "status-b"),
+    ],
+  } as DbConversationDetail
+  it("opens the exact original round after a restart and excludes later status checks", () => {
+    expect(
+      handoffSources({
+        marker: "segment_start",
+        handoff_sources: [anchor, { conversation_id: 6 }],
+      })
+    ).toEqual([anchor])
+    for (const tool_use_id of ["delegate-a", null])
+      expect(
+        selectDelegationHandoffTurn(detail, {
+          ...anchor,
+          tool_use_id,
+        })?.turns.map((t) => t.id)
+      ).toEqual(["source", "call"])
+    expect(
+      selectDelegationHandoffTurn(detail, { ...anchor, conversation_id: 6 })
+    ).toBeNull()
+    expect(
+      selectDelegationHandoffTurn(
+        {
+          ...detail,
+          turns: [
+            ...detail.turns,
+            prompt("ambiguous"),
+            tool("again", "delegate_to_agent", "delegate-a"),
+          ],
+        },
+        anchor
+      )
+    ).toBeNull()
+  })
+  it("prefers the saved turn key when two rounds return the same task id", () => {
+    const delegation = (id: string, turnKey: string): MessageTurn => {
+      const turn = tool(id, "delegate_to_agent", id)
+      const call = turn.blocks[0]
+      if (call.type === "tool_use")
+        call.meta = { "codeg.delegation.turnKey": turnKey }
+      return turn
+    }
+    const repeated = {
+      ...detail,
+      turns: [
+        prompt("original"),
+        delegation("first-call", "conn:turn:0"),
+        prompt("replay"),
+        delegation("second-call", "conn:turn:1"),
+      ],
+    }
+    expect(
+      selectDelegationHandoffTurn(repeated, {
+        ...anchor,
+        tool_use_id: null,
+      })?.turns.map((turn) => turn.id)
+    ).toEqual(["original", "first-call"])
+    expect(
+      selectDelegationHandoffTurn(repeated, {
+        ...anchor,
+        turn_key: "conn:turn:1",
+        tool_use_id: "first-call",
+      })?.turns.map((turn) => turn.id)
+    ).toEqual(["replay", "second-call"])
+  })
+  it.each(["structured", "text"])(
+    "finds the original follow-up round in a %s-only replay transcript",
+    (encoding) => {
+      const result = (id: string, turnKey: string): MessageTurn => {
+        const turn = tool(id, "continue_delegation", id)
+        const block = turn.blocks[1]
+        if (block.type === "tool_result") {
+          block.output_preview =
+            encoding === "structured"
+              ? JSON.stringify({
+                  result: {
+                    structuredContent: { task_id: "task-a", turnKey },
+                  },
+                })
+              : `task_id=task-a turnKey=${turnKey}\nReady`
+        }
+        return turn
+      }
+      const replay = {
+        ...detail,
+        turns: [
+          prompt("source"),
+          result("first", "conn:turn:0"),
+          prompt("replay"),
+          result("second", "conn:turn:1"),
+        ],
+      }
+      expect(
+        selectDelegationHandoffTurn(replay, {
+          ...anchor,
+          tool_use_id: null,
+        })?.turns.map((turn) => turn.id)
+      ).toEqual(["source", "first"])
+      expect(
+        selectDelegationHandoffTurn(
+          { ...replay, turns: replay.turns.slice(2) },
+          { ...anchor, tool_use_id: null }
+        )
+      ).toBeNull()
+    }
+  )
+  it("uses a structured dispatch or rejection reason without reading prose as policy", () => {
+    expect(
+      delegationAdmissionReason({
+        "codeg.delegation.admission": {
+          dispatch: { reason: "sandbox_not_enforced_fail_closed" },
+        },
+      })
+    ).toBe("sandbox_not_enforced_fail_closed")
+    expect(
+      delegationAdmissionReason({
+        "codeg.delegation.admission": {
+          error: {
+            code: "parent_at_capacity",
+            data: { reason: "same_agent_already_running" },
+          },
+        },
+      })
+    ).toBe("same_agent_already_running")
+    expect(delegationAdmissionReason({}, "unrelated")).toBeNull()
+  })
+})
 
 describe("parseInput wrapper peeling", () => {
   it("reads top-level delegation args", () => {

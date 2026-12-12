@@ -1,5 +1,118 @@
 {
+  "DelegationMonitor": {
+    "title": "委托活动",
+    "groupBy": "分组方式",
+    "byProject": "按项目",
+    "byAgent": "按智能体",
+    "filterStatus": "按状态筛选",
+    "allStatuses": "全部状态",
+    "running": "进行中",
+    "queued": "排队中",
+    "waiting_lock": "等待工作区锁",
+    "blocked_approval": "等待审批",
+    "failed_retryable": "失败待重试",
+    "completed": "已完成",
+    "failed": "失败",
+    "canceled": "已取消",
+    "delegation": "委托",
+    "followup": "续聊或重试",
+    "todo_dispatch": "待办派发",
+    "conversationSlots": "会话 #{id} · 已用 {used} / {limit} 个并发槽",
+    "unassigned": "无项目",
+    "unknownAgent": "未知智能体",
+    "loading": "正在加载任务…",
+    "empty": "当前没有符合条件的任务。",
+    "loadError": "无法加载委托活动。",
+    "retry": "重试",
+    "degradation": "降级原因 · {reason}",
+    "error": "失败原因 · {reason}",
+    "openSourceTurn": "跳转到源回合",
+    "openSource": "打开源会话",
+    "openResult": "打开结果会话",
+    "previous": "上一页",
+    "next": "下一页",
+    "parallelDisabled": "并行派发已关闭",
+    "parallelLimitOne": "并发上限设为 1",
+    "sandboxRequired": "无法确认只读隔离",
+    "workspaceLocked": "工作区正被其他任务锁定",
+    "deliveryUnknown": "未能确认派发是否送达",
+    "locateTurn": "源回合 {turnKey}"
+  },
+  "DelegationParallel": {
+    "reason": {
+      "parallel_rollout_disabled": "保守串行已启用。",
+      "max_parallel_is_one": "并发上限为 1。",
+      "sandbox_not_enforced_fail_closed": "当前 Agent 无法强制只读，需要独占工作区。",
+      "same_agent_already_running": "同一 Agent 已有任务运行。",
+      "parent_at_capacity": "父对话已达到并发上限。",
+      "workspace_lease_conflict": "另一个任务正占用工作区。",
+      "session_busy": "会话正在使用中。"
+    },
+    "title": "并行委派",
+    "defaults": "所有对话和房间的委派默认值",
+    "mode": "执行模式",
+    "auto": "自动",
+    "serial": "串行",
+    "parallel": "并行",
+    "limit": "并发上限",
+    "sameAgent": "允许同一 Agent 派生",
+    "conservative": "恢复保守串行",
+    "disabled": "协作设置中的委派已关闭。",
+    "unsupported": "当前服务端使用保守串行。",
+    "single": "任务串行执行，每次输出一路结果。",
+    "multi": "独立任务可以同时输出多路结果。",
+    "waitHint": "可等待当前任务结束，或切换至隔离工作区。Git 项目可在分支菜单选择「新建工作树」。",
+    "isolatedWorktree": "在独立 worktree 并行",
+    "cloneOrQueueHint": "请使用单独克隆的仓库，或排队等待当前任务释放仓库。",
+    "sharedWikiWaitHint": "请等待占用共享 Wiki 的任务结束后再试。",
+    "retryAfterReleaseHint": "请等待当前任务结束后再试。",
+    "wait": "等待",
+    "chooseWorkspace": "选择工作区",
+    "reconnect": "委派工具已变更",
+    "idleReconnect": "会话和后台任务空闲后，重连即可应用当前工具设置。",
+    "roomReconnect": "下轮发言时重连",
+    "handoff": "委派交接",
+    "openTurn": "打开源回合 · {task}",
+    "missingTurn": "无法在此对话中精确定位源回合。"
+  },
   "Todo": {
+    "addMessage": "加入 TODO",
+    "messageAdded": "已加入 TODO",
+    "policyRelease": "启用新版 TODO 追踪",
+    "suggestions": "TODO 建议",
+    "suggestionPending": "建议 · 未采纳",
+    "suggestionAdopted": "建议 · 已采纳",
+    "suggestionDismissed": "建议 · 已忽略",
+    "suggestionAdopt": "采纳",
+    "suggestionDismiss": "忽略",
+    "unassigned": "待归属",
+    "unassignedReminder": "超过 24 小时未归属（{count} 项）",
+    "selectVisibleGoals": "选择可见目标",
+    "assignGoals": "批量归属（{count} 项）",
+    "assignedGoals": "已归属 {count} 项",
+    "selectGoal": "选择 {title}",
+    "omittedContextItems": "本轮上下文省略了 {count} 项",
+    "continueConversation": "回原关联会话续改",
+    "targetConversation": "原关联会话",
+    "changeDescription": "变更说明",
+    "dispatchSnapshot": "以下目标信息将作为本次派发的快照。",
+    "goalVersion": "目标版本",
+    "goalReopened": "已重新打开目标",
+    "dispatchRequestConflict": "本次派发请求与之前提交的请求冲突。",
+    "dispatchRetryHint": "当前无法确认派发结果。可重试同一请求，核实结果。",
+    "reviewLatestGoal": "查看最新目标",
+    "reopenOnly": "仅重开",
+    "retryDispatch": "重试派发",
+    "reopenAndDispatch": "重新打开并派发修改",
+    "dispatchPending": "待投递",
+    "dispatchSending": "投递中",
+    "dispatchSent": "已投递",
+    "dispatchFailed": "派发失败",
+    "dispatchUnknown": "投递结果未知",
+    "openDispatchDestination": "打开去向",
+    "refreshDispatchReceipt": "刷新回执",
+    "noDispatches": "暂无派发记录",
+    "dispatchHistory": "派发记录",
     "goalWriteConflict": "目标已更新，请查看最新版本后再保存。",
     "unsavedChecklist": "未保存的清单改动",
     "turnSyncTimeout": "上一轮 TODO 仍在保存，本轮消息已省略 TODO 上下文。",
@@ -7,7 +120,7 @@
     "markdownSyncFailed": "目标已保存，Markdown 同步失败。",
     "paused": "已暂停",
     "pending": "待审阅",
-    "reviewed": "已审阅或已撤销",
+    "reviewed": "已审阅",
     "approve": "标记为已审阅",
     "lockAffected": "锁定受影响字段",
     "focus": "本周焦点",
@@ -22,7 +135,39 @@
     "activity": "目标活动",
     "closeDetail": "关闭详情",
     "lockHint": "锁定后，智能体无法修改这些字段，你仍可手动编辑。",
-    "triage": "审阅收件箱",
+    "triage": "变更审阅",
+    "reviewHistory": "历史回执",
+    "reviewHistoricalMissing": "历史未记录",
+    "reviewTitle": "目标标题",
+    "reviewGoal": "目标",
+    "reviewRisk": "风险",
+    "reviewState": "审阅状态",
+    "reviewBefore": "变更前",
+    "reviewAfter": "变更后",
+    "reviewSplitCount": "拆分小目标（{count} 次）",
+    "reviewLockedPreview": "锁定字段原拟内容",
+    "reviewRawOperations": "常规进度与原始操作",
+    "reviewOpenSource": "打开来源回合",
+    "reviewRedispatch": "修改后重新派发",
+    "reviewSelectEvent": "选择变更「{title}」",
+    "reviewSelectPage": "选择当前显示的变更",
+    "reviewMarkSelected": "将所选标为已审阅（{count}）",
+    "reviewMarkPage": "将本页标为已审阅（{count}）",
+    "reviewSkipped": "未能更新 {count} 条变更的审阅状态",
+    "reviewDismissed": "已忽略",
+    "reviewEmpty": "没有符合筛选条件的变更",
+    "reviewTombstone": "已删目标快照",
+    "reviewViewTombstone": "查看快照 · {title}",
+    "reviewExpired": "快照已过期",
+    "reviewSnapshotMissing": "快照不可用",
+    "reviewDeletedAt": "删除于 {time}",
+    "reviewProjectUnknown": "未记录项目",
+    "reviewRiskCompleted": "完成或重开",
+    "reviewRiskSwitched": "切换主目标",
+    "reviewRiskProject": "疑似归错项目",
+    "reviewRiskLocked": "锁定字段已跳过",
+    "reviewRiskConflict": "版本冲突或上下文省略",
+    "reviewLoading": "正在读取快照…",
     "pinned": "已置顶",
     "list": "列表",
     "board": "看板",
@@ -58,6 +203,8 @@
     "sessionReverted": "已撤销",
     "sessionSkippedLocked": "已跳过受保护字段：{fields}",
     "sessionUndoTurn": "撤销本轮变更",
+    "sessionUndoConflict": "目标已变更或仍在使用，无法撤销此回合。",
+    "sessionUndoLegacyConflict": "这个回合没有保存目标版本，无法安全撤销。",
     "sessionRebindGoal": "改绑目标",
     "sessionRelationContinue": "继续当前目标",
     "sessionRelationSplit": "拆分小目标",
@@ -118,6 +265,7 @@
     "sync": "本地 .md 同步",
     "chooseFolder": "选择文件夹",
     "syncNow": "立即落盘",
+    "reimportMarkdown": "重新导入 Markdown 到此目标",
     "syncPath": "Markdown 路径",
     "lastSynced": "上次同步",
     "create": "创建",
@@ -985,6 +1133,8 @@
     "generalConfigDescriptionClaude": "快捷配置 API URL、API Key 与 Claude 模型，与原生 JSON 配置同步。",
     "generalConfigDescriptionDefault": "配置 API URL、API Key、Model，并管理原生 JSON 配置。",
     "multiAgent": {
+      "followupTools": "委派后续工具",
+      "followupToolsHint": "允许 Agent 继续已完成的工作，或重试符合条件的失败任务。",
       "title": "多智能体协同",
       "description": "允许活跃的智能体把子任务委托给其他智能体。",
       "enable": "启用委托",
@@ -1701,7 +1851,23 @@
       "loginHint": "没有 API Key？在终端运行 “codebuddy” 用腾讯云账号登录。"
     },
     "workbuddy": {
-      "loginHint": "请使用与 Codeg 相同的 Windows 用户登录 WorkBuddy。首次调用时，Codeg 会按需启动 WorkBuddy。"
+      "desktopAccountTitle": "复用 WorkBuddy 桌面账号",
+      "desktopAccountDescription": "请使用运行 Codeg 的同一 Windows 用户打开 WorkBuddy 桌面端并保持登录。可用模型来自该 WorkBuddy 账号的模型目录。",
+      "cliTitle": "完全无桌面纯 CLI",
+      "cliDescription": "启用 Codeg 已内置的 CodeBuddy CLI，通过原生 --acp 使用 stdio。CodeBuddy 使用自己的登录方式和模型目录，可用模型可能与 WorkBuddy 不同。",
+      "openCodeBuddySettings": "打开 CodeBuddy 设置",
+      "noAutoLaunch": "禁止自动拉起 WorkBuddy 桌面",
+      "nextConnection": "此设置在下次启动 WorkBuddy 桥进程时生效。",
+      "existingConnections": "下次新连接生效，现有连接可在空闲后重连。",
+      "saveFailed": "保存 WorkBuddy 设置失败。{message}",
+      "desktopRequired": "请启动 WorkBuddy 桌面并登录，然后重试。",
+      "desktopRequiredWeb": "请在运行 Codeg 的主机上，使用运行 Codeg 的同一用户手动启动 WorkBuddy 桌面并登录，然后回到这里重试。",
+      "launchDesktop": "手动启动 WorkBuddy 桌面",
+      "launchRequested": "已请求启动 WorkBuddy 桌面。请登录后重试。",
+      "launchFailed": "启动 WorkBuddy 桌面失败。{message}",
+      "ipcLabel": "WorkBuddy 桌面连接",
+      "ipcReady": "桌面 IPC 已响应。Codeg 会在打开会话时检查账号授权。",
+      "ipcUnavailable": "桌面 IPC 当前不可用。打开会话时，Codeg 可按需启动 WorkBuddy。"
     },
     "minimaxCode": {
       "title": "MiniMax Code 设置",
@@ -2284,6 +2450,59 @@
       "loadFailed": "未能读取设置"
     }
   },
+  "PrTextGeneration": {
+    "generate": "生成拉取请求标题和描述",
+    "generateMr": "生成合并请求标题和描述",
+    "stop": "停止生成（{seconds} 秒）",
+    "unavailable": "暂不可用",
+    "settings": "标题和描述生成设置",
+    "replaceConfirm": "用生成的标题和描述替换你写的内容？",
+    "replace": "替换",
+    "generatedBy": "由 {agent} 撰写",
+    "notes": {
+      "commentsUnavailable": "未能读取 issue 评论",
+      "diffTrimmed": "diff 过长，已截短",
+      "contextTrimmed": "部分评论或轮次因篇幅省略"
+    },
+    "toasts": {
+      "failed": "无法生成标题和描述",
+      "openSettings": "设置"
+    },
+    "errors": {
+      "noChanges": "没有可描述的改动。",
+      "noAgent": "没有可用的智能体，请在生成设置中选择一个。",
+      "emptyAnswer": "智能体的回答里没有标题。",
+      "cancelled": "已停止生成。",
+      "notInReview": "任务已不在待验收状态。",
+      "ranAgain": "打开此对话框后任务又运行了一轮，请关闭后重新打开。",
+      "worktreeGone": "任务的工作树已不存在，无法读取改动。"
+    },
+    "dialog": {
+      "title": "拉取请求文本生成",
+      "description": "任务交付对话框中的生成按钮会让智能体根据任务、来源 issue、各轮往返和代码改动撰写拉取请求的标题和描述。它在独立会话中运行，不会出现在会话列表里；发布前你会先审阅结果。",
+      "scope": "范围",
+      "scopeGlobal": "所有文件夹（全局默认）",
+      "scopeGlobalHint": "没有单独设置的文件夹使用这些全局默认值。",
+      "source": "配置",
+      "sourceGlobal": "全局默认",
+      "sourceCustom": "自定义",
+      "sourceGlobalFollow": "跟随全局设置，全局的修改会自动生效。",
+      "sourceCustomHint": "保存此文件夹自己的设置，不再跟随全局默认。",
+      "pinAgent": "使用指定智能体",
+      "pinAgentHint": "由该智能体按下面的选项撰写所有标题和描述。",
+      "followSessionHint": "关闭时：由执行该任务的智能体以相同选项撰写，否则用文件夹的默认智能体。",
+      "includeIssueComments": "读取 issue 评论",
+      "includeIssueCommentsHint": "对来自 issue 的任务，同时用任务的账号从 forge 读取最新评论。",
+      "autoGenerate": "打开对话框时自动生成",
+      "autoGenerateHint": "会新开拉取请求的交付对话框打开且描述为空时，立即撰写标题和描述。",
+      "instructions": "写作要求",
+      "instructionsHint": "附加到每次请求中，优先于内置规则（例如遵循仓库模板）。",
+      "instructionsPlaceholder": "例如：用中文撰写。标题带上工单号。列出迁移步骤。",
+      "save": "保存",
+      "cancel": "取消",
+      "loadFailed": "无法加载设置"
+    }
+  },
   "MergePage": {
     "title": "解决冲突",
     "invalidFolderId": "无效的 folderId",
@@ -2618,7 +2837,7 @@
       "noActiveSessionHint": "打开或新建一个会话后，这里会显示它的详情、计划和消息导航。",
       "draftTitle": "新会话",
       "draftWaiting": "等待第一条消息",
-      "draftHint": "发送第一条消息后，会话 ID、智能体的计划和消息导航会显示在这里。",
+      "draftHint": "发送第一条消息后，会话 ID、智能体的计划和消息导航会显示在这里，也可以在这里向会话提问。",
       "title": "会话详情",
       "subtitle": "会话元信息与 Token 用量",
       "fieldTitle": "标题",
@@ -2664,8 +2883,10 @@
       "converted": "已转为普通会话",
       "convertFailed": "转为普通会话失败",
       "drawerTitle": "提问会话",
-      "drawerDescription": "从此会话选中内容发起的提问会话",
-      "pendingFirstMessage": "问题正等待智能体就绪后发送，再操作一次将放弃它。"
+      "drawerDescription": "就此会话发起的提问会话",
+      "pendingFirstMessage": "问题正等待智能体就绪后发送，再操作一次将放弃它。",
+      "askThis": "向此会话提问…",
+      "askThisPlaceholder": "向此会话提问…"
     },
     "checkConversations": {
       "title": "核查会话",
@@ -3693,6 +3914,7 @@
           "downloadFailed": "{agent} 下载失败：{message}",
           "sessionLoadResourceNotFound": "{agent} 会话加载失败，可重新加载重试，或开始新会话。",
           "sessionLoadUnavailable": "{agent} 无法恢复此会话，它可能已结束或 agent 已停止。可重新加载重试，或开始新会话。",
+          "sessionLoadBusyCodex": "Codex 会话被占用。请等待当前回合结束，退出仍持有会话的外部 Codex 桌面客户端（ChatGPT.exe 或 codex.exe app-server），再重新加载。等待满 60 秒也可能尚未释放。",
           "sessionLoadBusy": "这个会话正在别处打开。如果是另一个 {agent} 客户端（桌面应用、CLI 或 IDE 扩展）开着它，先在那边关闭它或退出那个客户端，再重新加载；如果刚从它分叉过，约一分钟后重新加载即可。",
           "sessionLoadProviderMismatch": "这个会话是用另一个模型供应商开始的，与 {agent} 现在使用的不同，而 {agent} 只会在原来的供应商上继续会话。请在 {agent} 设置里切回那个供应商后重新加载，或者开始新会话。（{detail}）",
           "sessionArchived": "原会话已在 {agent} 侧归档，可在终端运行 {command} 找回历史后重载，或直接开始新会话。",
@@ -4451,7 +4673,6 @@
         "expand": "展开",
         "currentMessage": "当前消息",
         "scrollToCurrent": "滚动到当前消息（#{ordinal}）",
-        "running": "进行中",
         "total": "共 {count} 条"
       },
       "replyArtifacts": {
@@ -4507,6 +4728,8 @@
         "createWorkTaskNoTitle": "创建待办任务",
         "resumeDelegation": "恢复任务 {task}",
         "resumeDelegationNoId": "恢复委派任务",
+        "steerDelegation": "引导委派任务：{message}",
+        "steerDelegationNoMessage": "引导委派任务",
         "promptLabel": "指令",
         "attachmentsLabel": "附件",
         "ackRecorded": "已记录到待办任务",
@@ -4578,6 +4801,7 @@
         "compacted": "上下文已压缩",
         "compactedTokens": "上下文已压缩 · {before} → {after} tokens",
         "failed": "上下文压缩失败",
+        "cancelled": "上下文压缩已取消",
         "summary": "摘要",
         "triggerManual": "手动触发",
         "triggerAutomatic": "自动触发",
@@ -5675,6 +5899,8 @@
         "skipped": "保留了 {count} 个已存在的文件",
         "refused": "有 {count} 个会话数据库未写回",
         "refusedHint": "它们来自旧版备份，数据库与其预写日志是分开保存的，无法证明二者匹配。你现有的数据库未被改动——选择恢复到旁路目录即可拿到原始文件。",
+        "unsupportedNames": "有 {count} 个文件因文件名在本系统上不可用而未恢复",
+        "unsupportedNamesHint": "它们来自另一种操作系统，文件名里有本系统不允许的字符（如 \\ 或 :）。其余内容照常恢复。",
         "restartNow": "立即重启",
         "later": "稍后"
       }
@@ -5816,7 +6042,8 @@
         "corrupted": "备份归档已损坏。",
         "unknownFormat": "该文件不是可识别的 codeg 备份。",
         "newerVersion": "该备份由 codeg {backupVersion} 创建，比当前版本（{appVersion}）更新。",
-        "alreadyPending": "已有一个恢复在等待生效。请先重启应用它，再暂存新的恢复。"
+        "alreadyPending": "已有一个恢复在等待生效。请先重启应用它，再暂存新的恢复。",
+        "unsupportedNames": "这份备份里有超过 {limit} 个文件的文件名在本系统上不可用，无法在这里恢复。"
       }
     },
     "error": {
@@ -5893,7 +6120,7 @@
       "hint": "允许智能体把一个自洽的子任务交给另一个智能体，后者在自己的会话里跑完再回报。其余设置——最多能嵌套几层、由哪个智能体来跑——在上面那一节。"
     },
     "feedback": {
-      "label": "实时反馈",
+      "label": "实时反馈（引导）",
       "short": "回合进行中补充说明，不打断执行。",
       "hint": "在智能体工作时向它发送备注与纠偏。支持即时插入的智能体会立刻在当前回合中看到你的备注；其他智能体则通过检查反馈的工具读取——这类智能体通常只有在提示词里提到时才会检查，例如在消息中加上“定期检查我的实时反馈”。"
     },
@@ -6584,6 +6811,35 @@
     "actionRespondHint": "打开会话，处理 agent 的权限请求、提问或计划审批",
     "actionStopBackgroundWait": "停止等待",
     "actionStopBackgroundWaitHint": "不再等后台任务，立即结算任务；仍在运行的后台任务会被结束",
+    "actionGuide": "引导",
+    "actionGuideHint": "给运行中的 agent 补充信息或纠正方向，不用取消任务",
+    "guideDialogDescription": "发到任务自己的会话里，立即送达：agent 能在当前回合接收就直接插入，否则中断当前回合、作为新一轮发给它。任务继续运行。",
+    "guidePlaceholder": "补充信息，或纠正方向…",
+    "guideSentSteered": "已送达 agent 的当前回合",
+    "guideSentNewTurn": "已作为新一轮发给 agent，任务继续运行",
+    "guideStateOtherRun": "任务已经开始了新一轮运行，这段引导是写给上一轮的。要发给当前运行吗？",
+    "guideStateStarting": "任务正在启动新一轮运行，稍等片刻再发送。内容已保留。",
+    "guideStateWaiting": "任务已被重新排队，还没开始运行。这段引导会作为补充说明带进下一次运行。",
+    "guideStateReview": "agent 已结束这一轮，任务进入待验收。这段引导可以作为「继续处理」发送。",
+    "guideStateMergeQueued": "任务已进入待验收，并在排队等待合并。要继续处理，先取消合并排队。",
+    "guideStateMerging": "任务正在合并，暂时无法发送。内容已保留。",
+    "guideStateFailed": "任务已失败。这段引导可以作为重试说明发送。",
+    "guideStateCanceled": "任务已取消。这段引导可以作为重新排队的说明发送。",
+    "guideStateDone": "任务已完成，引导无法再送达。内容已保留，可以复制后另作他用。",
+    "guideStateArchived": "任务已归档，引导无法再送达。内容已保留，可以复制后另作他用。",
+    "guideStateGone": "任务已不在看板上，引导无法再送达。内容已保留，可以复制后另作他用。",
+    "guideSendCurrentRun": "发送到当前运行",
+    "guideSendNote": "加入下次运行",
+    "guideSendFollowUp": "作为继续处理发送",
+    "guideSendRetry": "作为重试发送",
+    "guideSendRequeue": "作为重新排队发送",
+    "guideSentFollowUp": "已作为继续处理发送",
+    "guideSentRetry": "已作为重试发送",
+    "guideSentRequeue": "已重新排队，引导会在下次运行时带上",
+    "guideSentNote": "已加入下次运行的说明",
+    "guideCopy": "复制内容",
+    "guideCopied": "已复制",
+    "guideClose": "收起",
     "awaitingInputHint": "agent 已暂停，在等你处理权限请求、回答提问或审批计划。在会话里回应后，任务会自动继续运行。",
     "actionRetry": "重试",
     "actionRequeue": "重新排队",
@@ -6672,6 +6928,7 @@
     "phaseReturn": "继续处理",
     "phaseMerge": "合并变更",
     "phaseCompact": "压缩上下文",
+    "phaseGuide": "引导",
     "titleLabel": "标题",
     "titlePlaceholder": "要做什么？",
     "promptLabel": "任务描述",
@@ -6794,6 +7051,7 @@
     "detailInfo": "详情",
     "detailBranch": "分支",
     "detailSource": "来源",
+    "detailExtSourceBy": "由扩展 {extension} 创建",
     "detailMergeCommit": "合并提交",
     "detailChanges": "变更",
     "detailScheduled": "计划开始",
@@ -6827,6 +7085,8 @@
     "eventContextCompact": "上下文压缩",
     "eventBackgroundWait": "等待后台任务",
     "eventBackgroundWaitEnd": "后台等待结束",
+    "eventGuide": "引导",
+    "eventGuideAssistant": "助手引导",
     "eventUserAction": "用户操作",
     "eventDiffStat": "变更快照",
     "eventForgeWriteback": "已回写评论",
@@ -6852,10 +7112,27 @@
     "deliverPrClosesFixed": "已在这个任务第一次交付时定下——要改的话，请到平台上编辑这个 Pull Request 的描述。",
     "deliverPrClosesFixedMr": "已在这个任务第一次交付时定下——要改的话，请到平台上编辑这个合并请求的描述。",
     "deliverPrRemoteLoading": "正在读取项目的远程仓库…",
-    "deliverPrRemoteFailed": "无法读取项目的远程仓库，请稍后再试。",
-    "deliverPrRemoteUnsupported": "该项目的 origin 不在 GitHub、GitLab 或 Gitea 上，无法创建 PR。",
+    "deliverPrRemoteMissingDescription": "这个项目还没有 origin 远程仓库，暂时无法创建 PR。",
+    "deliverPrRemoteUnsupportedDescription": "这个项目的 origin 在 {host} 上，codeg 认不出它是 GitHub、GitLab 还是 Gitea，暂时无法创建 PR。",
+    "deliverPrRemoteFailedDescription": "读取项目的远程仓库失败，暂时无法创建 PR。",
+    "deliverPrRemoteStepAddOrigin": "在项目目录里添加 origin：",
+    "deliverPrRemoteSetUrlHint": "已有 origin 但指向别处？改用",
+    "deliverPrRemoteStepAddAccount": "如果 {host} 是自建的 GitHub、GitLab 或 Gitea，在版本控制设置里为它添加账号。",
+    "deliverPrRemoteStepCheckGit": "确认项目目录还在、git 能正常使用。",
+    "deliverPrRemoteStepRecheck": "回到这里会自动重新检查，也可以点「重新检查」。",
+    "deliverPrRemoteOpenSettings": "打开版本控制设置",
+    "deliverPrRemoteUrlPlaceholder": "仓库地址",
+    "deliverPrRemoteChecking": "检查中…",
+    "deliverPrRemoteCopy": "复制「{command}」",
+    "deliverPrClose": "关闭",
+    "deliverPrRemoteRecheck": "重新检查",
     "deliverPrTitleLabel": "PR 标题",
     "deliverPrTitleLabelMr": "合并请求标题",
+    "deliverPrBodyLabel": "拉取请求描述",
+    "deliverPrBodyLabelMr": "合并请求描述",
+    "deliverPrBodyPlaceholder": "改了什么、为什么改、怎么验证的。留空则只保留 codeg 自动添加的关联信息。",
+    "deliverPrBodyPreview": "预览完整描述",
+    "deliverPrBodyPreviewMr": "预览完整描述",
     "deliverPrDraft": "创建为草稿",
     "deliverPrMarkDone": "交付后将任务标记为已完成",
     "deliverPrKeepOpenHint": "任务会留在待验收。继续处理后再次交付，会推送到同一个 PR。",
@@ -7887,7 +8164,8 @@
       "mcp": "MCP",
       "skills": "技能",
       "plugins": "插件",
-      "packs": "技能包"
+      "packs": "技能包",
+      "extensions": "扩展"
     },
     "updatesAvailable": "{count, number} 项可更新",
     "updateCheck": {
@@ -7923,7 +8201,8 @@
         "mcp": "MCP",
         "prompt": "提示词",
         "assistant": "助手",
-        "plugin": "插件"
+        "plugin": "插件",
+        "extension": "扩展"
       },
       "kind": {
         "skill": "技能",
@@ -7932,6 +8211,7 @@
         "assistant": "助手",
         "connector": "连接器",
         "plugin": "插件",
+        "extension": "扩展",
         "unknown": "未知类别"
       },
       "filters": {
@@ -9577,6 +9857,9 @@
         "keep": "保留"
       }
     },
+    "extensions": {
+      "refresh": "重新读取扩展"
+    },
     "skillInstall": {
       "actions": {
         "install": "安装",
@@ -10463,7 +10746,7 @@
       "taskNotStarted": "这个任务还没开始，开始后这里会显示它的会话。",
       "taskGone": "找不到这个任务，可能已被删除。",
       "retry": "重试",
-      "handTo": "交给{name}处理",
+      "handTo": "交给助手处理",
       "viewSession": "看会话",
       "merge": "合并",
       "mergeTo": "合并到 {base}",
@@ -10473,8 +10756,8 @@
       "mergeMr": "合并 MR",
       "openPr": "打开 PR",
       "openMr": "打开 MR",
-      "nudge": "催一下",
-      "rehand": "让{name}再处理一次",
+      "nudge": "催促进度",
+      "rehand": "让助手再处理一次",
       "toast": {
         "retried": "已重新开始",
         "handed": "已交给{name}",
@@ -11076,7 +11359,7 @@
         },
         "rule_repeat": {
           "title": "重复的请求",
-          "hint": "30 天内相近的请求到第几次时，提议做成例程。",
+          "hint": "30 天内相近的请求出现在几个不同的日子时，提议做成例程。",
           "on": "开",
           "off": "关"
         },
@@ -11123,8 +11406,8 @@
           "hint": "事项太久没动：多少天后出卡"
         },
         "rule_repeat_count": {
-          "title": "重复的请求：第几次时提议",
-          "hint": "重复的请求：第几次时提议"
+          "title": "重复的请求：出现在几天时提议",
+          "hint": "重复的请求：出现在几天时提议"
         },
         "brief": {
           "title": "晨报",
@@ -11486,7 +11769,9 @@
       "resent": "已重新发送",
       "merged": "已并入正在进行的回复",
       "received": "已收到",
-      "mentioned": "你提到了「{keyword}」——提醒：{text}"
+      "mentioned": "你提到了「{keyword}」——提醒：{text}",
+      "showMore": "展开",
+      "showLess": "收起"
     },
     "quote": {
       "you": "你",
@@ -11563,11 +11848,19 @@
     },
     "dispatchCard": {
       "continue": "继续：{title}",
+      "guidedSteered": "已引导（插入当前回合）：{title}",
+      "guidedNewTurn": "已引导（打断后作为下一回合）：{title}",
+      "guidedRunNote": "已记为运行备注：{title}",
       "notSent": "没发出去",
       "more": "还有 {count} 件",
       "doneWhen": "验收标准",
       "check": "验收检查",
-      "checkRound": "验收检查 · 第 {round} 轮"
+      "checkRound": "验收检查 · 第 {round} 轮",
+      "ownerWords": "主人原话",
+      "notes": "补充说明",
+      "handoffPending": "需求已更新 · 待送达",
+      "staleResult": "按旧需求完成",
+      "followupText": "跟进内容"
     },
     "event": {
       "acceptanceEvidence": "验收依据",
@@ -11576,8 +11869,9 @@
       "more": "展开",
       "less": "收起",
       "source": "来源",
-      "showText": "展开原文",
-      "hideText": "收起原文",
+      "report": "工作汇报",
+      "ignored": "已忽略",
+      "showActions": "显示操作",
       "fold": "收起",
       "makeRoutine": "设成例程…",
       "note": {
@@ -11591,6 +11885,12 @@
         "failed": "自动重试失败：{error}",
         "asked": "已问你要不要重试",
         "exhausted": "已经自动重试 {max} 次，交给你决定"
+      },
+      "line": {
+        "report": "工作汇报：{title}",
+        "check": "验收检查：{title}",
+        "checkRound": "验收检查 · 第 {round} 轮：{title}",
+        "accepted": "验收{verdict}"
       }
     },
     "overview": {
@@ -11740,7 +12040,7 @@
       "from": "消息来自 <peer></peer>",
       "sentToName": "已发消息给 {name}",
       "fromName": "消息来自 {name}",
-      "exchanged": "与 {names} 往来 {count} 条消息",
+      "exchanged": "与 <names></names> 往来 {count} 条消息",
       "state": {
         "stopped": "已收回",
         "looped": "因循环停下",
@@ -11905,7 +12205,7 @@
         "suggested": "建议：新建一个助手",
         "dismissed": "没建",
         "undone": "已撤销",
-        "open": "打开",
+        "open": "打开它的对话",
         "undoOne": "撤销",
         "undoneOne": "已撤销",
         "quote": "你说：「{quote}」",
@@ -11983,16 +12283,16 @@
       "compact": "正在整理上下文",
       "dispatch": "正在交给 {target}",
       "dispatchSome": "正在派活",
-      "followup": "正在跟进 #{id}",
+      "followup": "正在跟进 {work}",
       "followupSome": "正在跟进",
-      "stop": "停掉 #{id}",
+      "stop": "停掉 {work}",
       "stopSome": "停掉工作",
       "message": "正在问 {target}",
       "messageSome": "正在问别的助手",
       "awaitingReply": "等 {name} 回复",
       "needsAnswer": "需要你回答",
       "needsApproval": "需要你批准",
-      "workPrefix": "#{id} {title}：{activity}",
+      "workPrefix": "{work}：{activity}",
       "notes": "压缩前记要点"
     },
     "did": {
@@ -12016,12 +12316,12 @@
       "searchSome": "找了东西",
       "commit": "提交了：{target}",
       "commitPlain": "提交了",
-      "dispatch": "交给了 {target}：#{id}",
-      "dispatchPlain": "派出了 #{id}",
+      "dispatch": "交给了 {target}：{work}",
+      "dispatchPlain": "派出了 {work}",
       "dispatchSome": "派出了活",
-      "followup": "跟进了 #{id}",
+      "followup": "跟进了 {work}",
       "followupSome": "跟进了",
-      "stop": "停掉了 #{id}",
+      "stop": "停掉了 {work}",
       "stopSome": "停掉了工作",
       "message": "已发消息给 {target}",
       "messageSome": "发了消息",
@@ -12136,7 +12436,7 @@
       "diff": "<add>+{added}</add> <del>−{removed}</del>，{files} 个文件",
       "diffOnly": "<add>+{added}</add> <del>−{removed}</del>",
       "viewPr": "查看 PR",
-      "openSession": "打开会话",
+      "openSession": "查看执行会话",
       "stop": "停止",
       "prOpened": "已提 PR",
       "prNotTracked": "codeg 没在看护它",
@@ -12180,7 +12480,7 @@
       },
       "suggestion": "{name} 倾向于：{suggestion}",
       "reason": "依据：{reason}",
-      "openSession": "打开会话",
+      "openSession": "查看执行会话",
       "answer": {
         "skipped": "略过",
         "empty": "没有回答",
@@ -12297,8 +12597,45 @@
       "queued": "已排队合并",
       "routineRunning": "在跑",
       "routineLast": "上次：{outcome}",
-      "fold": "收起详情",
-      "unfold": "展开详情",
+      "routineKind": "例程",
+      "routineOn": "已启用",
+      "routineRecent": "最近 {count} 次",
+      "routineWhat": "它做什么",
+      "more": "更多操作",
+      "act": {
+        "stopWork": "停止执行",
+        "undoDone": "撤销完成",
+        "undoChange": "撤销修改",
+        "runNow": "立即运行",
+        "pauseRoutine": "暂停例程",
+        "resumeRoutine": "恢复例程",
+        "deleteRoutine": "删除例程"
+      },
+      "openWhat": {
+        "task": "看板任务",
+        "session": "所在会话",
+        "work": "执行会话",
+        "message": "原消息",
+        "assistant": "助手对话",
+        "routine": "编辑例程"
+      },
+      "kindTask": "待办任务",
+      "views": {
+        "check": "验收过程",
+        "reminder": "提醒卡片",
+        "pr": "PR 页面",
+        "mr": "MR 页面"
+      },
+      "detailsWhat": {
+        "work": "执行详情",
+        "matter": "事项详情",
+        "runs": "运行记录",
+        "other": "详情"
+      },
+      "detailsRan": "执行",
+      "detailsError": "错误",
+      "detailsMatter": "事项内容",
+      "detailsOnDone": "完成后",
       "viewReminder": "查看提醒",
       "viewCheck": "查看验收会话",
       "openTask": "打开任务",
@@ -12334,8 +12671,8 @@
         "review_slow": "等评审 {days} 天了"
       },
       "stop": {
-        "task": "停止",
-        "turn": "停止{name}这一轮"
+        "task": "停止执行",
+        "turn": "停止这一轮"
       },
       "ask": {
         "approvePlan": "批准计划",
@@ -12352,7 +12689,10 @@
       "back": {
         "line": "从动态来的 · 还有 {count} 件等你处理",
         "go": "回到动态"
-      }
+      },
+      "ignored": "已忽略",
+      "showActions": "展开按钮",
+      "hideActions": "收起按钮"
     },
     "today": {
       "title": "今日",
@@ -12621,7 +12961,7 @@
       "revise": "按卡上的意见退回",
       "accept": "算通过",
       "recheck": "重新检查",
-      "openTask": "打开任务",
+      "openTask": "查看执行会话",
       "accepted": "已通过",
       "revised": "已退回修改",
       "void": "检查期间工作树被改动，这一轮作废",
@@ -12636,7 +12976,10 @@
       "historyAccepted": "第 {round} 轮：通过",
       "historyAsked": "第 {round} 轮：问你",
       "historyChanged": "第 {round} 轮：通过后工作树变了",
-      "historyOpen": "第 {round} 轮：进行中"
+      "historyOpen": "第 {round} 轮：进行中",
+      "acceptedUnverified": "未验证即接受",
+      "staleHandoff": "已失效：需求已更新",
+      "recheckPending": "主人的更新正在送达，送达后会自动重新检查。"
     },
     "forge": {
       "heading": {
@@ -12682,6 +13025,7 @@
         "draft": "还是草稿",
         "after_acceptance": "PR 有验收之后的新提交",
         "not_accepted": "验收还没有通过",
+        "requirement_updated": "验收通过后需求又更新了",
         "not_delivered": "验收通过的版本不是 codeg 交付到这个 PR 的",
         "checks_unreadable": "codeg 读不到它的检查",
         "checks_partial": "有些检查读不到",
@@ -12697,7 +13041,7 @@
       "look": "查看",
       "again": "再做一次",
       "letBe": "不用了",
-      "open": "打开"
+      "open": "在 {site} 上查看"
     },
     "pr": {
       "event": {
@@ -12922,7 +13266,7 @@
           "run_now": "立即跑",
           "edit": "修改"
         },
-        "repeatBody": "30 天里你第 {count} 次让它做这类事。",
+        "repeatBody": "30 天里你有 {count} 天都让它做过这类事。",
         "pausedWorkAgent": "它干活用的智能体用不了：没装，或者被停用了。",
         "pausedFailures": "连续失败了 3 次。",
         "trial": "已开始试跑。",
@@ -12937,7 +13281,8 @@
         "open": "打开例程",
         "confirm": "待确认的例程",
         "confirmChange": "待确认的例程改动",
-        "setWorkAgent": "去选干活用的智能体"
+        "setWorkAgent": "去选干活用的智能体",
+        "pausedUpgrade": "升级时暂停：助手的数据已清空，确认还需要后点恢复。"
       },
       "more": "更多操作"
     },
@@ -13037,7 +13382,7 @@
           "hours": "小时",
           "minutes": "分钟",
           "days": "天",
-          "times": "次"
+          "requestDays": "天"
         },
         "failed": {
           "title": "失败没人管",
@@ -13069,7 +13414,7 @@
         },
         "repeat": {
           "title": "重复的请求",
-          "hint": "30 天内相近的请求到第几次时，提议做成例程。"
+          "hint": "30 天内相近的请求出现在几个不同的日子时，提议做成例程。"
         },
         "suggest": {
           "title": "助手的建议",
@@ -13358,18 +13703,18 @@
     },
     "matter": {
       "act": {
-        "done": "完成",
+        "done": "标记完成",
         "doneThis": "完成本次",
         "doneEarly": "提前完成",
         "skipThis": "跳过本次",
         "merged": "已合并",
         "ack": "知道了",
-        "snooze": "推迟",
+        "snooze": "稍后提醒",
         "setTime": "设时间",
         "in15m": "15 分钟后",
         "in1h": "1 小时后",
         "tomorrow": "明天上午",
-        "handOver": "交给{name}",
+        "handOver": "交给助手处理",
         "answer": "去回答",
         "drop": "不用了",
         "stop": "不再提醒",
@@ -13548,6 +13893,73 @@
     "collapse": "收起"
   },
   "GroupChat": {
+    "memberMentions": {
+      "stopped": "已停止",
+      "summaryCanceled": "汇总请求已撤销，未投递",
+      "label": "成员互 @",
+      "settings": "成员互 @ 限额",
+      "requiresTools": "需启用 Phase B 群聊工具",
+      "rules": "最多 {hops} 跳，每轮最多 {round} 次，可随时关闭。",
+      "limitsDescription": "互 @ 接单即扣配额，撤销后仍计入。",
+      "maxMentionsPerPost": "每条消息的接力人数",
+      "maxMentionHops": "最大接力跳数",
+      "maxMemberTriggersPerRound": "每轮互 @ 次数",
+      "maxMemberTriggersPerRun": "每个运行的互 @ 次数",
+      "conflict": "策略已变更。请重新打开限额设置，基于最新版本修改。",
+      "relay": "回应 @{name} · 接力 {hop}/{max}",
+      "canceled": "已撤销（占已扣配额，未投递）",
+      "duplicate": "该接收成员已在列表中",
+      "invalidTarget": "请选择本房间的其他成员",
+      "pairUsed": "该成员对已经接力过",
+      "cycle": "这次接力会形成回环",
+      "hopLimit": "已达接力跳数上限",
+      "postLimit": "已达本条消息的接力人数上限",
+      "roundLimit": "已达本轮互 @ 上限",
+      "runLimit": "已达本次运行的互 @ 上限",
+      "leadUsed": "本次运行已请主理人汇总",
+      "roomLimit": "已达房间消息上限",
+      "blocked": "互 @ 未能投递",
+      "disabled": "本回合的成员互 @ 已关闭",
+      "queued": "已排队",
+      "delivering": "投递中",
+      "delivered": "已投递",
+      "unknown": "投递待确认",
+      "continue": "继续一轮",
+      "summarize": "请主理人汇总",
+      "roundsExhausted": "本次讨论已达轮次上限",
+      "continuePrompt": "继续讨论一轮，并处理尚未解决的问题。"
+    },
+    "timeline": "群聊时间线",
+    "legacyHistory": "升级前历史",
+    "sessionUnavailable": "当前无法读取该会话。",
+    "viewSession": "查看会话",
+    "continueRound": "继续一轮",
+    "retrySend": "重试发送",
+    "liveResponseHint": "未指定成员时，由主理人按需分工。",
+    "mentionDirectHint": "@ 成员将直达其会话，不经过主理人。",
+    "blindMode": "盲评模式",
+    "blindModeDefault": "本群默认开启盲评",
+    "blindDeadline": "{seconds} 秒后公开",
+    "blindProgress": "盲评收集中 {count}/{total} · 完成后统一公开",
+    "blindPublishTime": "预计 {time} 公开",
+    "publishBlind": "立即提前公开",
+    "blindUnavailable": "所选 Agent 无法在盲评期间隔离回复。",
+    "progressCount": "+{count} 条进度",
+    "memberDeliveryFailed": "消息未能投递给 {member}。",
+    "memberDeliveryUnknown": "消息是否已投递给 {member} 尚未确认。",
+    "memberDeliveryWorkspaceBusy": "{member} 正在等待工作区空闲。",
+    "memberStatus": {
+      "queued": "排队中",
+      "idle": "空闲",
+      "running": "运行中",
+      "completed": "已完成",
+      "error": "异常"
+    },
+    "messageKind": {
+      "progress": "进度",
+      "handoff": "交接",
+      "summary": "主理人汇总"
+    },
     "title": "群聊",
     "host": "主理人（主持人）",
     "member": "成员",
@@ -13568,9 +13980,21 @@
     "shortRoomId": "短ID",
     "wikiProjectHint": "协作 Wiki 将自动创建在项目根目录的 Team_wiki 下。",
     "wikiLegacyHint": "留空时使用应用数据目录。",
-    "deleteExternalWiki": "仅删除群聊记录，保留磁盘上的协作 Wiki 文件（{path}）。",
-    "deleteLegacyWiki": "将删除群聊记录和应用数据目录内的 Wiki 文件（{path}）。",
+    "deleteExternalWiki": "保留磁盘上的协作 Wiki 文件（{path}）。",
+    "deleteLegacyWiki": "同时删除应用数据目录内的 Wiki 文件（{path}）。",
+    "deleteConversationHistory": "删除群聊将同步移除该群聊关联的聊天记录。",
+    "preparingMessage": "正在准备群聊消息…",
+    "connectingMessage": "正在连接主理人 Agent…",
+    "deletingRoom": "正在删除群聊…",
     "responseHint": "默认由主持人按需分工。@成员 将强制要求该成员参与回答。",
+    "mentionOpen": "插入 @ 引用",
+    "mentionMembers": "@群成员",
+    "mentionFiles": "@文件/目录",
+    "mentionSelectedMembers": "定向成员",
+    "mentionAmbiguous": "存在同名成员，请通过 @ 面板点选",
+    "mentionMembersRemoved": "定向成员已移除，请删除对应标签或重选成员。",
+    "mentionUnavailableMember": "已移除成员（{id}）",
+    "mentionRemoveMember": "移除定向成员 {member}",
     "newRoom": "新建房间",
     "group": "群聊",
     "team": "专家团",
@@ -13586,17 +14010,34 @@
     "sendDeliveryUnknown": "本条消息的送达状态未确认。请核对会话记录后再决定是否重发。",
     "checkSendReceipt": "查询发送回执",
     "convergeNow": "立即收束",
+    "stopRound": "停止本轮",
     "rooms": "房间",
     "roomTitle": "房间名称",
     "lead": "主理人",
     "members": "成员",
     "rounds": "轮次",
-    "workspace": "工作区",
+    "workspace": "项目文件夹",
+    "projectFolderPath": "项目文件夹路径",
+    "browseProjectFolder": "浏览项目文件夹",
+    "projectFolderChangeHint": "绑定后必须保留一个项目文件夹，切换时保留聊天记录。",
+    "currentProjectFolder": "当前项目文件夹为 {path}",
+    "saveProjectFolder": "保存项目文件夹",
+    "bindingRevisionConflict": "其他窗口已更改项目文件夹。请核对当前绑定后重试。",
+    "bindingIdempotencyConflict": "本次请求编号已用于其他操作。请确认目标文件夹后重试。",
+    "roomRebinding": "房间正在切换项目文件夹，请等待切换完成后重试。",
+    "rebindCommitted": "项目切换已提交，正在完成状态同步，请稍后刷新或重试",
+    "bindingTaskOwned": "该群聊会话当前归属任务管理，暂不支持切换项目文件夹",
+    "bindingSessionBusy": "此房间仍有会话在运行。请等待完成或停止会话后再切换项目。",
+    "bindingConversationIds": "会话编号 {ids}。",
+    "bindingTaskIds": "任务编号 {ids}。",
     "maxRounds": "最多轮次",
     "executionPolicy": "执行策略",
     "inSessionOnly": "此 Agent 不支持子 Agent 委派，将采用同会话专家团模式。",
-    "feedbackQueued": "收束请求已排队",
-    "converged": "已收束",
+    "collectingRound": "正在收束",
+    "stoppingRound": "正在停止",
+    "stoppedRound": "本轮已停止",
+    "roundRemaining": "剩余在途：{count, number}",
+    "roundControlFailed": "未能更新本轮状态。",
     "placeholder": "群聊工作台正在开发中。"
   },
   "SrnAccount": {
@@ -13690,5 +14131,904 @@
       "rateLimited": "SRN 要求 Codeg 稍后再试。",
       "server": "SRN 返回了错误。"
     }
+  },
+  "UsageLimits": {
+    "tabLimits": "额度",
+    "readoutLabel": "额度读法",
+    "readoutUsed": "已用",
+    "readoutLeft": "剩余",
+    "updatedAgo": "更新于{ago}",
+    "refreshAll": "全部刷新",
+    "refresh": "刷新",
+    "refreshManual": "查询（会在 Google 端刷新一次额度）",
+    "refreshWaitSeconds": "刚检查过，{seconds} 秒后可再刷新。",
+    "refreshWaitMinutes": "刚检查过，{minutes} 分钟后可再刷新。",
+    "settingsTitle": "额度设置",
+    "badgeProvider": "模型供应商",
+    "badgeLive": "实时",
+    "badgeManual": "手动刷新",
+    "usedBy": "{agents} 在用",
+    "boundBy": "{agents} 绑定了它",
+    "agentSeparator": "、",
+    "window": {
+      "session": "5 小时",
+      "interval": "当前区间",
+      "weekly": "每周",
+      "monthly": "每月",
+      "monthlySpend": "额外用量（本月）"
+    },
+    "percentUsed": "已用 {pct}%",
+    "percentLeft": "剩余 {pct}%",
+    "resetInHours": "{hours} 小时 {minutes} 分后重置",
+    "resetInMinutes": "{minutes} 分钟后重置",
+    "resetAt": "{time} 重置",
+    "resetSoon": "即将重置",
+    "balance": "余额",
+    "toppedUp": "充值",
+    "granted": "赠送",
+    "spendMonth": "本月消费",
+    "spendToday": "今天",
+    "spendWeek": "本周",
+    "extraUsage": "额外用量",
+    "credits": "额度点数",
+    "resetCredits": "可用重置券 {count} 张",
+    "problem": {
+      "notSignedIn": "没有找到登录。登录后再刷新。",
+      "expired": "登录已过期。运行一次 {agent} 后会自动更新。",
+      "rejected": "凭证被拒绝（{status}）。重新登录后再刷新。",
+      "rateLimited": "查询被限流，{time} 后重试。",
+      "rateLimitedOver": "查询曾被限流，刷新即可重试。",
+      "noSubscription": "这个登录没有可查询的订阅额度。",
+      "noSubscriptionWith": "没有可查询的订阅额度：{message}",
+      "outdated": "升级到 {version} 或更新版本后才能查询额度。",
+      "failed": "查询失败：{message}"
+    },
+    "staleSince": "下面是{ago}的数据。",
+    "fetching": "正在查询…",
+    "notFetched": "还没有查询。",
+    "notFetchedManual": "点刷新查询。每次查询都会在 Google 端刷新一次额度。",
+    "naTitle": "未提供额度信息",
+    "na": {
+      "apiKey": "使用 API key 或网关（{var}），不消耗订阅额度",
+      "providerWithoutBalance": "绑定了模型供应商「{name}」，该供应商没有已核实的余额接口",
+      "providerWithoutKey": "绑定了模型供应商「{name}」，但没有填写 key",
+      "providerEndpointRefused": "模型供应商「{name}」的地址不是 HTTPS 默认端口，不会发送 key",
+      "noSource": "暂无可用的额度接口",
+      "unknownAuth": "不是 Google 登录，或读不出登录方式",
+      "customHome": "改了目录（{var}），额度命令跟不过去"
+    },
+    "agentOff": "已在额度设置里关闭",
+    "disabledTitle": "额度查询已关闭",
+    "disabledHint": "在额度设置里打开后，可以查看各 agent 的订阅额度。",
+    "openSettings": "打开额度设置",
+    "noneTitle": "没有可查询的账号",
+    "noneHint": "已启用的 agent 都查不到额度，原因见下方。",
+    "masterTitle": "查询订阅额度",
+    "masterHint": "读取本机各 agent 已登录的凭证，向对应厂商查询额度。凭证只在本机后端使用，不保存、不上传。",
+    "intervalTitle": "自动刷新间隔",
+    "intervalHint": "只在额度页或状态栏摘要可见时自动刷新。Claude 的额度接口限流严格，最短 15 分钟。",
+    "intervalOption": "{minutes} 分钟",
+    "agentsTitle": "按 agent",
+    "agentsHint": "关掉的 agent 不读它的凭证，也不查它的额度。",
+    "agentSubscription": "订阅",
+    "agentProvider": "模型供应商 · {name}",
+    "done": "完成",
+    "resetLine": "额度将于 {time} 重置（{relative}）",
+    "resetLineSession": "5 小时额度将于 {time} 重置（{relative}）",
+    "resetLineWeekly": "每周额度将于 {time} 重置（{relative}）",
+    "relHours": "{hours} 小时 {minutes} 分后",
+    "relMinutes": "{minutes} 分钟后",
+    "viewLimits": "查看额度",
+    "summaryTitle": "订阅额度",
+    "summaryLabel": "订阅额度，点击打开额度页",
+    "openLimitsPage": "打开额度页",
+    "viewAllLimits": "查看全部额度",
+    "composerReset": "{window} · {time} 重置",
+    "statusBarTitle": "在状态栏显示摘要",
+    "statusBarHint": "显示最紧张的两个额度窗口。"
+  },
+  "extensions": {
+    "F0": {
+      "experimental": {
+        "title": "实验性",
+        "description": "仍在开发中的功能，以后的版本可能会调整或移除。",
+        "extensions": {
+          "title": "扩展",
+          "description": "安装扩展，为 Codeg 增加面板、命令、钩子和智能体工具。默认开启；关闭后所有扩展都会停止。"
+        },
+        "saveFailed": "设置没有保存"
+      },
+      "permission": {
+        "answerRefused": "这次应答没有生效"
+      },
+      "panel": {
+        "unavailable": "这个面板现在不可用。",
+        "needsNewerCodeg": "这个面板需要更新版本的 Codeg。"
+      }
+    },
+    "FR": {
+      "loading": "正在加载面板…",
+      "loadFailed": "无法加载此面板",
+      "retry": "重试",
+      "revoked": "扩展已停用、更新或重新加载，此面板已关闭。",
+      "openInBrowser": {
+        "title": "请在浏览器里打开此工作区",
+        "description": "在 Windows 上，桌面窗口暂时无法为远端工作区显示这个扩展面板。请在浏览器里打开此工作区来使用它。"
+      },
+      "stalled": {
+        "title": "此面板还没有连上 Codeg",
+        "description": "它的页面在 {seconds} 秒内没有打开与 Codeg 的连接。不使用这个连接的面板可以忽略此提示。",
+        "proxyHint": "如果 Codeg 前面有认证代理（例如 Cloudflare Access），代理可能拦下了面板的文件。请让代理对 {path} 的 GET 请求免登录放行：每个请求都带着自己的短期访问令牌，响应也是沙箱化的。",
+        "dismiss": "关闭提示"
+      },
+      "openUrl": {
+        "title": "打开这个链接？",
+        "description": "{name} 想在 Codeg 之外打开这个地址：",
+        "always": "总是允许打开 {origin}",
+        "open": "打开",
+        "cancel": "取消",
+        "rememberFailed": "没能记住这个网站，下次还会询问"
+      }
+    },
+    "U1": {
+      "common": {
+        "cancel": "取消",
+        "done": "完成",
+        "loading": "正在读取…"
+      },
+      "section": {
+        "search": {
+          "label": "搜索扩展",
+          "placeholder": "按名称或 id 搜索"
+        },
+        "install": {
+          "button": "安装扩展",
+          "fromSource": "从来源安装…",
+          "fromSourceHint": "npm · GitHub · 目录 · URL",
+          "devFolder": "加载本地文件夹（开发）…",
+          "sources": "扩展来源…",
+          "sourcesHint": "索引 · registry"
+        },
+        "groups": {
+          "official": "官方扩展中心",
+          "selfInstalled": "自行安装",
+          "dev": "本地开发"
+        },
+        "empty": {
+          "title": "还没有扩展",
+          "hint": "从来源安装一个、加载正在开发的文件夹，或者去「发现」里找。",
+          "discover": "去发现页看看"
+        },
+        "noMatch": "没有扩展匹配「{query}」",
+        "pick": "选一个扩展查看详情",
+        "loadFailed": "读取扩展列表失败。",
+        "refreshFailed": "重新读取扩展列表失败：{message}",
+        "unsupported": "这个 Codeg 后端还不支持扩展，更新后才能使用。",
+        "retry": "重试"
+      },
+      "row": {
+        "version": "v{version}",
+        "updateTo": "可更新到 {version}",
+        "updateAvailable": "有更新",
+        "devLink": "本地开发"
+      },
+      "rowActions": {
+        "confirmDev": "去确认",
+        "repair": "去设置",
+        "restart": "重启",
+        "reinstall": "重装",
+        "update": "更新"
+      },
+      "source": {
+        "official": "官方扩展中心",
+        "approved": "已通过官方审核",
+        "notApproved": "官方已撤回批准",
+        "notReviewed": "未经官方审核",
+        "npm": "来自 npm",
+        "github": "来自 GitHub",
+        "directory": "来自本机目录",
+        "archive": "来自链接",
+        "index": "来自索引 {name}",
+        "dev": "本地开发",
+        "other": "来自 {kind}"
+      },
+      "srnStatus": {
+        "label": "官方状态",
+        "notChecked": "尚未检查",
+        "ok": "正常",
+        "itemUnavailable": "官方已下架",
+        "revisionWithdrawn": "官方已撤回此修订",
+        "approvalWithdrawn": "官方已撤回批准",
+        "consentMismatch": "权限与官方登记的不一致",
+        "advisory": "官方建议停用此修订（公告 {id}）",
+        "shownOnly": "仅作提示：Codeg 不会因此停用它"
+      },
+      "status": {
+        "pendingCleanup": "正在清理…",
+        "switching": "正在切换…",
+        "switchingTo": "正在更新到 {version}…",
+        "stopping": "正在停止…",
+        "needsNewerCodeg": "需要 Codeg {required}",
+        "unsupportedPlatform": "不支持这个平台",
+        "pausedForDevLink": "已暂停 · 本地开发链接中",
+        "disabled": "已停用",
+        "settingsNeedRepair": "填写设置后即可使用",
+        "needsNode": "需要 Node.js {required}",
+        "needsNodeFound": "需要 Node.js {required}（找到的是 {found}）",
+        "errored": "出错：{message}",
+        "unknown": "未知状态",
+        "on": "已启用"
+      },
+      "runtime": {
+        "notRunning": "未运行",
+        "idle": "待命，用到时启动",
+        "starting": "正在启动…",
+        "running": "运行中",
+        "restarting": "正在重启（第 {attempt} 次）",
+        "stopping": "正在停止…",
+        "errored": "出错：{message}",
+        "needsNode": "需要 Node.js {required}",
+        "needsNodeFound": "需要 Node.js {required}（找到的是 {found}）",
+        "unknown": "未知状态"
+      },
+      "mode": {
+        "resident": "常驻",
+        "onDemand": "按需"
+      },
+      "highImpact": {
+        "label": "需要留意",
+        "runsCode": "运行代码",
+        "answersPermissions": "可自动应答权限",
+        "rewritesPrompts": "可改写提示词",
+        "addsAgentTools": "给 agent 加工具"
+      },
+      "capabilities": {
+        "conversationsRead": "读取会话",
+        "conversationsWrite": "新建会话、发提示词",
+        "permissionsRespond": "应答权限请求",
+        "foldersRead": "读取文件夹和 git 状态",
+        "tasksRead": "读取看板任务",
+        "tasksWrite": "新建、启动、取消看板任务",
+        "automationsRead": "读取自动化",
+        "automationsWrite": "运行和修改自动化",
+        "notify": "发送通知",
+        "agentsRead": "读取 agent 列表",
+        "usageRead": "读取用量",
+        "hooksSession": "钩子：会话打开之前",
+        "hooksPrompt": "钩子：提示词发出之前",
+        "hooksPermission": "钩子：权限请求",
+        "hooksHostTool": "钩子：写文件、开终端之前",
+        "eventsSession": "事件：会话",
+        "eventsTurn": "事件：回合",
+        "eventsTool": "事件：工具调用",
+        "eventsPermission": "事件：权限请求和应答",
+        "eventsTask": "事件：看板任务",
+        "eventsAutomation": "事件：自动化运行",
+        "eventsGit": "事件：提交和推送",
+        "eventsConversation": "事件：会话变化",
+        "timelineWrite": "往会话时间线里添加条目",
+        "hooksWorkspace": "钩子：创建工作树、打开文件夹、新建会话之前",
+        "eventsWorkspace": "事件：工作区、工作树和新会话"
+      },
+      "hooks": {
+        "sessionOpen": "会话打开之前：可以启用、停用它的 MCP，追加指令",
+        "prompt": "提示词发出之前：可以改写、追加或拦下提示词，包括你亲手输入的",
+        "permission": "权限请求：可以替你允许或拒绝 agent 的操作",
+        "hostTool": "写文件、开终端之前：可以拦下 Codeg 代 agent 执行的操作",
+        "worktreeCreate": "创建工作树之前：可以换个位置或拦下",
+        "workspaceOpen": "打开文件夹之前：可以换个路径或拦下",
+        "conversationCreate": "新建会话之前：可以给它起标题"
+      },
+      "surfaces": {
+        "runtime": "后台进程",
+        "frameUi": "网页面板",
+        "mcp": "MCP server",
+        "agents": "agent",
+        "tools": "给 agent 的工具"
+      },
+      "grants": {
+        "none": "除了显示它贡献的内容，没有要求别的权限。",
+        "capabilities": "权限",
+        "hooks": "钩子",
+        "events": "事件",
+        "execution": "运行方式",
+        "mcp": "MCP server",
+        "agents": "agent",
+        "tools": "给 agent 的工具",
+        "envKeys": "环境变量：{keys}",
+        "eventItem": "事件 {name}",
+        "mcpItem": "MCP server {id}",
+        "agentItem": "agent {id}",
+        "toolItem": "工具 {id}",
+        "otherItem": "其他权限"
+      },
+      "grantChanges": {
+        "added": "新增",
+        "changed": "有变化",
+        "removed": "去掉",
+        "newHighImpact": "新增的需要留意的能力",
+        "none": "权限没变，代码更新了。"
+      },
+      "actions": {
+        "more": "更多",
+        "restart": "重启",
+        "checkUpdates": "检查更新",
+        "update": "更新",
+        "replaceSource": "替换来源…",
+        "uninstall": "卸载…",
+        "unlink": "解除链接",
+        "upToDate": "已是最新版本（{version}）",
+        "previewFailed": "准备预览失败",
+        "noRecordedSource": "没有记录可以重新安装的来源。",
+        "enableFailed": "启用扩展失败",
+        "disableFailed": "停用扩展失败",
+        "restartFailed": "重启扩展失败",
+        "replaceMismatch": "这个来源里是 {found}，不是 {expected}，没有做任何改动。",
+        "disable": "停用",
+        "enable": "启用",
+        "manage": "管理",
+        "reinstall": "重新安装…"
+      },
+      "detail": {
+        "back": "扩展",
+        "loadFailed": "读取这个扩展失败。",
+        "source": "来源",
+        "integrity": {
+          "treeHash": "树哈希 {hash}"
+        },
+        "updates": {
+          "checking": "正在检查…",
+          "failed": "检查失败：{message}",
+          "never": "还没检查过",
+          "pinned": "写的是确切版本，不提示更新",
+          "notChecked": "这种来源不检查更新",
+          "checkedAt": "{time}检查过"
+        },
+        "grants": "它能做什么",
+        "grantsHint": "安装时你同意过的范围",
+        "contrib": {
+          "title": "贡献",
+          "none": "界面上没有贡献，只在后台工作。",
+          "panel": "面板「{title}」",
+          "frameNote": "{where} · 网页面板",
+          "placement": {
+            "workspace": "工作区侧面板",
+            "page": "全页"
+          },
+          "nav": "侧栏入口「{title}」",
+          "navBadge": "带计数徽章",
+          "command": "命令「{title}」",
+          "tools": "给 agent 的工具 {count} 个",
+          "statusBar": "状态栏 {count} 项",
+          "mcp": "MCP server {id}",
+          "agent": "agent「{name}」",
+          "theme": "主题「{title}」",
+          "terminalTheme": "终端配色「{title}」",
+          "quickMessage": "快捷消息「{title}」",
+          "automation": "自动化模板「{title}」",
+          "settings": "设置 {count} 项",
+          "darkOnly": "仅深色模式",
+          "lightOnly": "仅浅色模式",
+          "hint": "它在界面上加了什么"
+        },
+        "data": "数据",
+        "installedAt": "安装于",
+        "review": "审核",
+        "allowedSites": {
+          "label": "已允许的网站",
+          "hint": "它的面板打开这些网站的链接时不再询问。",
+          "remove": "不再允许 {origin}",
+          "removeFailed": "没能移除这个网站"
+        },
+        "channel": "渠道",
+        "reviewed": "官方已审核",
+        "noReadme": "这个扩展没有附说明。",
+        "info": "版本与来源"
+      },
+      "install": {
+        "title": "安装扩展",
+        "sourceLabel": "来源",
+        "placeholder": "npm:@scope/name、github:owner/repo、目录路径或压缩包 URL",
+        "recognizing": "正在识别…",
+        "preview": "预览",
+        "previewing": "正在准备预览…",
+        "previewFailed": "这个来源无法预览",
+        "githubAnonymous": "这个主机没有登录 GitHub 账号，按匿名访问，会受 GitHub 的频率限制；私有仓库必须登录。",
+        "githubProblem": "这个主机的 GitHub 账号用不了：{problem}",
+        "kinds": {
+          "npm": "npm 包",
+          "github": "GitHub · 默认分支",
+          "githubRef": "GitHub · {ref}",
+          "dir": "本机目录",
+          "archive": "压缩包 URL",
+          "srn": "官方扩展中心",
+          "index": "索引条目",
+          "other": "来源"
+        },
+        "notes": {
+          "npmExact": "写了确切版本，之后不提示更新。",
+          "npmTag": "装「{tag}」，之后按它提示更新。",
+          "githubDefault": "没写 ref：最新 Release 里有 codeg-extension.zip 就用它，否则用默认分支的最新提交，之后有新提交时提示更新。",
+          "githubRef": "装这个 ref 指向的版本。",
+          "dir": "会把这个目录复制成一份快照再安装，之后改目录里的文件不影响已安装的这份。想边改边用，请用「加载本地文件夹（开发）」。",
+          "archive": "以这次下载算出的哈希为准并钉死。",
+          "archivePinned": "下载的内容必须和给出的哈希一致。"
+        },
+        "formats": {
+          "title": "支持的写法",
+          "npm": "npm:@scope/pkg、npm:@scope/pkg@1.2.3、npm:pkg@next，不带前缀的包名也认",
+          "github": "github:owner/repo[/子目录][#ref]，或粘贴 https://github.com/owner/repo/tree/…",
+          "dir": "Codeg 后端那台机器上的绝对路径，会复制成快照",
+          "archive": "https://…/x.zip 或 .tgz（http 也可以），可带 #sha256=…"
+        }
+      },
+      "preview": {
+        "title": {
+          "install": "安装 {title}",
+          "update": "更新 {title}",
+          "replaceSource": "替换 {title} 的来源",
+          "reinstall": "重新安装 {title}"
+        },
+        "confirm": {
+          "install": "安装",
+          "update": "同意并更新",
+          "replaceSource": "同意并替换",
+          "reinstall": "重新安装"
+        },
+        "notNow": "暂不",
+        "repreview": "重新预览",
+        "source": "来源",
+        "replace": {
+          "title": "来源",
+          "from": "现在",
+          "to": "换成",
+          "keeps": "数据目录、设置和设置里的密钥都保留。保留的设置先按新版本的 schema 校验，通不过又没法迁移时，扩展会等你重新填写设置后再启用。"
+        },
+        "versionChange": "版本 {from} → {to}",
+        "agreeAgain": "需要你重新同意：权限或代码有变化。不同意就保持现在的版本。",
+        "runsCode": {
+          "title": "会运行代码。",
+          "body": "它在 Codeg 后端那台机器上以你的身份运行进程。Codeg 只按下面的范围响应它的调用，但这不是隔离：它的进程能访问你能访问的文件。请只安装你信任的来源。"
+        },
+        "attention": "需要留意",
+        "changes": "权限变化",
+        "grants": "它要求的权限",
+        "notes": "说明",
+        "fingerprint": "同意指纹 {hash}",
+        "failed": "没有安装。",
+        "refused": {
+          "previewExpired": "预览已过期，请重新预览。",
+          "consentMismatch": "要安装的内容已经和你看到的不一样，请重新预览。",
+          "recordChanged": "预览之后这个扩展被改动过，请重新预览。",
+          "selectorMoved": "点「安装」时来源已经变了，所以没有安装。请重新预览。",
+          "busy": "这个扩展正在进行另一项操作，请稍后再试。"
+        },
+        "installed": "已安装 {title}",
+        "updated": "{title} 已更新到 {version}",
+        "settingsNeedRepair": "已安装 {title}，填写设置后即可使用",
+        "updatedNeedsSettings": "{title} 已更新到 {version}，补全设置后即可继续使用"
+      },
+      "uninstall": {
+        "title": "卸载 {title}？",
+        "removes": "会删除扩展文件、它的数据目录、设置和设置里的密钥。",
+        "removesWithSize": "会删除扩展文件、它的数据目录（{size}）、设置和设置里的密钥。",
+        "afterwards": "侧栏入口和面板立刻撤下；正在跑的会话里再调用它的工具，会收到「扩展已停用，请新开会话」；历史会话照常可读。",
+        "confirm": "卸载",
+        "failed": "没有卸载。",
+        "done": "已卸载 {title}"
+      },
+      "settings": {
+        "autoAnswer": "自动应答权限",
+        "autoAnswerHint": "允许这个扩展替你应答 agent 的权限请求（钩子和 permissions/respond 都算）。关掉后它的决定一律不生效，请求照常交给你。由 Codeg 提供。",
+        "autoAnswerFailed": "更改自动应答权限失败",
+        "noOtherSettings": "没有其他设置项。",
+        "fromCodeg": "由 Codeg 提供"
+      },
+      "logs": {
+        "runtimeWithPid": "{runtime} · pid {pid}",
+        "filter": "筛选",
+        "all": "全部",
+        "warnings": "警告",
+        "errors": "错误",
+        "follow": "跟随",
+        "copy": "复制",
+        "copied": "已复制日志",
+        "copyFailed": "复制日志失败",
+        "label": "日志内容",
+        "empty": "还没有日志。",
+        "gap": "这些行之前有一部分被丢弃了：只保留最近的行。",
+        "failed": "读取日志失败。",
+        "retention": "内存里保留最近 500 行（256 KB），同时写进 Codeg 日志。"
+      },
+      "sources": {
+        "title": "扩展来源",
+        "description": "存在后端，每台后端一份，连上它的各个窗口看到的一样。",
+        "loadFailed": "读取扩展来源失败。",
+        "refreshFailed": "拉取索引失败",
+        "removeFailed": "删除索引失败",
+        "indexes": {
+          "title": "索引",
+          "hint": "在「发现」页的来源切换里出现",
+          "none": "还没有添加索引。",
+          "insecure": "未加密",
+          "fetched": "{count} 个 · {time}",
+          "notFetched": "还没拉取过",
+          "fetchFailed": "拉取失败：{message}",
+          "refresh": "重新拉取 {name}",
+          "remove": "删除 {name}",
+          "urlLabel": "索引 URL",
+          "placeholder": "https://…/index.json",
+          "add": "添加",
+          "addFailed": "没有添加索引。"
+        },
+        "npm": {
+          "title": "npm",
+          "registry": "Registry",
+          "default": "默认",
+          "saveRegistry": "保存",
+          "useDefault": "换回默认",
+          "registryFailed": "更改 registry 失败",
+          "token": "令牌",
+          "tokenSet": "已设置",
+          "tokenNotSet": "未设置",
+          "setToken": "设置…",
+          "clearToken": "清除",
+          "saveToken": "保存",
+          "tokenFailed": "更改令牌失败",
+          "hint": "换成镜像时可能缺版本，取不到请换回官方源。令牌存在 Codeg 自己的密钥库，不放进扩展的密钥空间。"
+        },
+        "github": {
+          "title": "GitHub",
+          "none": "还没有 GitHub 主机。",
+          "signedIn": "已登录 {username}",
+          "anonymous": "未登录 · 匿名访问",
+          "problem": "账号用不了：{problem}",
+          "hint": "账号在 设置 → 代码托管 里管理。",
+          "manage": "去管理"
+        }
+      },
+      "dev": {
+        "title": "加载本地文件夹（开发）",
+        "relinkTitle": "开发扩展的权限变了",
+        "folder": "文件夹",
+        "placeholder": "/path/to/my-extension",
+        "browse": "选择文件夹",
+        "localHint": "这台电脑上的文件夹。",
+        "serverHint": "Codeg 后端那台机器上的路径。",
+        "explain": "加载文件夹就会运行里面的代码。文件一变就重启进程、刷新面板，改代码不用重新确认；权限有变化会再问你。",
+        "next": "继续",
+        "reading": "正在读取这个文件夹要求的权限…",
+        "trust": "你同意的是「运行这个文件夹里的代码」。数据和密钥用单独的 {instance}，不进备份。",
+        "pausesInstalled": "已安装的那份（{version}）在链接期间会暂停，解除链接后恢复。",
+        "changes": "变化",
+        "stoppedUntilConfirmed": "确认之前，这个开发扩展保持停止。新工具只有新开的会话才会带上。",
+        "changedAgain": "权限又变了，请再看一遍。",
+        "trustAndLoad": "信任并加载",
+        "confirm": "确认",
+        "linked": "已加载 {instance}，文件夹一变就会重载。",
+        "pausedNote": "已安装的那份暂停到解除链接为止。",
+        "failed": "没有加载文件夹。",
+        "consentRequired": "权限变了，确认后才会再运行",
+        "unlinked": "已解除链接",
+        "unlinkedResumes": "已解除链接。如果装过这个扩展，已安装的那份恢复运行。",
+        "unlinkFailed": "解除链接失败"
+      },
+      "discover": {
+        "source": "来源",
+        "official": "官方",
+        "kind": "扩展",
+        "fromIndex": "来自 {name}",
+        "installed": "已安装 {version}",
+        "install": "安装",
+        "update": "更新",
+        "noVersion": "这个条目没有可安装的版本",
+        "entries": "{name} 里的扩展",
+        "empty": "这个索引里没有扩展。",
+        "noMatch": "这个索引里没有扩展匹配搜索。",
+        "loadFailed": "读取这个索引失败。",
+        "switchOff": "在 设置 › 通用 里打开「实验性：扩展」后才能安装扩展。",
+        "catalogOff": "这个 Codeg 上只关闭了官方扩展中心。索引、npm、GitHub、链接或本机目录里的扩展仍可安装。",
+        "searchLabel": "在这个索引里搜索",
+        "searchPlaceholder": "搜索这个索引里的扩展",
+        "manage": "管理"
+      },
+      "channel": {
+        "official": "Codeg 官方扩展中心",
+        "npm": "npm",
+        "github": "GitHub",
+        "directory": "本机文件夹",
+        "archive": "下载链接",
+        "index": "扩展索引「{name}」",
+        "dev": "开发文件夹（链接）"
+      },
+      "badge": {
+        "needsConsent": "待确认",
+        "on": "已启用",
+        "running": "运行中",
+        "idle": "待命",
+        "starting": "启动中",
+        "restarting": "重启中",
+        "stopping": "停止中",
+        "errored": "出错",
+        "needsNode": "需要 Node.js",
+        "unknown": "未知",
+        "disabled": "已停用",
+        "needsSettings": "待设置",
+        "needsNewerCodeg": "需更新 Codeg",
+        "unsupported": "不支持",
+        "paused": "已暂停",
+        "cleaning": "清理中",
+        "updating": "更新中"
+      },
+      "version": {
+        "title": "版本",
+        "devHint": "文件夹里的版本，改动保存后自动重载",
+        "devNoCheck": "不检查更新",
+        "updating": "正在更新",
+        "available": "有更新",
+        "latest": "已是最新",
+        "pinned": "固定版本",
+        "current": "当前",
+        "next": "新版本",
+        "newer": "更新的版本",
+        "installedOn": "{date}安装",
+        "updateHint": "更新前会先列出权限有没有变化。",
+        "updateTo": "更新到 v{version}…",
+        "update": "更新…",
+        "revision": "第 {revision} 次发布"
+      },
+      "strip": {
+        "resident": "常驻进程",
+        "onDemand": "按需启动",
+        "pid": "pid {pid}",
+        "watching": "文件夹改动后自动重载",
+        "idleHint": "用到它时启动，空闲后自动退出",
+        "noCode": "不运行代码",
+        "disabledHint": "面板、侧栏入口、工具和钩子都已撤下；设置和数据保留",
+        "disabledNoCodeHint": "它加的内容已撤下，重新启用即可恢复",
+        "needsSettings": "还差设置才能用",
+        "needsSettingsHint": "填好必填设置并保存后自动启动",
+        "fill": "去填写"
+      },
+      "tabs": {
+        "about": "说明",
+        "settings": "设置",
+        "grants": "权限与贡献",
+        "logs": "日志"
+      }
+    },
+    "U3": {
+      "devName": "{name}（开发）",
+      "commandFailed": "{name} 没能执行这个命令",
+      "palette": {
+        "title": "命令面板",
+        "placeholder": "输入命令或扩展名…",
+        "empty": "没有匹配的命令",
+        "extensionCommands": "扩展命令",
+        "keybindingClash": "与内置快捷键冲突，未生效"
+      },
+      "badge": {
+        "attention": "{count, number} 项需要处理",
+        "error": "{count, number} 个错误"
+      },
+      "nav": {
+        "group": "扩展"
+      },
+      "page": {
+        "untitled": "扩展",
+        "unavailable": "这个页面现在不可用。"
+      },
+      "notify": {
+        "open": "打开",
+        "openFailed": "没能打开"
+      }
+    },
+    "U4": {
+      "loading": "正在读取设置…",
+      "loadFailed": "读取设置失败：{message}",
+      "retry": "重试",
+      "noSettings": "这个扩展没有设置项。",
+      "repair": {
+        "title": "完成设置",
+        "hint": "填好下面的字段并保存，设置完整后扩展就会启用。"
+      },
+      "issueAt": "{key}：{message}",
+      "changed": "打开表单后设置有变化。表单已换成当前的设置，请核对后再保存。",
+      "fixFields": "请先改好标出的字段再保存。",
+      "saveFailed": "保存设置失败：{message}",
+      "resetFailed": "恢复默认失败：{message}",
+      "busy": "另一项改动还在保存中。",
+      "choose": "请选择…",
+      "actions": {
+        "save": "保存",
+        "reset": "恢复默认",
+        "cancel": "取消",
+        "close": "关闭"
+      },
+      "range": {
+        "between": "{min}–{max}",
+        "atLeast": "至少 {min}",
+        "atMost": "至多 {max}"
+      },
+      "type": {
+        "string": "文本",
+        "number": "数字",
+        "integer": "整数",
+        "boolean": "开关值"
+      },
+      "problem": {
+        "notAnObject": "保存的设置格式不对，无法使用。",
+        "unknownKey": "这个设置项已不存在，保存时会删掉。",
+        "secretInValues": "密钥被存成了普通值，保存时会删掉。",
+        "wrongType": "请输入{type}。",
+        "notAllowed": "请从列出的值里选一个。",
+        "belowMin": "不能小于 {min}。",
+        "aboveMax": "不能大于 {max}。",
+        "required": "必填。",
+        "secretRequired": "必填，请设置一个值。",
+        "notANumber": "请输入数字。",
+        "notAnInteger": "请输入整数。"
+      },
+      "secret": {
+        "badge": "密钥",
+        "set": "已设置",
+        "notSet": "未设置",
+        "setAction": "设置…",
+        "replace": "更换…",
+        "clear": "清除",
+        "setLabel": "设置{title}",
+        "clearLabel": "清除{title}",
+        "dialogTitle": "设置{title}",
+        "dialogHint": "值会安全保存，之后不再显示。",
+        "inputLabel": "值",
+        "cancel": "取消",
+        "confirm": "保存",
+        "failed": "保存密钥失败：{message}"
+      },
+      "saved": "已保存"
+    },
+    "U5": {
+      "loading": "正在加载面板…",
+      "empty": "暂时没有内容。",
+      "problem": {
+        "title": "这个面板无法显示",
+        "invalid": "它的布局不是 Codeg 能绘制的格式。",
+        "invalidElement": "它的布局不是 Codeg 能绘制的格式：元素“{element}”格式不对，或引用了不存在的元素。",
+        "forbidden": "它触及了受保护的属性：{path}",
+        "cycle": "它的元素互相包含，形成了循环。",
+        "tooManyElements": "它的元素超过了 {max} 个。",
+        "overBudget": "绘制它的工作量太大（上限为 {max} 步）。",
+        "crashed": "它运行出错，已停止。",
+        "loadFailed": "面板的代码没能加载。如果 Codeg 刚刚更新过，请重新加载窗口。",
+        "retry": "重试",
+        "reload": "重新加载窗口"
+      },
+      "notice": {
+        "forbidden": "一次更新被拒绝：它触及了受保护的属性（{path}）。",
+        "overBudget": "一次更新没有显示：面板绘制的工作量会太大。",
+        "dismiss": "关闭"
+      },
+      "action": {
+        "invalid": "面板的操作缺少必要的参数",
+        "failed": "面板的操作失败",
+        "unavailable": "这里无法打开",
+        "noComposer": "没有可填写的输入框",
+        "copied": "已复制",
+        "copyFailed": "复制失败",
+        "unsupportedUrl": "无法打开这个链接",
+        "launchTooLarge": "面板的启动数据太大（最多 4 KB）",
+        "launchFailed": "无法在这里打开那个面板"
+      },
+      "confirm": {
+        "confirm": "确认",
+        "cancel": "取消"
+      }
+    },
+    "U6": {
+      "fromExtension": "来自扩展",
+      "themeGroupTitle": "来自扩展",
+      "terminalColors": {
+        "sectionTitle": "终端配色",
+        "sectionDescription": "终端里文字和背景使用的颜色。扩展可以添加配色。",
+        "label": "终端配色",
+        "follow": "跟随界面主题"
+      },
+      "darkOnly": "仅深色",
+      "lightOnly": "仅浅色",
+      "darkOnlyHint": "「{title}」只有深色样式，浅色模式下使用 Codeg 默认配色。",
+      "lightOnlyHint": "「{title}」只有浅色样式，深色模式下使用 Codeg 默认配色。",
+      "switchToDark": "切换到深色模式",
+      "switchToLight": "切换到浅色模式"
+    },
+    "X3": {
+      "sentBy": "由扩展 {name} 发送",
+      "rewrittenBy": "扩展 {names} 改写",
+      "viewOriginal": "查看原文",
+      "originalTitle": "你输入的原文",
+      "originalLoading": "正在读取…",
+      "originalUnavailable": "原文已经取不到了。",
+      "appendedBy": "扩展 {name} 附加的上下文",
+      "denied": "扩展没有让这条消息发出去",
+      "deniedBy": "扩展「{name}」没有让这条消息发出去",
+      "deniedKept": "原文保留在输入框里。",
+      "steerDenied": "扩展没有让这条消息发出去",
+      "noteDenied": "扩展没有让这条反馈发出去",
+      "answerRefused": "这次应答没有生效：{reason}",
+      "resendFailed": "这条反馈没有重发成功"
+    },
+    "B1": {
+      "slashFailed": "{extension} 没能执行 /{name}",
+      "commandFailed": "{extension} 没能执行这个命令",
+      "panelUnavailable": "{extension} 的面板现在不可用",
+      "searchPlaceholder": "搜索",
+      "searching": "正在搜索…",
+      "searchEmpty": "没有找到",
+      "searchFailed": "搜索失败",
+      "attachFailed": "{extension} 没能添加这个附件",
+      "moreActions": "扩展操作"
+    },
+    "B2": {
+      "timeline": {
+        "label": "扩展条目",
+        "unavailable": "这条内容来自扩展 {name}，它现在没有启用。",
+        "unsupported": "扩展 {name} 现在无法显示这条内容。"
+      },
+      "tool": {
+        "shownBy": "由扩展 {name} 显示",
+        "showOriginal": "显示原始内容",
+        "showExtension": "显示扩展的视图"
+      }
+    },
+    "B3": {
+      "actionFailed": "扩展操作没有完成",
+      "panelUnavailable": "这个扩展面板现在不可用",
+      "actionsMenu": "扩展操作",
+      "moreActions": "更多扩展操作"
+    },
+    "B4": {
+      "view": {
+        "heading": "侧栏视图",
+        "conversations": "会话"
+      },
+      "badge": {
+        "label": "{title}：{text}"
+      }
+    },
+    "B5": {
+      "openWith": "打开方式",
+      "openedWith": "打开方式：{viewer}",
+      "codegView": "Codeg 编辑器",
+      "fromExtension": "来自扩展 {name}",
+      "loading": "正在加载文件…",
+      "unavailable": "此查看器暂时不可用。选择 Codeg 编辑器可以继续编辑这个文件。",
+      "loadFailed": "Codeg 无法读取或保存这个文件，查看器无法显示它。选择 Codeg 编辑器查看原因。"
+    },
+    "B6": {
+      "fromExtension": "来自扩展 {name}",
+      "choose": "请选择…",
+      "loading": "加载中…",
+      "noOptions": "没有选项",
+      "searchPlaceholder": "搜索…",
+      "noResults": "没有结果",
+      "resultsLabel": "{title}的结果",
+      "chosen": "已选：{title}",
+      "optionsFailed": "无法加载选项：{message}",
+      "applyFailed": "无法应用所选内容：{message}",
+      "startsFrom": "起点：{ref}",
+      "startFromHead": "改为从 HEAD 开始"
+    },
+    "B7": {
+      "fromExtension": "来自扩展 {name}",
+      "unnamedSource": "扩展额度"
+    },
+    "SK": {
+      "authoringSkill": {
+        "name": "编写扩展",
+        "description": "教智能体用 SDK 编写 Codeg 扩展，再用 codeg-cli 检查和加载。",
+        "usage": "输入 /codeg-extension-authoring 加上扩展要做的事，例如 /codeg-extension-authoring 在状态栏显示今天拦截了几条命令；Codex 用 $codeg-extension-authoring。智能体会用 codeg-cli extension validate 检查，用 codeg-cli extension dev 加载，后者需要打开「命令行访问」。启用后新建的会话里才有这个技能。",
+        "nameTaken": "你有一项名为 codeg-extension-authoring 的技能挡着。在 技能 › Codeg 管理的 中把它改名后，才能使用内置的这一项。"
+      }
+    },
+    "W1": {}
   }
 }

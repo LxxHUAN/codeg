@@ -41,28 +41,28 @@
 //! - `smoke`      — dev-only puppet driven by a JSON control file (feature
 //!   `browser-smoke`, never in a release build)
 
-// Both the browser and computer-use protocols share these access levels.
-pub(crate) mod grant;
-// Reuse the browser tool request types in the companion and both hosts.
-#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
-pub mod agent;
-#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
+// `agent` and `types` are pure data and pure rules — serde and nothing else —
+// and they are compiled in BOTH runtimes. The codeg-mcp plumbing that carries
+// the browser tools (`acp::browser_tools`, the broker wire, the companion) is
+// shared code, and it has to name the same `PageSnapshot` and the same
+// `GrantLevel` the desktop build produces. A second copy of those types for
+// the server build would be two wire formats one rename apart from disagreeing
+// silently.
+//
+// Everything below them touches a webview, and so is desktop-only: server mode
+// renders a "browser tab" as an iframe in the user's own browser, which this
+// process has no handle on at all.
+pub use codeg_protocol::browser::{agent, console, eval};
+// The request and answer types live in `codeg_protocol`; the pipeline that
+// crops, scales and encodes a screenshot stays here.
 pub mod capture;
-#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
-pub mod console;
-#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
-pub mod eval;
 // The terminal that prints a dev server's address runs in both runtimes, so
 // the watch that notices it does too — `service_url` is pure text work and
 // `services` is a socket probe plus an event; neither touches a webview.
-#[cfg(feature = "runtime-core")]
-pub mod service_url;
-#[cfg(feature = "runtime-core")]
-pub mod services;
-#[cfg(any(feature = "runtime-core", feature = "mcp-bin"))]
+pub use codeg_acp::browser::service_url;
+pub use codeg_acp::browser::services;
 pub mod types;
 
-// The host can only reach webview surfaces in the desktop build.
 #[cfg(feature = "tauri-runtime")]
 pub mod blank_page;
 #[cfg(feature = "tauri-runtime")]
@@ -125,7 +125,7 @@ pub fn tab_label(tab_id: &str) -> String {
     format!("{TAB_LABEL_PREFIX}{tab_id}")
 }
 
-#[cfg(all(test, feature = "runtime-core"))]
+#[cfg(test)]
 mod tests {
     use super::TAB_LABEL_PREFIX;
 

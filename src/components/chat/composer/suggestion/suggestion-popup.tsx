@@ -83,8 +83,17 @@ function isAnchorHidden(el: HTMLElement): boolean {
  * options are rendered). Only one panel is open at a time, so ids never collide.
  */
 export const MENTION_LISTBOX_ID = "mention-listbox"
+export const MENTION_HEADER_LISTBOX_ID = "mention-header-listbox"
 export const mentionOptionId = (kind: ReferenceKind, index: number) =>
   `mention-option-${kind}-${index}`
+const headerOptionId = (index: number) => `mention-header-option-${index}`
+
+interface SuggestionHeaderGroup {
+  id: string
+  label: string
+  items: readonly { id: string; label: string; detail?: string }[]
+  onSelect: (id: string, range: MentionRenderState["range"]) => void
+}
 
 export interface SuggestionPopupProps {
   /** Live trigger state (query/range/caret rect). */
@@ -109,7 +118,7 @@ export interface SuggestionPopupProps {
   /** A row closing the assistants tab, opening where they are managed. */
   manageAssistants?: { label: string; open: () => void }
   /** Localized per-kind tab labels (English fallbacks apply when omitted). */
-  tabLabels?: Record<ReferenceKind, string>
+  tabLabels?: Partial<Record<ReferenceKind, string>>
   /**
    * The tabs to show, in display order — the user's `@` panel preference (see
    * `mention-panel-prefs.ts`); the built-in order when omitted. A *display*
@@ -119,6 +128,9 @@ export interface SuggestionPopupProps {
    * dependency of the fetch effect.
    */
   tabs?: readonly ReferenceKind[]
+  /** Host-owned rows above the reference tabs, with their own stable IDs. */
+  headerGroups?: readonly SuggestionHeaderGroup[]
+  headerHint?: string
   /**
    * The composer box the panel lines up with. When given, the panel adopts that
    * box's width and left edge and opens above it — the same geometry as the
@@ -126,6 +138,8 @@ export interface SuggestionPopupProps {
    * it the panel keeps its fixed width and hugs the caret.
    */
   anchorRef?: RefObject<HTMLElement | null>
+  /** Follow motion that resizes neither the viewport nor the anchor box. */
+  trackAnchorMotion?: boolean
   /**
    * Reports the active option's element id (or null when nothing is
    * selectable), so the host can mirror it onto the editor's
@@ -159,16 +173,29 @@ export const SuggestionPopup = forwardRef<
     moreLabel = "More results — keep typing to filter",
     tabLabels = DEFAULT_TAB_LABELS,
     tabs = MENTION_TAB_KINDS,
+    headerGroups,
+    headerHint,
     manageAssistants,
     anchorRef,
+    trackAnchorMotion = true,
     onActiveOptionChange,
   },
   ref
 ) {
-  // Never an empty strip: with no tab there would be no active tab to show,
-  // select from or switch away from. (The stored preference can't express
-  // this — the file tab is pinned — so it only guards a bad prop.)
-  const tabOrder = tabs.length > 0 ? tabs : MENTION_TAB_KINDS
+  // A header-only host can opt out of reference tabs. The main composer's
+  // stored preference always includes files, with the same fallback as before.
+  const tabOrder = tabs.length > 0 || headerGroups ? tabs : MENTION_TAB_KINDS
+  const headerRows = useMemo(
+    () =>
+      headerGroups?.flatMap((group) =>
+        group.items.map((item) => ({
+          group,
+          item,
+          key: `${group.id}:${item.id}`,
+        }))
+      ) ?? [],
+    [headerGroups]
+  )
   // Results are tagged with the query they answer and the tabs they were fetched
   // for. A tab whose results don't answer the live query (initial mount, or
   // mid-debounce after the query changed) — or that wasn't shown when they were
@@ -185,7 +212,7 @@ export const SuggestionPopup = forwardRef<
   }>({ query: null, kinds: [], groups: [] })
   const [selection, setSelection] = useState<{
     query: string
-    kind: ReferenceKind
+    kind: ReferenceKind | "header"
     id: string
     index: number
   } | null>(null)
@@ -214,6 +241,7 @@ export const SuggestionPopup = forwardRef<
   // a tab switched back on gets its source loaded. All state updates run inside
   // the (async) timer callback, never synchronously in the effect body.
   useEffect(() => {
+    if (tabOrder.length === 0) return
     const abort = new AbortController()
     let active = true
     let published = false
@@ -226,6 +254,8 @@ export const SuggestionPopup = forwardRef<
       // A late file result must not reset navigation within a ready group.
       const firstPublication = !published
       setSelection((current) => {
+        if (current?.kind === "header" && current.query === state.query)
+          return current
         if (firstPublication || current?.query !== state.query) return null
         const group = groups.find(({ kind }) => kind === current.kind)
         if (!group || group.loading) return current
@@ -258,7 +288,7 @@ export const SuggestionPopup = forwardRef<
   // Auto-target the first non-empty tab, in the user's order, until the user
   // pins one — so a file/session/… query never strands the user on an empty
   // first tab.
-  const firstNonEmpty = useMemo(
+  const firstNonEmpty = useMemo<ReferenceKind | undefined>(
     () =>
       tabOrder.find((kind) => (groupByKind.get(kind)?.items.length ?? 0) > 0) ??
       tabOrder[0],
@@ -270,9 +300,9 @@ export const SuggestionPopup = forwardRef<
     pinnedTab !== null && tabOrder.includes(pinnedTab)
       ? pinnedTab
       : firstNonEmpty
-  const stale = !isLoaded(activeTab)
+  const stale = activeTab !== undefined && !isLoaded(activeTab)
   const activeGroup = useMemo(
-    () => (stale ? null : (groupByKind.get(activeTab) ?? null)),
+    () => (stale || !activeTab ? null : (groupByKind.get(activeTab) ?? null)),
     [stale, groupByKind, activeTab]
   )
   // Only the active tab's fresh items are selectable; selection resets to 0 on
@@ -281,30 +311,58 @@ export const SuggestionPopup = forwardRef<
     () => (stale || !activeGroup ? [] : activeGroup.items),
     [stale, activeGroup]
   )
-  const currentSelection =
-    selection?.query === state.query && selection.kind === activeTab
-      ? selection
-      : null
+  const currentSelection = selection?.query === state.query ? selection : null
+  const fileSelection =
+    currentSelection?.kind === activeTab ? currentSelection : null
   const foundIndex = currentSelection
-    ? flat.findIndex(({ reference }) => reference.id === currentSelection.id)
+    ? flat.findIndex(({ reference }) => reference.id === fileSelection?.id)
     : -1
-  const selectedIndex =
+  const fileIndex =
     foundIndex >= 0
       ? foundIndex
-      : Math.min(currentSelection?.index ?? 0, Math.max(0, flat.length - 1))
+      : Math.min(fileSelection?.index ?? 0, Math.max(0, flat.length - 1))
+  const headerIndex =
+    currentSelection?.kind === "header"
+      ? headerRows.findIndex((row) => row.key === currentSelection.id)
+      : -1
+  const selectedIndex =
+    headerIndex >= 0
+      ? headerIndex
+      : fileSelection && flat.length > 0
+        ? headerRows.length + fileIndex
+        : 0
+  const rowCount = headerRows.length + flat.length
+  const selectedHeader = headerRows[selectedIndex]
+  const selectedReference = flat[selectedIndex - headerRows.length]
+  const activeOption = selectedHeader
+    ? headerOptionId(selectedIndex)
+    : selectedReference && activeTab
+      ? mentionOptionId(activeTab, selectedIndex - headerRows.length)
+      : null
   const selectIndex = useCallback(
     (index: number) => {
-      const item = flat[index]
-      if (!item) return
+      const header = headerRows[index]
+      if (header) {
+        setSelection({
+          query: state.query,
+          kind: "header",
+          id: header.key,
+          index,
+        })
+        return
+      }
+      const referenceIndex = index - headerRows.length
+      const item = flat[referenceIndex]
+      if (!item || !activeTab) return
       setPinnedTab(activeTab)
       setSelection({
         query: state.query,
         kind: activeTab,
         id: item.reference.id,
-        index,
+        index: referenceIndex,
       })
     },
-    [flat, activeTab, state.query]
+    [flat, headerRows, activeTab, state.query]
   )
 
   // Scroll the active option into view (scoped to options so it never targets
@@ -313,17 +371,13 @@ export const SuggestionPopup = forwardRef<
     listRef.current
       ?.querySelector('[role="option"][data-active="true"]')
       ?.scrollIntoView({ block: "nearest" })
-  }, [selectedIndex, activeTab])
+  }, [activeOption])
 
   // Mirror the active option's id to the host (→ editor `aria-activedescendant`).
   // Null while nothing is selectable (loading / no matches in the active tab).
   useEffect(() => {
-    onActiveOptionChange?.(
-      stale || flat.length === 0
-        ? null
-        : mentionOptionId(activeTab, selectedIndex)
-    )
-  }, [activeTab, selectedIndex, flat.length, stale, onActiveOptionChange])
+    onActiveOptionChange?.(activeOption)
+  }, [activeOption, onActiveOptionChange])
 
   // Position the panel within the viewport. Measure the rendered panel (a
   // `visibility:hidden` box still has layout), read the *live* anchor — the
@@ -378,7 +432,7 @@ export const SuggestionPopup = forwardRef<
     }
     repositionRef.current = reposition
     reposition()
-  }, [state, stale, flat.length, activeTab, anchorRef, boxWidth])
+  }, [state, stale, rowCount, activeTab, anchorRef, boxWidth])
 
   // Re-anchoring triggers, kept in their own effect so they are wired once per
   // anchor instead of being torn down and rebuilt on every keystroke (the
@@ -430,7 +484,7 @@ export const SuggestionPopup = forwardRef<
       // has no "done" event the ancestor mutation could stand in for. Watch the
       // box per frame and re-measure only when it actually moved — one rect
       // read per frame, and only while the panel is open.
-      if (typeof requestAnimationFrame !== "undefined") {
+      if (trackAnchorMotion && typeof requestAnimationFrame !== "undefined") {
         let last = anchorEl.getBoundingClientRect()
         const watch = () => {
           frame = requestAnimationFrame(watch)
@@ -458,7 +512,7 @@ export const SuggestionPopup = forwardRef<
       mutationObserver?.disconnect()
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [anchorRef])
+  }, [anchorRef, trackAnchorMotion])
 
   useImperativeHandle(
     ref,
@@ -470,16 +524,22 @@ export const SuggestionPopup = forwardRef<
         if (isImeCompositionKey(event)) return false
         switch (event.key) {
           case "ArrowDown":
-            if (flat.length > 0) {
-              selectIndex((selectedIndex + 1) % flat.length)
+            if (rowCount > 0) {
+              selectIndex((selectedIndex + 1) % rowCount)
             }
             return true
           case "ArrowUp":
-            if (flat.length > 0) {
-              selectIndex((selectedIndex - 1 + flat.length) % flat.length)
+            if (rowCount > 0) {
+              selectIndex((selectedIndex - 1 + rowCount) % rowCount)
             }
             return true
           case "Tab": {
+            if (selectedHeader) {
+              if (event.shiftKey) return false
+              selectedHeader.group.onSelect(selectedHeader.item.id, state.range)
+              return true
+            }
+            if (!activeTab) return false
             // Tab / Shift+Tab move between the shown tabs (pinning the choice);
             // Enter still selects. Wraps around at either end.
             const dir = event.shiftKey ? -1 : 1
@@ -491,7 +551,10 @@ export const SuggestionPopup = forwardRef<
             return true
           }
           case "Enter": {
-            const chosen = flat[selectedIndex]
+            if (selectedHeader) {
+              selectedHeader.group.onSelect(selectedHeader.item.id, state.range)
+              return true
+            }
             // No fresh row (still loading, or an empty tab): decline the key
             // instead of eating it. Claiming a key we did not act on is not
             // free — ProseMirror synthesizes an Enter *after* the browser has
@@ -503,8 +566,8 @@ export const SuggestionPopup = forwardRef<
             // the message either way: the composer's own `handleKeyDown` bails
             // out ahead of the submit decision while the panel is open, so the
             // key falls through to the editor's plain newline.
-            if (!chosen) return false
-            onSelect(chosen.reference, state.range)
+            if (!selectedReference) return false
+            onSelect(selectedReference.reference, state.range)
             return true
           }
           case "Escape":
@@ -516,8 +579,10 @@ export const SuggestionPopup = forwardRef<
       },
     }),
     [
-      flat,
+      rowCount,
       selectedIndex,
+      selectedHeader,
+      selectedReference,
       selectIndex,
       activeTab,
       tabOrder,
@@ -527,15 +592,20 @@ export const SuggestionPopup = forwardRef<
     ]
   )
 
-  const activeLabel = tabLabels[activeTab]
+  const activeLabel = activeTab
+    ? (tabLabels[activeTab] ?? DEFAULT_TAB_LABELS[activeTab])
+    : listboxLabel
   const truncated = !stale && activeGroup?.truncated === true
-  const liveStatus = stale
-    ? loadingLabel
-    : flat.length === 0
-      ? `${activeLabel}: ${emptyLabel}`
-      : truncated
-        ? `${activeLabel}: ${countLabel(flat.length)} ${moreLabel}`
-        : `${activeLabel}: ${countLabel(flat.length)}`
+  const liveStatus =
+    headerRows.length > 0
+      ? countLabel(rowCount)
+      : stale
+        ? loadingLabel
+        : flat.length === 0
+          ? `${activeLabel}: ${emptyLabel}`
+          : truncated
+            ? `${activeLabel}: ${countLabel(flat.length)} ${moreLabel}`
+            : `${activeLabel}: ${countLabel(flat.length)}`
 
   return createPortal(
     <div
@@ -578,55 +648,142 @@ export const SuggestionPopup = forwardRef<
         // option list scrolls. The positioner clamps placement, this bounds size.
         className="flex max-h-[min(18rem,calc(100dvh_-_1rem))] w-80 max-w-[calc(100vw_-_1rem)] flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg"
       >
+        {headerHint && (
+          <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">
+            {headerHint}
+          </p>
+        )}
         {/* Tab strip: pointer-/key-driven only (tabIndex=-1 keeps editor focus).
             Each tab controls the single listbox below (no role=tabpanel, which
             cannot legally wrap a listbox). */}
-        <div
-          role="tablist"
-          aria-label={listboxLabel}
-          aria-orientation="horizontal"
-          className="flex shrink-0 gap-0.5 overflow-x-auto border-b border-border p-1"
-        >
-          {tabOrder.map((kind) => {
-            const isActive = kind === activeTab
-            // Counted only once this tab's own results are in, like its rows.
-            const count = isLoaded(kind)
-              ? (groupByKind.get(kind)?.items.length ?? 0)
-              : 0
-            return (
-              <button
-                key={kind}
-                type="button"
-                role="tab"
-                tabIndex={-1}
-                aria-selected={isActive}
-                aria-controls={MENTION_LISTBOX_ID}
-                // mousedown only prevents the focus shift (keeps the editor
-                // focused so aria-activedescendant stays valid); the switch runs
-                // on click so AT / synthetic activation (which fires click, not
-                // mousedown) works too.
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => {
-                  setPinnedTab(kind)
-                  setSelection(null)
-                }}
-                className={cn(
-                  "flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium",
-                  isActive
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-accent/50"
-                )}
-              >
-                <span>{tabLabels[kind]}</span>
-                {count > 0 && (
-                  <span className="rounded bg-muted px-1 text-[0.7rem] tabular-nums text-muted-foreground">
-                    {count}
-                  </span>
-                )}
-              </button>
-            )
-          })}
-        </div>
+        {headerGroups && (
+          <div
+            id={MENTION_HEADER_LISTBOX_ID}
+            role="listbox"
+            aria-label={listboxLabel}
+            className={
+              headerRows.length
+                ? "max-h-[min(9rem,45dvh)] shrink-0 overflow-y-auto p-1"
+                : undefined
+            }
+          >
+            {headerGroups.map(
+              (group) =>
+                group.items.length > 0 && (
+                  <div key={group.id} role="group" aria-label={group.label}>
+                    <div
+                      aria-hidden
+                      className="px-2 py-1 text-xs font-medium text-muted-foreground"
+                    >
+                      {group.label}
+                    </div>
+                    {headerRows.map((row, index) => {
+                      if (row.group !== group) return null
+                      const active = index === selectedIndex
+                      return (
+                        <button
+                          key={row.item.id}
+                          type="button"
+                          id={headerOptionId(index)}
+                          role="option"
+                          tabIndex={-1}
+                          aria-selected={active}
+                          data-active={active}
+                          className={cn(
+                            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-start text-sm",
+                            active
+                              ? "bg-accent text-accent-foreground"
+                              : "hover:bg-accent/50"
+                          )}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onMouseEnter={() => selectIndex(index)}
+                          onClick={() =>
+                            group.onSelect(row.item.id, state.range)
+                          }
+                        >
+                          <span
+                            className="min-w-0 truncate"
+                            title={row.item.label}
+                          >
+                            {row.item.label}
+                          </span>
+                          {row.item.detail && (
+                            <span
+                              className="min-w-0 grow basis-24 truncate text-xs text-muted-foreground"
+                              title={row.item.detail}
+                            >
+                              {row.item.detail}
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )
+            )}
+          </div>
+        )}
+        {tabOrder.length > 0 && (
+          <div
+            role="tablist"
+            aria-label={listboxLabel}
+            aria-orientation="horizontal"
+            className="flex shrink-0 gap-0.5 overflow-x-auto border-b border-border p-1"
+          >
+            {tabOrder.map((kind) => {
+              const isActive = kind === activeTab
+              // Counted only once this tab's own results are in, like its rows.
+              const count = isLoaded(kind)
+                ? (groupByKind.get(kind)?.items.length ?? 0)
+                : 0
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  role="tab"
+                  tabIndex={-1}
+                  aria-selected={isActive}
+                  aria-controls={MENTION_LISTBOX_ID}
+                  // mousedown only prevents the focus shift (keeps the editor
+                  // focused so aria-activedescendant stays valid); the switch runs
+                  // on click so AT / synthetic activation (which fires click, not
+                  // mousedown) works too.
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    setPinnedTab(kind)
+                    const first =
+                      headerGroups && isLoaded(kind)
+                        ? groupByKind.get(kind)?.items[0]
+                        : undefined
+                    setSelection(
+                      first
+                        ? {
+                            query: state.query,
+                            kind,
+                            id: first.reference.id,
+                            index: 0,
+                          }
+                        : null
+                    )
+                  }}
+                  className={cn(
+                    "flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium",
+                    isActive
+                      ? "bg-accent text-accent-foreground"
+                      : "text-muted-foreground hover:bg-accent/50"
+                  )}
+                >
+                  <span>{tabLabels[kind] ?? DEFAULT_TAB_LABELS[kind]}</span>
+                  {count > 0 && (
+                    <span className="rounded bg-muted px-1 text-[0.7rem] tabular-nums text-muted-foreground">
+                      {count}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto p-1">
           {/* Status text lives *outside* the listbox: a listbox may only own
               options. (The sr-only live region below announces it to AT.) */}
@@ -634,7 +791,7 @@ export const SuggestionPopup = forwardRef<
             <div className="px-2 py-3 text-sm text-muted-foreground">
               {loadingLabel}
             </div>
-          ) : flat.length === 0 ? (
+          ) : flat.length === 0 && (activeTab || headerRows.length === 0) ? (
             <div className="px-2 py-3 text-sm text-muted-foreground">
               {emptyLabel}
             </div>
@@ -646,9 +803,11 @@ export const SuggestionPopup = forwardRef<
             role="listbox"
             aria-label={`${listboxLabel}: ${activeLabel}`}
           >
-            {!stale &&
+            {activeTab &&
+              !stale &&
               activeGroup?.items.map((item, index) => {
-                const active = index === selectedIndex
+                const rowIndex = index + headerRows.length
+                const active = rowIndex === selectedIndex
                 return (
                   <button
                     key={`${activeGroup.kind}:${item.reference.id}`}
@@ -673,7 +832,7 @@ export const SuggestionPopup = forwardRef<
                       event.preventDefault()
                       onSelect(item.reference, state.range)
                     }}
-                    onMouseEnter={() => selectIndex(index)}
+                    onMouseEnter={() => selectIndex(rowIndex)}
                   >
                     <ReferenceIcon data={item.reference} variant="option" />
                     {/* Label at its content width (shrinking + truncating only

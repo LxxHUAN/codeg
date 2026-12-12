@@ -10,16 +10,14 @@
  * recognise a third-party MCP server.
  */
 
+import { delegationLaunchToolName } from "@/lib/adapters/tool-kind-classifier"
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
 import { parseBackgroundLaunch } from "@/lib/background-task"
 import { CODEX_SCRIPT_TOOL_NAME } from "@/lib/codex-code-mode"
 import { isCodegMcpWorkbenchTool } from "@/lib/codeg-mcp-tool"
 import { COLLAB_AGENT_TOOL_NAME } from "@/lib/collab-tool"
 import { isContextCompactionMeta } from "@/lib/context-compaction"
-import {
-  isCodeModeDelegationCall,
-  isDelegateToAgentToolName,
-} from "@/lib/delegation-card"
+import { isCodeModeDelegationCall } from "@/lib/delegation-card"
 import {
   extractAnnouncedSessionId,
   isShellSessionToolName,
@@ -31,6 +29,7 @@ import {
   aliasToolInputKeys,
   extractClaudeCodeMetaTitle,
   extractClaudeCodeSkillName,
+  isCodexMcpInput,
   normalizeToolName,
   toolCallMovedToBackground,
 } from "@/lib/tool-call-normalization"
@@ -163,7 +162,7 @@ export function toolStepKind(part: AdaptedToolCallPart): ToolStepKind {
     case "skill":
       return "skill"
   }
-  if (isDelegateToAgentToolName(name)) {
+  if (delegationLaunchToolName(name)) {
     return part.toolCallId ? "delegation" : "generic"
   }
   if (name === "resume_delegation") {
@@ -562,9 +561,20 @@ function describeMcp(
   base: ToolDescriptor
 ): ToolDescriptor {
   const identity = mcpIdentityOf(part)
+  // Cline's `use_mcp_tool` and codex-acp's live `{server, tool, arguments}`
+  // both wrap the call's own arguments; history keeps codex's bare. codex's
+  // envelope names the very server and tool the row is for — another tool
+  // taking those keys as its own arguments names someone else.
+  const parsed = payload.parsed
+  const codexEnvelope =
+    parsed !== null &&
+    isCodexMcpInput(parsed) &&
+    identity !== null &&
+    String(parsed.server).trim() === identity.server &&
+    String(parsed.tool).trim() === identity.tool
   const clineArgs =
-    normalizeToolName(part.toolName) === "tool" && payload.parsed
-      ? (payload.parsed.arguments ?? null)
+    parsed && (normalizeToolName(part.toolName) === "tool" || codexEnvelope)
+      ? (parsed.arguments ?? (codexEnvelope ? {} : null))
       : null
   const argsSource =
     clineArgs === null

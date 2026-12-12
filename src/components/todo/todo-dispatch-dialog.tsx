@@ -20,31 +20,55 @@ import {
   saveMessageInputDraft,
 } from "@/lib/message-input-draft"
 import type { AssistantInfo, TodoGoalDetail, WorkTaskDraft } from "@/lib/types"
-import { buildDispatchPrompt, parseSubgoalsMd } from "./todo-markdown"
+import {
+  buildDispatchPrompt,
+  collectLegacyDispatchSubtree,
+  stripTodoPromptComments,
+} from "./todo-markdown"
+import { TodoVersionedDispatch } from "./todo-versioned-dispatch"
 
 type DispatchProps = {
   goal: TodoGoalDetail
   subgoalIndex: number | null
+  subgoalId?: string | null
+  policyEnabled?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
+  onGoalChanged: (goal: TodoGoalDetail) => void
+  onRefreshGoal: () => Promise<void>
 }
 
 export function TodoDispatchDialog({
   goal,
   subgoalIndex,
+  subgoalId,
+  policyEnabled = false,
   open,
   onOpenChange,
+  onGoalChanged,
+  onRefreshGoal,
 }: DispatchProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      {open && (
-        <TodoDispatchDialogBody
-          key={`${goal.id}-${subgoalIndex ?? "goal"}`}
-          goal={goal}
-          subgoalIndex={subgoalIndex}
-          onOpenChange={onOpenChange}
-        />
-      )}
+      {open &&
+        (policyEnabled ? (
+          <TodoVersionedDispatch
+            key={`${goal.id}-${subgoalId ?? "goal"}`}
+            goal={goal}
+            subgoalId={subgoalId ?? null}
+            subgoalIndex={subgoalIndex}
+            onClose={() => onOpenChange(false)}
+            onGoalChanged={onGoalChanged}
+            onRefreshGoal={onRefreshGoal}
+          />
+        ) : (
+          <TodoDispatchDialogBody
+            key={`${goal.id}-${subgoalIndex ?? "goal"}`}
+            goal={goal}
+            subgoalIndex={subgoalIndex}
+            onOpenChange={onOpenChange}
+          />
+        ))}
     </Dialog>
   )
 }
@@ -53,7 +77,7 @@ function TodoDispatchDialogBody({
   goal,
   subgoalIndex,
   onOpenChange,
-}: Omit<DispatchProps, "open">) {
+}: Pick<DispatchProps, "goal" | "subgoalIndex" | "onOpenChange">) {
   const t = useTranslations("Todo")
   const { setRoute, openConversations } = useWorkbenchRoute()
   const { openNewConversationTab, openChatModeTab } = useTabActions()
@@ -109,27 +133,23 @@ function TodoDispatchDialogBody({
     )
   }
   const submit = async () => {
-    if (!prompt.trim()) return
+    const message = stripTodoPromptComments(prompt)
+    if (!message.trim()) return
     setBusy(true)
     try {
       if (channel === "tasks") {
         if (folderId == null) return
-        const title =
+        const subgoal =
           subgoalIndex == null
-            ? goal.title
-            : parseSubgoalsMd(goal.subgoalsMd)[subgoalIndex]?.kind === "task"
-              ? (
-                  parseSubgoalsMd(goal.subgoalsMd)[subgoalIndex] as {
-                    text: string
-                  }
-                ).text
-              : goal.title
+            ? null
+            : collectLegacyDispatchSubtree(goal.subgoalsMd, subgoalIndex)[0]
+        const title = subgoal?.kind === "task" ? subgoal.text : goal.title
         const draft: WorkTaskDraft = {
           folder_id: folderId,
-          title,
+          title: stripTodoPromptComments(title),
           config: {
-            prompt_blocks: [{ type: "text", text: prompt }],
-            display_text: prompt,
+            prompt_blocks: [{ type: "text", text: message }],
+            display_text: message,
             config_values: {},
           },
         }
@@ -137,7 +157,7 @@ function TodoDispatchDialogBody({
         setRoute("tasks")
       } else if (channel === "assistant") {
         if (botId == null) return
-        await personalAgentSend(prompt, null, null, botId)
+        await personalAgentSend(message, null, null, botId)
         setRoute("personalAgent")
       } else {
         const folder = folders.find((f) => f.id === folderId)
@@ -146,7 +166,7 @@ function TodoDispatchDialogBody({
           : openChatModeTab()
         saveMessageInputDraft(
           buildNewConversationDraftStorageKey(opened.tabId),
-          prompt
+          message
         )
         openConversations()
       }

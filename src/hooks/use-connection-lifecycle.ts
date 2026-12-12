@@ -14,9 +14,18 @@ import {
 import { TurnBusyError } from "@/lib/turn-busy"
 import { ConversationMovedError } from "@/lib/conversation-moved"
 import { RewindRefusedError } from "@/lib/rewind-refused"
+import {
+  heldPromptOf,
+  PromptDeniedError,
+  type HeldPrompt,
+} from "@/lib/extensions/acp-compat"
 import type { PromptRewindTarget } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { type AgentType, type PromptDraft } from "@/lib/types"
+import {
+  type AgentType,
+  type PromptDraft,
+  type PromptHandle,
+} from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
 
 interface UseConnectionLifecycleOptions {
@@ -102,8 +111,23 @@ export interface UseConnectionLifecycleReturn {
        * deterministic failure would otherwise retry forever.
        */
       onSendFailed?: (error: unknown) => void
+      /** Send this held prompt's handle instead of `draft` (a queued row an
+       *  extension already admitted; plan §7.3). */
+      promptHandle?: PromptHandle | null
+      /**
+       * Called instead of `onTurnInProgress` when the backend admitted the
+       * prompt but a turn was in flight, and holds it for a later send: the
+       * caller queues the handle and its approved display copy rather than
+       * the draft. Without it the rejection takes the busy path as before.
+       */
+      onRerouted?: (held: HeldPrompt) => void
+      /**
+       * Called instead of the error toast when an extension refused the
+       * prompt: nothing changed, the caller gives the draft back and says why.
+       */
+      onPromptDenied?: (error: PromptDeniedError) => void
     }
-  ) => Promise<void>
+  ) => Promise<boolean>
   /** `saveAsDefault`: the pick also becomes the new-conversation default —
    *  only for an explicit pick in a draft (codeg#1179). */
   handleSetConfigOption: (
@@ -113,6 +137,14 @@ export interface UseConnectionLifecycleReturn {
   ) => void
   handleCancel: () => void
   handleRespondPermission: (requestId: string, optionId: string) => void
+  /**
+   * A prompt this surface sent is still being admitted — the extensions'
+   * `prompt.before` hooks run before the agent's turn starts, so the
+   * connection does not read `prompting` yet — and a stop would take it back
+   * (`handleCancel` voids it: the backend answers `cancelled`). The composer
+   * offers its stop button meanwhile.
+   */
+  admitting: boolean
 }
 
 /**
@@ -528,6 +560,13 @@ export function useConnectionLifecycle({
           ? (publishedConnectError.detail ?? publishedConnectError.title)
           : null
 
+  // How many of this surface's sends went to the backend and are still
+  // waiting for its answer (`acp_prompt` returns once the prompt is admitted
+  // and sent, or refused). Counted rather than flagged: a second send can
+  // overlap the first's answer.
+  const [sendsInFlight, setSendsInFlight] = useState(0)
+  const admitting = sendsInFlight > 0 && status === "connected"
+
   // sendPrompt, connCancel, connRespondPermission are stable (depend
   // only on actions + contextKey), so these callbacks are effectively stable.
   const handleSend = useCallback(
@@ -544,26 +583,58 @@ export function useConnectionLifecycle({
         onNotSent?: () => void
         onTurnInProgress?: () => void
         onSendFailed?: (error: unknown) => void
+        promptHandle?: PromptHandle | null
+        onRerouted?: (held: HeldPrompt) => void
+        onPromptDenied?: (error: PromptDeniedError) => void
       }
     ) => {
       touchActivity(contextKey)
       const onTurnInProgress = opts?.onTurnInProgress
       const onSendFailed = opts?.onSendFailed
+      // Counted from when the prompt goes to the backend, not while it waits
+      // for a mode or option change: a stop before then would not reach it.
+      let dispatched = false
+      const onDispatch = () => {
+        dispatched = true
+        setSendsInFlight((count) => count + 1)
+      }
       // Returned (handled: it never rejects) so a draft's first send can hold
       // its selector lock until the prompt was acknowledged or failed.
       return (async () => {
-        const currentModeId = modeIdRef.current
-        if (modeId && modeId !== currentModeId) {
-          await connSetMode(modeId)
-          // Optimistically track selected mode to avoid duplicate set_mode
-          // calls before CurrentModeUpdate arrives from the agent.
-          modeIdRef.current = modeId
+        try {
+          const currentModeId = modeIdRef.current
+          if (modeId && modeId !== currentModeId) {
+            await connSetMode(modeId)
+            // Optimistically track selected mode to avoid duplicate set_mode
+            // calls before CurrentModeUpdate arrives from the agent.
+            modeIdRef.current = modeId
+          }
+          if (
+            (await sendPrompt(draft.blocks, { ...opts, onDispatch })) === true
+          )
+            return true
+          opts?.onNotSent?.()
+          return false
+        } finally {
+          // Answered (sent, held, refused or failed): no longer admitting.
+          if (dispatched) setSendsInFlight((count) => Math.max(0, count - 1))
         }
-        if (!(await sendPrompt(draft.blocks, opts))) opts?.onNotSent?.()
       })().catch((e: unknown) => {
         if (e instanceof RewindRefusedError && opts?.onRewindRefused) {
           opts.onRewindRefused(e.reason)
-          return
+          return false
+        }
+        // Admitted, then held for later because a turn was in flight: queue
+        // the held prompt. Ahead of the busy check, as the rejection IS the
+        // busy one for a caller that does not take held prompts.
+        const held = heldPromptOf(e)
+        if (held && opts?.onRerouted) {
+          opts.onRerouted(held)
+          return false
+        }
+        if (e instanceof PromptDeniedError && opts?.onPromptDenied) {
+          opts.onPromptDenied(e)
+          return false
         }
         if (e instanceof TurnBusyError) {
           // A turn was already in flight on the connection (another
@@ -571,7 +642,7 @@ export function useConnectionLifecycle({
           // observed yet). Not an error — the draft is re-queued by the caller
           // so it auto-sends when the current turn finishes.
           onTurnInProgress?.()
-          return
+          return false
         }
         if (e instanceof ConversationMovedError) {
           // The conversation was moved to another project and this connection
@@ -592,7 +663,7 @@ export function useConnectionLifecycle({
           })
           void useAppWorkspaceStore.getState().refreshConversations()
           onSendFailed?.(e)
-          return
+          return false
         }
         console.error("[ConnLifecycle] sendPrompt:", e)
         // The composer already cleared itself (sends are fire-and-forget), so
@@ -614,6 +685,7 @@ export function useConnectionLifecycle({
         // flushing). Runs after the toast so the state rollback can't hide
         // the failure.
         onSendFailed?.(e)
+        return false
       })
     },
     [connSetMode, sendPrompt, contextKey, touchActivity, t]
@@ -663,5 +735,6 @@ export function useConnectionLifecycle({
     handleSetConfigOption,
     handleCancel,
     handleRespondPermission,
+    admitting,
   }
 }

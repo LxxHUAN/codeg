@@ -274,6 +274,54 @@ describe("AppWorkspaceProvider conversation://changed sync", () => {
     expect(screen.getByTestId("count")).toHaveTextContent("1")
   })
 
+  it("keeps room-owned upserts out of the sidebar and removes a stale row", async () => {
+    await mountProvider()
+    emit({ kind: "upsert", summary: makeSummary({ id: 1 }) })
+    emit({
+      kind: "upsert",
+      summary: makeSummary({ id: 2, sidebar_hidden: true }),
+    })
+    expect(screen.getByTestId("ids")).toHaveTextContent(/^1$/)
+    emit({
+      kind: "upsert",
+      summary: makeSummary({ id: 1, sidebar_hidden: true }),
+    })
+    expect(screen.getByTestId("ids")).toBeEmptyDOMElement()
+
+    // The import picker can restore the same id as an ordinary conversation.
+    emit({ kind: "upsert", summary: makeSummary({ id: 1 }) })
+    expect(screen.getByTestId("ids")).toHaveTextContent(/^1$/)
+  })
+
+  it("removes a stale sidebar row on a room-owned status event", async () => {
+    await mountProvider()
+    emit({ kind: "upsert", summary: makeSummary({ id: 1 }) })
+    emit({ kind: "upsert", summary: makeSummary({ id: 2 }) })
+    emit({
+      kind: "status",
+      id: 2,
+      status: "in_progress",
+      sidebar_hidden: true,
+    })
+    expect(screen.getByTestId("ids")).toHaveTextContent(/^1$/)
+  })
+
+  it("resumes ordinary upserts after an import refresh restores the same id", async () => {
+    await mountProvider()
+    emit({ kind: "deleted", id: 1 })
+    h.listAll.mockResolvedValue([makeSummary({ id: 1 })])
+    await act(async () => {
+      h.bulkHandler?.({ imported: 0, updated: 0, folder_ids: [7] })
+    })
+    expect(screen.getByTestId("ids")).toHaveTextContent(/^1$/)
+
+    emit({
+      kind: "upsert",
+      summary: makeSummary({ id: 1, status: "pending_review" }),
+    })
+    expect(screen.getByTestId("statuses")).toHaveTextContent("1:pending_review")
+  })
+
   it("removes on deleted and is idempotent for an unknown id", async () => {
     await mountProvider()
     emit({ kind: "upsert", summary: makeSummary({ id: 1 }) })

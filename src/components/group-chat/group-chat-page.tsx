@@ -4,169 +4,353 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
-  useId,
-  useMemo,
   useRef,
   useState,
-  type ReactNode,
-  type RefObject,
+  useSyncExternalStore,
 } from "react"
 import { useTranslations } from "next-intl"
-import { BookOpen, Plus, Trash2 } from "lucide-react"
+import { Plus, Trash2 } from "lucide-react"
 import {
   Dialog,
   DialogContent,
-  DialogHeader,
-  DialogTitle,
   DialogDescription,
   DialogFooter,
+  DialogHeader,
+  DialogTitle,
 } from "@/components/ui/dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { MessageListView } from "@/components/message/message-list-view"
-import { useConnectionStateById } from "@/components/message/live-transcript-view"
-import { ConnectionBlockingPrompts } from "@/components/chat/connection-blocking-prompts"
-import { ComposerConnectionStatus } from "@/components/chat/composer-connection-status"
-import { ComposerLoadErrorBanner } from "@/components/chat/composer-load-error-banner"
-import { ComposerStatusStrips } from "@/components/chat/composer-status-strips"
 import {
-  useAcpActions,
-  useAcpEvent,
-  useConnectionStore,
-  type ConnectionState,
-  type ConnectionStoreApi,
-  type LiveMessage,
-} from "@/contexts/acp-connections-context"
-import { useConversationDetail } from "@/hooks/use-conversation-detail"
-import { useImeGuard } from "@/hooks/use-ime-guard"
-import { useSessionFeedback } from "@/hooks/use-session-feedback"
-import {
-  useConversationRuntimeStore,
-  useConversationRuntimeActions,
-  selectTimelineTurns,
-  getRuntimeSession,
-  hasUnsettledTurn,
-  registerRuntimeConsumer,
-  GROUP_CHAT_TURN_PREFIX,
-} from "@/stores/conversation-runtime-store"
-import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
-import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
-import { blockingPrompts } from "@/lib/blocking-prompts"
-import {
-  groupChatListRooms,
   groupChatDeleteRoom,
+  groupChatListRooms,
+  groupChatRebindFolder,
   groupChatUpdateRoom,
-  ensureGroupChatBinding,
-  getGroupChatSendReceipt,
-  getFolder,
-  getFolderConversation,
-  openSettingsWindow,
 } from "@/lib/api"
-import { getAgentLabel } from "@/lib/custom-agents"
+import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
+import { normalizeSlashPath } from "@/lib/file-path-display"
+import { clearMessageInputDraft } from "@/lib/message-input-draft"
+import { onTransportReady, subscribe } from "@/lib/platform"
 import {
-  buildConvergeNowFeedback,
-  buildGroupChatInternalContext,
-  resolveEffectiveSinglePolicy,
-} from "@/lib/group-chat-prompt"
-import {
-  clearMessageInputDraft,
-  loadMessageInputDraft,
-  saveMessageInputDraft,
-} from "@/lib/message-input-draft"
-import {
-  latestActiveTerminalFailure,
-  type SessionFailureAction,
-} from "@/lib/session-failures"
-import { turnsTotalOf } from "@/lib/turn-window"
+  getActiveTransportGeneration,
+  getTransport,
+  onActiveTransportChange,
+} from "@/lib/transport"
+import type {
+  GroupChatFolderTarget,
+  GroupChatRoom,
+  UpdateGroupChatRoomRequest,
+} from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
-import type { GroupChatRoom, UpdateGroupChatRoomRequest } from "@/lib/types"
-import { MemberBar } from "./member-bar"
-import { RoundChainStrip } from "./round-chain-strip"
-import { CollabWikiPanel } from "./collab-wiki-panel"
-import { createGroupChatRoundCache } from "./group-chat-round-cache"
-import { CreateGroupDialog } from "./create-group-dialog"
 import {
-  GROUP_CHAT_CONNECTION_TIMEOUT_MS,
-  isGroupChatConnectionReady,
-  raceWithAbort,
-  waitForGroupChatConnection,
-} from "./group-chat-connection"
+  clearGroupChatFocus,
+  peekGroupChatFocus,
+  subscribeTurnFocus,
+  type GroupChatFocus,
+} from "@/lib/workbench-focus"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { CreateGroupDialog } from "./create-group-dialog"
+import { getGroupChatScope } from "./group-chat-submissions"
+import {
+  GroupChatWorkspace,
+  groupChatDraftKey,
+  type GroupChatRoomView,
+} from "./group-chat-workspace"
 
-function roomKey(roomId: string) {
-  return "group-chat:" + roomId
+function retainsWikiOnDelete(room: GroupChatRoom) {
+  if (
+    room.wikiLocation === "project_team_wiki" ||
+    room.wikiLocation === "custom_dir"
+  )
+    return true
+  const internal = normalizeSlashPath(room.collabDir).endsWith(
+    `/group-chats/${room.id}/collab`
+  )
+  return !internal && Boolean(room.wikiWorkspacePath || room.workspacePath)
+}
+
+function newerRoom(local: GroupChatRoom | undefined, incoming: GroupChatRoom) {
+  if (!local) return incoming
+  const bindingChange = BigInt(incoming.bindingRev) - BigInt(local.bindingRev)
+  return bindingChange < 0n ||
+    (bindingChange === 0n &&
+      incoming.updatedAt.replace(/Z$/, "") < local.updatedAt.replace(/Z$/, ""))
+    ? { ...local, deleting: incoming.deleting }
+    : incoming
 }
 
 export function GroupChatPage() {
+  const generation = useSyncExternalStore(
+    onActiveTransportChange,
+    getActiveTransportGeneration,
+    () => 0
+  )
+  return <GroupChatPageContent key={generation} generation={generation} />
+}
+
+function GroupChatPageContent({ generation }: { generation: number }) {
   const t = useTranslations()
-  const store = useConnectionStore()
-  const { roomSessions, pendingTurns } = getGroupChatState(store)
+  const scope = getGroupChatScope(getTransport())
+  const { deletingRooms, rebindRequests } = scope
   const [rooms, setRooms] = useState<GroupChatRoom[]>([])
+  const requestedFocus = useSyncExternalStore(
+    subscribeTurnFocus,
+    peekGroupChatFocus,
+    () => null
+  )
+  const [appliedFocus, setAppliedFocus] = useState<GroupChatFocus | null>(null)
   const [selected, setSelected] = useState("")
+  if (
+    requestedFocus &&
+    requestedFocus !== appliedFocus &&
+    (requestedFocus.generation == null ||
+      requestedFocus.generation === generation)
+  ) {
+    setAppliedFocus(requestedFocus)
+    setSelected(requestedFocus.roomId)
+  }
+  useEffect(() => clearGroupChatFocus(requestedFocus), [requestedFocus])
   const [deleting, setDeleting] = useState<GroupChatRoom | null>(null)
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(true)
   const [locked, setLocked] = useState(false)
   const [attempt, setAttempt] = useState(0)
-  const [roomViews, setRoomViews] = useState<Record<string, RoomView>>({})
+  const [roomViews, setRoomViews] = useState<Record<string, GroupChatRoomView>>(
+    {}
+  )
   const savingRooms = useRef(new Set<string>())
-  const updateRoomView = useCallback((roomId: string, patch: RoomView) => {
-    setRoomViews((current) => ({
-      ...current,
-      [roomId]: { ...current[roomId], ...patch },
-    }))
-  }, [])
-  useEffect(() => {
-    let current = true
-    groupChatListRooms()
-      .then((list) => {
-        if (current) setRooms(list)
-      })
-      .catch((e) => current && setError(String(e)))
-      .finally(() => current && setLoading(false))
-    return () => {
-      current = false
+  const timelineBindingRevs = useRef(new Map<string, string>())
+  const source =
+    appliedFocus?.roomId === selected ? appliedFocus.source : undefined
+  const room =
+    rooms.find((candidate) => candidate.id === selected) ??
+    (source ? undefined : rooms[0])
+
+  const updateRoomView = useCallback(
+    (roomId: string, patch: GroupChatRoomView) => {
+      setRoomViews((current) => ({
+        ...current,
+        [roomId]: { ...current[roomId], ...patch },
+      }))
+    },
+    []
+  )
+
+  function cleanupDeletedRoom(id: string) {
+    deletingRooms.delete(id)
+    rebindRequests.delete(id)
+    scope.setSubmission(id, undefined)
+    clearMessageInputDraft(groupChatDraftKey(id))
+    setRoomViews((current) => {
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
+  }
+
+  const mergeRooms = useEffectEvent(
+    (
+      list: GroupChatRoom[],
+      observedBindingRevs: ReadonlyMap<string, string>
+    ) => {
+      for (const id of deletingRooms)
+        if (!list.some((candidate) => candidate.id === id))
+          cleanupDeletedRoom(id)
+      for (const incoming of list) {
+        const local = rooms.find((candidate) => candidate.id === incoming.id)
+        const view = roomViews[incoming.id]
+        if (
+          local &&
+          view?.rebindCommitted &&
+          (observedBindingRevs.get(incoming.id) === incoming.bindingRev ||
+            BigInt(incoming.bindingRev) >= BigInt(local.bindingRev))
+        ) {
+          if (!view.rebinding) rebindRequests.delete(incoming.id)
+          updateRoomView(incoming.id, { rebindCommitted: false })
+        }
+      }
+      setRooms((previous) =>
+        list.map((incoming) => {
+          // A timeline reset can confirm a restored revision below the local one.
+          if (observedBindingRevs.get(incoming.id) === incoming.bindingRev)
+            return incoming
+          return newerRoom(
+            previous.find((candidate) => candidate.id === incoming.id),
+            incoming
+          )
+        })
+      )
     }
-  }, [attempt])
-  const room = rooms.find((r) => r.id === selected) ?? rooms[0]
+  )
+
+  const refreshRooms = useCallback(() => setAttempt((value) => value + 1), [])
+  function refreshTimelineRoom(id: string, bindingRev?: string) {
+    if (bindingRev !== undefined)
+      timelineBindingRevs.current.set(id, bindingRev)
+    refreshRooms()
+  }
+
+  useEffect(() => {
+    let disposed = false
+    let release: (() => void) | undefined
+    const refreshVisible = () => {
+      if (!document.hidden) refreshRooms()
+    }
+    void subscribe<null>("group-chat://rooms-changed", refreshVisible)
+      .then((stop) => {
+        if (disposed) stop()
+        else release = stop
+      })
+      .catch(() => {})
+    const ready = onTransportReady(refreshVisible)
+    document.addEventListener("visibilitychange", refreshVisible)
+    window.addEventListener("focus", refreshVisible)
+    return () => {
+      disposed = true
+      release?.()
+      ready?.()
+      document.removeEventListener("visibilitychange", refreshVisible)
+      window.removeEventListener("focus", refreshVisible)
+    }
+  }, [refreshRooms])
+
+  useEffect(() => {
+    let active = true
+    const observedBindingRevs = new Map(timelineBindingRevs.current)
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const cancelHiddenRetry = () => {
+      if (document.hidden) clearTimeout(retry)
+    }
+    document.addEventListener("visibilitychange", cancelHiddenRetry)
+    void groupChatListRooms()
+      .then((list) => {
+        if (!active) return
+        for (const [id, revision] of observedBindingRevs)
+          if (timelineBindingRevs.current.get(id) === revision)
+            timelineBindingRevs.current.delete(id)
+        mergeRooms(list, observedBindingRevs)
+        setError("")
+      })
+      .catch((cause) => {
+        if (!active) return
+        if (deletingRooms.size && !document.hidden) {
+          retry = setTimeout(() => {
+            if (!document.hidden) refreshRooms()
+          }, 2_000)
+        } else setError(toErrorMessage(cause))
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+      clearTimeout(retry)
+      document.removeEventListener("visibilitychange", cancelHiddenRetry)
+    }
+  }, [attempt, deletingRooms, refreshRooms])
+
+  function applyRoom(updated: GroupChatRoom) {
+    setRooms((list) =>
+      list.map((current) =>
+        current.id === updated.id ? newerRoom(current, updated) : current
+      )
+    )
+  }
+
+  async function refreshRoom(id: string) {
+    const latest = (await groupChatListRooms()).find(
+      (candidate) => candidate.id === id
+    )
+    if (latest) applyRoom(latest)
+    else refreshRooms()
+    return latest
+  }
+
   async function saveRoom(id: string, request: UpdateGroupChatRoomRequest) {
-    if (savingRooms.current.has(id)) return false
+    if (savingRooms.current.has(id) || deletingRooms.has(id)) return false
     savingRooms.current.add(id)
     updateRoomView(id, { saving: true })
     try {
-      const updated = await groupChatUpdateRoom(id, request)
-      setRooms((list) =>
-        list.map((r) =>
-          r.id === id
-            ? {
-                ...updated,
-                conversationId: r.conversationId ?? updated.conversationId,
-              }
-            : r
-        )
-      )
+      applyRoom(await groupChatUpdateRoom(id, request))
       return true
     } finally {
       savingRooms.current.delete(id)
       updateRoomView(id, { saving: false })
     }
   }
+
+  async function rebindRoom(
+    current: GroupChatRoom,
+    target: GroupChatFolderTarget
+  ) {
+    const { id, bindingRev } = current
+    if (savingRooms.current.has(id) || deletingRooms.has(id)) return false
+    const previous = rebindRequests.get(id)
+    const request =
+      previous &&
+      (previous.expectedBindingRev === bindingRev ||
+        roomViews[id]?.rebindCommitted) &&
+      previous.target.folderId === target.folderId &&
+      previous.target.path === target.path
+        ? previous
+        : {
+            roomId: id,
+            requestId: randomUUID(),
+            expectedBindingRev: bindingRev,
+            target,
+          }
+    rebindRequests.set(id, request)
+    savingRooms.current.add(id)
+    updateRoomView(id, { saving: true, rebinding: true })
+    try {
+      const result = await groupChatRebindFolder(request)
+      const committed = result.status === "committed"
+      if (!committed) rebindRequests.delete(id)
+      applyRoom(result.room)
+      updateRoomView(id, { rebindCommitted: committed })
+      if (committed) refreshRooms()
+      if (target.folderId == null && result.room.folderId != null)
+        void useAppWorkspaceStore.getState().fetchFolders()
+      return true
+    } catch (cause) {
+      const code = extractAppCommandError(cause)?.code
+      if (code === "idempotency_conflict" || code === "binding_rev_conflict")
+        rebindRequests.delete(id)
+      if (code === "binding_rev_conflict") await refreshRoom(id).catch(() => {})
+      throw cause
+    } finally {
+      savingRooms.current.delete(id)
+      updateRoomView(id, { saving: false, rebinding: false })
+    }
+  }
+
   async function remove(id: string) {
-    if (savingRooms.current.has(id)) return
+    if (savingRooms.current.has(id) || deletingRooms.has(id)) return
+    deletingRooms.add(id)
+    updateRoomView(id, { deleting: true })
     setLocked(true)
+    let pending = false
     try {
       await groupChatDeleteRoom(id)
-      roomSessions.delete(id)
-      clearMessageInputDraft(roomKey(id))
+      cleanupDeletedRoom(id)
       setDeleting(null)
-      setRooms((list) => list.filter((r) => r.id !== id))
-    } catch (e) {
+      setRooms((list) => list.filter((candidate) => candidate.id !== id))
+    } catch (cause) {
       setDeleting(null)
-      setError(String(e))
+      pending = extractAppCommandError(cause)?.code === "room_deleting"
+      if (!pending) {
+        setError(toErrorMessage(cause))
+        const latest = await refreshRoom(id).catch(() => undefined)
+        pending = latest?.deleting === true
+      }
+      if (!pending) updateRoomView(id, { deleting: false })
+      else refreshRooms()
     } finally {
+      if (!pending) deletingRooms.delete(id)
       setLocked(false)
     }
   }
+
   return (
     <div className="flex h-full min-h-0 overflow-hidden bg-background">
       <aside className="w-52 shrink-0 space-y-3 overflow-auto border-r bg-muted/30 p-3 max-md:w-36">
@@ -179,8 +363,7 @@ export function GroupChatPage() {
           className="w-full"
           onClick={() => setCreating(true)}
         >
-          <Plus />
-          {t("GroupChat.newRoom")}
+          <Plus /> {t("GroupChat.newRoom")}
         </Button>
         {error && (
           <div role="alert">
@@ -189,53 +372,61 @@ export function GroupChatPage() {
               onClick={() => {
                 setLoading(true)
                 setError("")
-                setAttempt((v) => v + 1)
+                refreshRooms()
               }}
             >
               {t("Folder.common.refresh")}
             </Button>
           </div>
         )}
-        {rooms.map((r) => (
+        {rooms.map((candidate) => (
           <div
-            key={r.id}
-            className={`relative rounded-lg border ${room?.id === r.id ? "border-border bg-background shadow-sm" : "border-transparent"}`}
+            key={candidate.id}
+            className={`relative rounded-lg border ${room?.id === candidate.id ? "border-border bg-background shadow-sm" : "border-transparent"}`}
           >
             <button
               disabled={locked}
-              aria-pressed={room?.id === r.id}
-              onClick={() => setSelected(r.id)}
-              className="w-full space-y-2 p-2 text-left"
+              aria-pressed={room?.id === candidate.id}
+              onClick={() => {
+                setAppliedFocus(null)
+                setSelected(candidate.id)
+              }}
+              className="w-full space-y-2 p-2 text-start"
             >
-              <strong className="block truncate pr-6 text-sm">{r.title}</strong>
+              <strong className="block truncate pe-6 text-sm">
+                {candidate.title}
+              </strong>
               <Badge variant="secondary">
-                {t(`GroupChat.${r.mode}`)} · {r.mode === "group" ? "多" : "单"}{" "}
-                Agent
+                {t(`GroupChat.${candidate.mode}`)}
               </Badge>
               <span className="flex items-center justify-between">
                 <span className="flex -space-x-1">
-                  {[r.lead, ...r.members].slice(0, 5).map((m) => (
-                    <span
-                      key={m.id}
-                      title={m.name}
-                      className="grid size-5 place-content-center rounded-full border bg-secondary text-[10px]"
-                    >
-                      {m.short || m.name[0]}
-                    </span>
-                  ))}
+                  {[candidate.lead, ...candidate.members]
+                    .slice(0, 5)
+                    .map((member) => (
+                      <span
+                        key={member.id}
+                        title={member.name}
+                        className="grid size-5 place-content-center rounded-full border bg-secondary text-[10px]"
+                      >
+                        {member.short || member.name[0]}
+                      </span>
+                    ))}
                 </span>
                 <small>
-                  {t("GroupChat.maxRounds")} {r.maxRounds}
+                  {t("GroupChat.maxRounds")} {candidate.maxRounds}
                 </small>
               </span>
             </button>
             <button
               disabled={
-                locked || pendingTurns.has(r.id) || roomViews[r.id]?.saving
+                locked ||
+                roomViews[candidate.id]?.saving ||
+                deletingRooms.has(candidate.id)
               }
-              aria-label={t("Folder.common.delete") + " " + r.title}
-              onClick={() => setDeleting(r)}
-              className="absolute right-2 top-2 text-muted-foreground hover:text-destructive"
+              aria-label={t("Folder.common.delete") + " " + candidate.title}
+              onClick={() => setDeleting(candidate)}
+              className="absolute end-2 top-2 text-muted-foreground hover:text-destructive"
             >
               <Trash2 size={14} />
             </button>
@@ -243,41 +434,34 @@ export function GroupChatPage() {
         ))}
       </aside>
       {room ? (
-        // Keep the controllers of in-flight turns alive across room switches.
-        // Only the selected room renders its transcript, composer and Wiki.
-        rooms
-          .filter((r) => r.id === room.id || pendingTurns.has(r.id))
-          .map((r) => (
-            <RoomWorkspace
-              key={r.id}
-              room={r}
-              active={r.id === room.id}
-              view={roomViews[r.id]}
-              roomSessions={roomSessions}
-              pendingTurns={pendingTurns}
-              updateRoomView={updateRoomView}
-              onLock={setLocked}
-              onBound={(updated) =>
-                setRooms((list) =>
-                  list.map((r) =>
-                    r.id === updated.id
-                      ? { ...r, conversationId: updated.conversationId }
-                      : r
-                  )
-                )
-              }
-              onSaveRoom={(request) => saveRoom(r.id, request)}
-            />
-          ))
+        <GroupChatWorkspace
+          key={room.id}
+          room={room}
+          sourceFocus={source}
+          view={{ ...roomViews[room.id], deleting: deletingRooms.has(room.id) }}
+          scope={scope}
+          onSaveRoom={(request) => saveRoom(room.id, request)}
+          onRebindRoom={(target) => rebindRoom(room, target)}
+          refreshRoom={() => refreshRoom(room.id)}
+          refreshRoomList={(bindingRev) =>
+            refreshTimelineRoom(room.id, bindingRev)
+          }
+        />
       ) : (
         <div className="m-auto text-sm text-muted-foreground">
-          {loading ? "…" : t("GroupChat.newRoom")}
+          {loading
+            ? "…"
+            : source
+              ? t("DelegationMonitor.locateTurn", { turnKey: source.turnKey })
+              : t("GroupChat.newRoom")}
         </div>
       )}
       {deleting && (
         <Dialog
           open
-          onOpenChange={(open) => !open && !locked && setDeleting(null)}
+          onOpenChange={(open) => {
+            if (!open && !locked) setDeleting(null)
+          }}
         >
           <DialogContent>
             <DialogHeader>
@@ -285,10 +469,9 @@ export function GroupChatPage() {
                 {t("Folder.common.delete")} · {deleting.title}
               </DialogTitle>
               <DialogDescription className="break-all">
+                {t("GroupChat.deleteConversationHistory")}{" "}
                 {t(
-                  deleting.workspacePath ||
-                    deleting.wikiLocation === "project_team_wiki" ||
-                    deleting.wikiLocation === "custom_dir"
+                  retainsWikiOnDelete(deleting)
                     ? "GroupChat.deleteExternalWiki"
                     : "GroupChat.deleteLegacyWiki",
                   { path: deleting.collabDir }
@@ -305,11 +488,7 @@ export function GroupChatPage() {
               </Button>
               <Button
                 variant="destructive"
-                disabled={
-                  locked ||
-                  roomViews[deleting.id]?.pending ||
-                  roomViews[deleting.id]?.saving
-                }
+                disabled={locked || roomViews[deleting.id]?.saving}
                 onClick={() => void remove(deleting.id)}
               >
                 {t("Folder.common.delete")}
@@ -321,1425 +500,17 @@ export function GroupChatPage() {
       {creating && (
         <CreateGroupDialog
           onClose={() => setCreating(false)}
-          onCreated={(r) => {
-            setRooms((list) => [r, ...list])
-            setSelected(r.id)
+          onCreated={(created) => {
+            setRooms((list) => [
+              created,
+              ...list.filter((candidate) => candidate.id !== created.id),
+            ])
+            setAppliedFocus(null)
+            setSelected(created.id)
             setCreating(false)
           }}
         />
       )}
     </div>
-  )
-}
-
-interface Binding {
-  id: number
-  folderId: number
-  cwd: string
-  sessionId?: string
-  first: boolean
-  historyTurnCount: number
-}
-
-interface RoomDraft {
-  rawQuery: string
-  mentions: string[]
-}
-
-interface RoomError {
-  message: string
-  connection?: boolean
-}
-
-interface RoomSession {
-  binding?: Binding
-  lastAttempt?: RoomDraft
-  refreshBinding?: boolean
-  settledLiveMessageId?: string
-  settlePendingTurn?: (
-    turn: PendingTurn,
-    stopReason: string,
-    settlement: TurnSettlement,
-    error?: RoomError
-  ) => void
-}
-
-interface RoomView {
-  error?: RoomError
-  pending?: boolean
-  saving?: boolean
-  receiptUncertain?: boolean
-}
-
-interface PendingTurn extends RoomDraft {
-  roomId: string
-  conversationId: number
-  connectionId: string
-  token: string
-  first: boolean
-  acknowledged: boolean
-  sawPrompting: boolean
-  hadOutput: boolean
-  historyTurnCount: number
-  previousMessageId?: string
-  liveMessage?: LiveMessage
-  receiptCheck?: number
-  completion?: { reason: string; error?: RoomError }
-  dispatchError?: RoomError
-}
-
-type TurnSettlement = "live" | "persisted" | "rollback"
-
-interface ConnectionWatch {
-  signal: AbortSignal
-  reconciling?: PendingTurn
-}
-
-interface SendAttempt {
-  controller: AbortController
-  draft: RoomDraft
-  turn?: PendingTurn
-  release: () => void
-}
-
-// The connection provider outlives this route. Keep each provider's room
-// bindings and unsettled sends across navigation, including hidden rooms.
-const groupChatState = new WeakMap<
-  ConnectionStoreApi,
-  {
-    roomSessions: Map<string, RoomSession>
-    pendingTurns: Map<string, PendingTurn>
-  }
->()
-
-function getGroupChatState(store: ConnectionStoreApi) {
-  let state = groupChatState.get(store)
-  if (!state) {
-    state = { roomSessions: new Map(), pendingTurns: new Map() }
-    groupChatState.set(store, state)
-  }
-  return state
-}
-
-function getRoomSession(
-  roomSessions: Map<string, RoomSession>,
-  roomId: string
-) {
-  let session = roomSessions.get(roomId)
-  if (!session) {
-    session = {}
-    roomSessions.set(roomId, session)
-  }
-  return session
-}
-
-function hasRealAssistantOutput(live: LiveMessage | null | undefined) {
-  return (
-    live?.content.some((block) => {
-      switch (block.type) {
-        case "text":
-        case "thinking":
-          return block.text.trim().length > 0
-        case "plan":
-          return block.entries.length > 0
-        case "tool_call":
-          return true
-        case "steering":
-        case "turn_error":
-          return false
-      }
-    }) ?? false
-  )
-}
-
-function connectionFailure(conn: ConnectionState | undefined) {
-  return conn?.loadError || (conn?.errorLevel !== "warning" && conn?.error)
-}
-
-function hasOptimisticTurn(turn: PendingTurn) {
-  return getRuntimeSession(turn.conversationId)?.optimisticTurns.some(
-    ({ id }) => id === turn.token
-  )
-}
-
-async function loadBinding(
-  id: number,
-  room: GroupChatRoom,
-  signal?: AbortSignal
-): Promise<Binding> {
-  const history = await getFolderConversation(id, { tailTurns: 1 })
-  signal?.throwIfAborted()
-  const folderId = history.summary.folder_id
-  return {
-    id,
-    folderId,
-    cwd:
-      (room.folderId === folderId ? room.workspacePath : null) ??
-      (await getFolder(folderId)).path,
-    sessionId: history.summary.external_id ?? undefined,
-    first: !history.turns.length && !history.summary.message_count,
-    historyTurnCount: turnsTotalOf(history),
-  }
-}
-
-function RoomWorkspace({
-  room,
-  active,
-  view,
-  roomSessions,
-  pendingTurns,
-  updateRoomView,
-  onBound,
-  onSaveRoom,
-  onLock,
-}: {
-  room: GroupChatRoom
-  active: boolean
-  view: RoomView | undefined
-  roomSessions: Map<string, RoomSession>
-  pendingTurns: Map<string, PendingTurn>
-  updateRoomView: (roomId: string, patch: RoomView) => void
-  onBound: (r: GroupChatRoom) => void
-  onSaveRoom: (request: UpdateGroupChatRoomRequest) => Promise<boolean>
-  onLock: (v: boolean) => void
-}) {
-  const t = useTranslations()
-  const actions = useAcpActions()
-  const store = useConnectionStore()
-  const key = roomKey(room.id)
-  const conn = useConnectionStateById(active ? key : null)
-  const running = conn?.status === "prompting" && !connectionFailure(conn)
-  const sessionFeedback = useSessionFeedback({
-    connectionId:
-      conn?.selectorsReady && !conn.isViewer && !connectionFailure(conn)
-        ? conn.connectionId
-        : null,
-    connStatus: conn?.status ?? null,
-    enabled: true,
-    watchCapabilityChanges: true,
-  })
-  const id = room.conversationId ?? 0
-  const { loading, error: detailError } = useConversationDetail(id, {
-    enabled: false,
-  })
-  const runtime = useConversationRuntimeActions()
-  const timeline = useConversationRuntimeStore((s) =>
-    selectTimelineTurns(s, active ? id : 0)
-  )
-  const [roundCache] = useState(createGroupChatRoundCache)
-  const pageHandoffName = usePageHandoffName()
-  const adapterText = useMemo(
-    () => ({
-      attachedResources: t("Folder.chat.shared.attachedResources"),
-      toolCallFailed: t("Folder.chat.shared.toolCallFailed"),
-      pageHandoffName,
-    }),
-    [t, pageHandoffName]
-  )
-  const rounds = useMemo(
-    () => roundCache.project(timeline, adapterText, room),
-    [timeline, room, roundCache, adapterText]
-  )
-  const [member, setMember] = useState<string | null>(null)
-  const [wiki, setWiki] = useState(
-    () =>
-      typeof window.matchMedia !== "function" ||
-      !window.matchMedia("(max-width: 1023px)").matches
-  )
-  const [tab, setTab] = useState("wiki")
-  const [file, setFile] = useState<string | null>(null)
-  const [revision, setRevision] = useState(0)
-  const [historyRetry, setHistoryRetry] = useState(0)
-  const error = view?.error
-  const input = useRef<HTMLTextAreaElement>(null)
-  const [busy, setBusy] = useState(false)
-  const sending = useRef<SendAttempt | null>(null)
-  const initialId = useRef(id)
-  const [connecting, setConnecting] = useState(Boolean(id))
-  const reconnecting = useRef<AbortController | null>(null)
-  const stalledConnect = useRef(false)
-  const [feedback, setFeedback] = useState("")
-  const note = useRef<{ id: string; read: boolean } | null>(null)
-  const turnGeneration = useRef(0)
-  const submittingFeedback = useRef<number | null>(null)
-  const promptingConnectionId = useRef<string | null>(null)
-  const turnEnd = useRef<string | null>(null)
-  const consumed = useRef(new Set<string>())
-  const agentType = room.lead.agentType
-  const agentLabel = getAgentLabel(agentType)
-  const connectionError = t("Folder.chat.acpConnections.connectFailedTitle", {
-    agent: agentLabel,
-  })
-  const connectionTimeout = t(
-    "Folder.chat.acpConnections.backendErrors.initializeTimeout",
-    { agent: agentLabel }
-  )
-  const loadError = conn?.loadError ?? null
-
-  function reportError(cause?: unknown, connection = false) {
-    const next =
-      cause == null
-        ? undefined
-        : {
-            message: cause instanceof Error ? cause.message : String(cause),
-            connection,
-          }
-    updateRoomView(room.id, { error: next })
-  }
-
-  function draftText() {
-    return input.current?.value ?? loadMessageInputDraft(key) ?? ""
-  }
-
-  function writeDraft(text: string) {
-    if (input.current) input.current.value = text
-    saveMessageInputDraft(key, text)
-  }
-
-  function restoreDraft(draft: RoomDraft) {
-    if (!draftText() && !loadMessageInputDraft(key)) writeDraft(draft.rawQuery)
-  }
-
-  function connect(saved: Binding, force = false) {
-    const current = store.getConnection(key)
-    const sameTarget =
-      current?.agentType === agentType &&
-      current.workingDir === saved.cwd &&
-      (!saved.sessionId || current.sessionId === saved.sessionId)
-    if (
-      force &&
-      (sameTarget || (!current && store.getConnectPending(key))) &&
-      actions.getReconnectInfo(key)
-    ) {
-      return actions.reconnect(key).then((reconnected) => {
-        if (!reconnected) throw new Error(connectionError)
-      })
-    }
-    return actions.connect(
-      key,
-      agentType,
-      saved.cwd,
-      (sameTarget ? current.sessionId : null) ?? saved.sessionId,
-      saved.id
-    )
-  }
-
-  function waitForConnection(
-    saved: Binding,
-    signal: AbortSignal,
-    force = false,
-    timeout?: string
-  ) {
-    const current = store.getConnection(key)
-    const pending = store.getConnectPending(key)
-    if (
-      !force &&
-      !pending &&
-      isGroupChatConnectionReady(current, saved.cwd, agentType)
-    )
-      return Promise.resolve(current)
-    const bypassStalledPending = force && stalledConnect.current
-    const join =
-      !bypassStalledPending &&
-      (pending ||
-        (!force &&
-          !connectionFailure(current) &&
-          current?.agentType === agentType &&
-          current.workingDir === saved.cwd &&
-          (current.status === "connecting" || current.status === "connected")))
-    if (bypassStalledPending) stalledConnect.current = false
-    return waitForGroupChatConnection(
-      store,
-      key,
-      saved.cwd,
-      agentType,
-      { failed: connectionError, timeout },
-      join ? undefined : () => connect(saved, force || Boolean(current?.error)),
-      signal
-    ).then((ready) => {
-      stalledConnect.current = false
-      return ready
-    })
-  }
-
-  async function reloadHistory(conversationId: number, signal?: AbortSignal) {
-    await runtime.refetchDetail(conversationId, {
-      preserveLive: true,
-      reconcileGroupChat: true,
-    })
-    signal?.throwIfAborted()
-    await runtime.loadOlderTurnsThrough(conversationId, 0)
-  }
-
-  async function recoverConnection(reload = false, force = true) {
-    if (!id || sending.current || reconnecting.current) return
-    const controller = new AbortController()
-    const { signal } = controller
-    reconnecting.current = controller
-    let timeoutMessage = t("Folder.workspaceContext.reloadRequestTimedOut")
-    let handshakeTimedOut = false
-    const timer = setTimeout(() => {
-      if (timeoutMessage === connectionTimeout) handshakeTimedOut = true
-      controller.abort(new Error(timeoutMessage))
-    }, GROUP_CHAT_CONNECTION_TIMEOUT_MS)
-    setConnecting(true)
-    reportError()
-    try {
-      const session = getRoomSession(roomSessions, room.id)
-      const refreshBinding = session.refreshBinding === true
-      if (refreshBinding || !session.binding) {
-        const binding = await raceWithAbort(
-          loadBinding(id, room, signal),
-          signal
-        )
-        signal.throwIfAborted()
-        if (refreshBinding) session.binding = binding
-        else session.binding ??= binding
-      }
-      const saved = session.binding
-      if (!saved) return
-      signal.throwIfAborted()
-      if (reload) {
-        actions.clearAcpLoadError(key)
-        runtime.setAcpLoadError(id, null)
-        await raceWithAbort(reloadHistory(id, signal), signal)
-      }
-      signal.throwIfAborted()
-      const current = store.getConnection(key)
-      if (
-        !force &&
-        !refreshBinding &&
-        current?.status === "prompting" &&
-        !connectionFailure(current) &&
-        current.agentType === agentType &&
-        current.workingDir === saved.cwd
-      )
-        return
-      timeoutMessage = connectionTimeout
-      await waitForConnection(saved, signal, force || refreshBinding)
-      session.refreshBinding = false
-    } catch (cause) {
-      if (handshakeTimedOut) stalledConnect.current = true
-      if (reconnecting.current === controller) {
-        reportError(signal.aborted ? signal.reason : cause, true)
-      }
-    } finally {
-      clearTimeout(timer)
-      if (reconnecting.current === controller) {
-        reconnecting.current = null
-        setConnecting(false)
-      }
-    }
-  }
-
-  const resume = useEffectEvent(() => recoverConnection(false, false))
-  useEffect(() => {
-    if (initialId.current) void resume()
-    return () => {
-      reconnecting.current?.abort()
-      reconnecting.current = null
-      const attempt = sending.current
-      if (attempt) {
-        attempt.controller.abort()
-        if (!attempt.turn && !loadMessageInputDraft(key))
-          saveMessageInputDraft(key, attempt.draft.rawQuery)
-      }
-    }
-  }, [key])
-
-  const loadHistory = useEffectEvent((conversationId: number) => {
-    void reloadHistory(conversationId)
-  })
-
-  useEffect(() => {
-    if (id) return registerRuntimeConsumer(id)
-  }, [id])
-
-  useEffect(() => {
-    if (active && id) runtime.setAcpLoadError(id, loadError)
-  }, [active, id, loadError, runtime])
-
-  useEffect(() => {
-    actions.registerLiveSurfaceKeys(key, new Set([key]))
-    return () => actions.registerLiveSurfaceKeys(key, new Set())
-  }, [actions, key])
-
-  function recordLive(turn: PendingTurn, live: LiveMessage | null | undefined) {
-    if (
-      !live ||
-      live.id === turn.previousMessageId ||
-      live.id === roomSessions.get(turn.roomId)?.settledLiveMessageId
-    )
-      return
-    turn.liveMessage = live
-    turn.hadOutput ||= hasRealAssistantOutput(live)
-  }
-
-  const mirrorLive = useEffectEvent((live: LiveMessage, isLive: boolean) => {
-    const turn = pendingTurns.get(room.id)
-    const session = roomSessions.get(room.id)
-    if (live.id === session?.settledLiveMessageId) return
-    const connectionId = store.getConnection(key)?.connectionId
-    if (turn) {
-      if (
-        connectionId !== turn.connectionId ||
-        live.id === turn.previousMessageId
-      )
-        return
-      recordLive(turn, live)
-    } else if (
-      turnEnd.current &&
-      promptingConnectionId.current === connectionId
-    ) {
-      // An error can settle the turn before ACP leaves prompting.
-      return
-    }
-    const conversationId = turn?.conversationId ?? session?.binding?.id ?? id
-    if (conversationId && (isLive || turn?.liveMessage === live)) {
-      runtime.setLiveMessage(conversationId, live, isLive)
-    }
-  })
-  useEffect(
-    () =>
-      actions.registerLiveMessageSink(
-        key,
-        (live, isLive) => mirrorLive(live, isLive),
-        { handlesTurnComplete: true }
-      ),
-    [actions, key]
-  )
-
-  function resetTurnFeedback() {
-    turnGeneration.current += 1
-    turnEnd.current = null
-    note.current = null
-    consumed.current.clear()
-    setFeedback("")
-  }
-
-  function updateFeedback(read: boolean) {
-    if (!turnEnd.current) {
-      setFeedback(
-        t(read ? "LiveFeedback.delivered" : "GroupChat.feedbackQueued")
-      )
-    } else if (read && turnEnd.current === "end_turn") {
-      setFeedback(t("GroupChat.converged"))
-    } else {
-      setFeedback(
-        t(read ? "LiveFeedback.turnEnded" : "LiveFeedback.turnEndedUnread")
-      )
-    }
-  }
-
-  function reportTurnEnd(stopReason: string) {
-    turnEnd.current = stopReason
-    setRevision((n) => n + 1)
-    if (note.current) updateFeedback(note.current.read)
-  }
-
-  function completeTurn(
-    conversationId: number,
-    live?: LiveMessage,
-    stopReason?: string
-  ) {
-    const current = getRuntimeSession(conversationId)
-    if (current && hasUnsettledTurn(current)) {
-      const liveId = (live ?? current.liveMessage)?.id
-      if (liveId)
-        getRoomSession(roomSessions, room.id).settledLiveMessageId = liveId
-      runtime.completeTurn(conversationId, live, {
-        reconcileGroupChat:
-          stopReason === "end_turn" || stopReason === "unseen",
-        groupChatUnseen: stopReason === "unseen",
-      })
-    }
-    runtime.syncTurnMetadata(conversationId)
-  }
-
-  function settleTurn(
-    turn: PendingTurn,
-    stopReason: string,
-    settlement: TurnSettlement,
-    error?: RoomError
-  ) {
-    if (pendingTurns.get(turn.roomId) !== turn) return
-    pendingTurns.delete(turn.roomId)
-    const session = getRoomSession(roomSessions, turn.roomId)
-    const runtimeSession = getRuntimeSession(turn.conversationId)
-    const currentLive = runtimeSession?.liveMessage
-    const settledLive =
-      turn.liveMessage ??
-      (runtimeSession?.activeTurnToken === turn.token ? currentLive : undefined)
-    if (settledLive) session.settledLiveMessageId = settledLive.id
-    if (settlement === "live") {
-      completeTurn(turn.conversationId, settledLive ?? undefined, stopReason)
-    } else {
-      // Once history contains the reply, publishing the optimistic prompt
-      // as a local turn would duplicate its persisted copy.
-      if (currentLive && currentLive.id === settledLive?.id)
-        runtime.setLiveMessage(turn.conversationId, null)
-      if (hasOptimisticTurn(turn))
-        runtime.removeOptimisticTurn(turn.conversationId, turn.token)
-    }
-    if (settlement === "rollback") {
-      const binding = session.binding
-      if (binding?.id === turn.conversationId) {
-        binding.first = turn.first
-      }
-      restoreDraft(turn)
-    }
-    reportTurnEnd(stopReason)
-    updateRoomView(turn.roomId, {
-      pending: false,
-      receiptUncertain: false,
-      error,
-    })
-    const attempt = sending.current
-    if (attempt?.turn === turn) attempt.release()
-  }
-
-  const settleCurrentTurn = useEffectEvent(settleTurn)
-  useEffect(() => {
-    const session = getRoomSession(roomSessions, room.id)
-    // A send can reject after its workspace was replaced. Settle it through
-    // the workspace that now owns the composer, if it has mounted again.
-    const settle: NonNullable<RoomSession["settlePendingTurn"]> = (
-      turn,
-      reason,
-      settlement,
-      error
-    ) => settleCurrentTurn(turn, reason, settlement, error)
-    session.settlePendingTurn = settle
-    return () => {
-      if (session.settlePendingTurn === settle) delete session.settlePendingTurn
-    }
-  }, [roomSessions, room.id])
-
-  async function checkSendReceipt(turn: PendingTurn) {
-    if (pendingTurns.get(turn.roomId) !== turn) return
-    const check = (turn.receiptCheck ?? 0) + 1
-    turn.receiptCheck = check
-    const receipt = await getGroupChatSendReceipt(
-      turn.roomId,
-      turn.token
-    ).catch(() => null)
-    if (pendingTurns.get(turn.roomId) !== turn || turn.receiptCheck !== check)
-      return
-
-    const settle =
-      roomSessions.get(turn.roomId)?.settlePendingTurn ?? settleTurn
-    const completion = turn.completion
-    const status =
-      receipt?.conversationId === turn.conversationId &&
-      receipt.connectionId === turn.connectionId
-        ? receipt.status
-        : null
-    if (status === "not_sent" || status === "rejected") {
-      const error = completion?.error ?? turn.dispatchError
-      settle(turn, completion?.reason ?? "rejected", "rollback", {
-        message:
-          receipt?.message ||
-          error?.message ||
-          t(
-            status === "rejected"
-              ? "GroupChat.sendRejected"
-              : "LiveFeedback.submitFailed"
-          ),
-        connection: error?.connection,
-      })
-      return
-    }
-    if (status === "received" && completion) {
-      settle(
-        turn,
-        completion.reason,
-        hasOptimisticTurn(turn) ? "live" : "persisted",
-        completion.error
-      )
-      return
-    }
-    if (status === "received") {
-      if (turn.dispatchError) {
-        delete turn.dispatchError
-        updateRoomView(turn.roomId, {
-          receiptUncertain: false,
-          error: undefined,
-        })
-      }
-      return
-    }
-    if (
-      status === "delivery_unknown" ||
-      (status === "attempted" && completion?.reason === "cancelled")
-    ) {
-      const session = getRoomSession(roomSessions, turn.roomId)
-      session.lastAttempt = undefined
-      settle(
-        turn,
-        completion?.reason === "cancelled" ? "cancelled" : "unseen",
-        "live",
-        {
-          message: t("GroupChat.sendDeliveryUnknown"),
-        }
-      )
-      return
-    }
-    if (completion || turn.dispatchError) {
-      // A lost response to acp_prompt can mean the command is already queued.
-      // Leave the turn tracked so a later lookup can still restore its draft.
-      updateRoomView(turn.roomId, {
-        receiptUncertain: true,
-        error: { message: t("GroupChat.sendDeliveryUnknown") },
-      })
-    }
-  }
-
-  async function reconcilePendingHistory(
-    turn: PendingTurn,
-    watch: ConnectionWatch,
-    settleFromConnection: () => void
-  ) {
-    const { conversationId } = turn
-    const { signal } = watch
-    try {
-      await raceWithAbort(
-        runtime.refetchDetail(conversationId, {
-          preserveLive: true,
-          reconcileGroupChat: true,
-          recoverGroupChatTurnId: turn.token,
-        }),
-        signal
-      )
-    } catch (cause) {
-      if (!signal.aborted && pendingTurns.get(turn.roomId) === turn)
-        reportError(cause)
-    } finally {
-      if (watch.reconciling === turn) watch.reconciling = undefined
-    }
-    if (signal.aborted) return
-    if (pendingTurns.get(turn.roomId) === turn) {
-      const current = store.getConnection(key)
-      const stillPrompting =
-        current?.connectionId === turn.connectionId &&
-        current.status === "prompting" &&
-        !connectionFailure(current)
-      if (!hasOptimisticTurn(turn)) {
-        settleTurn(turn, "end_turn", "persisted")
-      } else if (!stillPrompting) {
-        settleFromConnection()
-      }
-    }
-    if (active) void runtime.loadOlderTurnsThrough(conversationId, 0)
-  }
-
-  function reconcileRuntime(conversationId: number) {
-    const session = getRuntimeSession(conversationId)
-    if (!session || !hasUnsettledTurn(session)) return
-    // The runtime is shared with conversation tabs. Roll back only optimistic
-    // messages that the group chat admitted.
-    if (
-      session.optimisticTurns.some(
-        ({ id }) => !id.startsWith(GROUP_CHAT_TURN_PREFIX)
-      )
-    )
-      return
-    if (hasRealAssistantOutput(session.liveMessage)) {
-      completeTurn(conversationId, undefined, "unseen")
-      return
-    }
-    const last = session.optimisticTurns[session.optimisticTurns.length - 1]
-    for (const turn of session.optimisticTurns)
-      runtime.removeOptimisticTurn(conversationId, turn.id)
-    runtime.setLiveMessage(conversationId, null)
-    runtime.setSyncState(conversationId, "idle")
-    const original = last?.blocks.find((block) => block.type === "text")?.text
-    if (original) restoreDraft({ rawQuery: original, mentions: [] })
-  }
-
-  function inspectConnection(watch: ConnectionWatch, initial = false) {
-    const current = store.getConnection(key)
-    const roomSession = roomSessions.get(room.id)
-    const binding = roomSession?.binding
-    if (
-      binding &&
-      !roomSession?.refreshBinding &&
-      current?.sessionId &&
-      current.agentType === agentType &&
-      current.workingDir === binding.cwd
-    ) {
-      binding.sessionId = current.sessionId
-    }
-    const turn = pendingTurns.get(room.id)
-    const prompting =
-      current?.status === "prompting" ? current.connectionId : null
-    if (!turn && prompting && prompting !== promptingConnectionId.current) {
-      resetTurnFeedback()
-    }
-    promptingConnectionId.current = prompting
-    if (!turn) {
-      if (initial && id && (!prompting || connectionFailure(current))) {
-        reconcileRuntime(id)
-      }
-      return
-    }
-    const matching =
-      current?.connectionId === turn.connectionId ? current : undefined
-    if (initial && !hasOptimisticTurn(turn)) {
-      queueMicrotask(() => {
-        if (!watch.signal.aborted) settleTurn(turn, "end_turn", "persisted")
-      })
-      return
-    }
-    if (matching?.status === "prompting") {
-      turn.sawPrompting = true
-    }
-    const session = getRuntimeSession(turn.conversationId)
-    if (!turn.liveMessage && session?.activeTurnToken === turn.token)
-      recordLive(turn, session.liveMessage)
-    recordLive(turn, matching?.liveMessage)
-    const failure = connectionFailure(matching)
-    const explicitFailure = matching?.status === "error" || Boolean(failure)
-    const lost = !matching || matching.status === "disconnected"
-    const connected = matching?.status === "connected"
-    if (!explicitFailure) {
-      // Reconnecting can publish a replacement before the read returns.
-      if (watch.reconciling === turn) return
-      if (initial && (lost || connected)) {
-        watch.reconciling = turn
-        void reconcilePendingHistory(turn, watch, () =>
-          inspectConnection(watch)
-        )
-        return
-      }
-    }
-    const failed = lost || explicitFailure
-    const ended =
-      connected &&
-      (turn.acknowledged || turn.sawPrompting || turn.liveMessage != null)
-    if (!failed && !ended) return
-    // The ACP reducer publishes the store update before fanning out the
-    // envelope. Give a turn_complete from that dispatch first refusal.
-    queueMicrotask(() => {
-      if (watch.signal.aborted) return
-      if (!hasOptimisticTurn(turn)) {
-        settleTurn(turn, "end_turn", "persisted")
-        return
-      }
-      if (turn.completion && !initial) return
-      turn.completion ??= {
-        reason: "unseen",
-        error: explicitFailure
-          ? { message: failure || connectionError, connection: true }
-          : undefined,
-      }
-      void checkSendReceipt(turn)
-    })
-  }
-  const watchConnection = useEffectEvent(inspectConnection)
-  useEffect(() => {
-    const controller = new AbortController()
-    const watch: ConnectionWatch = { signal: controller.signal }
-    const unsubscribe = store.subscribeKey(key, () => {
-      watchConnection(watch)
-    })
-    watchConnection(watch, true)
-    if (active && id && !watch.reconciling) loadHistory(id)
-    return () => {
-      controller.abort()
-      unsubscribe()
-    }
-  }, [store, key, active, id, historyRetry])
-
-  useAcpEvent((event) => {
-    const current = store.getConnection(key)
-    const turn = pendingTurns.get(room.id)
-    if (event.connection_id !== (turn?.connectionId ?? current?.connectionId))
-      return
-    if (
-      turn &&
-      event.type === "user_message" &&
-      event.message_id === turn.token
-    )
-      turn.acknowledged = true
-    if (event.type === "feedback_consumed") {
-      for (const item of event.ids) consumed.current.add(item)
-      if (note.current && consumed.current.has(note.current.id)) {
-        note.current = { ...note.current, read: true }
-        updateFeedback(true)
-      }
-    }
-    if (event.type === "turn_complete" && !turnEnd.current) {
-      const stopReason =
-        event.stop_reason === "end_turn" &&
-        latestActiveTerminalFailure(current?.sessionFailures ?? [])
-          ? "error"
-          : event.stop_reason
-      if (turn) {
-        if (current?.connectionId === turn.connectionId)
-          recordLive(turn, current.liveMessage)
-        // A cancel can emit a second completion after the next send queues.
-        if (
-          stopReason === "cancelled" &&
-          !turn.acknowledged &&
-          !turn.sawPrompting &&
-          !turn.hadOutput
-        )
-          return
-        turn.completion = {
-          reason: stopReason,
-          error:
-            stopReason === "auth_required"
-              ? {
-                  message:
-                    current?.error ||
-                    t(
-                      "Folder.chat.acpConnections.backendErrors.turnFailedAuthRequired",
-                      {
-                        agent: agentLabel,
-                      }
-                    ),
-                  connection: true,
-                }
-              : undefined,
-        }
-        void checkSendReceipt(turn)
-      } else {
-        const conversationId = roomSessions.get(room.id)?.binding?.id ?? id
-        if (conversationId) completeTurn(conversationId, undefined, stopReason)
-        reportTurnEnd(stopReason)
-      }
-      if (stopReason === "auth_required") {
-        reportError(
-          current?.error ||
-            t(
-              "Folder.chat.acpConnections.backendErrors.turnFailedAuthRequired",
-              { agent: agentLabel }
-            ),
-          true
-        )
-      }
-    }
-    if (event.type === "error" && event.code === "agent_auth_required")
-      reportError(current?.error || event.message, true)
-  })
-  async function converge() {
-    const generation = turnGeneration.current
-    if (
-      !conn ||
-      !sessionFeedback.canSubmit ||
-      store.getConnection(key)?.connectionId !== conn.connectionId ||
-      submittingFeedback.current === generation ||
-      note.current
-    )
-      return
-    submittingFeedback.current = generation
-    try {
-      const item = await sessionFeedback.steer(buildConvergeNowFeedback(room))
-      if (turnGeneration.current !== generation) return
-      const read = item.status === "delivered" || consumed.current.has(item.id)
-      note.current = { id: item.id, read }
-      updateFeedback(read)
-    } catch (e) {
-      if (turnGeneration.current === generation) reportError(e)
-    } finally {
-      if (submittingFeedback.current === generation)
-        submittingFeedback.current = null
-    }
-  }
-  async function send(draft: RoomDraft) {
-    const query = draft.rawQuery.trim()
-    const current = store.getConnection(key)
-    if (
-      !query ||
-      sending.current ||
-      pendingTurns.has(room.id) ||
-      reconnecting.current ||
-      current?.loadError ||
-      (current?.status === "prompting" && !connectionFailure(current))
-    )
-      return
-    const controller = new AbortController()
-    const { signal } = controller
-    const attempt: SendAttempt = { controller, draft, release: releaseSend }
-    function releaseSend() {
-      if (sending.current !== attempt) return
-      sending.current = null
-      if (signal.aborted) return
-      setBusy(false)
-      onLock(false)
-    }
-    sending.current = attempt
-    setBusy(true)
-    onLock(true)
-    reportError()
-    const session = getRoomSession(roomSessions, room.id)
-    session.lastAttempt = draft
-    if (draftText() === draft.rawQuery) writeDraft("")
-    let connectingForSend = false
-    try {
-      const refreshBinding = session.refreshBinding === true
-      let b = refreshBinding ? undefined : session.binding
-      let promptRoom = room
-      if (!b) {
-        if (id) {
-          b = await loadBinding(id, room)
-        } else {
-          const result = await ensureGroupChatBinding(room.id)
-          b = {
-            id: result.conversationId,
-            folderId: result.folderId,
-            cwd: result.workingDir,
-            sessionId: result.sessionId ?? undefined,
-            first: result.firstTurn,
-            historyTurnCount: 0,
-          }
-          signal.throwIfAborted()
-          promptRoom = result.room
-          onBound(result.room)
-        }
-        session.binding = b
-      }
-      const saved = b
-      signal.throwIfAborted()
-      connectingForSend = true
-      const ready = await waitForConnection(
-        saved,
-        signal,
-        refreshBinding,
-        connectionTimeout
-      )
-      signal.throwIfAborted()
-      const latest = store.getConnection(key)
-      if (
-        latest?.connectionId !== ready.connectionId ||
-        !isGroupChatConnectionReady(latest, saved.cwd, agentType)
-      )
-        throw new Error(latest?.loadError || latest?.error || connectionError)
-      session.refreshBinding = false
-      connectingForSend = false
-      const internalContext = buildGroupChatInternalContext(promptRoom, {
-        isFirstTurn: saved.first,
-        mentionMemberIds: draft.mentions,
-      })
-      const token = GROUP_CHAT_TURN_PREFIX + randomUUID()
-      const blocks = [{ type: "text" as const, text: query }]
-      const history = getRuntimeSession(saved.id)?.detail ?? null
-      const turn: PendingTurn = {
-        ...draft,
-        roomId: room.id,
-        conversationId: saved.id,
-        connectionId: latest.connectionId,
-        token,
-        first: saved.first,
-        acknowledged: false,
-        sawPrompting: false,
-        hadOutput: false,
-        historyTurnCount: Math.max(
-          saved.historyTurnCount,
-          turnsTotalOf(history)
-        ),
-        previousMessageId: latest.liveMessage?.id,
-      }
-      pendingTurns.set(room.id, turn)
-      attempt.turn = turn
-      updateRoomView(room.id, { pending: true })
-      saved.first = false
-      saved.sessionId = latest.sessionId ?? saved.sessionId
-      resetTurnFeedback()
-      runtime.appendOptimisticTurn(
-        saved.id,
-        {
-          id: token,
-          role: "user",
-          timestamp: new Date().toISOString(),
-          blocks,
-        },
-        token,
-        turn.historyTurnCount
-      )
-      const admitted = await actions.sendPrompt(key, blocks, {
-        folderId: saved.folderId,
-        conversationId: saved.id,
-        clientMessageId: token,
-        expectedConnectionId: latest.connectionId,
-        internalContext,
-        groupChatContext: { roomId: room.id, taskContent: query },
-        trackTodoGoal: false,
-      })
-      if (admitted) {
-        void checkSendReceipt(turn)
-      } else {
-        const settle = session.settlePendingTurn ?? settleTurn
-        settle(turn, "error", "rollback", {
-          message: t("LiveFeedback.submitFailed"),
-        })
-      }
-    } catch (cause) {
-      const turn = attempt.turn
-      if (turn) {
-        const code = extractAppCommandError(cause)?.code
-        if (
-          code === "group_chat_not_sent" ||
-          code === "group_chat_session_changed"
-        ) {
-          if (code === "group_chat_session_changed")
-            session.refreshBinding = true
-          const settle = session.settlePendingTurn ?? settleTurn
-          settle(turn, "rejected", "rollback", {
-            message: toErrorMessage(cause),
-          })
-          return
-        }
-        turn.dispatchError = {
-          message: toErrorMessage(cause),
-          connection: connectingForSend,
-        }
-        void checkSendReceipt(turn)
-      } else if (!signal.aborted) {
-        reportError(cause, connectingForSend)
-        restoreDraft(draft)
-      }
-    } finally {
-      releaseSend()
-    }
-  }
-
-  function openAgentSettings() {
-    void openSettingsWindow("agents", { agentType }).catch(reportError)
-  }
-
-  const handleSessionFailure = useEffectEvent(
-    (action: SessionFailureAction) => {
-      if (action === "login") openAgentSettings()
-      if (action === "retry") {
-        const lastAttempt = roomSessions.get(room.id)?.lastAttempt
-        if (lastAttempt) void send(lastAttempt)
-        else reportError(t("Folder.chat.sessionFailure.retryUnavailable"))
-      }
-    }
-  )
-  const canRecoverSession = active && !!conn && !conn.isViewer
-  useEffect(() => {
-    if (!canRecoverSession) return
-    return actions.registerSessionFailureActions(
-      key,
-      (action) => handleSessionFailure(action),
-      ["login", "retry"]
-    )
-  }, [actions, canRecoverSession, key])
-
-  const prompts = blockingPrompts(conn)
-  function openFile(path: string) {
-    setWiki(true)
-    setTab("wiki")
-    setFile(path)
-  }
-  if (!active) return null
-  return (
-    <div className="relative flex min-w-0 flex-1">
-      <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex flex-wrap items-center justify-between gap-2 border-b p-3">
-          <div className="min-w-0">
-            <Badge variant="outline">{t(`GroupChat.${room.mode}`)}</Badge>
-            <h2 className="truncate text-lg font-semibold">{room.title}</h2>
-            <p
-              className="truncate text-xs text-muted-foreground"
-              title={room.workspacePath ?? room.collabDir}
-            >
-              {room.mode === "group"
-                ? "DelegationBroker"
-                : resolveEffectiveSinglePolicy(room)}{" "}
-              ·{" "}
-              {room.workspacePath ??
-                conn?.workingDir ??
-                t("SystemSettings.none")}
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-1">
-            {running && sessionFeedback.canSubmit && (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={Boolean(feedback)}
-                onClick={converge}
-              >
-                {t("GroupChat.convergeNow")}
-              </Button>
-            )}
-            {running && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void actions.cancel(key).catch(reportError)}
-              >
-                {t("Folder.chat.asyncTasks.stop")}
-              </Button>
-            )}
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-expanded={wiki}
-              onClick={() => setWiki((v) => !v)}
-            >
-              <BookOpen />
-              {t("GroupChat.wiki")}
-            </Button>
-          </div>
-        </header>
-        {feedback && (
-          <p role="status" className="px-4 py-1 text-xs">
-            {feedback}
-            {feedback === t("GroupChat.feedbackQueued") && " · 待主 Agent 读取"}
-          </p>
-        )}
-        <RoundChainStrip
-          rounds={rounds}
-          room={room}
-          onSelectWikiFile={openFile}
-        />
-        <MemberBar
-          room={room}
-          selected={member}
-          onSelect={setMember}
-          rounds={rounds}
-          running={running}
-        />
-        {conn && prompts && (
-          <ConnectionBlockingPrompts
-            connectionId={conn.connectionId}
-            prompts={prompts}
-            agentType={room.lead.agentType}
-          />
-        )}
-        {!member && (
-          <div className="min-h-0 flex-1">
-            {id > 0 && (
-              <MessageListView
-                conversationId={id}
-                imageRoot={conn?.workingDir ?? room.workspacePath}
-                agentType={room.lead.agentType}
-                availableCommands={conn?.availableCommands}
-                connStatus={
-                  conn?.status === "prompting" && !running
-                    ? "error"
-                    : conn?.status
-                }
-                detailLoading={loading}
-                detailError={detailError}
-                acpLoadError={loadError}
-                onReload={() => {
-                  if (loadError) void recoverConnection(true)
-                  else if (pendingTurns.has(room.id))
-                    setHistoryRetry((attempt) => attempt + 1)
-                  else void reloadHistory(id)
-                }}
-              />
-            )}
-          </div>
-        )}
-        {loadError && (
-          <div className="px-3 py-2">
-            <ComposerLoadErrorBanner
-              message={loadError}
-              recoveryCommand={conn?.loadErrorCommand}
-              reloading={connecting || loading}
-              onReload={() => void recoverConnection(true)}
-            />
-          </div>
-        )}
-        {error && error.message !== loadError && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center gap-2 px-4 text-sm text-destructive"
-          >
-            <span>{error.message}</span>
-            {error.connection && (
-              <Button size="xs" variant="outline" onClick={openAgentSettings}>
-                {t("Folder.chat.acpConnections.actions.openAgentsSettings")}
-              </Button>
-            )}
-            {view?.receiptUncertain && (
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => {
-                  const turn = pendingTurns.get(room.id)
-                  if (turn) void checkSendReceipt(turn)
-                }}
-              >
-                {t("GroupChat.checkSendReceipt")}
-              </Button>
-            )}
-          </div>
-        )}
-        <Composer
-          room={room}
-          ref={input}
-          draftKey={key}
-          disabled={
-            busy ||
-            connecting ||
-            Boolean(view?.pending) ||
-            pendingTurns.has(room.id) ||
-            running ||
-            Boolean(loadError)
-          }
-          send={send}
-          connectionStatus={
-            <ComposerConnectionStatus
-              tabId={key}
-              localError={error?.connection ? error.message : undefined}
-              onReconnect={
-                id
-                  ? () => recoverConnection(Boolean(loadError) || loading)
-                  : undefined
-              }
-            />
-          }
-        />
-        <ComposerStatusStrips
-          status={
-            conn?.status === "prompting" && !running
-              ? "error"
-              : (conn?.status ?? null)
-          }
-          claudeApiRetry={running ? (conn?.claudeApiRetry ?? null) : null}
-          sessionFailures={conn?.sessionFailures}
-          onSessionFailureDismiss={(ids) =>
-            actions.dismissSessionFailures(key, ids)
-          }
-        />
-      </main>
-      {wiki && (
-        <CollabWikiPanel
-          onClose={() => setWiki(false)}
-          room={room}
-          revision={revision}
-          selected={file}
-          onSelect={openFile}
-          tab={tab}
-          onTab={setTab}
-          savingRoom={view?.saving === true}
-          onSaveRoom={onSaveRoom}
-        />
-      )}
-    </div>
-  )
-}
-
-function Composer({
-  room,
-  ref,
-  draftKey,
-  disabled,
-  send,
-  connectionStatus,
-}: {
-  room: GroupChatRoom
-  ref: RefObject<HTMLTextAreaElement | null>
-  draftKey: string
-  disabled: boolean
-  send: (draft: RoomDraft) => Promise<void>
-  connectionStatus: ReactNode
-}) {
-  const t = useTranslations()
-  const ime = useImeGuard()
-  const responseHintId = useId()
-  useEffect(() => {
-    if (ref.current) ref.current.value = loadMessageInputDraft(draftKey) ?? ""
-  }, [draftKey, ref])
-  return (
-    <form
-      className="space-y-2 border-t p-3"
-      onSubmit={(e) => {
-        e.preventDefault()
-        const rawQuery = ref.current?.value
-        if (disabled || !rawQuery?.trim()) return
-        const names = [...new Set(room.members.map(({ name }) => name))]
-          .filter(Boolean)
-          .sort((a, b) => b.length - a.length)
-          .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        const mentionedNames = new Set(
-          names.length
-            ? Array.from(
-                rawQuery.matchAll(
-                  new RegExp(
-                    String.raw`(?<![A-Za-z0-9_])@(${names.join("|")})(?![A-Za-z0-9_]|\.[\p{L}\p{N}_])`,
-                    "gu"
-                  )
-                ),
-                ([, name]) => name
-              )
-            : []
-        )
-        const mentions = room.members
-          .filter(({ name }) => mentionedNames.has(name))
-          .map(({ id }) => id)
-        void send({ rawQuery, mentions })
-      }}
-    >
-      <div className="flex gap-1 overflow-auto">
-        {room.members.map((m) => (
-          <Button
-            key={m.id}
-            type="button"
-            disabled={disabled}
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              const input = ref.current
-              if (input) {
-                input.setRangeText(
-                  "@" + m.name + " ",
-                  input.selectionStart,
-                  input.selectionEnd,
-                  "end"
-                )
-                saveMessageInputDraft(draftKey, input.value)
-                input.focus()
-              }
-            }}
-          >
-            @{m.name}
-          </Button>
-        ))}
-      </div>
-      <div className="flex items-end gap-2">
-        <textarea
-          ref={ref}
-          rows={2}
-          disabled={disabled}
-          aria-label={t("GroupChat.title")}
-          aria-describedby={responseHintId}
-          className="min-w-0 flex-1 resize-none rounded-lg border bg-background p-2 text-sm"
-          onChange={(e) =>
-            saveMessageInputDraft(draftKey, e.currentTarget.value)
-          }
-          onCompositionStart={ime.props.onCompositionStart}
-          onCompositionEnd={ime.props.onCompositionEnd}
-          onKeyDown={(e) => {
-            if (ime.isComposing(e)) return
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              !e.altKey &&
-              !e.ctrlKey &&
-              !e.metaKey
-            ) {
-              e.preventDefault()
-              if (e.repeat || disabled) return
-              e.currentTarget.form?.requestSubmit()
-            }
-          }}
-        />
-        {connectionStatus}
-        <Button disabled={disabled} type="submit">
-          {t("LiveFeedback.send")}
-        </Button>
-      </div>
-      <p id={responseHintId} className="text-xs text-muted-foreground">
-        {t("GroupChat.responseHint")}
-      </p>
-    </form>
   )
 }

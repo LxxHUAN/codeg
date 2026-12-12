@@ -2,13 +2,27 @@ import { expect, it, vi } from "vitest"
 import {
   acpPrompt,
   ensureGroupChatBinding,
+  getExistingGroupChatBinding,
   getGroupChatSendReceipt,
+  groupChatCollect,
+  groupChatContinueRound,
   groupChatCreateRoom,
   groupChatDeleteRoom,
+  groupChatGetRoomRun,
+  groupChatGetDeliveryReceipts,
+  groupChatListMessages,
   groupChatListRooms,
   groupChatListWiki,
   groupChatListWorkbuddyTeams,
+  groupChatPublishBlind,
+  groupChatReadLegacyHistory,
+  groupChatReadMessageSession,
   groupChatReadWikiFile,
+  groupChatRebindFolder,
+  groupChatRequestSummary,
+  groupChatSend,
+  groupChatSetMentionPolicy,
+  groupChatStopRound,
   groupChatSyncTask,
   groupChatUpdateRoom,
 } from "./api"
@@ -31,6 +45,115 @@ vi.mock("@/lib/transport", () => ({
   isDesktop: () => false,
 }))
 vi.mock("@tauri-apps/api/core", () => ({ invoke }))
+
+it.each(["desktop", "web"] as const)(
+  "preserves timeline command envelopes and decimal revisions through %s",
+  async (mode) => {
+    const request = {
+      roomId: "engineering",
+      clientMessageId: "client-1",
+      text: "Review",
+      mentionMemberIds: ["reviewer"],
+      blind: false,
+      expectedBindingRev: "9007199254740993",
+    }
+    const continueRequest = {
+      ...request,
+      previousRunId: "run-1",
+      expectedStateRev: "9007199254740995",
+    }
+    const list = {
+      roomId: request.roomId,
+      afterSeq: "9007199254740996",
+      knownStateRev: "9007199254740995",
+    }
+    const publish = {
+      roomId: request.roomId,
+      runId: "run-1",
+      generation: "9007199254740994",
+      requestId: "publish-1",
+    }
+    const policy = {
+      roomId: request.roomId,
+      expectedMentionPolicyRev: "9007199254740997",
+      allowMemberMentions: true,
+      maxMentionHops: 3,
+    }
+    const callList = [
+      ["group_chat_send", { request }, () => groupChatSend(request)],
+      [
+        "group_chat_continue_round",
+        { request: continueRequest },
+        () => groupChatContinueRound(continueRequest),
+      ],
+      ["group_chat_list_messages", list, () => groupChatListMessages(list)],
+      [
+        "group_chat_set_mention_policy",
+        { request: policy },
+        () => groupChatSetMentionPolicy(policy),
+      ],
+      [
+        "group_chat_request_summary",
+        { request: publish },
+        () => groupChatRequestSummary(publish),
+      ],
+      [
+        "group_chat_publish_blind",
+        { request: publish },
+        () => groupChatPublishBlind(publish),
+      ],
+      [
+        "group_chat_get_delivery_receipts",
+        {
+          roomId: request.roomId,
+          runId: publish.runId,
+          clientMessageId: request.clientMessageId,
+        },
+        () =>
+          groupChatGetDeliveryReceipts(
+            request.roomId,
+            publish.runId,
+            request.clientMessageId
+          ),
+      ],
+      [
+        "group_chat_read_message_session",
+        { roomId: request.roomId, messageId: "message-1" },
+        () => groupChatReadMessageSession(request.roomId, "message-1"),
+      ],
+      [
+        "group_chat_read_legacy_history",
+        { roomId: request.roomId },
+        () => groupChatReadLegacyHistory(request.roomId),
+      ],
+    ] as const
+    const fetch = vi.fn(async () => Response.json(null))
+    vi.stubGlobal("fetch", fetch)
+    const target =
+      mode === "desktop"
+        ? new TauriTransport()
+        : new WebTransport("https://codeg.example")
+    try {
+      for (const [command, payload, callApi] of callList) {
+        transport.mockReturnValueOnce(target)
+        await callApi()
+        if (mode === "desktop") {
+          expect(invoke.mock.lastCall).toEqual([command, payload])
+        } else {
+          const [url, options] = fetch.mock.lastCall as unknown as [
+            string,
+            RequestInit,
+          ]
+          expect(url).toBe(`https://codeg.example/api/${command}`)
+          expect(options.method).toBe("POST")
+          expect(JSON.parse(String(options.body))).toEqual(payload)
+        }
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
 
 it("passes the frozen group chat RPC names and camelCase payloads to transport", async () => {
   const id = "release"
@@ -59,7 +182,6 @@ it("passes the frozen group chat RPC names and camelCase payloads to transport",
     workbuddyTeamId: "workbuddy-team",
   }
   const update: UpdateGroupChatRoomRequest = {
-    conversationId: 231,
     collabRules: "",
   }
   const sync: SyncGroupTaskRequest = { roomId: id, userQuery: "Review" }
@@ -132,6 +254,66 @@ it("sends internal ACP context as a separate field through both transports", asy
 })
 
 it.each(["desktop", "web"] as const)(
+  "reads and controls a durable round through the %s transport",
+  async (mode) => {
+    const request = {
+      roomId: "release",
+      runId: "run-23",
+      generation: "9007199254740993",
+      requestId: "control-1",
+    }
+    const stopping = {
+      runId: request.runId,
+      generation: request.generation,
+      stateRev: "9007199254740994",
+      state: "stopping",
+      remainingCount: 3,
+    }
+    const fetch = vi.fn(() =>
+      Promise.resolve(new Response(JSON.stringify(stopping)))
+    )
+    vi.stubGlobal("fetch", fetch)
+    const target =
+      mode === "desktop"
+        ? new TauriTransport()
+        : new WebTransport("https://codeg.example")
+    const assertCommand = (command: string, payload: object) => {
+      if (mode === "desktop") {
+        expect(invoke.mock.lastCall).toEqual([command, payload])
+      } else {
+        const [url, options] = fetch.mock.lastCall as unknown as [
+          string,
+          RequestInit,
+        ]
+        expect(url).toBe(`https://codeg.example/api/${command}`)
+        expect(options.method).toBe("POST")
+        expect(JSON.parse(String(options.body))).toEqual(payload)
+      }
+    }
+    try {
+      transport.mockReturnValueOnce(target)
+      if (mode === "desktop") invoke.mockResolvedValueOnce(stopping)
+      await expect(groupChatGetRoomRun(request.roomId)).resolves.toEqual(
+        stopping
+      )
+      assertCommand("group_chat_get_room_run", { roomId: request.roomId })
+
+      transport.mockReturnValueOnce(target)
+      if (mode === "desktop") invoke.mockResolvedValueOnce(stopping)
+      await groupChatCollect(request)
+      assertCommand("group_chat_collect", { request })
+
+      transport.mockReturnValueOnce(target)
+      if (mode === "desktop") invoke.mockResolvedValueOnce(stopping)
+      await expect(groupChatStopRound(request)).resolves.toEqual(stopping)
+      assertCommand("group_chat_stop_round", { request })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
+
+it.each(["desktop", "web"] as const)(
   "binds, sends and queries the token with the same %s wire contract",
   async (mode) => {
     const fetch = vi.fn(async () => new Response("null"))
@@ -161,8 +343,27 @@ it.each(["desktop", "web"] as const)(
       inspect("ensure_group_chat_binding", { roomId })
 
       transport.mockReturnValueOnce(target)
+      await expect(getExistingGroupChatBinding(roomId)).resolves.toBeNull()
+      inspect("ensure_group_chat_binding", { roomId, existingOnly: true })
+
+      transport.mockReturnValueOnce(target)
+      const rebind = {
+        roomId,
+        requestId: "rebind-7",
+        expectedBindingRev: "9007199254740993",
+        target: { folderId: 27, path: "/working/new-project" },
+      }
+      await groupChatRebindFolder(rebind)
+      inspect("group_chat_rebind_folder", { request: rebind })
+
+      transport.mockReturnValueOnce(target)
       const blocks = [{ type: "text" as const, text: "Review" }]
-      const groupChatContext = { roomId, taskContent: "Review" }
+      const groupChatContext = {
+        roomId,
+        taskContent: "Review",
+        expectedBindingRev: "9007199254740994",
+        mentionMemberIds: ["reviewer-2"],
+      }
       await acpPrompt("acp-group", blocks, 2, 3, clientMessageId, null, false, {
         groupChatContext,
       })

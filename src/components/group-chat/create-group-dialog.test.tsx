@@ -1,5 +1,6 @@
 import {
   fireEvent,
+  act,
   render,
   screen,
   waitFor,
@@ -34,8 +35,12 @@ vi.mock("@/stores/app-workspace-store", () => ({
       id: 7,
       name: "研发",
       path: String.raw`D:\projects\team`,
-      kind: "project",
+      kind: "regular",
     },
+    { id: 8, name: "研发", path: "D:/other/team", kind: "regular" },
+    { id: 9, name: "临时对话", path: "D:/scratch", kind: "chat" },
+    { id: 10, name: "个人", path: "D:/personal", kind: "personal" },
+    { id: 11, name: "旧分类", path: "D:/other", kind: "project" },
   ],
 }))
 vi.mock("@/hooks/use-acp-agents", () => ({
@@ -191,7 +196,7 @@ describe("group chat creation", () => {
   it("previews Team_wiki under the selected project and uses project-based creation", async () => {
     mount()
     change("房间名称", "研发 / 复核")
-    change("工作区", "7")
+    change("项目文件夹", "7")
     expect(
       screen.getByText("D:\\projects\\team\\Team_wiki\\研发-复核-短ID\\")
     ).toBeVisible()
@@ -209,6 +214,45 @@ describe("group chat creation", () => {
         })
       )
     )
+  })
+
+  it("lists only registered regular projects and includes paths for duplicate names", async () => {
+    await act(async () => {
+      mount()
+    })
+    const projectOptions = within(
+      screen.getByRole("combobox", { name: "项目文件夹" })
+    ).getAllByRole("option")
+    expect(projectOptions.map((option) => option.textContent)).toEqual([
+      "暂无",
+      "研发 — D:\\projects\\team",
+      "研发 — D:/other/team",
+    ])
+  })
+
+  it("creates a room from a browsed server project path without registering it from the UI", async () => {
+    mount()
+    change("房间名称", "Release")
+    fireEvent.click(screen.getByRole("button", { name: "浏览项目文件夹" }))
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose server directory" })
+    )
+    expect(mock.browseNative).not.toHaveBeenCalled()
+    expect(mock.create).not.toHaveBeenCalled()
+    expect(screen.getByLabelText("项目文件夹路径")).toHaveValue("/server/wiki")
+    expect(
+      screen.getByText("/server/wiki/Team_wiki/Release-短ID/")
+    ).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: "创建" }))
+    await waitFor(() =>
+      expect(mock.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspacePath: "/server/wiki",
+          customWikiDir: null,
+        })
+      )
+    )
+    expect(mock.create.mock.lastCall?.[0]).not.toHaveProperty("folderId")
   })
 
   it.each([
@@ -277,7 +321,7 @@ describe("group chat creation", () => {
     fireEvent.click(screen.getByText("协作规范", { selector: "summary span" }))
     expect(
       screen.getByLabelText<HTMLTextAreaElement>("协作规范").value
-    ).toContain("盲评隔离")
+    ).not.toContain("默认盲评隔离")
     change("协作规范", "先检查验收材料。")
     fireEvent.click(screen.getByRole("button", { name: "创建" }))
     await waitFor(() =>

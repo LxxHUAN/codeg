@@ -26,6 +26,7 @@
 
 export type AcpErrorKind = "session" | "action" | "transcript"
 export type AcpErrorLevel = "error" | "warning"
+export const WORKBUDDY_DESKTOP_REQUIRED = "workbuddy_desktop_required"
 
 export interface AcpErrorRoute {
   kind: AcpErrorKind

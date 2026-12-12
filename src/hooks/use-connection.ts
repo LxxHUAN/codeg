@@ -28,6 +28,7 @@ import type {
   BackgroundOutstandingTask,
   SessionFailureRecord,
   SessionModeStateInfo,
+  PromptHandle,
   PromptInputBlock,
 } from "@/lib/types"
 import {
@@ -159,7 +160,7 @@ export interface UseConnectionReturn {
   /** Restart the session (disconnect + resume same sessionId) so it picks up
    *  current agent/model settings. Returns `true` if it actually restarted,
    *  `false` on a no-op (viewer / delegation child / no connection). */
-  reapplyConfig: () => Promise<boolean>
+  reapplyConfig: (onlyIfIdle?: boolean) => Promise<boolean>
   /** Dismiss the stale banner for the current drift without restarting. */
   dismissConfigStale: () => void
   sendPrompt: (
@@ -170,6 +171,10 @@ export interface UseConnectionReturn {
       clientMessageId?: string | null
       rewind?: PromptRewindTarget | null
       trackTodoGoal?: boolean | null
+      /** A held prompt's handle, sent instead of `blocks`. */
+      promptHandle?: PromptHandle | null
+      /** See `AcpActions.sendPrompt`. */
+      onDispatch?: () => void
     }
   ) => Promise<boolean>
   setMode: (modeId: string) => Promise<void>
@@ -389,6 +394,8 @@ export function useConnection(contextKey: string): UseConnectionReturn {
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
         trackTodoGoal?: boolean | null
+        promptHandle?: PromptHandle | null
+        onDispatch?: () => void
       }
     ) => actions.sendPrompt(contextKey, blocks, opts),
     [actions, contextKey]
@@ -439,7 +446,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   )
 
   const reapplyConfig = useCallback(
-    () => actions.reapplyConfig(contextKey),
+    (onlyIfIdle?: boolean) => actions.reapplyConfig(contextKey, onlyIfIdle),
     [actions, contextKey]
   )
 

@@ -8,6 +8,7 @@ import type {
   PlanApprovalAnswer,
   PromptCapabilitiesInfo,
   PromptDraft,
+  PromptHandle,
   PromptInputBlock,
   QuestionAnswer,
   SessionConfigOptionInfo,
@@ -25,6 +26,7 @@ import type {
 } from "@/contexts/acp-connections-context"
 import type { QueuedMessage } from "@/hooks/use-message-queue"
 import { ChatInput } from "@/components/chat/chat-input"
+import { ConversationWorktreeScope } from "@/components/chat/composer/worktree-action-context"
 import { ChatWidthHandles } from "@/components/chat/chat-width-handles"
 import { chatGutterStyle } from "@/lib/chat-content-width"
 import { cn } from "@/lib/utils"
@@ -69,6 +71,8 @@ interface ConversationShellProps {
   onFocus: () => void
   onSend: (draft: PromptDraft, modeId?: string | null) => void
   onCancel: () => void
+  /** Pass-through: see `MessageInput.isAdmitting`. */
+  admitting?: boolean
   onRespondPermission: (requestId: string, optionId: string) => void
   onAnswerQuestion: (answer: string) => void
   onAnswerAskQuestion: (
@@ -119,7 +123,13 @@ interface ConversationShellProps {
    *  active tab only). Threaded straight through to the composer. */
   showActiveFlow?: boolean
   queue?: QueuedMessage[]
-  onEnqueue?: (draft: PromptDraft, modeId: string | null) => void
+  /** Pass-through: see `MessageInput.onEnqueue` (the third argument carries
+   *  the handle of a prompt the backend holds). */
+  onEnqueue?: (
+    draft: PromptDraft,
+    modeId: string | null,
+    opts?: { promptHandle?: PromptHandle | null }
+  ) => void
   onQueueReorder?: (items: QueuedMessage[]) => void
   onQueueEdit?: (id: string) => void
   onQueueDelete?: (id: string) => void
@@ -154,6 +164,8 @@ interface ConversationShellProps {
    *  once the composer has taken it. */
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
+  /** Pass-through: see `MessageInput.conversationId`. */
+  conversationId?: number | null
   /** Give the chat column drag handles on its edges (`ChatWidthHandles`) and
    *  the window-edge gutter they need. Only for the conversation tab: a canvas
    *  card renders this shell inside the board's zoom transform, where the
@@ -162,7 +174,15 @@ interface ConversationShellProps {
   resizableWidth?: boolean
 }
 
-export function ConversationShell({
+export function ConversationShell(props: ConversationShellProps) {
+  return (
+    <ConversationWorktreeScope>
+      <ConversationShellBody {...props} />
+    </ConversationWorktreeScope>
+  )
+}
+
+function ConversationShellBody({
   composerExtraLeft,
   todoBanner,
   status,
@@ -181,6 +201,7 @@ export function ConversationShell({
   onFocus,
   onSend,
   onCancel,
+  admitting = false,
   onRespondPermission,
   onAnswerQuestion,
   onAnswerAskQuestion,
@@ -225,6 +246,7 @@ export function ConversationShell({
   topBanner,
   injectContent,
   onInjectConsumed,
+  conversationId,
   resizableWidth = false,
 }: ConversationShellProps) {
   return (
@@ -320,6 +342,7 @@ export function ConversationShell({
               onFocus={onFocus}
               onSend={onSend}
               onCancel={onCancel}
+              admitting={admitting}
               modes={modes}
               configOptions={configOptions}
               modeLoading={modeLoading}
@@ -355,6 +378,7 @@ export function ConversationShell({
               feedbackAddDisabled={feedbackAddDisabled}
               injectContent={injectContent}
               onInjectConsumed={onInjectConsumed}
+              conversationId={conversationId}
             />
           </div>
         )}

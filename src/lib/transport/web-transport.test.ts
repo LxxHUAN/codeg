@@ -42,8 +42,8 @@ class MockWebSocket {
     this.readyState = MockWebSocket.OPEN
     this.onopen?.()
   }
-  ready() {
-    this.onmessage?.({
+  ready(onmessage = this.onmessage) {
+    onmessage?.({
       data: JSON.stringify({ channel: "__ready__", payload: null }),
     })
   }
@@ -69,6 +69,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.useRealTimers()
   localStorage.clear()
@@ -105,8 +106,20 @@ const proxy401 = () => ({
   json: async () => ({}),
 })
 
+function trackReady(t: WebTransport, withSubscription = false) {
+  const settled = vi.fn()
+  void t.waitForReady().then(settled)
+  if (withSubscription) void t.subscribe("folders", vi.fn()).then(settled)
+  return settled
+}
+
+async function expectSettled(count: number, waiters: Mock[], ms = 0) {
+  await vi.advanceTimersByTimeAsync(ms)
+  for (const waiter of waiters) expect.soft(waiter).toHaveBeenCalledTimes(count)
+}
+
 describe("WebTransport connection state machine", () => {
-  it("starts connected and the first __ready__ does not fire reconnect callbacks", () => {
+  it("starts connected and waits through two drops for the first __ready__", async () => {
     const t = new WebTransport("http://localhost")
     const onReconnect = vi.fn()
     const onReady = vi.fn()
@@ -114,14 +127,28 @@ describe("WebTransport connection state machine", () => {
     t.onReady(onReady)
     expect(t.getConnectionSnapshot()).toBe("connected")
 
-    t.eventStream()
+    vi.spyOn(console, "warn").mockImplementation(() => {})
+    const settled = trackReady(t, true)
+    lastWs().open()
+    await expectSettled(0, [settled])
+    fetchMock.mockResolvedValue(ok200())
+    // Advance to 999ms, 1000ms, 2999ms, and 3000ms.
+    for (const [checkpoint, ms] of [999, 1, 1999, 1].entries()) {
+      if (checkpoint % 2 === 0) lastWs().drop()
+      await vi.advanceTimersByTimeAsync(ms)
+      expect(fetchMock).toHaveBeenCalledTimes([0, 1, 1, 2][checkpoint])
+      expect(MockWebSocket.instances).toHaveLength([1, 2, 2, 3][checkpoint])
+    }
     const ws = lastWs()
     ws.open()
+    await expectSettled(0, [settled])
     ws.ready()
+    await expectSettled(2, [settled])
+    // First ready = initial connect, not a reconnect.
+    await expectSettled(0, [vi.mocked(console.warn), onReconnect], 2000)
+    expect(vi.getTimerCount()).toBe(0)
 
     expect(t.getConnectionSnapshot()).toBe("connected")
-    // First ready = initial connect, not a reconnect.
-    expect(onReconnect).not.toHaveBeenCalled()
     expect(onReady).toHaveBeenCalledTimes(1)
   })
 
@@ -137,16 +164,22 @@ describe("WebTransport connection state machine", () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it("probes /api/health on backoff and reconnects on 200; the 2nd ready fires reconnect callbacks", async () => {
+  it.each([false, true])("reconnects on 200 (manual: %s)", async (manual) => {
     const { t, ws } = connectReady()
     const onReconnect = vi.fn()
     const onReady = vi.fn()
     t.onReconnect(onReconnect)
     t.onReady(onReady)
-    fetchMock.mockResolvedValue(ok200())
+    const { onmessage, onerror, onclose } = ws
+    fetchMock.mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve(ok200()), 1))
+    )
 
-    ws.drop()
-    await vi.advanceTimersByTimeAsync(1000) // first backoff tick → probe
+    if (manual) t.reconnectNow()
+    else ws.drop()
+    const ready = trackReady(t)
+    expect(fetchMock).toHaveBeenCalledTimes(manual ? 1 : 0)
+    await vi.advanceTimersByTimeAsync(manual ? 1 : 1001)
 
     expect(fetchMock).toHaveBeenCalledWith(
       "http://localhost/api/health",
@@ -156,11 +189,18 @@ describe("WebTransport connection state machine", () => {
     expect(ws2).not.toBe(ws) // a fresh socket was opened
 
     ws2.open()
+    await expectSettled(0, [ready])
+    if (manual) {
+      onerror?.()
+      expect.soft(ws2.readyState).toBe(MockWebSocket.OPEN)
+      onclose?.()
+      ws.ready(onmessage)
+      await expectSettled(0, [ready, onReady, onReconnect])
+    }
     ws2.ready()
+    await expectSettled(1, [ready, onReady, onReconnect])
     expect(t.getConnectionSnapshot()).toBe("connected")
-    // Reconnect (2nd ready) refreshes consumer state exactly once.
-    expect(onReconnect).toHaveBeenCalledTimes(1)
-    expect(onReady).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it("enters unauthorized on a 401 probe and stops retrying (token left intact)", async () => {
@@ -199,13 +239,16 @@ describe("WebTransport connection state machine", () => {
     fetchMock.mockResolvedValue(ok200())
 
     ws.drop() // schedules a probe at 1s
+    const ready = trackReady(t)
     t.reconnectNow() // should fire one now and cancel the scheduled one
     await vi.advanceTimersByTimeAsync(0)
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const ws2 = lastWs()
     ws2.open()
+    await expectSettled(0, [ready])
     ws2.ready()
+    await expectSettled(1, [ready])
     expect(t.getConnectionSnapshot()).toBe("connected")
   })
 
@@ -252,17 +295,30 @@ describe("WebTransport connection state machine", () => {
     expect(fetchMock).not.toHaveBeenCalled() // no backoff was scheduled
   })
 
-  it("notifies subscribers on state change and stops after unsubscribe", () => {
+  it("keeps waiters through a synchronous 401 from a connection listener", async () => {
     const { t, ws } = connectReady()
-    const listener = vi.fn()
+    const listener = vi.fn(() => {
+      if (t.getConnectionSnapshot() === "connected") {
+        unsub()
+        t.markUnauthorized()
+      }
+    })
     const unsub = t.subscribeConnection(listener)
 
     ws.drop()
     expect(listener).toHaveBeenCalledTimes(1) // connected → reconnecting
 
-    unsub()
-    t.reconnectNow() // would transition, but we're unsubscribed
-    expect(listener).toHaveBeenCalledTimes(1)
+    fetchMock.mockResolvedValue(ok200())
+    const ready = trackReady(t)
+    for (const releases of [0, 1]) {
+      t.reconnectNow()
+      await vi.advanceTimersByTimeAsync(0)
+      lastWs().open()
+      await expectSettled(0, [ready])
+      lastWs().ready()
+      await expectSettled(releases, [ready])
+    }
+    expect(listener).toHaveBeenCalledTimes(2)
   })
 
   it("ignores a probe that resolves 200 after a definitive 401 (no resurrection)", async () => {
@@ -309,14 +365,29 @@ describe("WebTransport connection state machine", () => {
     expect(t.getConnectionSnapshot()).toBe("unauthorized")
   })
 
-  it("enters reconnecting when the very first connect fails (server unreachable at load)", () => {
+  it("releases waiters on destroy after the first connect fails", async () => {
     const t = new WebTransport("http://localhost")
-    t.eventStream() // opens the socket
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    const settled = trackReady(t, true)
     const ws = lastWs()
+    const { onopen, onmessage, onerror, onclose } = ws
 
     ws.drop() // closes before it ever opened or readied
     expect(t.getConnectionSnapshot()).toBe("reconnecting")
     expect(localStorage.getItem("codeg_token")).toBe("tok") // token preserved
+    t.destroy()
+    await expectSettled(2, [settled])
+    onopen?.()
+    ws.ready(onmessage)
+    onerror?.()
+    onclose?.()
+    await expectSettled(1, [trackReady(t)])
+    t.destroy()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect.soft(t.getConnectionSnapshot()).toBe("reconnecting")
+    expect.soft(warn).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it("sends X-Requested-With on health probes so a proxy answers 401, not a redirect", async () => {
@@ -347,6 +418,42 @@ describe("WebTransport connection state machine", () => {
     const callsSoFar = fetchMock.mock.calls.length
     await vi.advanceTimersByTimeAsync(60_000)
     expect(fetchMock.mock.calls.length).toBe(callsSoFar)
+  })
+
+  it.each([
+    ["unauthorized", resp401],
+    ["proxyUnauthorized", proxy401],
+  ] as const)("waits after a live call enters %s", async (state, response) => {
+    const { t, ws } = connectReady()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    fetchMock.mockResolvedValueOnce(response())
+    await expect(t.call("x")).rejects.toThrow("Unauthorized")
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED)
+    expect(t.getConnectionSnapshot()).toBe(state)
+    expect(localStorage.getItem("codeg_token")).toBe("tok")
+    const ready = trackReady(t)
+    await expectSettled(0, [ready], 4999)
+    await expectSettled(1, [ready], 1)
+    expect.soft(warn).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(55_000)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("expires only the waiter whose own deadline has elapsed", async () => {
+    const t = new WebTransport("http://localhost")
+    t.eventStream()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    const first = trackReady(t)
+    await vi.advanceTimersByTimeAsync(1000)
+    const second = trackReady(t)
+    await expectSettled(1, [first], 4000)
+    expect(second).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledTimes(1)
+    lastWs().ready()
+    await expectSettled(1, [second])
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(warn).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -379,6 +486,39 @@ describe("WebTransport.call", () => {
     fetchMock.mockResolvedValueOnce(proxy401())
     await expect(proxied.call("x")).rejects.toThrow("Unauthorized")
     expect(proxied.getConnectionSnapshot()).toBe("proxyUnauthorized")
+  })
+
+  it("aborts the request when the caller cancels it, rejecting with the cancel, not a timeout", async () => {
+    const t = new WebTransport("http://localhost")
+    let requestSignal: AbortSignal | undefined
+    fetchMock.mockImplementation(
+      (_url: string, opts: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          requestSignal = opts.signal
+          opts.signal.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          )
+        })
+    )
+    const controller = new AbortController()
+    const pending = t.call("extensions_logs", {}, { signal: controller.signal })
+    const outcome = pending.catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(requestSignal?.aborted).toBe(false)
+
+    controller.abort()
+    const error = await outcome
+    expect(requestSignal?.aborted).toBe(true)
+    // The cancel's own reason, not "Request timed out".
+    expect(error).toMatchObject({ name: "AbortError" })
+
+    // Cancelled before it was sent: nothing is sent.
+    const early = new AbortController()
+    early.abort()
+    await expect(
+      t.call("extensions_logs", {}, { signal: early.signal })
+    ).rejects.toMatchObject({ name: "AbortError" })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
 

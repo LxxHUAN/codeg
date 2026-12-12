@@ -1,10 +1,12 @@
 "use client"
 
-import { useCallback, useEffect, useRef, useState } from "react"
-async function emitEvent(event: string, payload?: unknown) {
+import React, { useEffect, useEffectEvent, useRef, useState } from "react"
+type IsActive = () => boolean
+async function emitEvent(active: IsActive, event: string, payload: unknown) {
+  if (!active()) return
   try {
     const { emit } = await import("@tauri-apps/api/event")
-    await emit(event, payload)
+    if (active()) await emit(event, payload)
   } catch {
     /* not in Tauri */
   }
@@ -42,151 +44,211 @@ interface MergeWorkspaceProps {
   onAborted: () => void
 }
 
-export function MergeWorkspace({
+type Selection = { token: symbol; file: string; seq: number }
+type LoadedFile = Selection & { versions: GitConflictFileVersions }
+type EditorReport = { content: string | null; hasUnresolved: boolean | null }
+type WriteAction = "pull" | "resolve" | "abort" | "complete"
+type WriteGate = Map<string, { receipt: Promise<void> }>
+
+export function MergeWorkspace(props: MergeWorkspaceProps) {
+  const { folderId, folderPath, operation, upstreamCommit } = props
+  const scope = [folderId, folderPath, operation, upstreamCommit ?? null]
+  const scopeKey = JSON.stringify(scope)
+  const writeGateRef = useRef<WriteGate>(new Map())
+  return <MergeWorkspaceInner {...props} key={scopeKey} gate={writeGateRef} />
+}
+
+function MergeWorkspaceInner({
   folderId,
   folderPath,
   operation,
   upstreamCommit,
   onCompleted,
   onAborted,
-}: MergeWorkspaceProps) {
+  gate,
+}: MergeWorkspaceProps & { gate: { current: WriteGate } }) {
   const t = useTranslations("MergePage")
   const [files, setFiles] = useState<string[]>([])
   const [resolvedFiles, setResolvedFiles] = useState<Set<string>>(new Set())
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
-  const [versions, setVersions] = useState<GitConflictFileVersions | null>(null)
+  const [loadedFile, setLoadedFile] = useState<LoadedFile | null>(null)
   const [loadingVersions, setLoadingVersions] = useState(false)
-  const [resolving, setResolving] = useState(false)
-  const [aborting, setAborting] = useState(false)
-  const [completing, setCompleting] = useState(false)
-  const currentContentRef = useRef<string>("")
-  const [hasUnresolvedConflicts, setHasUnresolvedConflicts] = useState(true)
-  const [preparing, setPreparing] = useState(false)
+  const [editorWriteReady, setEditorWriteReady] = useState(false)
+  const [action, setAction] = useState<WriteAction | "locked" | null>("pull")
+  const tokenRef = useRef<symbol | null>(null)
+  const selectSeqRef = useRef(0)
+  const editorReportRef = useRef<(Selection & EditorReport) | null>(null)
+  const filesRef = useRef(files)
+  const resolvedFilesRef = useRef(resolvedFiles)
+  const terminalLocked = useRef(false)
+  const callbacks = useRef({ onCompleted, onAborted })
+  React.useLayoutEffect(() => {
+    callbacks.current = { onCompleted, onAborted }
+  }, [onCompleted, onAborted])
+  function revokeToken(token = tokenRef.current) {
+    if (tokenRef.current === token) tokenRef.current = null
+  }
+  // Revoke ownership at commit, before passive cleanup.
+  React.useLayoutEffect(() => revokeToken, [])
 
-  async function loadConflicts() {
+  async function runWrite(
+    nextAction: WriteAction,
+    write: () => Promise<void>,
+    afterWrite?: (ownsWrite: IsActive) => Promise<void>
+  ) {
+    const token = tokenRef.current
+    const writes = gate.current
+    if (!token || terminalLocked.current || writes.has(folderPath)) return false
+    const ticket = { receipt: Promise.resolve() }
+    writes.set(folderPath, ticket)
+    setAction(nextAction)
+    const ownsWrite = () =>
+      tokenRef.current === token && writes.get(folderPath) === ticket
+    try {
+      ticket.receipt = write()
+      await ticket.receipt
+      if (afterWrite && ownsWrite()) await afterWrite(ownsWrite)
+      return ownsWrite()
+    } catch (err) {
+      if (ownsWrite()) toast.error(toErrorMessage(err))
+      return false
+    } finally {
+      if (writes.get(folderPath) === ticket) writes.delete(folderPath)
+      if (tokenRef.current === token && !terminalLocked.current) setAction(null)
+    }
+  }
+
+  const loadConflicts = useEffectEvent(async (token: symbol) => {
+    const active = () => tokenRef.current === token
+    const writes = gate.current
+    const prior = active() ? writes.get(folderPath) : undefined
+    if (prior) await prior.receipt.catch(() => {})
+    if (!active()) return
+    // The old Git write settled. Its notification may still be pending.
+    if (prior && writes.get(folderPath) === prior) writes.delete(folderPath)
     try {
       // For pull operations, the merge was aborted during detection to keep
       // working tree clean. Re-start the merge to create conflict state.
       if (operation === "pull") {
-        setPreparing(true)
-        try {
-          await gitStartPullMerge(folderPath, upstreamCommit)
-        } finally {
-          setPreparing(false)
-        }
-      }
+        const start = () => gitStartPullMerge(folderPath, upstreamCommit)
+        if (!(await runWrite("pull", start))) return
+      } else setAction(null)
+      if (!active()) return
       const conflictFiles = await gitListConflicts(folderPath)
+      if (!active()) return
+      filesRef.current = conflictFiles
       setFiles(conflictFiles)
-      if (conflictFiles.length > 0 && !selectedFile) {
-        selectFile(conflictFiles[0])
-      }
+      if (conflictFiles.length > 0) void selectFile(conflictFiles[0])
     } catch (err) {
-      toast.error(toErrorMessage(err))
+      if (active()) toast.error(toErrorMessage(err))
     }
+  })
+
+  function isCurrent({ token, seq }: Selection) {
+    return tokenRef.current === token && selectSeqRef.current === seq
   }
 
   async function selectFile(file: string) {
+    const token = tokenRef.current
+    if (!token || terminalLocked.current || resolvedFilesRef.current.has(file))
+      return
+    const selection = { token, file, seq: ++selectSeqRef.current }
+    const report = { content: null, hasUnresolved: null }
+    editorReportRef.current = { ...selection, ...report }
     setSelectedFile(file)
+    setLoadedFile(null)
     setLoadingVersions(true)
+    setEditorWriteReady(false)
     try {
       const v = await gitConflictFileVersions(folderPath, file)
-      setVersions(v)
-      currentContentRef.current = v.base
-      setHasUnresolvedConflicts(true)
+      if (isCurrent(selection)) setLoadedFile({ ...selection, versions: v })
     } catch (err) {
-      toast.error(toErrorMessage(err))
-      setVersions(null)
+      if (isCurrent(selection)) toast.error(toErrorMessage(err))
     } finally {
-      setLoadingVersions(false)
+      if (isCurrent(selection)) setLoadingVersions(false)
     }
   }
 
   // Load conflict files on mount (declared after the loaders it calls)
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- kicks off the conflict fetch, whose loader flips `preparing` before awaiting
-    loadConflicts()
-  }, [folderPath]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const handleContentChange = useCallback((content: string) => {
-    currentContentRef.current = content
+    const token = Symbol()
+    tokenRef.current = token
+    queueMicrotask(() => void loadConflicts(token))
+    return () => revokeToken(token)
   }, [])
 
-  const handleConflictStatusChange = useCallback((hasUnresolved: boolean) => {
-    setHasUnresolvedConflicts(hasUnresolved)
-  }, [])
+  function reportEditor(patch: Partial<EditorReport>) {
+    if (!loadedFile || !isCurrent(loadedFile)) return
+    const report = editorReportRef.current
+    if (!report || report.file !== loadedFile.file) return
+    Object.assign(report, patch)
+    if (report.content !== null && report.hasUnresolved !== null)
+      setEditorWriteReady(true)
+  }
+  const handleContentChange = (content: string) => reportEditor({ content })
+  const handleConflictStatusChange = (hasUnresolved: boolean) =>
+    reportEditor({ hasUnresolved })
 
-  async function handleResolve() {
-    if (!selectedFile) return
-
-    const content = currentContentRef.current
-    if (hasUnresolvedConflicts) {
+  function handleResolve() {
+    const report = editorReportRef.current
+    if (!report || !isCurrent(report) || report.file !== selectedFile) return
+    const { file, seq, content, hasUnresolved } = report
+    if (content === null || hasUnresolved === null) return
+    if (resolvedFilesRef.current.has(file) || terminalLocked.current) return
+    if (action || gate.current.has(folderPath)) return
+    if (hasUnresolved) {
       toast.warning(t("unresolvedConflicts"))
       return
     }
 
-    setResolving(true)
-    try {
-      await gitResolveConflict(folderPath, selectedFile, content)
-      setResolvedFiles((prev) => new Set([...prev, selectedFile]))
+    const write = () => gitResolveConflict(folderPath, file, content)
+    void runWrite("resolve", write, async (active) => {
+      const resolved = new Set(resolvedFilesRef.current).add(file)
+      resolvedFilesRef.current = resolved
+      setResolvedFiles(resolved)
 
       // Notify parent window
-      await emitEvent("folder://merge-conflict-resolved", {
-        folder_id: folderId,
-        file: selectedFile,
-      })
+      const payload = { folder_id: folderId, file }
+      await emitEvent(active, "folder://merge-conflict-resolved", payload)
 
       // Auto-select next unresolved file
-      const nextUnresolved = files.find(
-        (f) => f !== selectedFile && !resolvedFiles.has(f)
-      )
-      if (nextUnresolved) {
-        selectFile(nextUnresolved)
-      }
-    } catch (err) {
-      toast.error(toErrorMessage(err))
-    } finally {
-      setResolving(false)
-    }
+      if (!active() || selectSeqRef.current !== seq) return
+      const done = resolvedFilesRef.current
+      const next = filesRef.current.find((f) => !done.has(f))
+      if (next !== undefined) void selectFile(next)
+    })
   }
 
-  async function handleAbort() {
-    setAborting(true)
-    try {
-      await gitAbortOperation(folderPath, operation)
-      toast.success(t("abortSuccess"))
-      await emitEvent("folder://merge-aborted", { folder_id: folderId })
-      void petCelebrate("failed").catch((err) => {
-        console.warn("[Merge] pet celebrate (failed) failed:", err)
+  function handleTerminal(nextAction: "abort" | "complete") {
+    if (action) return
+    const abort = nextAction === "abort"
+    if (!abort && !allResolved) return
+    const rpc = abort ? gitAbortOperation : gitContinueOperation
+    const write = () => rpc(folderPath, operation)
+    void runWrite(nextAction, write, async (active) => {
+      terminalLocked.current = true
+      setAction("locked")
+      toast.success(t(abort ? "abortSuccess" : "allResolved"))
+      const event = `folder://merge-${abort ? "aborted" : "completed"}`
+      await emitEvent(active, event, { folder_id: folderId })
+      if (!active()) return
+      const reaction = abort ? "failed" : "jumping"
+      void petCelebrate(reaction).catch((err) => {
+        console.warn(`[Merge] pet celebrate (${reaction}) failed:`, err)
       })
-      onAborted()
-    } catch (err) {
-      toast.error(toErrorMessage(err))
-    } finally {
-      setAborting(false)
-    }
-  }
-
-  async function handleComplete() {
-    setCompleting(true)
-    try {
-      await gitContinueOperation(folderPath, operation)
-      toast.success(t("allResolved"))
-      await emitEvent("folder://merge-completed", { folder_id: folderId })
-      void petCelebrate("jumping").catch((err) => {
-        console.warn("[Merge] pet celebrate (jumping) failed:", err)
-      })
-      onCompleted()
-    } catch (err) {
-      toast.error(toErrorMessage(err))
-    } finally {
-      setCompleting(false)
-    }
+      if (active()) callbacks.current[abort ? "onAborted" : "onCompleted"]()
+    })
   }
 
   const allResolved =
     files.length > 0 && files.every((f) => resolvedFiles.has(f))
 
   const language = selectedFile ? languageFromPath(selectedFile) : "plaintext"
+  const versions = loadedFile?.versions
+  const preparing = action === "pull" && operation === "pull"
+  const resolving = action === "resolve"
+  const aborting = action === "abort"
+  const completing = action === "complete"
 
   return (
     <div className="flex h-full flex-col gap-2">
@@ -215,7 +277,7 @@ export function MergeWorkspace({
                           : "hover:bg-accent/50"
                       }`}
                       onClick={() => !isResolved && selectFile(file)}
-                      disabled={isResolved}
+                      disabled={isResolved || (action !== null && !resolving)}
                     >
                       {isResolved ? (
                         <Check className="h-3 w-3 shrink-0 text-green-500" />
@@ -254,9 +316,9 @@ export function MergeWorkspace({
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               {t("loadingFile")}
             </div>
-          ) : versions && selectedFile ? (
+          ) : loadedFile && versions ? (
             <ThreePaneMergeEditor
-              key={selectedFile}
+              key={`${loadedFile.file}\0${loadedFile.seq}`}
               base={versions.base}
               ours={versions.ours}
               theirs={versions.theirs}
@@ -278,8 +340,8 @@ export function MergeWorkspace({
         <Button
           variant="secondary"
           size="sm"
-          onClick={handleAbort}
-          disabled={aborting || completing || resolving}
+          onClick={() => handleTerminal("abort")}
+          disabled={action !== null}
         >
           {aborting && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
           <X className="mr-1 h-3.5 w-3.5" />
@@ -290,10 +352,10 @@ export function MergeWorkspace({
           onClick={handleResolve}
           disabled={
             !selectedFile ||
-            resolving ||
-            aborting ||
-            completing ||
-            (selectedFile !== null && resolvedFiles.has(selectedFile))
+            !editorWriteReady ||
+            loadingVersions ||
+            action !== null ||
+            resolvedFiles.has(selectedFile)
           }
         >
           {resolving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
@@ -303,8 +365,8 @@ export function MergeWorkspace({
         {allResolved && (
           <Button
             size="sm"
-            onClick={handleComplete}
-            disabled={completing || aborting}
+            onClick={() => handleTerminal("complete")}
+            disabled={action !== null}
           >
             {completing && (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />

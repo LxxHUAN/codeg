@@ -31,6 +31,29 @@ function renderList(
 afterEach(cleanup)
 
 describe("FeedbackNotesDisplay", () => {
+  it("marks a note an extension rewrote, with what was typed", () => {
+    renderList({
+      notes: [
+        {
+          ...note("n1", "please use pnpm"),
+          rewrite: {
+            send_id: "sr-1",
+            extensions: ["acme.tone"],
+            original: "use pnpm",
+          },
+        },
+        note("n2", "untouched"),
+      ],
+    })
+
+    const marks = screen.getAllByRole("img")
+    expect(marks).toHaveLength(1)
+    const label = marks[0].getAttribute("aria-label") ?? ""
+    // Not loaded in the store here: the instance id stands for its name.
+    expect(label).toContain("acme.tone")
+    expect(label).toContain("use pnpm")
+  })
+
   it("reads as waiting/received while the turn runs", () => {
     renderList({
       notes: [note("n1", "use pnpm"), note("n2", "seen it", "delivered")],
@@ -75,6 +98,24 @@ describe("FeedbackNotesDisplay", () => {
     await userEvent.click(dismissButtons[1])
     expect(onDismiss).toHaveBeenCalledWith("nn2")
     expect(onResend).not.toHaveBeenCalled()
+  })
+
+  it("offers a rejected native prompt for retry while the turn is still running", async () => {
+    const onResend = vi.fn()
+    renderList({
+      notes: [
+        {
+          ...note("f", "correction"),
+          status: "failed",
+          delivery_error: "invalid input",
+        },
+      ],
+      onResend,
+    })
+    expect(screen.getByText(LF.submitFailed)).toBeInTheDocument()
+    expect(screen.queryByText(LF.turnEndedUnread)).toBeNull()
+    await userEvent.click(screen.getByText(LF.sendAsMessage))
+    expect(onResend).toHaveBeenCalledWith("f")
   })
 
   it("renders nothing without notes", () => {

@@ -16,7 +16,7 @@ import {
   ConversationTodoToggle,
 } from "@/components/todo/conversation-todo-bar"
 import { useConversationTodo } from "@/components/todo/use-conversation-todo"
-import { isRegularTodoCandidate } from "@/components/todo/todo-eligibility"
+import { isTodoDraftEligible } from "@/components/todo/todo-eligibility"
 import type { ConversationFolderPickerOverride } from "@/components/chat/conversation-context-bar"
 import type { ComposerInjectContent } from "@/components/chat/message-input"
 import {
@@ -38,6 +38,10 @@ import {
   todoUpdateConversationState,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import {
+  deniedDraftBlocks,
+  type PromptDeniedError,
+} from "@/lib/extensions/acp-compat"
 import { notify } from "@/lib/notify"
 import { isConnectionReady } from "@/lib/queue-flush"
 import { getAgentLabel } from "@/lib/custom-agents"
@@ -230,6 +234,7 @@ export function CanvasConversationSurface({
   const sharedT = useTranslations("Folder.chat.shared")
   const tAsyncTasks = useTranslations("Folder.chat.asyncTasks")
   const tComposer = useTranslations("Folder.chat.messageInput")
+  const tExt = useTranslations("extensions.X3")
   const acpActions = useAcpActions()
   const {
     appendOptimisticTurn,
@@ -383,17 +388,15 @@ export function CanvasConversationSurface({
       ? (s.conversations.find((c) => c.id === dbConversationId) ?? null)
       : null
   )
-  const isTodoEligible = isRegularTodoCandidate(
-    dbConversationId,
-    summary,
-    createDraftConversation != null
-  )
   const todo = useConversationTodo({
     conversationId: dbConversationId,
-    enabled: isTodoEligible,
+    enabled:
+      dbConversationId == null &&
+      isTodoDraftEligible(createDraftConversation != null),
   })
-  const { bindDraftConversation, finalizeDraftOptOut } = todo
-  const trackTodoGoal = todo.eligible ? todo.trackingEnabled : undefined
+  const { bindDraftConversation, finalizeDraftOptOut, getTrackingRequest } =
+    todo
+  const trackTodoGoal = getTrackingRequest(null)
   const todoToggle = useMemo(
     () =>
       todo.eligible && !todo.loading ? (
@@ -466,6 +469,7 @@ export function CanvasConversationSurface({
     handleSetConfigOption,
     handleCancel,
     handleRespondPermission,
+    admitting,
   } = useConnectionLifecycle({
     contextKey,
     agentType,
@@ -754,16 +758,37 @@ export function CanvasConversationSurface({
           title: tComposer("heldWhileResponding"),
         })
       }
+      // Refused by an extension, or stopped while the extensions admitted it
+      // (plan §7.3): nothing went out, so the draft goes back into the
+      // composer; only a refusal is told about.
+      const onPromptDenied = (error: PromptDeniedError) => {
+        onSendFailed()
+        setComposerHandBacks((pending) => [
+          ...pending,
+          { handBack: deniedDraftBlocks(error, draft.blocks) },
+        ])
+        if (!error.cancelled) {
+          notify({
+            level: "warning",
+            key: `prompt-denied:${contextKey}`,
+            title: tExt("denied"),
+            description: error.reason,
+          })
+        }
+      }
 
       const persistedId = dbConversationIdRef.current
       if (persistedId) {
         lifecycleSend(draft, selectedModeIdArg, {
-          trackTodoGoal,
+          trackTodoGoal: getTrackingRequest(persistedId),
           folderId: boundFolderId ?? undefined,
           conversationId: persistedId,
           clientMessageId: optimisticTurn.id,
           onTurnInProgress,
           onSendFailed,
+          onPromptDenied,
+        }).then((sent) => {
+          if (sent === true) finalizeDraftOptOut(persistedId)
         })
         return
       }
@@ -852,15 +877,16 @@ export function CanvasConversationSurface({
           setCreatedConversationId(newId)
           refreshConversations()
           onConversationCreated?.(newId, sendFolderId)
-          await lifecycleSend(draft, selectedModeIdArg, {
+          const sent = await lifecycleSend(draft, selectedModeIdArg, {
             trackTodoGoal,
             folderId: sendFolderId,
             conversationId: newId,
             clientMessageId: optimisticTurn.id,
             onTurnInProgress,
             onSendFailed,
+            onPromptDenied,
           })
-          if (!optOutPersisted) {
+          if (sent === true && !optOutPersisted) {
             finalizeDraftOptOut(newId)
           }
         } catch (e) {
@@ -903,6 +929,7 @@ export function CanvasConversationSurface({
       lifecycleSend,
       bindDraftConversation,
       finalizeDraftOptOut,
+      getTrackingRequest,
       trackTodoGoal,
       onConversationCreated,
       refreshConversations,
@@ -913,6 +940,7 @@ export function CanvasConversationSurface({
       sharedT,
       t,
       tComposer,
+      tExt,
       upsertFolder,
     ]
   )
@@ -1138,6 +1166,7 @@ export function CanvasConversationSurface({
           onFocus={handleFocus}
           onSend={handleSend}
           onCancel={handleCancel}
+          admitting={admitting}
           onRespondPermission={handleRespondPermission}
           onAnswerQuestion={handleAnswerQuestion}
           onAnswerAskQuestion={handleAnswerAskQuestion}
@@ -1177,6 +1206,9 @@ export function CanvasConversationSurface({
           )}
           <MessageListView
             conversationId={effectiveConversationId}
+            todoMessageConversationId={
+              todo.canAddMessage ? dbConversationId : null
+            }
             // The card's own cwd, which it already knows before any
             // conversation row exists — a draft's first reply has no persisted
             // detail to derive a folder from, so without this its screenshots

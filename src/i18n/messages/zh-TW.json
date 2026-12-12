@@ -1,5 +1,118 @@
 {
+  "DelegationMonitor": {
+    "title": "委託活動",
+    "groupBy": "分組方式",
+    "byProject": "依專案",
+    "byAgent": "依代理程式",
+    "filterStatus": "依狀態篩選",
+    "allStatuses": "所有狀態",
+    "running": "進行中",
+    "queued": "排隊中",
+    "waiting_lock": "等待工作區鎖定",
+    "blocked_approval": "等待核准",
+    "failed_retryable": "失敗，可重試",
+    "completed": "已完成",
+    "failed": "失敗",
+    "canceled": "已取消",
+    "delegation": "委託",
+    "followup": "續談或重試",
+    "todo_dispatch": "待辦派送",
+    "conversationSlots": "對話 #{id} · 已用 {used} / {limit} 個並行名額",
+    "unassigned": "無專案",
+    "unknownAgent": "未知的代理程式",
+    "loading": "正在載入工作…",
+    "empty": "目前沒有符合條件的工作。",
+    "loadError": "無法載入委託活動。",
+    "retry": "重試",
+    "degradation": "降級原因 · {reason}",
+    "error": "失敗原因 · {reason}",
+    "openSourceTurn": "跳至來源回合",
+    "openSource": "開啟來源對話",
+    "openResult": "開啟結果對話",
+    "previous": "上一頁",
+    "next": "下一頁",
+    "parallelDisabled": "已關閉並行派送",
+    "parallelLimitOne": "並行上限設為 1",
+    "sandboxRequired": "無法確認唯讀隔離",
+    "workspaceLocked": "工作區正被其他工作鎖定",
+    "deliveryUnknown": "無法確認派送是否送達",
+    "locateTurn": "來源回合 {turnKey}"
+  },
+  "DelegationParallel": {
+    "reason": {
+      "parallel_rollout_disabled": "已啟用保守循序模式。",
+      "max_parallel_is_one": "並行上限為 1。",
+      "sandbox_not_enforced_fail_closed": "此 Agent 無法強制唯讀，需要獨佔工作區。",
+      "same_agent_already_running": "同一 Agent 已有工作執行中。",
+      "parent_at_capacity": "上層對話已達並行上限。",
+      "workspace_lease_conflict": "其他工作正佔用工作區。",
+      "session_busy": "工作階段正在使用中。"
+    },
+    "title": "並行委派",
+    "defaults": "所有對話與房間的委派預設值",
+    "mode": "執行模式",
+    "auto": "自動",
+    "serial": "循序",
+    "parallel": "並行",
+    "limit": "並行上限",
+    "sameAgent": "允許同一 Agent 衍生",
+    "conservative": "恢復保守循序模式",
+    "disabled": "協作設定中的委派已關閉。",
+    "unsupported": "目前伺服器採用保守循序模式。",
+    "single": "任務循序執行，每次輸出一路結果。",
+    "multi": "獨立任務可同時輸出多路結果。",
+    "waitHint": "可等待目前任務完成，或切換到隔離工作區。Git 專案可在分支選單建立工作樹。",
+    "isolatedWorktree": "在獨立 worktree 平行執行",
+    "cloneOrQueueHint": "請使用另外複製的儲存庫，或等候目前的任務釋放儲存庫。",
+    "sharedWikiWaitHint": "請等候占用共用 Wiki 的任務結束後再試。",
+    "retryAfterReleaseHint": "請等候目前的任務結束後再試。",
+    "wait": "等待",
+    "chooseWorkspace": "選擇工作區",
+    "reconnect": "委派工具已變更",
+    "idleReconnect": "工作階段及背景任務閒置後，重新連線即可套用工具設定。",
+    "roomReconnect": "下輪發言時重新連線",
+    "handoff": "委派交接",
+    "openTurn": "開啟來源回合 · {task}",
+    "missingTurn": "無法在此對話中定位來源回合。"
+  },
   "Todo": {
+    "addMessage": "加入 TODO",
+    "messageAdded": "已加入 TODO",
+    "policyRelease": "啟用新版 TODO 追蹤",
+    "suggestions": "TODO 建議",
+    "suggestionPending": "建議 · 未採納",
+    "suggestionAdopted": "建議 · 已採納",
+    "suggestionDismissed": "建議 · 已忽略",
+    "suggestionAdopt": "採納",
+    "suggestionDismiss": "忽略",
+    "unassigned": "待歸屬",
+    "unassignedReminder": "超過 24 小時未歸屬（{count} 項）",
+    "selectVisibleGoals": "選取可見目標",
+    "assignGoals": "批次歸屬（{count} 項）",
+    "assignedGoals": "已歸屬 {count} 項",
+    "selectGoal": "選取 {title}",
+    "omittedContextItems": "本輪上下文省略了 {count} 項",
+    "continueConversation": "返回原關聯對話繼續修改",
+    "targetConversation": "原關聯對話",
+    "changeDescription": "變更說明",
+    "dispatchSnapshot": "以下目標資訊將作為這次派發的快照。",
+    "goalVersion": "目標版本",
+    "goalReopened": "已重新開啟目標",
+    "dispatchRequestConflict": "這次派發請求與先前提交的請求衝突。",
+    "dispatchRetryHint": "目前無法確認派發結果。可重試同一請求以確認結果。",
+    "reviewLatestGoal": "查看最新目標",
+    "reopenOnly": "僅重新開啟",
+    "retryDispatch": "重試派發",
+    "reopenAndDispatch": "重新開啟並派發修改",
+    "dispatchPending": "待投遞",
+    "dispatchSending": "投遞中",
+    "dispatchSent": "已投遞",
+    "dispatchFailed": "派發失敗",
+    "dispatchUnknown": "投遞結果未知",
+    "openDispatchDestination": "開啟目的地",
+    "refreshDispatchReceipt": "重新整理回執",
+    "noDispatches": "尚無派發記錄",
+    "dispatchHistory": "派發記錄",
     "goalWriteConflict": "目標已更新，請查看最新版本後再儲存。",
     "unsavedChecklist": "未儲存的清單變更",
     "turnSyncTimeout": "上一輪 TODO 仍在儲存，本輪訊息已略過 TODO 上下文。",
@@ -7,7 +120,7 @@
     "markdownSyncFailed": "目標已儲存，Markdown 同步失敗。",
     "paused": "已暫停",
     "pending": "待審閱",
-    "reviewed": "已審閱或已撤銷",
+    "reviewed": "已審閱",
     "approve": "標記為已審閱",
     "lockAffected": "鎖定受影響的欄位",
     "focus": "本週焦點",
@@ -22,7 +135,39 @@
     "activity": "目標動態",
     "closeDetail": "關閉詳細資料",
     "lockHint": "鎖定後，智能體無法變更這些欄位，你仍可手動編輯。",
-    "triage": "審閱收件匣",
+    "triage": "變更審閱",
+    "reviewHistory": "歷史回執",
+    "reviewHistoricalMissing": "歷史未記錄",
+    "reviewTitle": "目標標題",
+    "reviewGoal": "目標",
+    "reviewRisk": "風險",
+    "reviewState": "審閱狀態",
+    "reviewBefore": "變更前",
+    "reviewAfter": "變更後",
+    "reviewSplitCount": "拆分子目標（{count} 次）",
+    "reviewLockedPreview": "鎖定欄位的原擬內容",
+    "reviewRawOperations": "一般進度與原始操作",
+    "reviewOpenSource": "開啟來源回合",
+    "reviewRedispatch": "修改後重新派發",
+    "reviewSelectEvent": "選取變更「{title}」",
+    "reviewSelectPage": "選取目前顯示的變更",
+    "reviewMarkSelected": "將所選標為已審閱（{count}）",
+    "reviewMarkPage": "將本頁標為已審閱（{count}）",
+    "reviewSkipped": "有 {count} 筆變更的審閱狀態無法更新",
+    "reviewDismissed": "已忽略",
+    "reviewEmpty": "沒有符合篩選條件的變更",
+    "reviewTombstone": "已刪除目標的快照",
+    "reviewViewTombstone": "檢視快照 · {title}",
+    "reviewExpired": "快照已過期",
+    "reviewSnapshotMissing": "快照無法取得",
+    "reviewDeletedAt": "刪除於 {time}",
+    "reviewProjectUnknown": "未記錄專案",
+    "reviewRiskCompleted": "已完成或重新開啟",
+    "reviewRiskSwitched": "主目標已切換",
+    "reviewRiskProject": "專案歸屬可能有誤",
+    "reviewRiskLocked": "已略過鎖定欄位",
+    "reviewRiskConflict": "版本衝突或省略上下文",
+    "reviewLoading": "正在讀取快照…",
     "pinned": "已置頂",
     "list": "清單",
     "board": "看板",
@@ -58,6 +203,8 @@
     "sessionReverted": "已復原",
     "sessionSkippedLocked": "已略過受保護欄位：{fields}",
     "sessionUndoTurn": "復原本輪變更",
+    "sessionUndoConflict": "目標已變更或仍在使用，無法復原此回合。",
+    "sessionUndoLegacyConflict": "這個回合未儲存目標版本，無法安全復原。",
     "sessionRebindGoal": "改綁目標",
     "sessionRelationContinue": "繼續目前目標",
     "sessionRelationSplit": "拆分小目標",
@@ -118,6 +265,7 @@
     "sync": "本機 .md 同步",
     "chooseFolder": "選擇資料夾",
     "syncNow": "立即寫入",
+    "reimportMarkdown": "重新匯入 Markdown 至此目標",
     "syncPath": "Markdown 路徑",
     "lastSynced": "上次同步",
     "create": "建立",
@@ -985,6 +1133,8 @@
     "generalConfigDescriptionClaude": "快捷配置 API URL、API Key 與 Claude 模型，與原生 JSON 配置同步。",
     "generalConfigDescriptionDefault": "配置 API URL、API Key、Model，並管理原生 JSON 配置。",
     "multiAgent": {
+      "followupTools": "委派後續工具",
+      "followupToolsHint": "允許 Agent 繼續已完成的工作，或重試符合條件的失敗任務。",
       "title": "多智慧體協同",
       "description": "允許活躍的智慧體將子任務委派給其他智慧體。",
       "enable": "啟用委派",
@@ -1701,7 +1851,23 @@
       "loginHint": "沒有 API Key？在終端機執行「codebuddy」用騰訊雲帳號登入。"
     },
     "workbuddy": {
-      "loginHint": "請使用與 Codeg 相同的 Windows 使用者登入 WorkBuddy。首次呼叫時，Codeg 會視需要啟動 WorkBuddy。"
+      "desktopAccountTitle": "使用 WorkBuddy 桌面帳號",
+      "desktopAccountDescription": "請使用執行 Codeg 的同一 Windows 使用者開啟 WorkBuddy 桌面版並保持登入。可用模型來自該 WorkBuddy 帳號的模型目錄。",
+      "cliTitle": "無桌面的 CodeBuddy CLI",
+      "cliDescription": "啟用 Codeg 內建的 CodeBuddy CLI，透過原生 --acp 使用 stdio。CodeBuddy 使用自己的登入方式和模型目錄，可用模型可能與 WorkBuddy 不同。",
+      "openCodeBuddySettings": "開啟 CodeBuddy 設定",
+      "noAutoLaunch": "禁止自動啟動 WorkBuddy 桌面版",
+      "nextConnection": "此設定會在下次啟動 WorkBuddy 橋接程序時生效。",
+      "existingConnections": "下次建立連線時生效，現有連線可在閒置時重新連線。",
+      "saveFailed": "無法儲存 WorkBuddy 設定。{message}",
+      "desktopRequired": "請啟動 WorkBuddy 桌面版並登入，然後重試。",
+      "desktopRequiredWeb": "請在執行 Codeg 的主機上，使用執行 Codeg 的同一使用者手動啟動 WorkBuddy 桌面版並登入，然後回到這裡重試。",
+      "launchDesktop": "手動啟動 WorkBuddy 桌面版",
+      "launchRequested": "已要求啟動 WorkBuddy 桌面版。請登入後重試。",
+      "launchFailed": "無法啟動 WorkBuddy 桌面版。{message}",
+      "ipcLabel": "WorkBuddy 桌面連線",
+      "ipcReady": "桌面 IPC 已回應。Codeg 會在開啟工作階段時檢查帳號授權。",
+      "ipcUnavailable": "桌面 IPC 目前無法使用。開啟工作階段時，Codeg 可依需要啟動 WorkBuddy。"
     },
     "minimaxCode": {
       "title": "MiniMax Code 設定",
@@ -2284,6 +2450,59 @@
       "loadFailed": "無法讀取設定"
     }
   },
+  "PrTextGeneration": {
+    "generate": "產生拉取請求標題與描述",
+    "generateMr": "產生合併請求標題與描述",
+    "stop": "停止產生（{seconds} 秒）",
+    "unavailable": "目前無法使用",
+    "settings": "標題與描述產生設定",
+    "replaceConfirm": "以產生的標題與描述取代你寫的內容？",
+    "replace": "取代",
+    "generatedBy": "由 {agent} 撰寫",
+    "notes": {
+      "commentsUnavailable": "無法讀取 issue 留言",
+      "diffTrimmed": "diff 過長，已截短",
+      "contextTrimmed": "部分留言或輪次因篇幅省略"
+    },
+    "toasts": {
+      "failed": "無法產生標題與描述",
+      "openSettings": "設定"
+    },
+    "errors": {
+      "noChanges": "沒有可描述的變更。",
+      "noAgent": "沒有可用的智慧體，請在產生設定中選擇一個。",
+      "emptyAnswer": "智慧體的回答中沒有標題。",
+      "cancelled": "已停止產生。",
+      "notInReview": "任務已不在待驗收狀態。",
+      "ranAgain": "開啟此對話框後任務又執行了一輪，請關閉後重新開啟。",
+      "worktreeGone": "任務的工作樹已不存在，無法讀取變更。"
+    },
+    "dialog": {
+      "title": "拉取請求文字產生",
+      "description": "任務交付對話框中的產生按鈕會讓智慧體根據任務、來源 issue、各輪往返與程式碼變更撰寫拉取請求的標題與描述。它在獨立工作階段中執行，不會出現在工作階段清單中；發布前你會先審閱結果。",
+      "scope": "範圍",
+      "scopeGlobal": "所有資料夾（全域預設）",
+      "scopeGlobalHint": "沒有個別設定的資料夾使用這些全域預設值。",
+      "source": "設定方式",
+      "sourceGlobal": "全域預設",
+      "sourceCustom": "自訂",
+      "sourceGlobalFollow": "跟隨全域設定，全域的修改會自動生效。",
+      "sourceCustomHint": "儲存此資料夾自己的設定，不再跟隨全域預設。",
+      "pinAgent": "使用指定智慧體",
+      "pinAgentHint": "由該智慧體依下方選項撰寫所有標題與描述。",
+      "followSessionHint": "關閉時：由執行該任務的智慧體以相同選項撰寫，否則使用資料夾的預設智慧體。",
+      "includeIssueComments": "讀取 issue 留言",
+      "includeIssueCommentsHint": "對來自 issue 的任務，同時以任務的帳號從 forge 讀取最新留言。",
+      "autoGenerate": "開啟對話框時自動產生",
+      "autoGenerateHint": "會新開拉取請求的交付對話框開啟且描述為空時，立即撰寫標題與描述。",
+      "instructions": "撰寫要求",
+      "instructionsHint": "附加到每次請求中，優先於內建規則（例如遵循儲存庫範本）。",
+      "instructionsPlaceholder": "例如：以中文撰寫。標題加上工單號。列出遷移步驟。",
+      "save": "儲存",
+      "cancel": "取消",
+      "loadFailed": "無法載入設定"
+    }
+  },
   "MergePage": {
     "title": "解決衝突",
     "invalidFolderId": "無效的 folderId",
@@ -2618,7 +2837,7 @@
       "noActiveSessionHint": "開啟或新建一個對話後，這裡會顯示它的詳細資訊、計畫和訊息導覽。",
       "draftTitle": "新對話",
       "draftWaiting": "等待第一則訊息",
-      "draftHint": "傳送第一則訊息後，對話 ID、智慧體的計畫和訊息導覽會顯示在這裡。",
+      "draftHint": "傳送第一則訊息後，對話 ID、智慧體的計畫和訊息導覽會顯示在這裡，也可以在這裡向會話提問。",
       "title": "對話詳情",
       "subtitle": "對話中繼資料與 Token 用量",
       "fieldTitle": "標題",
@@ -2664,8 +2883,10 @@
       "converted": "已轉為一般會話",
       "convertFailed": "轉為一般會話失敗",
       "drawerTitle": "提問會話",
-      "drawerDescription": "從此會話選取內容發起的提問會話",
-      "pendingFirstMessage": "問題正等待智慧體就緒後傳送，再操作一次將放棄它。"
+      "drawerDescription": "就此會話發起的提問會話",
+      "pendingFirstMessage": "問題正等待智慧體就緒後傳送，再操作一次將放棄它。",
+      "askThis": "向此會話提問…",
+      "askThisPlaceholder": "向此會話提問…"
     },
     "checkConversations": {
       "title": "核查會話",
@@ -3693,6 +3914,7 @@
           "downloadFailed": "{agent} 下載失敗：{message}",
           "sessionLoadResourceNotFound": "{agent} 會話載入失敗，可重新載入重試，或開始新會話。",
           "sessionLoadUnavailable": "{agent} 無法還原此會話，它可能已結束或 agent 已停止。可重新載入重試，或開始新會話。",
+          "sessionLoadBusyCodex": "Codex 工作階段正被使用。請等目前回合結束，退出仍持有工作階段的外部 Codex 桌面用戶端（ChatGPT.exe 或 codex.exe app-server），再重新載入。等待 60 秒仍可能尚未釋放。",
           "sessionLoadBusy": "這個工作階段正在別處開啟。如果是另一個 {agent} 用戶端（桌面應用程式、CLI 或 IDE 擴充功能）開著它，先在那邊關閉它或結束那個用戶端，再重新載入；如果剛從它分叉過，約一分鐘後重新載入即可。",
           "sessionLoadProviderMismatch": "這個工作階段是用另一個模型供應商開始的，與 {agent} 現在使用的不同，而 {agent} 只會在原本的供應商上繼續工作階段。請在 {agent} 設定裡切回那個供應商後重新載入，或者開始新的工作階段。（{detail}）",
           "sessionArchived": "原會話已在 {agent} 側歸檔，可在終端機執行 {command} 找回歷史後重新載入，或直接開始新會話。",
@@ -4451,7 +4673,6 @@
         "expand": "展開",
         "currentMessage": "目前訊息",
         "scrollToCurrent": "捲動到目前訊息（#{ordinal}）",
-        "running": "進行中",
         "total": "共 {count} 則"
       },
       "replyArtifacts": {
@@ -4507,6 +4728,8 @@
         "createWorkTaskNoTitle": "建立待辦任務",
         "resumeDelegation": "恢復任務 {task}",
         "resumeDelegationNoId": "恢復委派任務",
+        "steerDelegation": "引導委派任務：{message}",
+        "steerDelegationNoMessage": "引導委派任務",
         "promptLabel": "指令",
         "attachmentsLabel": "附件",
         "ackRecorded": "已記錄到待辦任務",
@@ -4578,6 +4801,7 @@
         "compacted": "上下文已壓縮",
         "compactedTokens": "上下文已壓縮 · {before} → {after} tokens",
         "failed": "上下文壓縮失敗",
+        "cancelled": "上下文壓縮已取消",
         "summary": "摘要",
         "triggerManual": "手動觸發",
         "triggerAutomatic": "自動觸發",
@@ -5675,6 +5899,8 @@
         "skipped": "保留了 {count} 個已存在的檔案",
         "refused": "有 {count} 個工作階段資料庫未寫回",
         "refusedHint": "它們來自舊版備份，資料庫與其預寫日誌是分開儲存的，無法證明兩者相符。你現有的資料庫未被更動——選擇還原到旁路資料夾即可取得原始檔案。",
+        "unsupportedNames": "有 {count} 個檔案因檔名在本系統上無法使用而未還原",
+        "unsupportedNamesHint": "它們來自另一種作業系統，檔名含有本系統不允許的字元（如 \\ 或 :）。其餘內容照常還原。",
         "restartNow": "立即重新啟動",
         "later": "稍後"
       }
@@ -5816,7 +6042,8 @@
         "corrupted": "備份封存檔已損毀。",
         "unknownFormat": "此檔案不是可識別的 codeg 備份。",
         "newerVersion": "此備份由 codeg {backupVersion} 建立，比目前版本（{appVersion}）更新。",
-        "alreadyPending": "已有一個還原在等待生效。請先重新啟動套用它，再暫存新的還原。"
+        "alreadyPending": "已有一個還原在等待生效。請先重新啟動套用它，再暫存新的還原。",
+        "unsupportedNames": "這份備份中有超過 {limit} 個檔案的檔名在本系統上無法使用，無法在此還原。"
       }
     },
     "error": {
@@ -5893,7 +6120,7 @@
       "hint": "允許代理把一個自洽的子任務交給另一個代理，後者在自己的工作階段裡跑完再回報。其餘設定——最多能巢狀幾層、由哪個代理來跑——在上面那一節。"
     },
     "feedback": {
-      "label": "即時回饋",
+      "label": "即時回饋（引導）",
       "short": "回合進行中補充說明，不打斷執行。",
       "hint": "在智慧代理工作時向它傳送備註與修正。支援即時插入的代理會立刻在目前回合中看到你的備註；其他代理則透過檢查回饋的工具讀取——這類代理通常只有在提示中提到時才會檢查，例如在訊息中加上「定期檢查我的即時回饋」。"
     },
@@ -6584,6 +6811,35 @@
     "actionRespondHint": "開啟會話，處理 agent 的權限請求、提問或計畫核准",
     "actionStopBackgroundWait": "停止等待",
     "actionStopBackgroundWaitHint": "不再等背景任務，立即結算任務；仍在執行的背景任務會被結束",
+    "actionGuide": "引導",
+    "actionGuideHint": "給執行中的 agent 補充資訊或修正方向，不用取消任務",
+    "guideDialogDescription": "發到任務自己的工作階段裡，立即送達：agent 能在目前回合接收就直接插入，否則中斷目前回合、作為新一輪發給它。任務繼續執行。",
+    "guidePlaceholder": "補充資訊，或修正方向…",
+    "guideSentSteered": "已送達 agent 的目前回合",
+    "guideSentNewTurn": "已作為新一輪發給 agent，任務繼續執行",
+    "guideStateOtherRun": "任務已經開始了新一輪執行，這段引導是寫給上一輪的。要發給目前的執行嗎？",
+    "guideStateStarting": "任務正在啟動新一輪執行，稍等片刻再傳送。內容已保留。",
+    "guideStateWaiting": "任務已被重新排隊，還沒開始執行。這段引導會作為補充說明帶進下一次執行。",
+    "guideStateReview": "agent 已結束這一輪，任務進入待驗收。這段引導可以作為「繼續處理」傳送。",
+    "guideStateMergeQueued": "任務已進入待驗收，並在排隊等待合併。要繼續處理，先取消合併排隊。",
+    "guideStateMerging": "任務正在合併，暫時無法傳送。內容已保留。",
+    "guideStateFailed": "任務已失敗。這段引導可以作為重試說明傳送。",
+    "guideStateCanceled": "任務已取消。這段引導可以作為重新排隊的說明傳送。",
+    "guideStateDone": "任務已完成，引導無法再送達。內容已保留，可以複製後另作他用。",
+    "guideStateArchived": "任務已封存，引導無法再送達。內容已保留，可以複製後另作他用。",
+    "guideStateGone": "任務已不在看板上，引導無法再送達。內容已保留，可以複製後另作他用。",
+    "guideSendCurrentRun": "傳送到目前執行",
+    "guideSendNote": "加入下次執行",
+    "guideSendFollowUp": "作為繼續處理傳送",
+    "guideSendRetry": "作為重試傳送",
+    "guideSendRequeue": "作為重新排隊傳送",
+    "guideSentFollowUp": "已作為繼續處理傳送",
+    "guideSentRetry": "已作為重試傳送",
+    "guideSentRequeue": "已重新排隊，引導會在下次執行時帶上",
+    "guideSentNote": "已加入下次執行的說明",
+    "guideCopy": "複製內容",
+    "guideCopied": "已複製",
+    "guideClose": "收起",
     "awaitingInputHint": "agent 已暫停，在等你處理權限請求、回答提問或核准計畫。在會話裡回應後，任務會自動繼續執行。",
     "actionRetry": "重試",
     "actionRequeue": "重新排隊",
@@ -6672,6 +6928,7 @@
     "phaseReturn": "繼續處理",
     "phaseMerge": "合併變更",
     "phaseCompact": "壓縮脈絡",
+    "phaseGuide": "引導",
     "titleLabel": "標題",
     "titlePlaceholder": "要做什麼？",
     "promptLabel": "任務描述",
@@ -6794,6 +7051,7 @@
     "detailInfo": "詳情",
     "detailBranch": "分支",
     "detailSource": "來源",
+    "detailExtSourceBy": "由擴充 {extension} 建立",
     "detailMergeCommit": "合併提交",
     "detailChanges": "變更",
     "detailScheduled": "預計開始",
@@ -6827,6 +7085,8 @@
     "eventContextCompact": "上下文壓縮",
     "eventBackgroundWait": "等待背景任務",
     "eventBackgroundWaitEnd": "背景等待結束",
+    "eventGuide": "引導",
+    "eventGuideAssistant": "助手引導",
     "eventUserAction": "使用者操作",
     "eventDiffStat": "變更快照",
     "eventForgeWriteback": "已回寫留言",
@@ -6852,10 +7112,27 @@
     "deliverPrClosesFixed": "已在這個任務第一次交付時定下——要改的話，請到平台上編輯這個 Pull Request 的描述。",
     "deliverPrClosesFixedMr": "已在這個任務第一次交付時定下——要改的話，請到平台上編輯這個合併請求的描述。",
     "deliverPrRemoteLoading": "正在讀取專案的遠端儲存庫…",
-    "deliverPrRemoteFailed": "無法讀取專案的遠端儲存庫，請稍後再試。",
-    "deliverPrRemoteUnsupported": "該專案的 origin 不在 GitHub、GitLab 或 Gitea 上，無法建立 PR。",
+    "deliverPrRemoteMissingDescription": "這個專案還沒有 origin 遠端儲存庫，暫時無法建立 PR。",
+    "deliverPrRemoteUnsupportedDescription": "這個專案的 origin 在 {host} 上，codeg 認不出它是 GitHub、GitLab 還是 Gitea，暫時無法建立 PR。",
+    "deliverPrRemoteFailedDescription": "讀取專案的遠端儲存庫失敗，暫時無法建立 PR。",
+    "deliverPrRemoteStepAddOrigin": "在專案目錄中新增 origin：",
+    "deliverPrRemoteSetUrlHint": "已有 origin 但指向別處？改用",
+    "deliverPrRemoteStepAddAccount": "若 {host} 是自架的 GitHub、GitLab 或 Gitea，在版本控制設定中為它新增帳號。",
+    "deliverPrRemoteStepCheckGit": "確認專案目錄仍在、git 能正常使用。",
+    "deliverPrRemoteStepRecheck": "回到這裡會自動重新檢查，也可以點「重新檢查」。",
+    "deliverPrRemoteOpenSettings": "開啟版本控制設定",
+    "deliverPrRemoteUrlPlaceholder": "儲存庫網址",
+    "deliverPrRemoteChecking": "檢查中…",
+    "deliverPrRemoteCopy": "複製「{command}」",
+    "deliverPrClose": "關閉",
+    "deliverPrRemoteRecheck": "重新檢查",
     "deliverPrTitleLabel": "PR 標題",
     "deliverPrTitleLabelMr": "合併請求標題",
+    "deliverPrBodyLabel": "拉取請求描述",
+    "deliverPrBodyLabelMr": "合併請求描述",
+    "deliverPrBodyPlaceholder": "改了什麼、為什麼改、如何驗證。留空則只保留 codeg 自動加入的關聯資訊。",
+    "deliverPrBodyPreview": "預覽完整描述",
+    "deliverPrBodyPreviewMr": "預覽完整描述",
     "deliverPrDraft": "建立為草稿",
     "deliverPrMarkDone": "交付後將任務標記為已完成",
     "deliverPrKeepOpenHint": "任務會留在待驗收。繼續處理後再次交付，會推送到同一個 PR。",
@@ -7887,7 +8164,8 @@
       "mcp": "MCP",
       "skills": "技能",
       "plugins": "外掛",
-      "packs": "技能包"
+      "packs": "技能包",
+      "extensions": "擴充"
     },
     "updatesAvailable": "{count, number} 項可更新",
     "updateCheck": {
@@ -7923,7 +8201,8 @@
         "mcp": "MCP",
         "prompt": "提示詞",
         "assistant": "助手",
-        "plugin": "外掛"
+        "plugin": "外掛",
+        "extension": "擴充"
       },
       "kind": {
         "skill": "技能",
@@ -7932,6 +8211,7 @@
         "assistant": "助手",
         "connector": "連接器",
         "plugin": "外掛",
+        "extension": "擴充",
         "unknown": "未知類別"
       },
       "filters": {
@@ -9577,6 +9857,9 @@
         "keep": "保留"
       }
     },
+    "extensions": {
+      "refresh": "重新讀取擴充"
+    },
     "skillInstall": {
       "actions": {
         "install": "安裝",
@@ -10463,7 +10746,7 @@
       "taskNotStarted": "這個任務還沒開始，開始後這裡會顯示它的會話。",
       "taskGone": "找不到這個任務，可能已被刪除。",
       "retry": "重試",
-      "handTo": "交給{name}處理",
+      "handTo": "交給助手處理",
       "viewSession": "看會話",
       "merge": "合併",
       "mergeTo": "合併到 {base}",
@@ -10473,8 +10756,8 @@
       "mergeMr": "合併 MR",
       "openPr": "開啟 PR",
       "openMr": "開啟 MR",
-      "nudge": "催一下",
-      "rehand": "讓{name}再處理一次",
+      "nudge": "催促進度",
+      "rehand": "讓助手再處理一次",
       "toast": {
         "retried": "已重新開始",
         "handed": "已交給{name}",
@@ -11077,7 +11360,7 @@
         },
         "rule_repeat": {
           "title": "重複的請求",
-          "hint": "30 天內相近的請求到第幾次時，提議做成例程。",
+          "hint": "30 天內相近的請求出現在幾個不同的日子時，提議做成例程。",
           "on": "開",
           "off": "關"
         },
@@ -11124,8 +11407,8 @@
           "hint": "事項太久沒動：多少天後出卡"
         },
         "rule_repeat_count": {
-          "title": "重複的請求：第幾次時提議",
-          "hint": "重複的請求：第幾次時提議"
+          "title": "重複的請求：出現在幾天時提議",
+          "hint": "重複的請求：出現在幾天時提議"
         },
         "brief": {
           "title": "晨報",
@@ -11486,7 +11769,9 @@
       "resent": "已重新傳送",
       "merged": "已併入進行中的回覆",
       "received": "已收到",
-      "mentioned": "你提到了「{keyword}」——提醒：{text}"
+      "mentioned": "你提到了「{keyword}」——提醒：{text}",
+      "showMore": "展開",
+      "showLess": "收合"
     },
     "quote": {
       "you": "你",
@@ -11563,11 +11848,19 @@
     },
     "dispatchCard": {
       "continue": "繼續：{title}",
+      "guidedSteered": "已引導（插入目前回合）：{title}",
+      "guidedNewTurn": "已引導（中斷後作為下一回合）：{title}",
+      "guidedRunNote": "已記為執行備註：{title}",
       "notSent": "沒送出",
       "more": "還有 {count} 項",
       "doneWhen": "驗收標準",
       "check": "驗收檢查",
-      "checkRound": "驗收檢查 · 第 {round} 輪"
+      "checkRound": "驗收檢查 · 第 {round} 輪",
+      "ownerWords": "主人原話",
+      "notes": "補充說明",
+      "handoffPending": "需求已更新 · 待送達",
+      "staleResult": "按舊需求完成",
+      "followupText": "跟進內容"
     },
     "event": {
       "acceptanceEvidence": "驗收依據",
@@ -11576,8 +11869,9 @@
       "more": "展開",
       "less": "收合",
       "source": "來源",
-      "showText": "展開原文",
-      "hideText": "收起原文",
+      "report": "工作匯報",
+      "ignored": "已忽略",
+      "showActions": "顯示操作",
       "fold": "收合",
       "makeRoutine": "設成例程…",
       "note": {
@@ -11591,6 +11885,12 @@
         "failed": "自動重試失敗：{error}",
         "asked": "已問你要不要重試",
         "exhausted": "已經自動重試 {max} 次，交給你決定"
+      },
+      "line": {
+        "report": "工作匯報：{title}",
+        "check": "驗收檢查：{title}",
+        "checkRound": "驗收檢查 · 第 {round} 輪：{title}",
+        "accepted": "驗收{verdict}"
       }
     },
     "overview": {
@@ -11740,7 +12040,7 @@
       "from": "訊息來自 <peer></peer>",
       "sentToName": "已傳訊息給 {name}",
       "fromName": "訊息來自 {name}",
-      "exchanged": "與 {names} 往來 {count} 則訊息",
+      "exchanged": "與 <names></names> 往來 {count} 則訊息",
       "state": {
         "stopped": "已收回",
         "looped": "因循環停下",
@@ -11905,7 +12205,7 @@
         "suggested": "建議：新增一個助手",
         "dismissed": "沒建立",
         "undone": "已復原",
-        "open": "開啟",
+        "open": "開啟它的對話",
         "undoOne": "復原",
         "undoneOne": "已復原",
         "quote": "你說：「{quote}」",
@@ -11983,16 +12283,16 @@
       "compact": "正在整理上下文",
       "dispatch": "正在交給 {target}",
       "dispatchSome": "正在派工",
-      "followup": "正在跟進 #{id}",
+      "followup": "正在跟進 {work}",
       "followupSome": "正在跟進",
-      "stop": "停掉 #{id}",
+      "stop": "停掉 {work}",
       "stopSome": "停掉工作",
       "message": "正在問 {target}",
       "messageSome": "正在問其他助手",
       "awaitingReply": "等 {name} 回覆",
       "needsAnswer": "需要你回答",
       "needsApproval": "需要你核准",
-      "workPrefix": "#{id} {title}：{activity}",
+      "workPrefix": "{work}：{activity}",
       "notes": "壓縮前記要點"
     },
     "did": {
@@ -12016,12 +12316,12 @@
       "searchSome": "搜尋了一下",
       "commit": "提交了：{target}",
       "commitPlain": "提交了",
-      "dispatch": "交給了 {target}：#{id}",
-      "dispatchPlain": "派出了 #{id}",
+      "dispatch": "交給了 {target}：{work}",
+      "dispatchPlain": "派出了 {work}",
       "dispatchSome": "派出了工作",
-      "followup": "跟進了 #{id}",
+      "followup": "跟進了 {work}",
       "followupSome": "跟進了",
-      "stop": "停掉了 #{id}",
+      "stop": "停掉了 {work}",
       "stopSome": "停掉了工作",
       "message": "已傳訊息給 {target}",
       "messageSome": "傳了訊息",
@@ -12136,7 +12436,7 @@
       "diff": "<add>+{added}</add> <del>−{removed}</del>，{files} 個檔案",
       "diffOnly": "<add>+{added}</add> <del>−{removed}</del>",
       "viewPr": "檢視 PR",
-      "openSession": "開啟會話",
+      "openSession": "查看執行會話",
       "stop": "停止",
       "prOpened": "已提 PR",
       "prNotTracked": "codeg 沒在看護它",
@@ -12180,7 +12480,7 @@
       },
       "suggestion": "{name} 傾向於：{suggestion}",
       "reason": "依據：{reason}",
-      "openSession": "開啟工作階段",
+      "openSession": "查看執行會話",
       "answer": {
         "skipped": "略過",
         "empty": "沒有回答",
@@ -12297,8 +12597,45 @@
       "queued": "已排隊合併",
       "routineRunning": "在跑",
       "routineLast": "上次：{outcome}",
-      "fold": "收起詳情",
-      "unfold": "展開詳情",
+      "routineKind": "例程",
+      "routineOn": "已啟用",
+      "routineRecent": "最近 {count} 次",
+      "routineWhat": "它做什麼",
+      "more": "更多操作",
+      "act": {
+        "stopWork": "停止執行",
+        "undoDone": "撤銷完成",
+        "undoChange": "撤銷修改",
+        "runNow": "立即執行",
+        "pauseRoutine": "暫停例程",
+        "resumeRoutine": "恢復例程",
+        "deleteRoutine": "刪除例程"
+      },
+      "openWhat": {
+        "task": "看板任務",
+        "session": "所在會話",
+        "work": "執行會話",
+        "message": "原訊息",
+        "assistant": "助手對話",
+        "routine": "編輯例程"
+      },
+      "kindTask": "待辦任務",
+      "views": {
+        "check": "驗收過程",
+        "reminder": "提醒卡片",
+        "pr": "PR 頁面",
+        "mr": "MR 頁面"
+      },
+      "detailsWhat": {
+        "work": "執行詳情",
+        "matter": "事項詳情",
+        "runs": "執行記錄",
+        "other": "詳情"
+      },
+      "detailsRan": "執行",
+      "detailsError": "錯誤",
+      "detailsMatter": "事項內容",
+      "detailsOnDone": "完成後",
       "viewReminder": "查看提醒",
       "viewCheck": "查看驗收會話",
       "openTask": "開啟任務",
@@ -12334,8 +12671,8 @@
         "review_slow": "等評審 {days} 天了"
       },
       "stop": {
-        "task": "停止",
-        "turn": "停止{name}這一輪"
+        "task": "停止執行",
+        "turn": "停止這一輪"
       },
       "ask": {
         "approvePlan": "批准計畫",
@@ -12352,7 +12689,10 @@
       "back": {
         "line": "從動態來的 · 還有 {count} 件等你處理",
         "go": "回到動態"
-      }
+      },
+      "ignored": "已忽略",
+      "showActions": "展開按鈕",
+      "hideActions": "收起按鈕"
     },
     "today": {
       "title": "今日",
@@ -12621,7 +12961,7 @@
       "revise": "依卡上的意見退回",
       "accept": "算通過",
       "recheck": "重新檢查",
-      "openTask": "打開任務",
+      "openTask": "查看執行會話",
       "accepted": "已通過",
       "revised": "已退回修改",
       "void": "檢查期間工作樹被改動，這一輪作廢",
@@ -12636,7 +12976,10 @@
       "historyAccepted": "第 {round} 輪：通過",
       "historyAsked": "第 {round} 輪：問你",
       "historyChanged": "第 {round} 輪：通過後工作樹變了",
-      "historyOpen": "第 {round} 輪：進行中"
+      "historyOpen": "第 {round} 輪：進行中",
+      "acceptedUnverified": "未驗證即接受",
+      "staleHandoff": "已失效：需求已更新",
+      "recheckPending": "主人的更新正在送達，送達後會自動重新檢查。"
     },
     "forge": {
       "heading": {
@@ -12682,6 +13025,7 @@
         "draft": "還是草稿",
         "after_acceptance": "PR 有驗收之後的新提交",
         "not_accepted": "驗收還沒有通過",
+        "requirement_updated": "驗收通過後需求又更新了",
         "not_delivered": "驗收通過的版本不是 codeg 交付到這個 PR 的",
         "checks_unreadable": "codeg 讀不到它的檢查",
         "checks_partial": "有些檢查讀不到",
@@ -12697,7 +13041,7 @@
       "look": "查看",
       "again": "再做一次",
       "letBe": "不用了",
-      "open": "打開"
+      "open": "在 {site} 上查看"
     },
     "pr": {
       "event": {
@@ -12922,7 +13266,7 @@
           "run_now": "立即跑",
           "edit": "修改"
         },
-        "repeatBody": "30 天裡你第 {count} 次讓它做這類事。",
+        "repeatBody": "30 天裡你有 {count} 天都讓它做過這類事。",
         "pausedWorkAgent": "它做事用的智能體用不了：沒裝，或者被停用了。",
         "pausedFailures": "連續失敗了 3 次。",
         "trial": "已開始試跑。",
@@ -12937,7 +13281,8 @@
         "open": "打開例程",
         "confirm": "待確認的例程",
         "confirmChange": "待確認的例程改動",
-        "setWorkAgent": "去選做事用的智能體"
+        "setWorkAgent": "去選做事用的智能體",
+        "pausedUpgrade": "升級時暫停：助手的資料已清空，確認還需要後點恢復。"
       },
       "more": "更多操作"
     },
@@ -13037,7 +13382,7 @@
           "hours": "小時",
           "minutes": "分鐘",
           "days": "天",
-          "times": "次"
+          "requestDays": "天"
         },
         "failed": {
           "title": "失敗沒人管",
@@ -13069,7 +13414,7 @@
         },
         "repeat": {
           "title": "重複的請求",
-          "hint": "30 天內相近的請求到第幾次時，提議做成例程。"
+          "hint": "30 天內相近的請求出現在幾個不同的日子時，提議做成例程。"
         },
         "suggest": {
           "title": "助手的建議",
@@ -13358,18 +13703,18 @@
     },
     "matter": {
       "act": {
-        "done": "完成",
+        "done": "標記完成",
         "doneThis": "完成本次",
         "doneEarly": "提前完成",
         "skipThis": "跳過本次",
         "merged": "已合併",
         "ack": "知道了",
-        "snooze": "延後",
+        "snooze": "稍後提醒",
         "setTime": "設時間",
         "in15m": "15 分鐘後",
         "in1h": "1 小時後",
         "tomorrow": "明天上午",
-        "handOver": "交給{name}",
+        "handOver": "交給助手處理",
         "answer": "去回答",
         "drop": "不用了",
         "stop": "不再提醒",
@@ -13548,6 +13893,73 @@
     "collapse": "收起"
   },
   "GroupChat": {
+    "memberMentions": {
+      "stopped": "已停止",
+      "summaryCanceled": "彙整請求已取消，未投遞",
+      "label": "成員互 @",
+      "settings": "成員互 @ 限額",
+      "requiresTools": "需啟用 Phase B 群聊工具",
+      "rules": "最多 {hops} 跳，每輪最多 {round} 次，可隨時關閉。",
+      "limitsDescription": "互 @ 受理即扣配額，取消後仍會計入。",
+      "maxMentionsPerPost": "每則訊息的接力人數",
+      "maxMentionHops": "最大接力跳數",
+      "maxMemberTriggersPerRound": "每輪互 @ 次數",
+      "maxMemberTriggersPerRun": "每次執行的互 @ 次數",
+      "conflict": "政策已變更。請重新開啟限額設定，依最新版本修改。",
+      "relay": "回應 @{name} · 接力 {hop}/{max}",
+      "canceled": "已取消（配額已扣除，未投遞）",
+      "duplicate": "該接收成員已在清單中",
+      "invalidTarget": "請選擇本房間的其他成員",
+      "pairUsed": "該成員配對已進行過接力",
+      "cycle": "這次接力會形成迴圈",
+      "hopLimit": "已達接力跳數上限",
+      "postLimit": "已達本則訊息的接力人數上限",
+      "roundLimit": "已達本輪互 @ 上限",
+      "runLimit": "已達本次執行的互 @ 上限",
+      "leadUsed": "本次執行已請主理人彙整",
+      "roomLimit": "已達房間訊息上限",
+      "blocked": "互 @ 未能投遞",
+      "disabled": "本回合的成員互 @ 已關閉",
+      "queued": "已排入佇列",
+      "delivering": "投遞中",
+      "delivered": "已投遞",
+      "unknown": "投遞待確認",
+      "continue": "繼續一輪",
+      "summarize": "請主理人彙整",
+      "roundsExhausted": "本次討論已達輪次上限",
+      "continuePrompt": "再繼續討論一輪，並處理尚未解決的問題。"
+    },
+    "timeline": "群組聊天時間軸",
+    "legacyHistory": "升級前記錄",
+    "sessionUnavailable": "目前無法讀取此工作階段。",
+    "viewSession": "查看工作階段",
+    "continueRound": "繼續一輪",
+    "retrySend": "重試傳送",
+    "liveResponseHint": "未指定成員時，由主持人視需要分工。",
+    "mentionDirectHint": "@ 成員會直接送到其工作階段，不經主持人。",
+    "blindMode": "盲評模式",
+    "blindModeDefault": "本群預設開啟盲評",
+    "blindDeadline": "{seconds} 秒後公開",
+    "blindProgress": "收集盲評中 {count}/{total} · 完成後統一公開",
+    "blindPublishTime": "預計 {time} 公開",
+    "publishBlind": "立即提前公開",
+    "blindUnavailable": "所選 Agent 無法在盲評期間隔離回覆。",
+    "progressCount": "+{count} 則進度",
+    "memberDeliveryFailed": "訊息未能傳送給 {member}。",
+    "memberDeliveryUnknown": "尚未確認是否已傳送給 {member}。",
+    "memberDeliveryWorkspaceBusy": "{member} 正在等待工作區空閒。",
+    "memberStatus": {
+      "queued": "排隊中",
+      "idle": "閒置",
+      "running": "執行中",
+      "completed": "已完成",
+      "error": "錯誤"
+    },
+    "messageKind": {
+      "progress": "進度",
+      "handoff": "交接",
+      "summary": "主持人摘要"
+    },
     "title": "群聊",
     "host": "主理人（主持人）",
     "member": "成員",
@@ -13568,9 +13980,21 @@
     "shortRoomId": "短ID",
     "wikiProjectHint": "協作 Wiki 會自動建立在專案根目錄的 Team_wiki 下。",
     "wikiLegacyHint": "留空時使用應用程式資料目錄。",
-    "deleteExternalWiki": "只刪除群聊記錄，保留磁碟上的協作 Wiki 檔案（{path}）。",
-    "deleteLegacyWiki": "將刪除群聊記錄及應用程式資料目錄內的 Wiki 檔案（{path}）。",
+    "deleteExternalWiki": "保留磁碟上的協作 Wiki 檔案（{path}）。",
+    "deleteLegacyWiki": "同時刪除應用程式資料目錄內的 Wiki 檔案（{path}）。",
+    "deleteConversationHistory": "刪除群聊將一併移除相關的聊天記錄。",
+    "preparingMessage": "正在準備群聊訊息…",
+    "connectingMessage": "正在連線至主持 Agent…",
+    "deletingRoom": "正在刪除群聊…",
     "responseHint": "主持人預設按需分工。@成員 會要求該成員參與回答。",
+    "mentionOpen": "插入 @ 參照",
+    "mentionMembers": "@群組成員",
+    "mentionFiles": "@檔案／資料夾",
+    "mentionSelectedMembers": "指定成員",
+    "mentionAmbiguous": "有同名成員，請透過 @ 面板選取",
+    "mentionMembersRemoved": "指定成員已移除，請刪除對應標籤或重新選取成員。",
+    "mentionUnavailableMember": "已移除的成員（{id}）",
+    "mentionRemoveMember": "移除指定成員 {member}",
     "newRoom": "新增房間",
     "group": "群聊",
     "team": "專家團",
@@ -13586,17 +14010,34 @@
     "sendDeliveryUnknown": "此訊息的送達狀態尚未確認。請查看對話記錄再決定是否重送。",
     "checkSendReceipt": "查詢傳送回執",
     "convergeNow": "立即收束",
+    "stopRound": "停止本輪",
     "rooms": "房間",
     "roomTitle": "房間名稱",
     "lead": "主理人",
     "members": "成員",
     "rounds": "輪次",
-    "workspace": "工作區",
+    "workspace": "專案資料夾",
+    "projectFolderPath": "專案資料夾路徑",
+    "browseProjectFolder": "瀏覽專案資料夾",
+    "projectFolderChangeHint": "綁定後必須保留一個專案資料夾，切換時會保留聊天記錄。",
+    "currentProjectFolder": "目前專案資料夾為 {path}",
+    "saveProjectFolder": "儲存專案資料夾",
+    "bindingRevisionConflict": "其他視窗已變更專案資料夾。請確認目前的綁定後再試一次。",
+    "bindingIdempotencyConflict": "此請求編號已用於其他操作。請確認目標資料夾後再試一次。",
+    "roomRebinding": "房間正在切換專案資料夾，請等待切換完成後再試一次。",
+    "rebindCommitted": "專案切換已提交，正在同步狀態，請稍後重新整理或再試一次",
+    "bindingTaskOwned": "該群聊工作階段目前歸屬任務管理，暫不支援切換專案資料夾",
+    "bindingSessionBusy": "此房間仍有對話在執行。請等待完成或停止對話後再切換專案。",
+    "bindingConversationIds": "對話編號 {ids}。",
+    "bindingTaskIds": "任務編號 {ids}。",
     "maxRounds": "最多輪次",
     "executionPolicy": "執行策略",
     "inSessionOnly": "此 Agent 不支援子 Agent 委派，將採用同一會話的專家團模式。",
-    "feedbackQueued": "收束請求已排入佇列",
-    "converged": "已收束",
+    "collectingRound": "正在收束",
+    "stoppingRound": "正在停止",
+    "stoppedRound": "本輪已停止",
+    "roundRemaining": "尚有 {count, number} 項任務在途",
+    "roundControlFailed": "無法更新本輪狀態。",
     "placeholder": "群聊工作台開發中。"
   },
   "SrnAccount": {
@@ -13690,5 +14131,904 @@
       "rateLimited": "SRN 要求 Codeg 稍後再試。",
       "server": "SRN 回傳了錯誤。"
     }
+  },
+  "UsageLimits": {
+    "tabLimits": "額度",
+    "readoutLabel": "額度讀法",
+    "readoutUsed": "已用",
+    "readoutLeft": "剩餘",
+    "updatedAgo": "更新於{ago}",
+    "refreshAll": "全部重新整理",
+    "refresh": "重新整理",
+    "refreshManual": "查詢（會在 Google 端重新整理一次額度）",
+    "refreshWaitSeconds": "剛檢查過，{seconds} 秒後可再重新整理。",
+    "refreshWaitMinutes": "剛檢查過，{minutes} 分鐘後可再重新整理。",
+    "settingsTitle": "額度設定",
+    "badgeProvider": "模型供應商",
+    "badgeLive": "即時",
+    "badgeManual": "手動重新整理",
+    "usedBy": "{agents} 在用",
+    "boundBy": "{agents} 綁定了它",
+    "agentSeparator": "、",
+    "window": {
+      "session": "5 小時",
+      "interval": "目前區間",
+      "weekly": "每週",
+      "monthly": "每月",
+      "monthlySpend": "額外用量（本月）"
+    },
+    "percentUsed": "已用 {pct}%",
+    "percentLeft": "剩餘 {pct}%",
+    "resetInHours": "{hours} 小時 {minutes} 分後重置",
+    "resetInMinutes": "{minutes} 分鐘後重置",
+    "resetAt": "{time} 重置",
+    "resetSoon": "即將重置",
+    "balance": "餘額",
+    "toppedUp": "儲值",
+    "granted": "贈送",
+    "spendMonth": "本月消費",
+    "spendToday": "今天",
+    "spendWeek": "本週",
+    "extraUsage": "額外用量",
+    "credits": "額度點數",
+    "resetCredits": "可用重置券 {count} 張",
+    "problem": {
+      "notSignedIn": "找不到登入。登入後再重新整理。",
+      "expired": "登入已過期。執行一次 {agent} 後會自動更新。",
+      "rejected": "憑證被拒絕（{status}）。重新登入後再重新整理。",
+      "rateLimited": "查詢被限流，{time} 後重試。",
+      "rateLimitedOver": "查詢曾被限流，重新整理即可重試。",
+      "noSubscription": "這個登入沒有可查詢的訂閱額度。",
+      "noSubscriptionWith": "沒有可查詢的訂閱額度：{message}",
+      "outdated": "升級到 {version} 或更新版本後才能查詢額度。",
+      "failed": "查詢失敗：{message}"
+    },
+    "staleSince": "下面是{ago}的資料。",
+    "fetching": "正在查詢…",
+    "notFetched": "還沒有查詢。",
+    "notFetchedManual": "點重新整理查詢。每次查詢都會在 Google 端重新整理一次額度。",
+    "naTitle": "未提供額度資訊",
+    "na": {
+      "apiKey": "使用 API key 或閘道（{var}），不消耗訂閱額度",
+      "providerWithoutBalance": "綁定了模型供應商「{name}」，該供應商沒有已核實的餘額介面",
+      "providerWithoutKey": "綁定了模型供應商「{name}」，但沒有填寫 key",
+      "providerEndpointRefused": "模型供應商「{name}」的位址不是 HTTPS 預設連接埠，不會傳送 key",
+      "noSource": "暫無可用的額度介面",
+      "unknownAuth": "不是 Google 登入，或讀不出登入方式",
+      "customHome": "改了目錄（{var}），額度指令跟不過去"
+    },
+    "agentOff": "已在額度設定中關閉",
+    "disabledTitle": "額度查詢已關閉",
+    "disabledHint": "在額度設定中開啟後，可以查看各 agent 的訂閱額度。",
+    "openSettings": "開啟額度設定",
+    "noneTitle": "沒有可查詢的帳號",
+    "noneHint": "已啟用的 agent 都查不到額度，原因見下方。",
+    "masterTitle": "查詢訂閱額度",
+    "masterHint": "讀取本機各 agent 已登入的憑證，向對應廠商查詢額度。憑證只在本機後端使用，不儲存、不上傳。",
+    "intervalTitle": "自動重新整理間隔",
+    "intervalHint": "只在額度頁或狀態列摘要可見時自動重新整理。Claude 的額度介面限流嚴格，最短 15 分鐘。",
+    "intervalOption": "{minutes} 分鐘",
+    "agentsTitle": "依 agent",
+    "agentsHint": "關掉的 agent 不讀它的憑證，也不查它的額度。",
+    "agentSubscription": "訂閱",
+    "agentProvider": "模型供應商 · {name}",
+    "done": "完成",
+    "resetLine": "額度將於 {time} 重置（{relative}）",
+    "resetLineSession": "5 小時額度將於 {time} 重置（{relative}）",
+    "resetLineWeekly": "每週額度將於 {time} 重置（{relative}）",
+    "relHours": "{hours} 小時 {minutes} 分後",
+    "relMinutes": "{minutes} 分鐘後",
+    "viewLimits": "查看額度",
+    "summaryTitle": "訂閱額度",
+    "summaryLabel": "訂閱額度，點擊開啟額度頁",
+    "openLimitsPage": "開啟額度頁",
+    "viewAllLimits": "查看全部額度",
+    "composerReset": "{window} · {time} 重置",
+    "statusBarTitle": "在狀態列顯示摘要",
+    "statusBarHint": "顯示最緊張的兩個額度視窗。"
+  },
+  "extensions": {
+    "F0": {
+      "experimental": {
+        "title": "實驗性",
+        "description": "仍在開發中的功能，之後的版本可能會調整或移除。",
+        "extensions": {
+          "title": "擴充",
+          "description": "安裝擴充，為 Codeg 增加面板、命令、鉤子和智慧體工具。預設開啟；關閉後所有擴充都會停止。"
+        },
+        "saveFailed": "設定沒有儲存"
+      },
+      "permission": {
+        "answerRefused": "這次應答沒有生效"
+      },
+      "panel": {
+        "unavailable": "這個面板現在無法使用。",
+        "needsNewerCodeg": "這個面板需要較新版本的 Codeg。"
+      }
+    },
+    "FR": {
+      "loading": "正在載入面板…",
+      "loadFailed": "無法載入此面板",
+      "retry": "重試",
+      "revoked": "擴充已停用、更新或重新載入，此面板已關閉。",
+      "openInBrowser": {
+        "title": "請在瀏覽器中開啟此工作區",
+        "description": "在 Windows 上，桌面視窗暫時無法為遠端工作區顯示這個擴充面板。請在瀏覽器中開啟此工作區來使用它。"
+      },
+      "stalled": {
+        "title": "此面板還沒有連上 Codeg",
+        "description": "它的頁面在 {seconds} 秒內沒有開啟與 Codeg 的連線。不使用這個連線的面板可以忽略此提示。",
+        "proxyHint": "如果 Codeg 前面有認證代理（例如 Cloudflare Access），代理可能擋下了面板的檔案。請讓代理對 {path} 的 GET 請求免登入放行：每個請求都帶著自己的短期存取權杖，回應也是沙箱化的。",
+        "dismiss": "關閉提示"
+      },
+      "openUrl": {
+        "title": "開啟這個連結？",
+        "description": "{name} 想在 Codeg 之外開啟這個位址：",
+        "always": "總是允許開啟 {origin}",
+        "open": "開啟",
+        "cancel": "取消",
+        "rememberFailed": "沒能記住這個網站，下次還會詢問"
+      }
+    },
+    "U1": {
+      "common": {
+        "cancel": "取消",
+        "done": "完成",
+        "loading": "正在讀取…"
+      },
+      "section": {
+        "search": {
+          "label": "搜尋擴充",
+          "placeholder": "依名稱或 id 搜尋"
+        },
+        "install": {
+          "button": "安裝擴充",
+          "fromSource": "從來源安裝…",
+          "fromSourceHint": "npm · GitHub · 目錄 · URL",
+          "devFolder": "載入本機資料夾（開發）…",
+          "sources": "擴充來源…",
+          "sourcesHint": "索引 · registry"
+        },
+        "groups": {
+          "official": "官方擴充中心",
+          "selfInstalled": "自行安裝",
+          "dev": "本機開發"
+        },
+        "empty": {
+          "title": "還沒有擴充",
+          "hint": "從來源安裝一個、載入正在開發的資料夾，或到「探索」裡找。",
+          "discover": "前往探索頁"
+        },
+        "noMatch": "沒有擴充符合「{query}」",
+        "pick": "選一個擴充查看詳情",
+        "loadFailed": "讀取擴充清單失敗。",
+        "refreshFailed": "重新讀取擴充清單失敗：{message}",
+        "unsupported": "這個 Codeg 後端還不支援擴充，更新後才能使用。",
+        "retry": "重試"
+      },
+      "row": {
+        "version": "v{version}",
+        "updateTo": "可更新到 {version}",
+        "updateAvailable": "有更新",
+        "devLink": "本機開發"
+      },
+      "rowActions": {
+        "confirmDev": "去確認",
+        "repair": "去設定",
+        "restart": "重新啟動",
+        "reinstall": "重新安裝",
+        "update": "更新"
+      },
+      "source": {
+        "official": "官方擴充中心",
+        "approved": "已通過官方審核",
+        "notApproved": "官方已撤回核准",
+        "notReviewed": "未經官方審核",
+        "npm": "來自 npm",
+        "github": "來自 GitHub",
+        "directory": "來自本機目錄",
+        "archive": "來自連結",
+        "index": "來自索引 {name}",
+        "dev": "本機開發",
+        "other": "來自 {kind}"
+      },
+      "srnStatus": {
+        "label": "官方狀態",
+        "notChecked": "尚未檢查",
+        "ok": "正常",
+        "itemUnavailable": "官方已下架",
+        "revisionWithdrawn": "官方已撤回此修訂",
+        "approvalWithdrawn": "官方已撤回核准",
+        "consentMismatch": "權限與官方登記的不一致",
+        "advisory": "官方建議停用此修訂（公告 {id}）",
+        "shownOnly": "僅作提示：Codeg 不會因此停用它"
+      },
+      "status": {
+        "pendingCleanup": "正在清理…",
+        "switching": "正在切換…",
+        "switchingTo": "正在更新到 {version}…",
+        "stopping": "正在停止…",
+        "needsNewerCodeg": "需要 Codeg {required}",
+        "unsupportedPlatform": "不支援這個平台",
+        "pausedForDevLink": "已暫停 · 本機開發連結中",
+        "disabled": "已停用",
+        "settingsNeedRepair": "填寫設定後即可使用",
+        "needsNode": "需要 Node.js {required}",
+        "needsNodeFound": "需要 Node.js {required}（找到的是 {found}）",
+        "errored": "出錯：{message}",
+        "unknown": "未知狀態",
+        "on": "已啟用"
+      },
+      "runtime": {
+        "notRunning": "未執行",
+        "idle": "待命，用到時啟動",
+        "starting": "正在啟動…",
+        "running": "執行中",
+        "restarting": "正在重新啟動（第 {attempt} 次）",
+        "stopping": "正在停止…",
+        "errored": "出錯：{message}",
+        "needsNode": "需要 Node.js {required}",
+        "needsNodeFound": "需要 Node.js {required}（找到的是 {found}）",
+        "unknown": "未知狀態"
+      },
+      "mode": {
+        "resident": "常駐",
+        "onDemand": "按需"
+      },
+      "highImpact": {
+        "label": "需要留意",
+        "runsCode": "執行程式碼",
+        "answersPermissions": "可自動回應權限",
+        "rewritesPrompts": "可改寫提示詞",
+        "addsAgentTools": "為智慧體加工具"
+      },
+      "capabilities": {
+        "conversationsRead": "讀取對話",
+        "conversationsWrite": "新建對話、傳送提示詞",
+        "permissionsRespond": "回應權限請求",
+        "foldersRead": "讀取資料夾和 git 狀態",
+        "tasksRead": "讀取看板任務",
+        "tasksWrite": "新建、啟動、取消看板任務",
+        "automationsRead": "讀取自動化",
+        "automationsWrite": "執行和修改自動化",
+        "notify": "傳送通知",
+        "agentsRead": "讀取智慧體清單",
+        "usageRead": "讀取用量",
+        "hooksSession": "鉤子：對話開啟之前",
+        "hooksPrompt": "鉤子：提示詞送出之前",
+        "hooksPermission": "鉤子：權限請求",
+        "hooksHostTool": "鉤子：寫入檔案、開啟終端機之前",
+        "eventsSession": "事件：對話",
+        "eventsTurn": "事件：回合",
+        "eventsTool": "事件：工具呼叫",
+        "eventsPermission": "事件：權限請求和回應",
+        "eventsTask": "事件：看板任務",
+        "eventsAutomation": "事件：自動化執行",
+        "eventsGit": "事件：提交和推送",
+        "eventsConversation": "事件：對話變化",
+        "timelineWrite": "在對話時間軸中加入項目",
+        "hooksWorkspace": "鉤子：建立工作樹、開啟資料夾、新建對話之前",
+        "eventsWorkspace": "事件：工作區、工作樹和新對話"
+      },
+      "hooks": {
+        "sessionOpen": "對話開啟之前：可以啟用、停用它的 MCP，追加指令",
+        "prompt": "提示詞送出之前：可以改寫、追加或攔下提示詞，包括你親手輸入的",
+        "permission": "權限請求：可以替你允許或拒絕智慧體的操作",
+        "hostTool": "寫入檔案、開啟終端機之前：可以攔下 Codeg 代智慧體執行的操作",
+        "worktreeCreate": "建立工作樹之前：可以換個位置或攔下",
+        "workspaceOpen": "開啟資料夾之前：可以換個路徑或攔下",
+        "conversationCreate": "新建對話之前：可以替它命名"
+      },
+      "surfaces": {
+        "runtime": "背景程序",
+        "frameUi": "網頁面板",
+        "mcp": "MCP server",
+        "agents": "智慧體",
+        "tools": "給智慧體的工具"
+      },
+      "grants": {
+        "none": "除了顯示它貢獻的內容，沒有要求其他權限。",
+        "capabilities": "權限",
+        "hooks": "鉤子",
+        "events": "事件",
+        "execution": "執行方式",
+        "mcp": "MCP server",
+        "agents": "智慧體",
+        "tools": "給智慧體的工具",
+        "envKeys": "環境變數：{keys}",
+        "eventItem": "事件 {name}",
+        "mcpItem": "MCP server {id}",
+        "agentItem": "智慧體 {id}",
+        "toolItem": "工具 {id}",
+        "otherItem": "其他權限"
+      },
+      "grantChanges": {
+        "added": "新增",
+        "changed": "有變化",
+        "removed": "移除",
+        "newHighImpact": "新增的需要留意的能力",
+        "none": "權限沒變，程式碼更新了。"
+      },
+      "actions": {
+        "more": "更多",
+        "restart": "重新啟動",
+        "checkUpdates": "檢查更新",
+        "update": "更新",
+        "replaceSource": "替換來源…",
+        "uninstall": "解除安裝…",
+        "unlink": "解除連結",
+        "upToDate": "已是最新版本（{version}）",
+        "previewFailed": "準備預覽失敗",
+        "noRecordedSource": "沒有記錄可以重新安裝的來源。",
+        "enableFailed": "啟用擴充失敗",
+        "disableFailed": "停用擴充失敗",
+        "restartFailed": "重新啟動擴充失敗",
+        "replaceMismatch": "這個來源裡是 {found}，不是 {expected}，沒有做任何變更。",
+        "disable": "停用",
+        "enable": "啟用",
+        "manage": "管理",
+        "reinstall": "重新安裝…"
+      },
+      "detail": {
+        "back": "擴充",
+        "loadFailed": "讀取這個擴充失敗。",
+        "source": "來源",
+        "integrity": {
+          "treeHash": "樹雜湊 {hash}"
+        },
+        "updates": {
+          "checking": "正在檢查…",
+          "failed": "檢查失敗：{message}",
+          "never": "還沒檢查過",
+          "pinned": "寫的是確切版本，不提示更新",
+          "notChecked": "這種來源不檢查更新",
+          "checkedAt": "{time}檢查過"
+        },
+        "grants": "它能做什麼",
+        "grantsHint": "安裝時你同意過的範圍",
+        "contrib": {
+          "title": "貢獻",
+          "none": "介面上沒有貢獻，只在背景工作。",
+          "panel": "面板「{title}」",
+          "frameNote": "{where} · 網頁面板",
+          "placement": {
+            "workspace": "工作區側面板",
+            "page": "全頁"
+          },
+          "nav": "側欄入口「{title}」",
+          "navBadge": "帶計數徽章",
+          "command": "命令「{title}」",
+          "tools": "給智慧體的工具 {count} 個",
+          "statusBar": "狀態列 {count} 項",
+          "mcp": "MCP server {id}",
+          "agent": "智慧體「{name}」",
+          "theme": "主題「{title}」",
+          "terminalTheme": "終端機配色「{title}」",
+          "quickMessage": "快捷訊息「{title}」",
+          "automation": "自動化範本「{title}」",
+          "settings": "設定 {count} 項",
+          "darkOnly": "僅深色模式",
+          "lightOnly": "僅淺色模式",
+          "hint": "它在介面上加了什麼"
+        },
+        "data": "資料",
+        "installedAt": "安裝於",
+        "review": "審核",
+        "allowedSites": {
+          "label": "已允許的網站",
+          "hint": "它的面板開啟這些網站的連結時不再詢問。",
+          "remove": "不再允許 {origin}",
+          "removeFailed": "沒能移除這個網站"
+        },
+        "channel": "管道",
+        "reviewed": "官方已審核",
+        "noReadme": "這個擴充沒有附說明。",
+        "info": "版本與來源"
+      },
+      "install": {
+        "title": "安裝擴充",
+        "sourceLabel": "來源",
+        "placeholder": "npm:@scope/name、github:owner/repo、目錄路徑或壓縮檔 URL",
+        "recognizing": "正在辨識…",
+        "preview": "預覽",
+        "previewing": "正在準備預覽…",
+        "previewFailed": "這個來源無法預覽",
+        "githubAnonymous": "這個主機沒有登入 GitHub 帳號，以匿名存取，會受 GitHub 的頻率限制；私有儲存庫必須登入。",
+        "githubProblem": "這個主機的 GitHub 帳號無法使用：{problem}",
+        "kinds": {
+          "npm": "npm 套件",
+          "github": "GitHub · 預設分支",
+          "githubRef": "GitHub · {ref}",
+          "dir": "本機目錄",
+          "archive": "壓縮檔 URL",
+          "srn": "官方擴充中心",
+          "index": "索引條目",
+          "other": "來源"
+        },
+        "notes": {
+          "npmExact": "寫了確切版本，之後不提示更新。",
+          "npmTag": "安裝「{tag}」，之後依它提示更新。",
+          "githubDefault": "沒寫 ref：最新 Release 裡有 codeg-extension.zip 就用它，否則用預設分支的最新提交，之後有新提交時提示更新。",
+          "githubRef": "安裝這個 ref 指向的版本。",
+          "dir": "會把這個目錄複製成一份快照再安裝，之後改目錄裡的檔案不影響已安裝的這份。想邊改邊用，請用「載入本機資料夾（開發）」。",
+          "archive": "以這次下載算出的雜湊為準並固定下來。",
+          "archivePinned": "下載的內容必須和給出的雜湊一致。"
+        },
+        "formats": {
+          "title": "支援的寫法",
+          "npm": "npm:@scope/pkg、npm:@scope/pkg@1.2.3、npm:pkg@next，不帶前綴的套件名稱也認得",
+          "github": "github:owner/repo[/子目錄][#ref]，或貼上 https://github.com/owner/repo/tree/…",
+          "dir": "Codeg 後端那台機器上的絕對路徑，會複製成快照",
+          "archive": "https://…/x.zip 或 .tgz（http 也可以），可帶 #sha256=…"
+        }
+      },
+      "preview": {
+        "title": {
+          "install": "安裝 {title}",
+          "update": "更新 {title}",
+          "replaceSource": "替換 {title} 的來源",
+          "reinstall": "重新安裝 {title}"
+        },
+        "confirm": {
+          "install": "安裝",
+          "update": "同意並更新",
+          "replaceSource": "同意並替換",
+          "reinstall": "重新安裝"
+        },
+        "notNow": "暫不",
+        "repreview": "重新預覽",
+        "source": "來源",
+        "replace": {
+          "title": "來源",
+          "from": "現在",
+          "to": "換成",
+          "keeps": "資料目錄、設定和設定裡的金鑰都保留。保留的設定先依新版本的 schema 校驗，通不過又無法遷移時，擴充會等你重新填寫設定後再啟用。"
+        },
+        "versionChange": "版本 {from} → {to}",
+        "agreeAgain": "需要你重新同意：權限或程式碼有變化。不同意就保持現在的版本。",
+        "runsCode": {
+          "title": "會執行程式碼。",
+          "body": "它在 Codeg 後端那台機器上以你的身分執行程序。Codeg 只依下面的範圍回應它的呼叫，但這不是隔離：它的程序能存取你能存取的檔案。請只安裝你信任的來源。"
+        },
+        "attention": "需要留意",
+        "changes": "權限變化",
+        "grants": "它要求的權限",
+        "notes": "說明",
+        "fingerprint": "同意指紋 {hash}",
+        "failed": "沒有安裝。",
+        "refused": {
+          "previewExpired": "預覽已過期，請重新預覽。",
+          "consentMismatch": "要安裝的內容已經和你看到的不一樣，請重新預覽。",
+          "recordChanged": "預覽之後這個擴充被改動過，請重新預覽。",
+          "selectorMoved": "按「安裝」時來源已經變了，所以沒有安裝。請重新預覽。",
+          "busy": "這個擴充正在進行另一項操作，請稍後再試。"
+        },
+        "installed": "已安裝 {title}",
+        "updated": "{title} 已更新到 {version}",
+        "settingsNeedRepair": "已安裝 {title}，填寫設定後即可使用",
+        "updatedNeedsSettings": "{title} 已更新到 {version}，補全設定後即可繼續使用"
+      },
+      "uninstall": {
+        "title": "解除安裝 {title}？",
+        "removes": "會刪除擴充檔案、它的資料目錄、設定和設定裡的金鑰。",
+        "removesWithSize": "會刪除擴充檔案、它的資料目錄（{size}）、設定和設定裡的金鑰。",
+        "afterwards": "側欄入口和面板立即撤下；正在執行的對話裡再呼叫它的工具，會收到「擴充已停用，請新開對話」；歷史對話照常可讀。",
+        "confirm": "解除安裝",
+        "failed": "沒有解除安裝。",
+        "done": "已解除安裝 {title}"
+      },
+      "settings": {
+        "autoAnswer": "自動回應權限",
+        "autoAnswerHint": "允許這個擴充替你回應智慧體的權限請求（鉤子和 permissions/respond 都算）。關掉後它的決定一律不生效，請求照常交給你。由 Codeg 提供。",
+        "autoAnswerFailed": "變更自動回應權限失敗",
+        "noOtherSettings": "沒有其他設定項。",
+        "fromCodeg": "由 Codeg 提供"
+      },
+      "logs": {
+        "runtimeWithPid": "{runtime} · pid {pid}",
+        "filter": "篩選",
+        "all": "全部",
+        "warnings": "警告",
+        "errors": "錯誤",
+        "follow": "跟隨",
+        "copy": "複製",
+        "copied": "已複製日誌",
+        "copyFailed": "複製日誌失敗",
+        "label": "日誌內容",
+        "empty": "還沒有日誌。",
+        "gap": "這些行之前有一部分被捨棄了：只保留最近的行。",
+        "failed": "讀取日誌失敗。",
+        "retention": "記憶體裡保留最近 500 行（256 KB），同時寫入 Codeg 日誌。"
+      },
+      "sources": {
+        "title": "擴充來源",
+        "description": "存在後端，每台後端一份，連上它的各個視窗看到的都一樣。",
+        "loadFailed": "讀取擴充來源失敗。",
+        "refreshFailed": "擷取索引失敗",
+        "removeFailed": "刪除索引失敗",
+        "indexes": {
+          "title": "索引",
+          "hint": "會出現在「探索」頁的來源切換裡",
+          "none": "還沒有新增索引。",
+          "insecure": "未加密",
+          "fetched": "{count} 個 · {time}",
+          "notFetched": "還沒擷取過",
+          "fetchFailed": "擷取失敗：{message}",
+          "refresh": "重新擷取 {name}",
+          "remove": "刪除 {name}",
+          "urlLabel": "索引 URL",
+          "placeholder": "https://…/index.json",
+          "add": "新增",
+          "addFailed": "沒有新增索引。"
+        },
+        "npm": {
+          "title": "npm",
+          "registry": "Registry",
+          "default": "預設",
+          "saveRegistry": "儲存",
+          "useDefault": "換回預設",
+          "registryFailed": "變更 registry 失敗",
+          "token": "權杖",
+          "tokenSet": "已設定",
+          "tokenNotSet": "未設定",
+          "setToken": "設定…",
+          "clearToken": "清除",
+          "saveToken": "儲存",
+          "tokenFailed": "變更權杖失敗",
+          "hint": "換成鏡像時可能缺版本，取不到請換回官方來源。權杖存在 Codeg 自己的金鑰庫，不放進擴充的金鑰空間。"
+        },
+        "github": {
+          "title": "GitHub",
+          "none": "還沒有 GitHub 主機。",
+          "signedIn": "已登入 {username}",
+          "anonymous": "未登入 · 匿名存取",
+          "problem": "帳號無法使用：{problem}",
+          "hint": "帳號在 設定 → 程式碼託管 裡管理。",
+          "manage": "前往管理"
+        }
+      },
+      "dev": {
+        "title": "載入本機資料夾（開發）",
+        "relinkTitle": "開發擴充的權限變了",
+        "folder": "資料夾",
+        "placeholder": "/path/to/my-extension",
+        "browse": "選擇資料夾",
+        "localHint": "這台電腦上的資料夾。",
+        "serverHint": "Codeg 後端那台機器上的路徑。",
+        "explain": "載入資料夾就會執行裡面的程式碼。檔案一變就重新啟動程序、重新整理面板，改程式碼不用重新確認；權限有變化會再問你。",
+        "next": "繼續",
+        "reading": "正在讀取這個資料夾要求的權限…",
+        "trust": "你同意的是「執行這個資料夾裡的程式碼」。資料和金鑰使用獨立的 {instance}，不進備份。",
+        "pausesInstalled": "已安裝的那份（{version}）在連結期間會暫停，解除連結後恢復。",
+        "changes": "變化",
+        "stoppedUntilConfirmed": "確認之前，這個開發擴充保持停止。新工具只有新開的對話才會帶上。",
+        "changedAgain": "權限又變了，請再看一遍。",
+        "trustAndLoad": "信任並載入",
+        "confirm": "確認",
+        "linked": "已載入 {instance}，資料夾一變就會重新載入。",
+        "pausedNote": "已安裝的那份暫停到解除連結為止。",
+        "failed": "沒有載入資料夾。",
+        "consentRequired": "權限變了，確認後才會再執行",
+        "unlinked": "已解除連結",
+        "unlinkedResumes": "已解除連結。如果裝過這個擴充，已安裝的那份恢復執行。",
+        "unlinkFailed": "解除連結失敗"
+      },
+      "discover": {
+        "source": "來源",
+        "official": "官方",
+        "kind": "擴充",
+        "fromIndex": "來自 {name}",
+        "installed": "已安裝 {version}",
+        "install": "安裝",
+        "update": "更新",
+        "noVersion": "這個條目沒有可安裝的版本",
+        "entries": "{name} 裡的擴充",
+        "empty": "這個索引裡沒有擴充。",
+        "noMatch": "這個索引裡沒有擴充符合搜尋。",
+        "loadFailed": "讀取這個索引失敗。",
+        "switchOff": "在 設定 › 一般 裡開啟「實驗性：擴充」後才能安裝擴充。",
+        "catalogOff": "這個 Codeg 上只關閉了官方擴充中心。索引、npm、GitHub、連結或本機目錄裡的擴充仍可安裝。",
+        "searchLabel": "在這個索引裡搜尋",
+        "searchPlaceholder": "搜尋這個索引裡的擴充",
+        "manage": "管理"
+      },
+      "channel": {
+        "official": "Codeg 官方擴充中心",
+        "npm": "npm",
+        "github": "GitHub",
+        "directory": "本機資料夾",
+        "archive": "下載連結",
+        "index": "擴充索引「{name}」",
+        "dev": "開發資料夾（連結）"
+      },
+      "badge": {
+        "needsConsent": "待確認",
+        "on": "已啟用",
+        "running": "執行中",
+        "idle": "待命",
+        "starting": "啟動中",
+        "restarting": "重新啟動中",
+        "stopping": "停止中",
+        "errored": "出錯",
+        "needsNode": "需要 Node.js",
+        "unknown": "未知",
+        "disabled": "已停用",
+        "needsSettings": "待設定",
+        "needsNewerCodeg": "需更新 Codeg",
+        "unsupported": "不支援",
+        "paused": "已暫停",
+        "cleaning": "清理中",
+        "updating": "更新中"
+      },
+      "version": {
+        "title": "版本",
+        "devHint": "資料夾裡的版本，改動儲存後自動重新載入",
+        "devNoCheck": "不檢查更新",
+        "updating": "正在更新",
+        "available": "有更新",
+        "latest": "已是最新",
+        "pinned": "固定版本",
+        "current": "目前",
+        "next": "新版本",
+        "newer": "較新的版本",
+        "installedOn": "{date}安裝",
+        "updateHint": "更新前會先列出權限有沒有變化。",
+        "updateTo": "更新到 v{version}…",
+        "update": "更新…",
+        "revision": "第 {revision} 次發布"
+      },
+      "strip": {
+        "resident": "常駐程序",
+        "onDemand": "按需啟動",
+        "pid": "pid {pid}",
+        "watching": "資料夾改動後自動重新載入",
+        "idleHint": "用到時啟動，閒置後自動結束",
+        "noCode": "不執行程式碼",
+        "disabledHint": "面板、側欄入口、工具和鉤子都已撤下；設定和資料保留",
+        "disabledNoCodeHint": "它加入的內容已撤下，重新啟用即可恢復",
+        "needsSettings": "還差設定才能用",
+        "needsSettingsHint": "填好必填設定並儲存後自動啟動",
+        "fill": "去填寫"
+      },
+      "tabs": {
+        "about": "說明",
+        "settings": "設定",
+        "grants": "權限與貢獻",
+        "logs": "日誌"
+      }
+    },
+    "U3": {
+      "devName": "{name}（開發）",
+      "commandFailed": "{name} 沒能執行這個命令",
+      "palette": {
+        "title": "命令面板",
+        "placeholder": "輸入命令或擴充名稱…",
+        "empty": "沒有符合的命令",
+        "extensionCommands": "擴充命令",
+        "keybindingClash": "與內建快捷鍵衝突，未生效"
+      },
+      "badge": {
+        "attention": "{count, number} 項需要處理",
+        "error": "{count, number} 個錯誤"
+      },
+      "nav": {
+        "group": "擴充"
+      },
+      "page": {
+        "untitled": "擴充",
+        "unavailable": "這個頁面現在無法使用。"
+      },
+      "notify": {
+        "open": "開啟",
+        "openFailed": "無法開啟"
+      }
+    },
+    "U4": {
+      "loading": "正在讀取設定…",
+      "loadFailed": "讀取設定失敗：{message}",
+      "retry": "重試",
+      "noSettings": "這個擴充沒有設定項。",
+      "repair": {
+        "title": "完成設定",
+        "hint": "填好下面的欄位並儲存，設定完整後擴充就會啟用。"
+      },
+      "issueAt": "{key}：{message}",
+      "changed": "開啟表單後設定有變化。表單已換成目前的設定，請核對後再儲存。",
+      "fixFields": "請先改好標出的欄位再儲存。",
+      "saveFailed": "儲存設定失敗：{message}",
+      "resetFailed": "還原預設失敗：{message}",
+      "busy": "另一項變更還在儲存中。",
+      "choose": "請選擇…",
+      "actions": {
+        "save": "儲存",
+        "reset": "還原預設",
+        "cancel": "取消",
+        "close": "關閉"
+      },
+      "range": {
+        "between": "{min}–{max}",
+        "atLeast": "至少 {min}",
+        "atMost": "至多 {max}"
+      },
+      "type": {
+        "string": "文字",
+        "number": "數字",
+        "integer": "整數",
+        "boolean": "開關值"
+      },
+      "problem": {
+        "notAnObject": "儲存的設定格式不對，無法使用。",
+        "unknownKey": "這個設定項已不存在，儲存時會刪除。",
+        "secretInValues": "金鑰被存成了一般值，儲存時會刪除。",
+        "wrongType": "請輸入{type}。",
+        "notAllowed": "請從列出的值裡選一個。",
+        "belowMin": "不能小於 {min}。",
+        "aboveMax": "不能大於 {max}。",
+        "required": "必填。",
+        "secretRequired": "必填，請設定一個值。",
+        "notANumber": "請輸入數字。",
+        "notAnInteger": "請輸入整數。"
+      },
+      "secret": {
+        "badge": "金鑰",
+        "set": "已設定",
+        "notSet": "未設定",
+        "setAction": "設定…",
+        "replace": "更換…",
+        "clear": "清除",
+        "setLabel": "設定{title}",
+        "clearLabel": "清除{title}",
+        "dialogTitle": "設定{title}",
+        "dialogHint": "值會安全儲存，之後不再顯示。",
+        "inputLabel": "值",
+        "cancel": "取消",
+        "confirm": "儲存",
+        "failed": "儲存金鑰失敗：{message}"
+      },
+      "saved": "已儲存"
+    },
+    "U5": {
+      "loading": "正在載入面板…",
+      "empty": "暫時沒有內容。",
+      "problem": {
+        "title": "這個面板無法顯示",
+        "invalid": "它的版面不是 Codeg 能繪製的格式。",
+        "invalidElement": "它的版面不是 Codeg 能繪製的格式：元素「{element}」格式不對，或引用了不存在的元素。",
+        "forbidden": "它觸及了受保護的屬性：{path}",
+        "cycle": "它的元素互相包含，形成了迴圈。",
+        "tooManyElements": "它的元素超過了 {max} 個。",
+        "overBudget": "繪製它的工作量太大（上限為 {max} 步）。",
+        "crashed": "它執行出錯，已停止。",
+        "loadFailed": "面板的程式碼沒能載入。如果 Codeg 剛剛更新過，請重新載入視窗。",
+        "retry": "重試",
+        "reload": "重新載入視窗"
+      },
+      "notice": {
+        "forbidden": "一次更新被拒絕：它觸及了受保護的屬性（{path}）。",
+        "overBudget": "一次更新沒有顯示：面板繪製的工作量會太大。",
+        "dismiss": "關閉"
+      },
+      "action": {
+        "invalid": "面板的操作缺少必要的參數",
+        "failed": "面板的操作失敗",
+        "unavailable": "這裡無法開啟",
+        "noComposer": "沒有可填寫的輸入框",
+        "copied": "已複製",
+        "copyFailed": "複製失敗",
+        "unsupportedUrl": "無法開啟這個連結",
+        "launchTooLarge": "面板的啟動資料太大（最多 4 KB）",
+        "launchFailed": "無法在這裡開啟那個面板"
+      },
+      "confirm": {
+        "confirm": "確認",
+        "cancel": "取消"
+      }
+    },
+    "U6": {
+      "fromExtension": "來自擴充",
+      "themeGroupTitle": "來自擴充",
+      "terminalColors": {
+        "sectionTitle": "終端機配色",
+        "sectionDescription": "終端機裡文字和背景使用的顏色。擴充可以加入配色。",
+        "label": "終端機配色",
+        "follow": "跟隨介面主題"
+      },
+      "darkOnly": "僅深色",
+      "lightOnly": "僅淺色",
+      "darkOnlyHint": "「{title}」只有深色樣式，淺色模式下使用 Codeg 預設配色。",
+      "lightOnlyHint": "「{title}」只有淺色樣式，深色模式下使用 Codeg 預設配色。",
+      "switchToDark": "切換到深色模式",
+      "switchToLight": "切換到淺色模式"
+    },
+    "X3": {
+      "sentBy": "由擴充 {name} 傳送",
+      "rewrittenBy": "擴充 {names} 改寫",
+      "viewOriginal": "檢視原文",
+      "originalTitle": "你輸入的原文",
+      "originalLoading": "正在讀取…",
+      "originalUnavailable": "原文已經取不到了。",
+      "appendedBy": "擴充 {name} 附加的上下文",
+      "denied": "擴充沒有讓這則訊息送出",
+      "deniedBy": "擴充「{name}」沒有讓這則訊息送出",
+      "deniedKept": "原文保留在輸入框裡。",
+      "steerDenied": "擴充沒有讓這則訊息送出",
+      "noteDenied": "擴充沒有讓這則回饋送出",
+      "answerRefused": "這次應答沒有生效：{reason}",
+      "resendFailed": "這則回饋沒有重發成功"
+    },
+    "B1": {
+      "slashFailed": "{extension} 沒能執行 /{name}",
+      "commandFailed": "{extension} 沒能執行這個命令",
+      "panelUnavailable": "{extension} 的面板現在無法使用",
+      "searchPlaceholder": "搜尋",
+      "searching": "正在搜尋…",
+      "searchEmpty": "找不到結果",
+      "searchFailed": "搜尋失敗",
+      "attachFailed": "{extension} 沒能加入這個附件",
+      "moreActions": "擴充操作"
+    },
+    "B2": {
+      "timeline": {
+        "label": "擴充條目",
+        "unavailable": "這則內容來自擴充 {name}，它目前沒有啟用。",
+        "unsupported": "擴充 {name} 目前無法顯示這則內容。"
+      },
+      "tool": {
+        "shownBy": "由擴充 {name} 顯示",
+        "showOriginal": "顯示原始內容",
+        "showExtension": "顯示擴充的檢視"
+      }
+    },
+    "B3": {
+      "actionFailed": "擴充操作沒有完成",
+      "panelUnavailable": "這個擴充面板現在無法使用",
+      "actionsMenu": "擴充操作",
+      "moreActions": "更多擴充操作"
+    },
+    "B4": {
+      "view": {
+        "heading": "側欄檢視",
+        "conversations": "會話"
+      },
+      "badge": {
+        "label": "{title}：{text}"
+      }
+    },
+    "B5": {
+      "openWith": "開啟方式",
+      "openedWith": "開啟方式：{viewer}",
+      "codegView": "Codeg 編輯器",
+      "fromExtension": "來自擴充 {name}",
+      "loading": "正在載入檔案…",
+      "unavailable": "此檢視器暫時無法使用。選擇 Codeg 編輯器可以繼續編輯這個檔案。",
+      "loadFailed": "Codeg 無法讀取或儲存這個檔案，檢視器無法顯示它。選擇 Codeg 編輯器查看原因。"
+    },
+    "B6": {
+      "fromExtension": "來自擴充 {name}",
+      "choose": "請選擇…",
+      "loading": "載入中…",
+      "noOptions": "沒有選項",
+      "searchPlaceholder": "搜尋…",
+      "noResults": "沒有結果",
+      "resultsLabel": "{title}的結果",
+      "chosen": "已選：{title}",
+      "optionsFailed": "無法載入選項：{message}",
+      "applyFailed": "無法套用所選內容：{message}",
+      "startsFrom": "起點：{ref}",
+      "startFromHead": "改為從 HEAD 開始"
+    },
+    "B7": {
+      "fromExtension": "來自擴充 {name}",
+      "unnamedSource": "擴充額度"
+    },
+    "SK": {
+      "authoringSkill": {
+        "name": "撰寫擴充",
+        "description": "教代理用 SDK 撰寫 Codeg 擴充，再用 codeg-cli 檢查和載入。",
+        "usage": "在輸入框輸入 /codeg-extension-authoring 加上擴充要做的事，例如 /codeg-extension-authoring 在狀態列顯示今天攔截了幾條命令；Codex 用 $codeg-extension-authoring。代理會用 codeg-cli extension validate 檢查，用 codeg-cli extension dev 載入，後者需要開啟「命令列存取」。啟用後新建的對話中才有這個技能。",
+        "nameTaken": "你有一項名為 codeg-extension-authoring 的技能擋著。在 技能 › Codeg 管理的 中把它改名後，才能使用內建的這一項。"
+      }
+    },
+    "W1": {}
   }
 }

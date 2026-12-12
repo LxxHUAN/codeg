@@ -1,4 +1,4 @@
-import type { TodoGoalDetail } from "@/lib/types"
+import type { TodoGoalDetail, TodoSubgoalIdentity } from "@/lib/types"
 
 export type SubgoalBlock =
   | {
@@ -10,11 +10,15 @@ export type SubgoalBlock =
     }
   | { kind: "heading" | "plain" | "blank"; raw: string }
 
-export function parseSubgoalsMd(md: string): SubgoalBlock[] {
+export function parseSubgoalsMd(
+  md: string,
+  sourceLines?: number[]
+): SubgoalBlock[] {
   if (!md) return []
   const lines = md.replace(/\r\n/g, "\n").split("\n")
   const blocks: SubgoalBlock[] = []
   for (let i = 0; i < lines.length; i++) {
+    sourceLines?.push(i)
     const line = lines[i]
     const task = /^( {0,8})- \[([ xX])\] (.*)$/.exec(line)
     if (task && task[1].length % 2 === 0) {
@@ -53,6 +57,23 @@ export function serializeSubgoalsMd(blocks: SubgoalBlock[]): string {
         : line
     })
     .join("\n")
+}
+
+export function resolveTodoSubgoalBlocks(
+  blocks: SubgoalBlock[],
+  identities: TodoSubgoalIdentity[]
+): Map<number, string> {
+  const tasks = blocks.flatMap((block, index) =>
+    block.kind === "task" ? [index] : []
+  )
+  const byBlock = new Map<number, string>()
+  if (tasks.length !== identities.length) return byBlock
+  for (const { ordinal, id } of identities) {
+    const index = tasks[ordinal]
+    if (index == null || byBlock.has(index)) return new Map()
+    byBlock.set(index, id)
+  }
+  return byBlock
 }
 
 export function countSubgoalProgress(md: string) {
@@ -161,31 +182,55 @@ export interface DispatchPromptOptions {
   attachmentIds?: string[]
 }
 
+export function stripTodoPromptComments(text: string): string {
+  return text.replace(/<!--[\s\S]*?(?:-->|$)/g, (comment) =>
+    (comment.match(/\r?\n/g) ?? []).join("")
+  )
+}
+
+export function collectLegacyDispatchSubtree(markdown: string, index: number) {
+  const clean = stripTodoPromptComments(markdown)
+  const visibleLines: number[] = []
+  const blocks = parseSubgoalsMd(clean, visibleLines)
+  if (clean === markdown) return collectSubgoalSubtree(blocks, index)
+  const originalLines: number[] = []
+  const original = parseSubgoalsMd(markdown, originalLines)
+  if (original[index]?.kind !== "task") return []
+  const selection = visibleLines.indexOf(originalLines[index])
+  return blocks[selection]?.kind === "task"
+    ? collectSubgoalSubtree(blocks, selection)
+    : []
+}
+
 export function buildDispatchPrompt(
-  goal: TodoGoalDetail,
+  goal: Pick<
+    TodoGoalDetail,
+    "title" | "descriptionMd" | "subgoalsMd" | "attachments"
+  >,
   options: DispatchPromptOptions
 ): string {
-  const blocks = parseSubgoalsMd(goal.subgoalsMd)
+  const blocks = parseSubgoalsMd(stripTodoPromptComments(goal.subgoalsMd))
   const selected =
-    options.scope === "subtree"
-      ? collectSubgoalSubtree(blocks, options.subgoalIndex ?? -1)
+    options.scope === "subtree" && options.subgoalIndex != null
+      ? collectLegacyDispatchSubtree(goal.subgoalsMd, options.subgoalIndex)
       : options.scope === "incomplete"
         ? blocks.filter((b) => b.kind !== "task" || !b.checked)
         : blocks
+  if (options.scope === "subtree" && selected.length === 0) return ""
   const attachmentIds =
     options.attachmentIds ??
     goal.attachments.filter((a) => a.includeInDispatch).map((a) => a.id)
   const files = goal.attachments.filter((a) => attachmentIds.includes(a.id))
-  const parts = [`# ${goal.title}`]
-  if (goal.descriptionMd.trim())
-    parts.push(`## 目标描述\n${goal.descriptionMd.trim()}`)
+  const parts = [`# ${stripTodoPromptComments(goal.title)}`]
+  const description = stripTodoPromptComments(goal.descriptionMd).trim()
+  if (description) parts.push(`## 目标描述\n${description}`)
   if (selected.length)
     parts.push(`## 小目标\n${serializeSubgoalsMd(selected).trim()}`)
   if (files.length)
     parts.push(
       `## 关联资料\n${files.map((a) => `- ${a.displayName}: ${a.storageMode === "copy" ? (a.storedPath ?? a.originalPath) : a.originalPath} (${a.storageMode})`).join("\n")}`
     )
-  return parts.join("\n\n")
+  return stripTodoPromptComments(parts.join("\n\n"))
 }
 
 export function buildGoalExportFilename(title: string): string {

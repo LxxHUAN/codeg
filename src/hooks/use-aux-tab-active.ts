@@ -1,8 +1,7 @@
 "use client"
 
-import { useAuxPanelContext } from "@/contexts/aux-panel-context"
+import { useOptionalAuxPanelTabs } from "@/contexts/aux-panel-context"
 import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
-import type { AuxPanelTab } from "@/lib/aux-panel-tab-order"
 
 /**
  * Whether an aux-panel tab is on screen right now: the panel is open, the tab
@@ -14,9 +13,19 @@ import type { AuxPanelTab } from "@/lib/aux-panel-tab-order"
  * "mounted" says nothing about "seen". A tab whose work costs something per
  * change (a forge request on every folder switch, say) asks this before doing
  * it.
+ *
+ * A tab body rendered outside a panel has no panel to be hidden by, so it
+ * counts as on screen.
+ *
+ * The tab is an `AuxTabKey`; an extension's tab asks with its panel key
+ * (`ext:<instance>:<panel>`), which is a plain string where it comes from.
  */
-export function useAuxTabActive(tab: AuxPanelTab): boolean {
-  const { isOpen, activeTab } = useAuxPanelContext()
+export function useAuxTabActive(tab: string): boolean {
+  // Not the full panel context: its width changes on every drag step.
+  const panel = useOptionalAuxPanelTabs()
   const route = useOptionalWorkbenchRoute()
-  return isOpen && activeTab === tab && (route?.isConversations ?? true)
+  if (!panel) return true
+  return (
+    panel.isOpen && panel.activeTab === tab && (route?.isConversations ?? true)
+  )
 }

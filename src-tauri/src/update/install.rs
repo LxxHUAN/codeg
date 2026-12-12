@@ -1971,8 +1971,8 @@ mod tests {
                 "{kind:?}"
             );
             assert_eq!(
-                err.i18n_params,
-                Some(BTreeMap::from([(
+                err.i18n_params.as_deref(),
+                Some(&BTreeMap::from([(
                     "path".to_string(),
                     "/usr/local/bin".to_string()
                 )])),
@@ -1996,8 +1996,8 @@ mod tests {
             Some("SystemSettings.updateErrors.targetWriteFailed")
         );
         assert_eq!(
-            err.i18n_params,
-            Some(BTreeMap::from([
+            err.i18n_params.as_deref(),
+            Some(&BTreeMap::from([
                 ("path".to_string(), "/usr/local/bin".to_string()),
                 ("reason".to_string(), os_err.to_string()),
             ]))

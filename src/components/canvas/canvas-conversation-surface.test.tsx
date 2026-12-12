@@ -241,7 +241,7 @@ describe("a draft card whose connection still belongs to the previous agent", ()
     picker.props = null
     cachedSelectors.clear()
     registry.agents = [agent("claude_code", "1.0.0"), agent("codex", "2.0.0")]
-    lifecycle.handleSend.mockReset()
+    lifecycle.handleSend.mockReset().mockResolvedValue(true)
     api.createConversation.mockReset()
     api.todoGetConversationContext.mockClear()
     api.todoUpdateConversationState.mockClear()
@@ -352,10 +352,10 @@ describe("a draft card whose connection still belongs to the previous agent", ()
     let sendResolved = false
     lifecycle.handleSend.mockImplementationOnce(
       () =>
-        new Promise<void>((resolve) => {
+        new Promise<boolean>((resolve) => {
           resolveSend = () => {
             sendResolved = true
-            resolve()
+            resolve(true)
           }
         })
     )
@@ -406,16 +406,67 @@ describe("a draft card whose connection still belongs to the previous agent", ()
     expect(refreshedToggle.props.enabled).toBe(false)
 
     const onSendTurn2 = shell.props?.onSend as (draft: PromptDraft) => void
-    lifecycle.handleSend.mockResolvedValueOnce(undefined)
     await act(async () => onSendTurn2(draft))
 
     expect(lifecycle.handleSend).toHaveBeenCalledTimes(2)
     expect(lifecycle.handleSend).toHaveBeenLastCalledWith(
       expect.anything(),
       undefined,
-      expect.objectContaining({ conversationId: 42, trackTodoGoal: false })
+      expect.objectContaining({ conversationId: 42, trackTodoGoal: undefined })
     )
     window.removeEventListener(TODO_CHANGED_EVENT, todoChanged)
+  })
+
+  it("keeps the draft TODO opt-out through rejected sends until delivery", async () => {
+    lifecycle.conn = connection("codex", "connected")
+    api.createConversation.mockResolvedValue(42)
+    api.todoUpdateConversationState.mockRejectedValueOnce(
+      new Error("temporary")
+    )
+    lifecycle.handleSend
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(
+        async (
+          _draft: PromptDraft,
+          _modeId: unknown,
+          opts: { onTurnInProgress: () => void }
+        ) => {
+          opts.onTurnInProgress()
+          return false
+        }
+      )
+      .mockResolvedValue(true)
+    const card = renderDraftCard()
+
+    const toggle = shell.props?.composerExtraLeft as React.ReactElement<{
+      onToggle: (next: boolean) => void
+    }>
+    await act(async () => toggle.props.onToggle(false))
+    const requests = [false, false, false, undefined]
+    for (const [index, trackTodoGoal] of requests.entries()) {
+      if (index === 1) {
+        // The board replaces the draft node with a new surface for the row.
+        card.unmount()
+        render(
+          <CanvasConversationSurface
+            contextKey="canvas-draft-1"
+            conversationId={42}
+            agentType="codex"
+            isActive
+          />
+        )
+      }
+      await act(async () => {
+        const onSend = shell.props?.onSend as (draft: PromptDraft) => void
+        onSend(draft)
+      })
+      expect(lifecycle.handleSend).toHaveBeenNthCalledWith(
+        index + 1,
+        draft,
+        undefined,
+        expect.objectContaining({ conversationId: 42, trackTodoGoal })
+      )
+    }
   })
 
   it("still sends once the connection is the picked agent's", async () => {
@@ -444,7 +495,7 @@ describe("a send the running turn turns away", () => {
     shell.props = null
     registry.agents = [agent("codex", "2.0.0")]
     lifecycle.conn = connection("codex", "connected")
-    lifecycle.handleSend.mockReset()
+    lifecycle.handleSend.mockReset().mockResolvedValue(true)
     api.createConversation.mockReset()
     vi.mocked(notify).mockReset()
     resetConversationRuntimeStore()
@@ -459,9 +510,10 @@ describe("a send the running turn turns away", () => {
   /** The backend's verdict on the send, as the lifecycle hook reports it. */
   function sendEndsIn(outcome: "turn-in-progress" | "error") {
     lifecycle.handleSend.mockImplementation(
-      (_draft: PromptDraft, _modeId: unknown, opts: SendOpts) => {
+      async (_draft: PromptDraft, _modeId: unknown, opts: SendOpts) => {
         if (outcome === "turn-in-progress") opts.onTurnInProgress?.()
         else opts.onSendFailed?.(new Error("payload too large"))
+        return false
       }
     )
   }

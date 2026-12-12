@@ -10,8 +10,6 @@
 //! response — so response/event arrival order cannot lose state.
 
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
-use tokio::sync::Mutex;
 
 use crate::app_error::AppCommandError;
 use crate::db::entities::canvas_node::CanvasNodeKind;
@@ -24,72 +22,10 @@ use crate::models::canvas::{
 use crate::terminal::manager::TerminalManager;
 use crate::web::event_bridge::{emit_event, EventEmitter};
 
-/// Serializes each mutation's `commit → broadcast` PAIR. The service's
-/// revision lock only orders the commits; without this outer lock two commands
-/// could commit as revisions N and N+1 but broadcast in the opposite order,
-/// and every client would burn a snapshot refetch on a phantom gap. Outer lock
-/// here, inner lock in the service — always acquired in that order, so the
-/// pair cannot deadlock, and service fns stay directly callable (funnel,
-/// tests) under their own serialization.
-fn event_order_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-/// Broadcast on every committed canvas mutation, to every window / web client /
-/// remote session of this backend.
-pub const CANVAS_CHANGED_EVENT: &str = "canvas://changed";
-
-/// One committed mutation. Payloads are full-state and idempotent so every
-/// client — including the originator — applies them identically; `revision` is
-/// the dense total order (exactly one event per bump).
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CanvasChange {
-    Upsert {
-        node: Box<CanvasNode>,
-        revision: i64,
-    },
-    Moved {
-        moves: Vec<CanvasNodeMovePayload>,
-        revision: i64,
-    },
-    Deleted {
-        id: i32,
-        revision: i64,
-    },
-    /// A member card dragged out of a region: membership removal (custom
-    /// regions only) and pin creation in one transaction, hence one event.
-    Detached {
-        removed_from: Option<i32>,
-        node: Box<CanvasNode>,
-        revision: i64,
-    },
-    /// Conversations collected into a region — a box-selection made into a new
-    /// one, a card dragged into an existing one, or two cards dropped onto each
-    /// other: the region and the pinned cards it absorbed, in one transaction
-    /// and one event. Apply order is delete-then-upsert; both halves are
-    /// idempotent.
-    Grouped {
-        node: Box<CanvasNode>,
-        deleted_ids: Vec<i32>,
-        revision: i64,
-    },
-    /// Deletion-funnel cleanup after conversations were removed: pinned nodes
-    /// dropped and custom regions scrubbed, as one batch event.
-    Pruned {
-        deleted_ids: Vec<i32>,
-        updated: Vec<CanvasNode>,
-        revision: i64,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct CanvasNodeMovePayload {
-    pub id: i32,
-    pub x: f64,
-    pub y: f64,
-}
+use codeg_acp::commands::canvas::event_order_lock;
+pub use codeg_acp::commands::canvas::{
+    cleanup_canvas_for_deleted_conversation, CanvasChange, CanvasNodeMovePayload, CANVAS_CHANGED_EVENT,
+};
 
 /// Broadcast when a board itself changes — created, renamed / re-described /
 /// recolored, or deleted — so every client's canvas list (and the breadcrumb of
@@ -646,38 +582,6 @@ pub async fn canvas_delete_nodes_core(
     }
 }
 
-/// Deletion-funnel hook, called from `delete_conversation_with_cleanup_core`
-/// right next to the tab cleanup (same reasoning: conversation deletion is
-/// soft, so no FK cascade will ever scrub the references). Best-effort at this
-/// layer — the prune itself is transactional, and if it fails the references
-/// stay behind as visible "unresolved" cards the user can remove by hand; the
-/// liveness write-barrier guarantees no NEW reference to the dead conversation
-/// can ever be minted, so the damage cannot grow.
-pub(crate) async fn cleanup_canvas_for_deleted_conversation(
-    emitter: &EventEmitter,
-    conn: &sea_orm::DatabaseConnection,
-    conversation_id: i32,
-) {
-    let _order = event_order_lock().lock().await;
-    match canvas_service::prune_for_conversations(conn, &[conversation_id]).await {
-        Ok(Some(outcome)) => {
-            emit_event(
-                emitter,
-                CANVAS_CHANGED_EVENT,
-                CanvasChange::Pruned {
-                    deleted_ids: outcome.deleted_ids,
-                    updated: outcome.updated.into_iter().map(CanvasNode::from).collect(),
-                    revision: outcome.revision,
-                },
-            );
-        }
-        Ok(None) => {}
-        Err(e) => tracing::error!(
-            "[canvas] prune failed after deleting conversation {conversation_id}: {e}"
-        ),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Boards (core)
 // ---------------------------------------------------------------------------
@@ -1211,7 +1115,7 @@ mod tests {
         crate::db::service::conversation_service::soft_delete(&db.conn, conv)
             .await
             .expect("soft delete");
-        let outcome = canvas_service::prune_for_conversations(&db.conn, &[conv])
+        let outcome = canvas_service::prune_for_conversations(&db.conn, &[conv], None)
             .await
             .expect("prune")
             .expect("something referenced the conversation");
@@ -1955,7 +1859,9 @@ mod broadcast_tests {
         let broadcaster = Arc::new(WebEventBroadcaster::new());
         let mut rx = broadcaster.subscribe();
         let emitter = EventEmitter::test_web_only(broadcaster.clone());
-        cleanup_canvas_for_deleted_conversation(&emitter, &db.conn, conv).await;
+        cleanup_canvas_for_deleted_conversation(&emitter, &db.conn, conv, None)
+            .await
+            .unwrap();
 
         let event = rx.try_recv().expect("one canvas event");
         assert_eq!(event.channel, CANVAS_CHANGED_EVENT);

@@ -6,12 +6,14 @@
  * - the news about it leads with the full row (`WorkRow`): how it runs (its
  *   glyph), what the work is, how and where ("Kanban task · my-app" —
  *   after the assistant's name when it is another's, handed over), where
- *   it stands, and a chevron when the row opens the work's session (in the
- *   drawer on the right) — in a well of its own (`WORK_WELL`);
- * - the reply that handed it out carries a pill (`WorkPill`): its glyph and
- *   what it is, then how it stands as an icon and how long it has been
- *   going while it runs, and the same chevron — no more, as the news below
- *   says the rest.
+ *   it stands, and an arrow out when the row opens the work's session (in
+ *   the drawer on the right) — in a well of its own (`WORK_WELL`);
+ * - work that is not news of its own (a check, a pull request's round, a
+ *   follow-up that never went out) is a pill in the reply that handed it
+ *   out (`WorkPill`): its glyph and what it is, then how it stands as an
+ *   icon and how long it has been going while it runs, and the same
+ *   arrow — no more. Other work is a card under that reply from the
+ *   start (`WorkCard`), which its news takes the place of.
  *
  * Both are a thing on the bubble (`INSET_SURFACE`: a white card on its
  * grey, a wash on a card), a step deeper under the pointer and when pressed
@@ -22,7 +24,7 @@
 
 import { useTranslations } from "next-intl"
 import {
-  ChevronRight,
+  ArrowUpRight,
   CircleAlert,
   CircleCheck,
   CircleDashed,
@@ -66,6 +68,7 @@ export function WorkRow({
   chip,
   onOpen,
   flat = false,
+  head = false,
   source,
   menu,
 }: {
@@ -80,6 +83,10 @@ export function WorkRow({
   onOpen: (() => void) | null
   /** The head of a card of its own (`PaSheet`): no surface of its own. */
   flat?: boolean
+  /** The card's title band (`WorkHead`): the work's card's head, on the
+   *  card's wash, nothing on it to press — its ways out (the session, the
+   *  source, the menu's) are buttons at the card's foot. */
+  head?: boolean
   /** The way to the message it follows up on, at the end of the line under
    *  the title (A2): a button of its own, reachable by keyboard and touch. */
   source?: { label: string; onClick: () => void } | null
@@ -88,6 +95,9 @@ export function WorkRow({
   menu?: React.ReactNode
 }) {
   const t = useTranslations("PersonalAgent")
+  if (head) {
+    return <WorkHead mode={mode} title={title} meta={meta} chip={chip} />
+  }
   if (source || menu) {
     return (
       <WorkRowWithControls
@@ -131,7 +141,7 @@ export function WorkRow({
       </span>
       {chip}
       {onOpen ? (
-        <ChevronRight
+        <ArrowUpRight
           className={cn(
             "size-4 shrink-0 text-muted-foreground/50 transition-colors rtl:-scale-x-100",
             "group-hover/work:text-muted-foreground group-focus-visible/work:text-muted-foreground"
@@ -140,6 +150,40 @@ export function WorkRow({
         />
       ) : null}
     </button>
+  )
+}
+
+/** A work's card's title band: what the work is, how and where it runs and
+ *  where it stands, on the wash of the card's colour (`pa-card-head`), a
+ *  hairline under it as under every band. Nothing on it is pressed: the
+ *  card's buttons say where each goes, at its foot. */
+function WorkHead({
+  mode,
+  title,
+  meta,
+  chip,
+}: {
+  mode: DispatchMode | null
+  title: string
+  meta: string
+  chip: React.ReactNode
+}) {
+  return (
+    <div
+      data-pa-work="head"
+      className="pa-card-head flex w-full min-w-0 items-center gap-2.5 px-3 py-3 text-start"
+    >
+      <WorkGlyph mode={mode} size={AVATAR_SIZE} />
+      <span className="min-w-0 flex-1">
+        <span className="line-clamp-2 text-sm leading-5 font-medium break-words text-foreground">
+          {title}
+        </span>
+        <span className="block truncate text-xs leading-5 text-muted-foreground">
+          {meta}
+        </span>
+      </span>
+      {chip}
+    </div>
   )
 }
 
@@ -226,7 +270,7 @@ function WorkRowWithControls({
           </span>
         ) : null}
         {onOpen ? (
-          <ChevronRight
+          <ArrowUpRight
             className={cn(
               "size-4 shrink-0 text-muted-foreground/50 transition-colors rtl:-scale-x-100",
               "group-hover/work:text-muted-foreground"
@@ -374,7 +418,7 @@ export function WorkPill({
         ) : null}
       </span>
       {onOpen ? (
-        <ChevronRight
+        <ArrowUpRight
           className="-ms-0.5 -me-1 size-3.5 shrink-0 text-muted-foreground/60 transition-colors group-hover/work:text-muted-foreground group-focus-visible/work:text-muted-foreground rtl:-scale-x-100"
           aria-hidden
         />

@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
+import { toast } from "sonner"
 import { beforeEach, expect, it, vi } from "vitest"
 import { AuxPanelTodoTab } from "@/components/layout/aux-panel-todo-tab"
 import {
@@ -24,15 +25,21 @@ import {
   todoUpdateGoal,
   todoUndoConversationTurnEvent,
   todoRebindConversationTurnEvent,
+  todoGetPolicyV2,
+  todoAssignGoals,
+  todoReviewTurnEvents,
+  todoGetGoalTombstone,
 } from "@/lib/api"
 import type {
   TodoGoalDetail,
   TodoConversationTurnEventItem,
   TodoConversationSyncEventPayload,
+  TodoReviewTurnEventsRequest,
   TodoTurnEventListQuery,
 } from "@/lib/types"
 import { TodoChromeActions } from "./todo-chrome"
 import { TodoPage } from "./todo-page"
+import { TodoTriageView } from "./todo-triage-view"
 import { announceTodoChanged, requestSelectTodoGoal } from "./todo-shared"
 
 vi.mock("@/lib/api", () => ({
@@ -44,6 +51,19 @@ vi.mock("@/lib/api", () => ({
   todoUpdateGoal: vi.fn(),
   todoUndoConversationTurnEvent: vi.fn(),
   todoRebindConversationTurnEvent: vi.fn(),
+  todoGetPolicyV2: vi.fn(),
+  todoListDispatches: vi.fn(async () => []),
+  todoListSuggestions: vi.fn(async () => []),
+  todoAssignGoals: vi.fn(),
+  todoReviewTurnEvents: vi.fn(),
+  todoGetGoalTombstone: vi.fn(),
+}))
+const { openConversationTurn, dispatchDialog } = vi.hoisted(() => ({
+  openConversationTurn: vi.fn(async () => {}),
+  dispatchDialog: vi.fn(),
+}))
+vi.mock("@/hooks/use-open-conversation-turn", () => ({
+  useOpenConversationTurn: () => openConversationTurn,
 }))
 const { subscribe, onTransportReconnect } = vi.hoisted(() => ({
   subscribe: vi
@@ -62,9 +82,21 @@ vi.mock("@/lib/platform", () => ({
   subscribe,
   onTransportReconnect,
 }))
-vi.mock("./todo-dispatch-dialog", () => ({ TodoDispatchDialog: () => null }))
+vi.mock("@/contexts/tab-context", () => ({
+  useTabActions: () => ({ openTab: vi.fn() }),
+}))
+vi.mock("./todo-dispatch-dialog", () => ({
+  TodoDispatchDialog: (props: { open: boolean }) => {
+    if (props.open) dispatchDialog(props)
+    return null
+  },
+}))
+const workspaceFolders = vi.hoisted(
+  () => [] as { id: number; name: string; kind: string }[]
+)
 vi.mock("@/stores/app-workspace-store", () => ({
-  useAppWorkspaceStore: () => [],
+  useAppWorkspaceStore: (select: (state: unknown) => unknown) =>
+    select({ allFolders: workspaceFolders }),
 }))
 const [first, second] = ["First", "Second"].map<TodoGoalDetail>((title) => ({
   id: title,
@@ -94,6 +126,12 @@ beforeEach(() => {
   sessionStorage.clear()
   vi.mocked(todoListGoals).mockResolvedValue([first, second])
   vi.mocked(todoListTurnEvents).mockResolvedValue([])
+  vi.mocked(todoGetPolicyV2).mockResolvedValue({ enabled: false })
+  vi.mocked(todoReviewTurnEvents).mockResolvedValue({
+    updated: [],
+    skipped: [],
+  })
+  workspaceFolders.length = 0
 })
 
 function mount() {
@@ -103,6 +141,45 @@ function mount() {
     </NextIntlClientProvider>
   )
 }
+
+it("reminds about older unassigned goals and assigns the selected batch to a regular project", async () => {
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString()
+  const before = [
+    { ...first, createdAt: old },
+    { ...second, folderId: 8 },
+  ]
+  workspaceFolders.push(
+    { id: 7, name: "Engineering", kind: "regular" },
+    { id: 8, name: "Chat scratch", kind: "chat" }
+  )
+  vi.mocked(todoListGoals).mockResolvedValue(before)
+  vi.mocked(todoGetPolicyV2).mockResolvedValue({ enabled: true })
+  vi.mocked(todoAssignGoals).mockResolvedValue(
+    before.map((goal) => ({ ...goal, folderId: 7, folderName: "Engineering" }))
+  )
+  mount()
+
+  fireEvent.click(await screen.findByRole("button", { name: /^待归属/ }))
+  expect(await screen.findByText("超过 24 小时未归属（1 项）")).toBeVisible()
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: messages.Todo.selectVisibleGoals })
+  )
+  const projects = screen.getByRole("combobox", {
+    name: messages.Todo.targetFolder,
+  })
+  expect(
+    within(projects).queryByRole("option", { name: "Chat scratch" })
+  ).not.toBeInTheDocument()
+  fireEvent.change(projects, { target: { value: "7" } })
+  fireEvent.click(screen.getByRole("button", { name: "批量归属（2 项）" }))
+  await waitFor(() =>
+    expect(todoAssignGoals).toHaveBeenCalledWith({
+      goalIds: [first.id, second.id],
+      folderId: 7,
+    })
+  )
+  expect(await screen.findByText(messages.Todo.noGoals)).toBeVisible()
+})
 
 it.each(["newGoal", "import"] as const)(
   "handles a cold chrome %s click when the TODO page mounts",
@@ -224,6 +301,11 @@ it("protects dirty source from goal selection and a refresh that removes the ope
 
 const turn: TodoConversationTurnEventItem = {
   id: "turn",
+  schemaVersion: 2,
+  reviewState: "pending",
+  signature: "server-signature",
+  beforeSnapshot: { activeGoalId: first.id, goals: [] },
+  afterSnapshot: { activeGoalId: first.id, goals: [] },
   conversationId: 7,
   conversationTitle: "Planning meeting",
   turnKey: "t1",
@@ -244,6 +326,374 @@ const turn: TodoConversationTurnEventItem = {
   createdAt: "2026-11-30T12:00:00Z",
   revertedAt: null,
 }
+
+const beforeAudit = {
+  id: first.id,
+  title: "Planning draft",
+  descriptionMd: "Original description",
+  subgoalsMd: "- [ ] Scope",
+  status: "active",
+  priority: "p2",
+  folderId: 7,
+  lockedFields: [],
+  linkedConversationIds: [7],
+}
+const afterAudit = {
+  ...beforeAudit,
+  title: "Planning approved",
+  descriptionMd: "Revised description",
+  subgoalsMd: "- [x] Scope\n  - [ ] Implementation",
+  status: "done",
+}
+
+async function openReview() {
+  const nav = await screen.findByRole("button", {
+    name: new RegExp(messages.Todo.triage),
+  })
+  fireEvent.click(nav)
+  return nav
+}
+
+it("folds historical receipts and never uses current goals or operations as a diff", async () => {
+  const historical = {
+    ...turn,
+    schemaVersion: 1,
+    beforeSnapshot: { activeGoalId: first.id, goals: [beforeAudit] },
+    afterSnapshot: null,
+    ops: [{ ...turn.ops[0], detail: "unverified proposal" }],
+  }
+  vi.mocked(todoListTurnEvents).mockImplementation(async (q) =>
+    q?.goalId ? [] : [historical]
+  )
+  mount()
+  expect(await openReview()).not.toHaveTextContent("1")
+  const history = await screen.findByRole("button", {
+    name: new RegExp(messages.Todo.reviewHistory),
+  })
+  expect(history).toHaveAttribute("aria-expanded", "false")
+  expect(screen.queryByText(historical.summary)).toBeNull()
+  fireEvent.click(history)
+  expect(
+    await screen.findByText(messages.Todo.reviewHistoricalMissing)
+  ).toBeVisible()
+  expect(screen.queryByText(beforeAudit.descriptionMd)).toBeNull()
+  expect(screen.queryByText("unverified proposal")).toBeNull()
+  expect(screen.queryByText(messages.Todo.reviewBefore)).toBeNull()
+})
+
+it("compares saved field and subgoal changes and folds the raw operations", async () => {
+  vi.mocked(todoListTurnEvents).mockImplementation(async (q) =>
+    q?.goalId
+      ? []
+      : [
+          {
+            ...turn,
+            folderId: 7,
+            folderName: "Engineering",
+            goalTitle: afterAudit.title,
+            beforeSnapshot: { activeGoalId: first.id, goals: [beforeAudit] },
+            afterSnapshot: { activeGoalId: first.id, goals: [afterAudit] },
+            riskFlags: ["completed_or_reopened", "locked_skipped"],
+            skippedLockedPreview: [
+              {
+                goalId: first.id,
+                field: "title",
+                value: "Skipped original title",
+              },
+            ],
+            ops: [
+              {
+                ...turn.ops[0],
+                op: "split_subgoal",
+                detail: "Raw split detail",
+              },
+            ],
+          },
+        ]
+  )
+  mount()
+  await openReview()
+  const card = (await screen.findByText(turn.summary)).closest("article")!
+  const audit = within(card)
+  expect(audit.getByText("Engineering")).toBeVisible()
+  expect(audit.getByText(messages.Todo.reviewRiskCompleted)).toBeVisible()
+  expect(audit.getByText(messages.Todo.reviewRiskLocked)).toBeVisible()
+  for (const value of [
+    beforeAudit.title,
+    beforeAudit.descriptionMd,
+    afterAudit.descriptionMd,
+    messages.Todo.inProgress,
+    messages.Todo.done,
+    "Skipped original title",
+  ]) {
+    expect(audit.getByText(value)).toBeVisible()
+  }
+  expect(
+    audit.getByText(
+      messages.Todo.doneCount.replace("{done}", "0").replace("{total}", "1")
+    )
+  ).toBeVisible()
+  expect(
+    audit.getByText(
+      messages.Todo.doneCount.replace("{done}", "1").replace("{total}", "2")
+    )
+  ).toBeVisible()
+  expect(
+    audit.getByText(messages.Todo.reviewSplitCount.replace("{count}", "1"))
+  ).toBeVisible()
+  expect(audit.queryByText(/Raw split detail/)).toBeNull()
+  fireEvent.click(
+    audit.getByRole("button", { name: messages.Todo.reviewRawOperations })
+  )
+  expect(audit.getByText(/Raw split detail/)).toBeVisible()
+})
+
+it("filters by project, goal, risk, source and review state and submits visible signed selections", async () => {
+  const matching = {
+    ...turn,
+    folderId: 7,
+    folderName: "Engineering",
+    riskFlags: ["locked_skipped" as const],
+  }
+  let rows: TodoConversationTurnEventItem[] = [
+    matching,
+    {
+      ...matching,
+      id: "matching-2",
+      summary: "Also matched",
+      signature: "signature-2",
+    },
+    {
+      ...matching,
+      id: "other-project",
+      summary: "Other project",
+      folderId: 8,
+      folderName: "Design",
+    },
+    {
+      ...matching,
+      id: "other-goal",
+      summary: "Other goal",
+      goalId: second.id,
+      goalTitle: second.title,
+      ops: [],
+    },
+    { ...matching, id: "other-risk", summary: "Other risk", riskFlags: [] },
+    {
+      ...matching,
+      id: "other-source",
+      summary: "Other source",
+      source: "manual",
+    },
+    {
+      ...matching,
+      id: "other-state",
+      summary: "Other state",
+      reviewState: "reviewed",
+    },
+  ]
+  vi.mocked(todoListTurnEvents).mockImplementation(async (q) =>
+    q?.goalId ? [] : rows
+  )
+  vi.mocked(todoReviewTurnEvents).mockImplementationOnce(async ({ items }) => {
+    const updated = items.map(({ eventId }) => eventId)
+    rows = rows.map((row) =>
+      updated.includes(row.id) ? { ...row, reviewState: "reviewed" } : row
+    )
+    return { updated, skipped: [] }
+  })
+  mount()
+  await openReview()
+  await screen.findByText(turn.summary)
+  for (const [name, option] of [
+    [messages.Todo.folder, "Engineering"],
+    [messages.Todo.reviewGoal, first.title],
+    [messages.Todo.reviewRisk, messages.Todo.reviewRiskLocked],
+    [messages.Todo.origin, messages.Todo.sessionOriginAgent],
+    [messages.Todo.reviewState, messages.Todo.pending],
+  ]) {
+    const select = screen.getByRole("combobox", { name })
+    const value = within(select).getByRole<HTMLOptionElement>("option", {
+      name: option,
+    }).value
+    fireEvent.change(select, { target: { value } })
+  }
+  expect(screen.getAllByRole("article")).toHaveLength(2)
+  expect(screen.getAllByRole("checkbox")).toHaveLength(3)
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: messages.Todo.reviewSelectPage })
+  )
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: messages.Todo.reviewMarkSelected.replace("{count}", "2"),
+    })
+  )
+  expect(todoReviewTurnEvents).toHaveBeenCalledExactlyOnceWith({
+    items: [
+      { eventId: turn.id, signature: turn.signature, state: "reviewed" },
+      { eventId: "matching-2", signature: "signature-2", state: "reviewed" },
+    ],
+  })
+  await waitFor(() => expect(screen.queryByText(turn.summary)).toBeNull())
+})
+
+it("opens the exact source turn and dispatches edits through the versioned dialog", async () => {
+  const source = { ...turn, sourceTurnKey: "exact-turn", roomId: "room-1" }
+  vi.mocked(todoGetPolicyV2).mockResolvedValue({ enabled: true })
+  vi.mocked(todoListTurnEvents).mockImplementation(async (q) =>
+    q?.goalId
+      ? []
+      : [source, { ...turn, id: "fallback", summary: "Fallback key" }]
+  )
+  mount()
+  await openReview()
+  const card = within(
+    (await screen.findByText(turn.summary)).closest("article")!
+  )
+  fireEvent.click(
+    card.getByRole("button", { name: messages.Todo.reviewOpenSource })
+  )
+  expect(openConversationTurn).toHaveBeenCalledWith(
+    turn.conversationId,
+    source.sourceTurnKey,
+    source.roomId,
+    source.createdAt
+  )
+  fireEvent.click(
+    within(screen.getByText("Fallback key").closest("article")!).getByRole(
+      "button",
+      { name: messages.Todo.reviewOpenSource }
+    )
+  )
+  expect(openConversationTurn).toHaveBeenLastCalledWith(
+    turn.conversationId,
+    turn.turnKey,
+    undefined,
+    turn.createdAt
+  )
+  fireEvent.click(
+    await card.findByRole("button", { name: messages.Todo.reviewRedispatch })
+  )
+  expect(dispatchDialog).toHaveBeenCalledWith(
+    expect.objectContaining({
+      goal: first,
+      open: true,
+      policyEnabled: true,
+      subgoalIndex: null,
+    })
+  )
+})
+
+it("keeps a read-only diagnostic receipt reviewable and refreshes from a remote review notification", async () => {
+  let event: TodoConversationTurnEventItem = {
+    ...turn,
+    source: "system",
+    ops: [],
+    contextOmitted: { reason: "context_wait_500ms", count: 0 },
+    riskFlags: ["version_conflict_or_omitted"],
+  }
+  vi.mocked(todoListTurnEvents).mockImplementation(async (q) =>
+    q?.goalId ? [] : [event]
+  )
+  mount()
+  const nav = await openReview()
+  const card = within(
+    (await screen.findByText(turn.summary)).closest("article")!
+  )
+  expect(card.getByText(messages.Todo.reviewRiskConflict)).toBeVisible()
+  expect(card.getByText(messages.Todo.turnSyncTimeout)).toBeVisible()
+  expect(
+    card.queryByRole("button", { name: messages.Todo.sessionUndoTurn })
+  ).toBeNull()
+  expect(
+    card.queryByRole("button", { name: messages.Todo.sessionRebindGoal })
+  ).toBeNull()
+  expect(
+    card.getByRole("button", { name: messages.Todo.approve })
+  ).toBeVisible()
+  expect(nav).toHaveTextContent("1")
+  event = { ...event, reviewState: "dismissed" }
+  await act(async () =>
+    subscribe.mock.calls[0][1]({
+      conversationId: 0,
+      eventId: null,
+      activeGoalId: null,
+      reason: "review_updated",
+    })
+  )
+  expect(await card.findByText(messages.Todo.reviewDismissed)).toBeVisible()
+  expect(nav).not.toHaveTextContent("1")
+  expect(todoReviewTurnEvents).not.toHaveBeenCalled()
+})
+
+it.each(["available", "expired", "not_found"] as const)(
+  "shows a deleted target snapshot with status %s",
+  async (status) => {
+    const deleted = {
+      ...turn,
+      goalId: null,
+      goalIdSnapshot: "deleted-goal",
+      goalTitle: "Deleted goal",
+      afterSnapshot: null,
+    }
+    vi.mocked(todoListTurnEvents).mockImplementation(async (q) =>
+      q?.goalId ? [] : [deleted]
+    )
+    vi.mocked(todoGetGoalTombstone).mockResolvedValue({
+      status,
+      ...(status === "available" && {
+        tombstone: {
+          goalId: "deleted-goal",
+          title: "Deleted goal",
+          folderId: 7,
+          status: "done",
+          snapshot: {
+            ...afterAudit,
+            id: "deleted-goal",
+            title: "Deleted goal",
+          },
+          deletedAt: "2026-12-01T00:00:00Z",
+          expiresAt: "2027-05-30T00:00:00Z",
+          deletedBy: "user",
+        },
+      }),
+    })
+    mount()
+    await openReview()
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: messages.Todo.reviewViewTombstone.replace(
+          "{title}",
+          deleted.goalTitle
+        ),
+      })
+    )
+    const dialog = await screen.findByRole("dialog", {
+      name: messages.Todo.reviewTombstone,
+    })
+    expect(todoGetGoalTombstone).toHaveBeenCalledExactlyOnceWith(
+      deleted.goalIdSnapshot
+    )
+    const snapshot = within(dialog)
+    if (status === "available") {
+      expect(await snapshot.findByText(afterAudit.descriptionMd)).toBeVisible()
+      expect(snapshot.getByText(/Implementation/).textContent).toBe(
+        afterAudit.subgoalsMd
+      )
+    } else {
+      expect(
+        await snapshot.findByText(
+          status === "expired"
+            ? messages.Todo.reviewExpired
+            : messages.Todo.reviewSnapshotMissing
+        )
+      ).toBeVisible()
+      expect(snapshot.queryByText(afterAudit.descriptionMd)).toBeNull()
+    }
+    expect(snapshot.queryByRole("textbox")).toBeNull()
+    expect(snapshot.queryByText(messages.Todo.reviewBefore)).toBeNull()
+  }
+)
 
 it("moves cards with drag and accessible controls, updates locally and respects typing", async () => {
   const user = userEvent.setup()
@@ -297,9 +747,18 @@ it("moves cards with drag and accessible controls, updates locally and respects 
 
 it("reviews a real turn, restores pending on rebind and refreshes on undo", async () => {
   const user = userEvent.setup()
+  let current = turn
   vi.mocked(todoListTurnEvents).mockImplementation(async (q) =>
-    q?.goalId ? [] : [turn]
+    q?.goalId ? [] : [current]
   )
+  vi.mocked(todoReviewTurnEvents).mockImplementationOnce(async () => {
+    current = {
+      ...turn,
+      reviewState: "reviewed",
+      reviewSignature: turn.signature,
+    }
+    return { updated: [turn.id], skipped: [] }
+  })
   mount()
   await screen.findByDisplayValue("First task")
   const nav = await screen.findByRole("button", {
@@ -309,12 +768,19 @@ it("reviews a real turn, restores pending on rebind and refreshes on undo", asyn
   expect(nav).toHaveTextContent("1")
   expect(screen.getByText("Planning meeting")).toBeVisible()
   await user.click(screen.getByRole("button", { name: messages.Todo.approve }))
-  expect(nav).not.toHaveTextContent("1")
+  expect(todoReviewTurnEvents).toHaveBeenCalledExactlyOnceWith({
+    items: [{ eventId: turn.id, signature: turn.signature, state: "reviewed" }],
+  })
+  await waitFor(() => expect(nav).not.toHaveTextContent("1"))
   expect(
     screen.queryByRole("button", { name: messages.Todo.approve })
   ).toBeNull()
-  const rebound = { ...turn, goalId: second.id, goalTitle: second.title }
-  vi.mocked(todoListTurnEvents).mockResolvedValue([rebound])
+  current = {
+    ...turn,
+    goalId: second.id,
+    goalTitle: second.title,
+    signature: "rebound",
+  }
   await user.selectOptions(
     screen.getByRole("combobox", { name: messages.Todo.sessionChooseGoal }),
     second.id
@@ -329,9 +795,7 @@ it("reviews a real turn, restores pending on rebind and refreshes on undo", asyn
   expect(
     await screen.findByRole("button", { name: messages.Todo.approve })
   ).toBeVisible()
-  vi.mocked(todoListTurnEvents).mockResolvedValue([
-    { ...rebound, revertedAt: "2026-11-30T12:30:00Z" },
-  ])
+  current = { ...current, revertedAt: "2026-11-30T12:30:00Z" }
   await user.click(
     screen.getByRole("button", { name: messages.Todo.sessionUndoTurn })
   )
@@ -341,6 +805,43 @@ it("reviews a real turn, restores pending on rebind and refreshes on undo", asyn
   })
   expect(todoListGoals).toHaveBeenCalledTimes(3)
   expect(nav).not.toHaveTextContent("1")
+})
+
+it("keeps a turn pending and reports an undo conflict in Triage", async () => {
+  const failure = vi.spyOn(toast, "error").mockImplementation(() => "")
+  vi.mocked(todoListTurnEvents).mockResolvedValue([turn])
+  vi.mocked(todoUndoConversationTurnEvent).mockRejectedValueOnce({
+    code: "undo_conflict",
+    message: "The goal changed",
+    data: {
+      conflicts: [
+        {
+          goalId: first.id,
+          reason: "version_mismatch",
+          expectedRev: 2,
+          currentRev: 3,
+        },
+      ],
+    },
+  })
+  try {
+    const user = userEvent.setup()
+    mount()
+    const nav = await screen.findByRole("button", {
+      name: new RegExp(messages.Todo.triage),
+    })
+    await user.click(nav)
+    await user.click(
+      await screen.findByRole("button", { name: messages.Todo.sessionUndoTurn })
+    )
+    await waitFor(() =>
+      expect(failure).toHaveBeenCalledWith(messages.Todo.sessionUndoConflict)
+    )
+    expect(nav).toHaveTextContent("1")
+    expect(screen.queryByText(messages.Todo.sessionReverted)).toBeNull()
+  } finally {
+    failure.mockRestore()
+  }
 })
 
 it("takes Ctrl+K before global search, jumps to a goal and releases the shortcut on unmount", async () => {
@@ -408,6 +909,12 @@ it("locks affected fields without dropping existing locks and reads the selected
     ...first,
     lockedFields: ["description_md", "subgoals_md"],
   })
+  vi.mocked(todoReviewTurnEvents).mockImplementationOnce(async () => {
+    vi.mocked(todoListTurnEvents).mockResolvedValue([
+      { ...turn, reviewState: "reviewed", reviewSignature: turn.signature },
+    ])
+    return { updated: [turn.id], skipped: [] }
+  })
   mount()
   await screen.findByText(turn.summary)
   expect(todoListTurnEvents).toHaveBeenCalledWith({
@@ -423,9 +930,11 @@ it("locks affected fields without dropping existing locks and reads the selected
   expect(todoUpdateGoal).toHaveBeenCalledWith(first.id, {
     lockedFields: ["description_md", "subgoals_md"],
   })
-  expect(
-    screen.queryByRole("button", { name: messages.Todo.approve })
-  ).toBeNull()
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: messages.Todo.approve })
+    ).toBeNull()
+  )
 })
 
 it("navigates visible rows by keyboard and leaves popovers and dialogs in control", async () => {
@@ -637,12 +1146,13 @@ it("renders the lower revision with a higher write version after undo", async ()
   mount()
   await screen.findByDisplayValue("Edited")
   expect(screen.getByDisplayValue("Superseded")).toBeVisible()
+  const undo = await screen.findByRole("button", {
+    name: messages.Todo.sessionUndoTurn,
+  })
   vi.mocked(todoListGoals).mockResolvedValue([
     { ...first, rev: 1, writeVersion: 5 },
   ])
-  await user.click(
-    screen.getByRole("button", { name: messages.Todo.sessionUndoTurn })
-  )
+  await user.click(undo)
   expect(await screen.findByDisplayValue(first.title)).toBeVisible()
   expect(screen.getByDisplayValue("First task")).toBeVisible()
   vi.mocked(todoUpdateGoal).mockResolvedValue({
@@ -845,6 +1355,67 @@ const moreHistory = () => screen.getByText(messages.Todo.sessionShowAllEvents)
 const triageRows = () =>
   [...document.querySelectorAll("article > p")].map((row) => row.textContent)
 
+it("bounds loaded review rows and selects only the current visible page", async () => {
+  const rows = turnHistory(350).map((row, index) => ({
+    ...row,
+    source: "system",
+    revertedAt: null,
+    signature: `signed-${row.id}`,
+    reviewState:
+      index % 10 === 0 ? ("pending" as const) : ("reviewed" as const),
+  }))
+  const pendingIds = (page: typeof rows) =>
+    page.filter((row) => row.reviewState === "pending").map(({ id }) => id)
+  const review = vi.fn(async (items: TodoReviewTurnEventsRequest["items"]) => ({
+    updated: items.map(({ eventId }) => eventId),
+    skipped: [],
+  }))
+  render(
+    <NextIntlClientProvider locale="zh-CN" messages={messages}>
+      <TodoTriageView
+        events={rows}
+        goals={[]}
+        onReviewEvents={review}
+        hasMoreEvents={false}
+        loadingEvents={false}
+        onLoadMore={vi.fn()}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />
+    </NextIntlClientProvider>
+  )
+  const selectPage = () =>
+    within(screen.getByText(messages.Todo.reviewSelectPage)).getByRole(
+      "checkbox"
+    )
+  const approvePage = (count: number) =>
+    screen.getByText(
+      messages.Todo.reviewMarkSelected.replace("{count}", String(count)),
+      { selector: "button" }
+    )
+  expect(triageRows()).toEqual(rows.slice(0, 300).map(({ summary }) => summary))
+  fireEvent.click(selectPage())
+  await act(async () => fireEvent.click(approvePage(30)))
+  expect(review.mock.calls[0][0].map(({ eventId }) => eventId)).toEqual(
+    pendingIds(rows.slice(0, 300))
+  )
+  fireEvent.click(screen.getByText(messages.DelegationMonitor.next))
+  expect(triageRows()).toEqual(rows.slice(300).map(({ summary }) => summary))
+  expect(selectPage()).not.toBeChecked()
+  await act(async () =>
+    fireEvent.click(
+      screen.getByText(messages.Todo.reviewMarkPage.replace("{count}", "5"), {
+        selector: "button",
+      })
+    )
+  )
+  expect(review.mock.calls[1][0].map(({ eventId }) => eventId)).toEqual(
+    pendingIds(rows.slice(300))
+  )
+  fireEvent.click(screen.getByText(messages.DelegationMonitor.previous))
+  expect(triageRows()).toHaveLength(300)
+})
+
 async function openTriage(history: TodoConversationTurnEventItem[], pages = 1) {
   triageRead.mockImplementation(async (query) => historyPage(history, query))
   mount()
@@ -890,12 +1461,15 @@ it("merges new activity by id above 250 loaded turns and keeps the older cursor"
   }
   history.unshift(newTurn)
   await act(async () => receiveTurnChange(newTurn.id))
-  expect(triageRows()).toEqual(
-    history.slice(0, 251).map(({ summary }) => summary)
+  await waitFor(() =>
+    expect(triageRows()).toEqual(
+      history.slice(0, 251).map(({ summary }) => summary)
+    )
   )
   expect(triageRead).toHaveBeenCalledExactlyOnceWith({ limit: 50 })
 
   await act(async () => receiveTurnChange(newTurn.id))
+  await waitFor(() => expect(triageRead).toHaveBeenCalledTimes(2))
   expect(triageRows()).toHaveLength(251)
   await act(async () => fireEvent.click(moreHistory()))
   expect(triageRead).toHaveBeenLastCalledWith({
@@ -913,7 +1487,7 @@ it("merges new activity by id above 250 loaded turns and keeps the older cursor"
     summary: "Newest Triage activity",
   })
   await act(async () => receiveTurnChange("0277"))
-  expect(triageRows()).toHaveLength(277)
+  await waitFor(() => expect(triageRows()).toHaveLength(277))
   expect(screen.queryByText(messages.Todo.sessionShowAllEvents)).toBeNull()
 })
 
@@ -929,8 +1503,10 @@ it.each(["manual refresh", "reconnect", "older event notification"])(
       else receiveTurnChange(history[230].id)
     })
 
-    expect(triageRows()).toEqual(
-      history.slice(0, 250).map(({ summary }) => summary)
+    await waitFor(() =>
+      expect(triageRows()).toEqual(
+        history.slice(0, 250).map(({ summary }) => summary)
+      )
     )
     expect(triageRead.mock.calls.some(([query]) => query?.beforeId)).toBe(true)
     expect(
@@ -947,6 +1523,7 @@ it("refreshes an older notified turn when new activity arrives during its read",
   history[75] = { ...history[75], summary: "Updated older turn" }
   triageRead.mockReturnValueOnce(slow.promise)
   act(() => receiveTurnChange(history[75].id))
+  await waitFor(() => expect(triageRead).toHaveBeenCalledTimes(1))
 
   const newest = {
     ...history[0],
@@ -957,13 +1534,13 @@ it("refreshes an older notified turn when new activity arrives during its read",
   }
   history.unshift(newest)
   await act(async () => receiveTurnChange(newest.id))
-  expect(triageRows()).toEqual(
-    history.slice(0, 101).map(({ summary }) => summary)
-  )
-
+  expect(triageRows()).toHaveLength(100)
   await act(async () => slow.resolve(history.slice(1, 51)))
-  expect(triageRows()[0]).toBe(newest.summary)
-  expect(triageRows()).toContain("Updated older turn")
+  await waitFor(() =>
+    expect(triageRows()).toEqual(
+      history.slice(0, 101).map(({ summary }) => summary)
+    )
+  )
 })
 
 it.each(["undo", "rebind"])(

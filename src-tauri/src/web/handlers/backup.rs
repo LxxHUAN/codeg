@@ -291,8 +291,19 @@ pub async fn backup_restore_stage(
 ) -> Result<Json<StageResult>, AppCommandError> {
     let zip = resolve_prepared_zip(&state.data_dir, &params.source_id)?;
     let (op_id, cancel) = state.workspace_transfer.register_transfer().await;
-    let staged =
-        restore::stage_restore_core(&zip, &state.data_dir, &state.emitter, &op_id, &cancel).await;
+    let owner_id = state
+        .delegation_broker
+        .ledger()
+        .map(|ledger| ledger.owner_id.as_str());
+    let staged = restore::stage_restore_core(
+        &zip,
+        &state.data_dir,
+        &state.emitter,
+        &op_id,
+        &cancel,
+        owner_id,
+    )
+    .await;
     state.workspace_transfer.finish_transfer(&op_id).await;
     let mut staged = staged?;
     // Dispatched here, not inside the engine: this is the layer that can lock
@@ -361,8 +372,12 @@ pub async fn backup_rollback(
     Json(params): Json<RollbackParams>,
 ) -> Result<Json<RollbackResult>, AppCommandError> {
     let data_dir = state.data_dir.clone();
+    let owner_id = state
+        .delegation_broker
+        .ledger()
+        .map(|ledger| ledger.owner_id.clone());
     let snapshot_path = tokio::task::spawn_blocking(move || {
-        restore::rollback_to_snapshot_core(&data_dir, &params.snapshot_id)
+        restore::rollback_to_snapshot_core(&data_dir, &params.snapshot_id, owner_id.as_deref())
     })
     .await
     .map_err(|e| {

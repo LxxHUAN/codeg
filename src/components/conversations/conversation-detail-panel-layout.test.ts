@@ -499,11 +499,12 @@ describe("ConversationDetailPanel chat-mode send path", () => {
       finalize
     )
     expect(finalize).toBeGreaterThan(lifecycle)
-    expect(
-      source.match(
-        /lifecycleSend\(draft, selectedModeIdArg, \{\s*trackTodoGoal,/g
-      ) ?? []
-    ).toHaveLength(2)
+    expect(source).toMatch(
+      /await lifecycleSend\(draft, selectedModeIdArg, \{\s*trackTodoGoal,/
+    )
+    expect(source).toMatch(
+      /return lifecycleSend\(draft, selectedModeIdArg, \{\s*trackTodoGoal: getTrackingRequest\(persistedId\),/
+    )
   })
 
   it("gates the chat-draft composer on a live connection (no offline compose)", () => {

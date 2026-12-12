@@ -21,6 +21,7 @@ async fn delegation_columns_round_trip() {
     let active = conversation::ActiveModel {
         id: NotSet,
         folder_id: Set(folder_id),
+        group_room_id: Set(None),
         title: Set(Some("delegation child".to_string())),
         title_locked: Set(false),
         agent_type: Set(agent_type_str),

@@ -74,13 +74,9 @@ export class WebTransport implements Transport {
   private baseUrl: string
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private wsFailCount = 0
-  private readyPromise!: Promise<void>
-  private readyResolve!: () => void
+  private wsApplicationReady = false
+  private readonly readyWaiters = new Set<() => void>()
   // Tracks whether `__ready__` has ever arrived on this transport instance.
-  // The first arrival is the initial connect; subsequent arrivals are
-  // reconnects (after `onclose` reset the promise). Reconnect callbacks
-  // run only on subsequent arrivals so consumers can refresh state that
-  // may have desynced during the disconnect window.
   private hasReadiedOnce = false
   private reconnectCallbacks = new Set<() => void>()
   private readyCallbacks = new Set<() => void>()
@@ -123,16 +119,9 @@ export class WebTransport implements Transport {
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl
-    this.resetReady()
   }
 
-  private resetReady() {
-    this.readyPromise = new Promise<void>((resolve) => {
-      this.readyResolve = resolve
-    })
-  }
-
-  // Bounded wait on `readyPromise`. If `__ready__` does not arrive within
+  // Bounded wait for `__ready__`. If it does not arrive within
   // `READY_TIMEOUT_MS`, log a warning and fall through — degrades to the
   // pre-handshake behavior instead of hanging the UI forever.
   //
@@ -143,21 +132,31 @@ export class WebTransport implements Transport {
   // reconnect would still race the broadcaster's `receiver_count == 0`
   // guard. Awaiting this directly before such HTTP calls closes that gap.
   async waitForReady(): Promise<void> {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined
-    const timeoutPromise = new Promise<"timeout">((resolve) => {
-      timeoutId = setTimeout(() => resolve("timeout"), READY_TIMEOUT_MS)
+    if (this.wsApplicationReady || this.destroyed) return
+    return new Promise<void>((resolve) => {
+      let settled = false
+      const finish = (timedOut = false) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.readyWaiters.delete(finish)
+        if (timedOut) {
+          console.warn(
+            `[WebTransport] WS __ready__ frame did not arrive within ${READY_TIMEOUT_MS}ms; ` +
+              "proceeding without server-side subscribe confirmation (initial-connect race may reopen)."
+          )
+        }
+        resolve()
+      }
+      const timer = setTimeout(() => finish(true), READY_TIMEOUT_MS)
+      this.readyWaiters.add(finish)
     })
-    const result = await Promise.race([
-      this.readyPromise.then(() => "ready" as const),
-      timeoutPromise,
-    ])
-    if (timeoutId !== undefined) clearTimeout(timeoutId)
-    if (result === "timeout") {
-      console.warn(
-        `[WebTransport] WS __ready__ frame did not arrive within ${READY_TIMEOUT_MS}ms; ` +
-          "proceeding without server-side subscribe confirmation (initial-connect race may reopen)."
-      )
-    }
+  }
+
+  private releaseReadyWaiters(): void {
+    const waiters = Array.from(this.readyWaiters)
+    this.readyWaiters.clear()
+    for (const finish of waiters) finish()
   }
 
   async call<T>(
@@ -165,6 +164,11 @@ export class WebTransport implements Transport {
     args?: Record<string, unknown>,
     options?: CallOptions
   ): Promise<T> {
+    // Cancelled before it was sent: nothing is sent.
+    const cancel = options?.signal
+    if (cancel?.aborted) {
+      throw cancel.reason ?? new DOMException("Aborted", "AbortError")
+    }
     const token = getToken()
     const controller = new AbortController()
     // Per-call override beats the transport-wide default. Used for
@@ -177,6 +181,9 @@ export class WebTransport implements Transport {
       () => controller.abort(),
       effectiveTimeoutMs
     )
+    // The caller's cancel aborts the same request.
+    const onCancel = () => controller.abort()
+    cancel?.addEventListener("abort", onCancel, { once: true })
     let res: Response
     try {
       res = await fetch(`${this.baseUrl}/api/${command}`, {
@@ -190,11 +197,15 @@ export class WebTransport implements Transport {
       })
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
+        if (cancel?.aborted) {
+          throw cancel.reason ?? new DOMException("Aborted", "AbortError")
+        }
         throw new Error("Request timed out")
       }
       throw err
     } finally {
       window.clearTimeout(timeout)
+      cancel?.removeEventListener("abort", onCancel)
     }
     if (res.status === 401) {
       // Definitive auth failure. Surface the unified unauthorized dialog
@@ -429,7 +440,7 @@ export class WebTransport implements Transport {
   // surface that — probeHealth treats it as unauthorized rather than a silent
   // dead-end). Returns true once a socket has been created.
   private connectWs(): boolean {
-    if (!hasCodegCredentials()) return false
+    if (this.destroyed || !hasCodegCredentials()) return false
     // Empty when a proxy signed this browser in: the socket then carries only
     // the event protocol, and the proxy's assertion rides on the upgrade.
     const token = getToken()
@@ -440,9 +451,11 @@ export class WebTransport implements Transport {
     this.teardownWs()
 
     const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws/events"
-    this.ws = new WebSocket(wsUrl, buildCodegWebSocketProtocols(token))
+    const ws = new WebSocket(wsUrl, buildCodegWebSocketProtocols(token))
+    this.ws = ws
 
     this.ws.onopen = () => {
+      if (this.destroyed || this.ws !== ws) return
       this.wsOpen = true
       // NB: connection health is NOT flipped to "connected" here. `onopen`
       // only means the socket is physically up; the application-level
@@ -466,6 +479,7 @@ export class WebTransport implements Transport {
     }
 
     this.ws.onmessage = (msg) => {
+      if (this.destroyed || this.ws !== ws) return
       try {
         const parsed = JSON.parse(msg.data) as unknown
         // Attach-protocol frames carry a `type` discriminator; legacy
@@ -481,7 +495,7 @@ export class WebTransport implements Transport {
         }
         const event = parsed as WebEvent
         if (event.channel === WS_READY_CHANNEL) {
-          this.readyResolve()
+          this.wsApplicationReady = true
           // Application-level ready: the link is fully usable again. Reset the
           // backoff counter and clear the reconnect dialog. Reset happens here
           // (not in onopen) so a socket that opens then drops before `__ready__`
@@ -510,6 +524,9 @@ export class WebTransport implements Transport {
           } else {
             this.hasReadiedOnce = true
           }
+          if (!this.destroyed && this.ws === ws && this.wsApplicationReady) {
+            this.releaseReadyWaiters()
+          }
           return
         }
         const handlers = this.handlers.get(event.channel)
@@ -524,23 +541,22 @@ export class WebTransport implements Transport {
     }
 
     this.ws.onclose = () => {
+      if (this.destroyed || this.ws !== ws) return
       this.ws = null
       this.wsOpen = false
-      // New subscribers (and any concurrent subscribe() calls in flight)
-      // must wait for the next connection's `__ready__` before resolving.
-      this.resetReady()
+      this.wsApplicationReady = false
       // A close fired by destroy()/teardownWs() detaches handlers first, so
       // this runs only for genuine drops. Surface "reconnecting" immediately
       // (honest, instant) and let the backoff loop + health probe drive
       // recovery. We never log out here — only a definitive 401 from the
       // health probe can do that (see probeHealth).
-      if (this.destroyed) return
       this.setConnState("reconnecting")
       this.scheduleReconnect()
     }
 
     this.ws.onerror = () => {
-      this.ws?.close()
+      if (this.destroyed || this.ws !== ws) return
+      ws.close()
     }
 
     return true
@@ -632,20 +648,22 @@ export class WebTransport implements Transport {
   // Shared by connectWs (pre-rebuild), reconnectNow, markUnauthorized, and
   // destroy. Idempotent — a no-op when there's no live socket.
   private teardownWs() {
-    if (this.ws) {
-      this.ws.onopen = null
-      this.ws.onmessage = null
-      this.ws.onclose = null
-      this.ws.onerror = null
+    const old = this.ws
+    this.ws = null
+    this.wsOpen = false
+    this.wsApplicationReady = false
+    if (old) {
+      old.onopen = null
+      old.onmessage = null
+      old.onclose = null
+      old.onerror = null
       try {
-        this.ws.close()
+        old.close()
       } catch {
         // close() can throw on a socket in CONNECTING; the handlers are
         // already detached so the failure is inert.
       }
-      this.ws = null
     }
-    this.wsOpen = false
   }
 
   destroy() {
@@ -673,9 +691,6 @@ export class WebTransport implements Transport {
     this.connListeners.clear()
     this.eventStreamInstance?.destroy()
     this.eventStreamInstance = null
-    // Settle any in-flight `subscribe()` awaiters so their promises don't
-    // leak alongside the destroyed transport. Safe to call multiple times —
-    // resolving an already-settled Promise is a no-op.
-    this.readyResolve?.()
+    this.releaseReadyWaiters()
   }
 }

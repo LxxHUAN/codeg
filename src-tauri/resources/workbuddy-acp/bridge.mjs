@@ -1,11 +1,18 @@
 import * as path from "node:path"
 import * as os from "node:os"
 import { runAcpRelay, WorkBuddyStartupError } from "./relay.mjs"
-import { startWorkbuddyNative } from "./workbuddyNative.mjs"
+import {
+  startWorkbuddyNative,
+  WORKBUDDY_DESKTOP_REQUIRED,
+} from "./workbuddyNative.mjs"
 import { WorkbuddyHostConnection } from "./workbuddyHost.mjs"
 
 function startupError(error) {
   switch (error.code) {
+    case WORKBUDDY_DESKTOP_REQUIRED:
+      return new WorkBuddyStartupError(error.message, -32603, {
+        code: WORKBUDDY_DESKTOP_REQUIRED,
+      })
     case "E_DISCOVERY_MISSING":
     case "E_DISCOVERY_INCOMPLETE":
     case "E_HANDSHAKE_TIMEOUT":

@@ -25,7 +25,7 @@
  *    A modal dialog has no such stack: the second one simply buried the first.
  */
 
-import type { ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
 
 import {
@@ -33,6 +33,7 @@ import {
   DelegationIdentityName,
 } from "@/components/message/delegation-identity"
 import { LiveTranscriptView } from "@/components/message/live-transcript-view"
+import { MessageListView } from "@/components/message/message-list-view"
 import {
   Drawer,
   DrawerContent,
@@ -42,12 +43,17 @@ import {
 } from "@/components/ui/drawer"
 import type { DelegationIdentity } from "@/hooks/use-delegation-card-model"
 import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
+import { toErrorMessage } from "@/lib/app-error"
+import { snapshotImageRoot } from "@/lib/markdown-local-image"
+import type { DbConversationDetail } from "@/lib/types"
 
 interface Props {
   open: boolean
   onOpenChange: (open: boolean) => void
   childConversationId: number
   childConnectionId: string | null
+  /** Some surfaces authorize transcript reads by message rather than session. */
+  loadSnapshot?: () => Promise<DbConversationDetail | null>
   /** Who ran the task — titles the drawer; its agent drives the transcript. */
   identity: DelegationIdentity
   /**
@@ -67,6 +73,7 @@ export function SubAgentSessionDialog({
   onOpenChange,
   childConversationId,
   childConnectionId,
+  loadSnapshot,
   identity,
   kickoffTask,
   headerActions,
@@ -102,15 +109,71 @@ export function SubAgentSessionDialog({
               />
               {headerActions}
             </div>
-            <LiveTranscriptView
-              conversationId={childConversationId}
-              connectionId={childConnectionId}
-              agentType={identity.agentType}
-              kickoffText={kickoffTask}
-            />
+            {loadSnapshot ? (
+              <ScopedTranscript
+                load={loadSnapshot}
+                conversationId={childConversationId}
+              />
+            ) : (
+              <LiveTranscriptView
+                conversationId={childConversationId}
+                connectionId={childConnectionId}
+                agentType={identity.agentType}
+                kickoffText={kickoffTask}
+              />
+            )}
           </div>
         ) : null}
       </DrawerContent>
     </Drawer>
+  )
+}
+
+function ScopedTranscript({
+  load,
+  conversationId,
+}: {
+  load: NonNullable<Props["loadSnapshot"]>
+  conversationId: number
+}) {
+  const t = useTranslations()
+  const [result, setResult] = useState<{
+    detail: DbConversationDetail | null
+    error?: string
+  } | null>(null)
+  useEffect(() => {
+    let current = true
+    void load().then(
+      (detail) => {
+        if (current) setResult({ detail })
+      },
+      (cause) => {
+        if (current) setResult({ detail: null, error: toErrorMessage(cause) })
+      }
+    )
+    return () => {
+      current = false
+    }
+  }, [load])
+  if (result == null)
+    return (
+      <p role="status" className="p-4 text-sm">
+        {t("Folder.common.loading")}
+      </p>
+    )
+  if (result.detail == null)
+    return (
+      <p role="status" className="p-4 text-sm">
+        {result.error || t("GroupChat.sessionUnavailable")}
+      </p>
+    )
+  return (
+    <MessageListView
+      conversationId={conversationId}
+      snapshot={result.detail}
+      imageRoot={snapshotImageRoot(result.detail.summary)}
+      agentType={result.detail.summary.agent_type}
+      availableCommands={[]}
+    />
   )
 }

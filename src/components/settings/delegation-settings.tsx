@@ -102,6 +102,7 @@ export function DelegationSettingsSection() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [enabled, setEnabled] = useState(false)
+  const [followupEdit, setFollowupEdit] = useState<boolean | null>(null)
   const [depth, setDepth] = useState<number>(1)
   const [cacheMb, setCacheMb] = useState<number>(DEFAULT_CACHE_MB)
   const [agentDefaults, setAgentDefaults] = useState<
@@ -241,6 +242,7 @@ export function DelegationSettingsSection() {
   const save = useCallback(async () => {
     const payload: DelegationSettings = {
       enabled,
+      ...(followupEdit === null ? {} : { followupToolsEnabled: followupEdit }),
       depth_limit: clamp(depth, DEPTH_MIN, DEPTH_MAX),
       completed_cache_max_mb: clampCacheMb(cacheMb),
       agent_defaults: agentDefaults,
@@ -249,6 +251,7 @@ export function DelegationSettingsSection() {
     const gen = remoteGenRef.current
     try {
       const applied = await setDelegationSettings(payload)
+      setFollowupEdit((current) => (current === followupEdit ? null : current))
       // A broadcast that landed while the save was out owns the switch and the
       // saved record from here: a generation cannot tell an older write (the
       // status-bar popover's, committed just before this one) from a newer one,
@@ -273,11 +276,13 @@ export function DelegationSettingsSection() {
     } finally {
       setSaving(false)
     }
-  }, [enabled, depth, cacheMb, agentDefaults, t])
+  }, [enabled, depth, cacheMb, agentDefaults, followupEdit, t])
 
   const generalDirty =
     persisted !== null &&
     (enabled !== persisted.enabled ||
+      (followupEdit !== null &&
+        followupEdit !== persisted.followupToolsEnabled) ||
       clamp(depth, DEPTH_MIN, DEPTH_MAX) !== persisted.depth_limit ||
       clampCacheMb(cacheMb) !== persisted.completed_cache_max_mb)
   const defaultsDirty =
@@ -345,6 +350,26 @@ export function DelegationSettingsSection() {
                   })}
                 </span>
               </p>
+            )}
+            {typeof persisted?.followupToolsEnabled === "boolean" && (
+              <SettingRow
+                icon={Bubbles}
+                title={t("followupTools")}
+                description={t("followupToolsHint")}
+                htmlFor="delegation-followups"
+                control={
+                  <Switch
+                    id="delegation-followups"
+                    checked={followupEdit ?? persisted.followupToolsEnabled}
+                    onCheckedChange={(value) =>
+                      setFollowupEdit(
+                        value === persisted.followupToolsEnabled ? null : value
+                      )
+                    }
+                    disabled={loading || !enabled}
+                  />
+                }
+              />
             )}
             <SettingRow
               icon={Gauge}

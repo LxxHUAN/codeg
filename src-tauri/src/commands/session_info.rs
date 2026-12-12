@@ -92,6 +92,9 @@ impl DbSessionInfoLookup {
 impl SessionInfoAccess for DbSessionInfoLookup {
     async fn resolve(&self, session_id: i32, max_messages: u32) -> SessionInfo {
         let conn = &self.db.conn;
+        if crate::group_chat::timeline::session_read_blocked(conn, session_id).await.unwrap_or(true) {
+            return SessionInfo::not_found(session_id);
+        }
         // get_by_id is the authoritative existence + metadata source (cheap PK
         // lookup, already filters soft-deleted). Resolve it FIRST so a missing
         // session is cleanly "not found" rather than conflated with a parse error.
@@ -171,6 +174,9 @@ impl SessionInfoAccess for DbSessionInfoLookup {
                         .to_string(),
                 );
             }
+        }
+        if crate::group_chat::timeline::session_read_blocked(conn, session_id).await.unwrap_or(true) {
+            return SessionInfo::not_found(session_id);
         }
         info
     }
@@ -443,6 +449,8 @@ mod tests {
 
     fn turn(role: TurnRole, blocks: Vec<ContentBlock>) -> MessageTurn {
         MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: "t".into(),
             role,
             blocks,

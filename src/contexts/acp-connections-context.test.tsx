@@ -33,6 +33,8 @@ import { subscribe } from "@/lib/platform"
 import { saveConfigPreference } from "@/lib/selector-prefs-storage"
 import { inferLiveToolName } from "@/lib/tool-call-normalization"
 import type { AttachHandlers } from "@/lib/transport/types"
+import { acpRespondPermission } from "@/lib/api"
+import { PermissionAnswerRefusedError } from "@/lib/extensions/acp-compat"
 import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
@@ -72,7 +74,7 @@ const h = vi.hoisted(() => {
     acpGetSessionSnapshot: vi.fn(),
     acpTouchConnection: vi.fn(),
     acpCancel: vi.fn(),
-    acpPrompt: vi.fn(),
+    acpPromptOutcome: vi.fn(),
     acpSetConfigOption: vi.fn(),
     buildDelegationSeedEnvelopes: vi.fn(() => []),
     denormalizeSnapshot: vi.fn(),
@@ -162,7 +164,7 @@ vi.mock("@/lib/api", () => ({
   acpConnect: h.acpConnect,
   acpDisconnect: h.acpDisconnect,
   acpGetSessionSnapshot: h.acpGetSessionSnapshot,
-  acpPrompt: h.acpPrompt,
+  acpPromptOutcome: h.acpPromptOutcome,
   acpSetMode: vi.fn(),
   acpSetConfigOption: h.acpSetConfigOption,
   acpCancel: h.acpCancel,
@@ -259,7 +261,7 @@ beforeEach(() => {
   h.acpTouchConnection.mockResolvedValue(true)
   h.acpCancel.mockReset()
   h.acpCancel.mockResolvedValue(undefined)
-  h.acpPrompt.mockReset()
+  h.acpPromptOutcome.mockReset().mockResolvedValue({ kind: "admitted" })
   h.acpSetConfigOption.mockReset()
   h.tCalls.length = 0
   h.toastWarning.mockClear()
@@ -1939,15 +1941,46 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
         })
       ).toBe(true)
     })
-    expect(h.acpPrompt).toHaveBeenCalledWith(
+    expect(h.acpPromptOutcome).toHaveBeenCalledWith(
       "spawned-conn",
       [...blocks],
-      3,
-      42,
-      "group-turn",
-      null,
-      null,
-      { internalContext }
+      {
+        folderId: 3,
+        conversationId: 42,
+        clientMessageId: "group-turn",
+        rewind: null,
+        promptHandle: null,
+        trackTodoGoal: null,
+        internalContext,
+      }
+    )
+  })
+
+  it("sends the held handle once and keeps the draft's TODO opt-out", async () => {
+    await connectOwner()
+    const onDispatch = vi.fn()
+    await act(async () => {
+      expect(
+        await h.actions!.sendPrompt(TAB, [{ type: "text", text: "display" }], {
+          conversationId: 42,
+          clientMessageId: "held-turn",
+          trackTodoGoal: false,
+          promptHandle: "ph-1",
+          onDispatch,
+        })
+      ).toBe(true)
+    })
+    expect(onDispatch).toHaveBeenCalledTimes(1)
+    expect(h.acpPromptOutcome).toHaveBeenCalledTimes(1)
+    expect(h.acpPromptOutcome).toHaveBeenCalledWith(
+      "spawned-conn",
+      [],
+      expect.objectContaining({
+        conversationId: 42,
+        clientMessageId: "held-turn",
+        promptHandle: "ph-1",
+        trackTodoGoal: false,
+      })
     )
   })
 
@@ -1980,7 +2013,7 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
           expectedConnectionId: "spawned-conn",
         })
       })
-      expect(h.acpPrompt).not.toHaveBeenCalled()
+      expect(h.acpPromptOutcome).not.toHaveBeenCalled()
       if (failure === "replaced") {
         h.acpConnect.mockResolvedValue("respawned-conn")
         await act(async () => {
@@ -2016,7 +2049,7 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
         await configWrite
         await expect(result).resolves.toBe(false)
       })
-      expect(h.acpPrompt).not.toHaveBeenCalled()
+      expect(h.acpPromptOutcome).not.toHaveBeenCalled()
     }
   )
 
@@ -2396,6 +2429,54 @@ describe("AcpConnectionsProvider disconnect teardown confirmation", () => {
     // Nothing is left running, so there is nothing to warn about.
     expect(confirmed).toBe(true)
     expect(h.store!.getConnection(TAB)).toBeUndefined()
+  })
+
+  it("respects a backend busy refusal at the feature reconnect boundary and resumes the same conversation once idle", async () => {
+    await connectOwner()
+    const handlers = latestAttachHandlers()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "session_started",
+      session_id: "sess-1",
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
+    })
+    h.acpConnect.mockClear()
+    await act(async () => {
+      expect(await h.actions!.reapplyConfig(TAB, true)).toBe(false)
+    })
+    expect(h.acpDisconnect).not.toHaveBeenCalled()
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "connected",
+    })
+    h.acpDisconnect.mockResolvedValueOnce(false)
+    await act(async () => {
+      expect(await h.actions!.reapplyConfig(TAB, true)).toBe(false)
+    })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("spawned-conn")
+    expect(h.acpConnect).not.toHaveBeenCalled()
+    h.acpDisconnect.mockResolvedValueOnce(true)
+    h.acpConnect.mockResolvedValueOnce("new-conn")
+    await act(async () => {
+      expect(await h.actions!.reapplyConfig(TAB, true)).toBe(true)
+    })
+    expect(h.acpConnect).toHaveBeenCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "sess-1",
+      undefined,
+      {},
+      42
+    )
   })
 
   it("reports an unconfirmed teardown, and reapplyConfig stops claiming success", async () => {
@@ -4579,6 +4660,148 @@ describe("out-of-turn wire guard + background activity", () => {
       vi.stubGlobal("requestAnimationFrame", originalRaf)
       vi.stubGlobal("cancelAnimationFrame", originalCancelRaf)
       resetConversationRuntimeStore()
+    }
+  })
+
+  // A hidden page (minimised or tray-hidden window, background tab) runs no
+  // frames, so a stopped turn's closing report can still be waiting for one
+  // when a queued follow-up starts the next turn. It is the stopped turn's.
+  it("settles a stopped turn's card with a report no frame flushed before the next prompt", async () => {
+    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
+      await import("@/stores/conversation-runtime-store")
+    const originalRaf = globalThis.requestAnimationFrame
+    const originalCancelRaf = globalThis.cancelAnimationFrame
+    // No frame ever runs: the page is hidden.
+    vi.stubGlobal("requestAnimationFrame", () => 1)
+    vi.stubGlobal("cancelAnimationFrame", () => {})
+    try {
+      resetConversationRuntimeStore()
+      const runtime = useConversationRuntimeStore.getState().actions
+      runtime.setExternalId(-9, "sess-1")
+      const handlers = await mountOwnerConnection()
+      let seq = 0
+      const prompting = () =>
+        emitAcpEvent(handlers, {
+          seq: ++seq,
+          connection_id: "spawned-conn",
+          type: "status_changed",
+          status: "prompting",
+        })
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "session_started",
+        session_id: "sess-1",
+      })
+      prompting()
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "tool_call",
+        tool_call_id: "toolu_hidden",
+        title: "sleep 30",
+        kind: "execute",
+        status: "pending",
+        content: null,
+        raw_input: JSON.stringify({ command: "sleep 30" }),
+        raw_output: null,
+      })
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "turn_complete",
+        session_id: "sess-1",
+        stop_reason: "cancelled",
+      })
+      runtime.setLiveMessage(-9, h.store!.getConnection(TAB)!.liveMessage, true)
+      runtime.completeTurn(-9)
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "tool_call_update",
+        tool_call_id: "toolu_hidden",
+        title: null,
+        status: "failed",
+        content: "The user doesn't want to proceed with this tool use.",
+        raw_input: null,
+        raw_output: null,
+      })
+      prompting()
+
+      const promoted = (
+        useConversationRuntimeStore.getState().byConversationId.get(-9)
+          ?.localTurns ?? []
+      )
+        .flatMap((turn) => turn.blocks)
+        .filter(
+          (b) =>
+            (b.type === "tool_use" || b.type === "tool_result") &&
+            b.tool_use_id === "toolu_hidden"
+        )
+      expect(promoted).toMatchObject([
+        { type: "tool_use", status: "failed" },
+        { type: "tool_result", is_error: true },
+      ])
+      expect(h.store!.getConnection(TAB)!.liveMessage?.content).toEqual([])
+    } finally {
+      vi.stubGlobal("requestAnimationFrame", originalRaf)
+      vi.stubGlobal("cancelAnimationFrame", originalCancelRaf)
+      resetConversationRuntimeStore()
+    }
+  })
+
+  it("lands tool-call updates on a hidden page that runs no frames", async () => {
+    const originalRaf = globalThis.requestAnimationFrame
+    const originalCancelRaf = globalThis.cancelAnimationFrame
+    vi.stubGlobal("requestAnimationFrame", () => 1)
+    vi.stubGlobal("cancelAnimationFrame", () => {})
+    try {
+      const handlers = await mountOwnerConnection()
+      emitAcpEvent(handlers, {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "status_changed",
+        status: "prompting",
+      })
+      emitAcpEvent(handlers, {
+        seq: 2,
+        connection_id: "spawned-conn",
+        type: "tool_call",
+        tool_call_id: "toolu_bg",
+        title: "build",
+        kind: "execute",
+        status: "pending",
+        content: null,
+        raw_input: JSON.stringify({ command: "build" }),
+        raw_output: null,
+      })
+      emitAcpEvent(handlers, {
+        seq: 3,
+        connection_id: "spawned-conn",
+        type: "tool_call_update",
+        tool_call_id: "toolu_bg",
+        title: null,
+        status: "in_progress",
+        content: null,
+        raw_input: null,
+        raw_output: "compiling\n",
+      })
+      const statusOf = () => {
+        const block = h
+          .store!.getConnection(TAB)!
+          .liveMessage?.content.find(
+            (b) => b.type === "tool_call" && b.info.tool_call_id === "toolu_bg"
+          )
+        return block?.type === "tool_call" ? block.info.status : null
+      }
+      expect(statusOf()).toBe("pending")
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400))
+      })
+      expect(statusOf()).toBe("in_progress")
+    } finally {
+      vi.stubGlobal("requestAnimationFrame", originalRaf)
+      vi.stubGlobal("cancelAnimationFrame", originalCancelRaf)
     }
   })
 })
@@ -8869,6 +9092,72 @@ describe("AcpConnectionsProvider retry banner (turn_retrying)", () => {
 
     expect(h.store!.getConnection(TAB)?.claudeApiRetry?.attempt).toBe(1)
   })
+
+  // Antigravity tells a transient executor failure as an ordinary reply chunk
+  // before codeg asks it to continue: the retry cuts those words out of the
+  // reply, so the continued run's reply does not follow them.
+  it("cuts the account a retried failure streamed as reply text", async () => {
+    const handlers = await connectOwner()
+    const account =
+      "Agent execution error: NOT_FOUND (code 404): Requested entity was not found."
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: `Working on it.${account}`,
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "turn_retrying",
+      message: account,
+      error_status: 404,
+      attempt: 1,
+      max_retries: 3,
+      retry_delay_ms: 2000,
+      echoed_in_reply: true,
+    })
+
+    const conn = h.store!.getConnection(TAB)!
+    // What is left ends a paragraph: the continued reply streams on into this
+    // block and must not run into it (nor onto a closing code fence).
+    expect(conn.liveMessage!.content).toEqual([
+      { type: "text", text: "Working on it.\n\n" },
+    ])
+    expect(conn.claudeApiRetry?.error).toBe(account)
+  })
+
+  it("leaves reply text alone for a retry that did not stream it", async () => {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "Set the banner to: stream disconnected",
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "turn_retrying",
+      message: "stream disconnected",
+    })
+
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "text", text: "Set the banner to: stream disconnected" },
+    ])
+  })
 })
 
 // The idle sweep reclaims any connection that is neither the single `activeKey`
@@ -9518,6 +9807,33 @@ describe("connect failures land on the surface that asked", () => {
     expect(h.store!.getConnection(TAB)?.connectionId).toBe("spawned-conn")
     // The toast that reported it no longer says what is true.
     expect(h.toastDismiss).toHaveBeenCalledWith(`acp-connect:${TAB}`)
+  })
+
+  it("retains the WorkBuddy desktop-required code for the composer recovery banner", async () => {
+    h.acpGetAgentStatus.mockResolvedValue({
+      agent_type: "workbuddy",
+      enabled: true,
+      available: true,
+      installed_version: "5.11.3",
+      host_tools_agent_mode: false,
+      is_acp_adapter: false,
+    })
+    const error = {
+      code: "workbuddy_desktop_required",
+      message: "raw startup error",
+    }
+    h.acpConnect.mockRejectedValueOnce(error)
+    await mountProvider()
+    await act(async () => {
+      await expect(
+        h.actions!.connect(TAB, "workbuddy", "/tmp/x")
+      ).rejects.toEqual(error)
+    })
+    expect(h.store!.getConnectError(TAB)).toMatchObject({
+      agentType: "workbuddy",
+      code: "workbuddy_desktop_required",
+      title: "desktopRequired",
+    })
   })
 
   it("retries from the toast only while that failure is still the latest", async () => {
@@ -11106,5 +11422,85 @@ describe("modeOptionsPointedAt (#1309)", () => {
     expect(next[1]).toBe(options[1])
     expect(modeOptionsPointedAt(options, "default")).toBe(options)
     expect(modeOptionsPointedAt(options, "plan")).toBe(options)
+  })
+})
+
+describe("AcpConnectionsProvider permission answer settlement", () => {
+  async function connectWithPermission() {
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    emitAcpEvent(latestAttachHandlers(), {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-1",
+      tool_call: {},
+      options: [],
+    })
+    expect(h.store!.getConnection(TAB)?.pendingPermission?.request_id).toBe(
+      "req-1"
+    )
+  }
+
+  it("clears the card once the answer took effect", async () => {
+    await connectWithPermission()
+    vi.mocked(acpRespondPermission).mockResolvedValueOnce(undefined)
+    await act(async () => {
+      await h.actions!.respondPermission(TAB, "req-1", "allow-once")
+    })
+    expect(vi.mocked(acpRespondPermission)).toHaveBeenLastCalledWith(
+      "spawned-conn",
+      "req-1",
+      "allow-once"
+    )
+    expect(h.store!.getConnection(TAB)?.pendingPermission).toBeNull()
+    expect(h.toastWarning).not.toHaveBeenCalled()
+  })
+
+  it("keeps the card and says why when the answer was refused", async () => {
+    await connectWithPermission()
+    vi.mocked(acpRespondPermission).mockRejectedValueOnce(
+      new PermissionAnswerRefusedError("an extension is still deciding")
+    )
+    const error = vi.spyOn(console, "error").mockImplementation(() => {})
+    let thrown: unknown
+    await act(async () => {
+      try {
+        await h.actions!.respondPermission(TAB, "req-1", "allow-once")
+      } catch (e) {
+        thrown = e
+      }
+    })
+    error.mockRestore()
+    expect(thrown).toBeInstanceOf(PermissionAnswerRefusedError)
+    expect(h.store!.getConnection(TAB)?.pendingPermission?.request_id).toBe(
+      "req-1"
+    )
+    expect(h.toastWarning).toHaveBeenCalledWith(
+      "permission.answerRefused",
+      expect.objectContaining({
+        description: "an extension is still deciding",
+      })
+    )
+  })
+
+  it("keeps the card on any other failure, as before", async () => {
+    await connectWithPermission()
+    vi.mocked(acpRespondPermission).mockRejectedValueOnce(
+      "connection not found: spawned-conn"
+    )
+    const error = vi.spyOn(console, "error").mockImplementation(() => {})
+    await act(async () => {
+      await h
+        .actions!.respondPermission(TAB, "req-1", "allow-once")
+        .catch(() => {})
+    })
+    error.mockRestore()
+    expect(h.store!.getConnection(TAB)?.pendingPermission?.request_id).toBe(
+      "req-1"
+    )
+    expect(h.toastWarning).not.toHaveBeenCalled()
   })
 })

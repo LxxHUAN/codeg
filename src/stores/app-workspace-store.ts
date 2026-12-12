@@ -102,6 +102,7 @@ export interface AppWorkspaceStoreState {
   ) => void
   applyConversationUpsert: (summary: DbConversationSummary) => void
   applyConversationRemove: (id: number) => void
+  hideConversationFromSidebar: (id: number) => void
   getBranch: (folderId: number) => string | null | undefined
   setBranch: (folderId: number, branch: string | null) => void
   /** Equality-guarded merge of one folder's polled HEAD into branches/gitHeads. */
@@ -196,9 +197,10 @@ const DELETED_TOMBSTONE_CAP = 512
 
 // Tombstones for soft-deleted ids: a stale/out-of-order `upsert` that lands
 // after a `deleted` (e.g. a concurrent rename racing a delete from another
-// client) must not resurrect the row. Ids are DB autoincrement and never
-// reused, so the tombstone is permanent; the set is FIFO-bounded.
-const deletedIds = new Set<number>()
+// client) must not resurrect the row. A snapshot requested after the deletion
+// can confirm an explicit import restore and clear its tombstone.
+const deletedIds = new Map<number, number>()
+let conversationDeleteVersion = 0
 
 /**
  * Has this client seen `id` deleted? `reopen_last_closed_tab` asks before it
@@ -400,10 +402,19 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     },
 
     refreshConversations: async () => {
+      const requestedAfterDelete = conversationDeleteVersion
       set({ conversationsLoading: true })
       try {
         const list = await listAllConversations()
-        set({ ...withConversations(list), conversationsError: null })
+        const visible = list.filter((summary) => {
+          if (summary.sidebar_hidden) return false
+          const deletedAtVersion = deletedIds.get(summary.id)
+          if (deletedAtVersion === undefined) return true
+          if (deletedAtVersion > requestedAfterDelete) return false
+          deletedIds.delete(summary.id)
+          return true
+        })
+        set({ ...withConversations(visible), conversationsError: null })
       } catch (err) {
         set({ conversationsError: toErrorMessage(err) })
       } finally {
@@ -458,6 +469,10 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     // New rows prepend (most-recent-first); existing rows replace in place to
     // keep their position.
     applyConversationUpsert: (summary) => {
+      if (summary.sidebar_hidden) {
+        get().hideConversationFromSidebar(summary.id)
+        return
+      }
       if (summary.parent_id != null) return
       // The personal agent's own sessions live on its page, never in the
       // sidebar (the backend's list leaves them out too).
@@ -485,12 +500,18 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       // restoring a conversation that was closed BEFORE it was deleted — the
       // close-time opt-out only sees tabs that are still open.
       forgetClosedConversation(id)
-      deletedIds.add(id)
+      deletedIds.set(id, ++conversationDeleteVersion)
       if (deletedIds.size > DELETED_TOMBSTONE_CAP) {
-        // FIFO eviction — Set preserves insertion order.
-        const oldest = deletedIds.values().next().value
+        // FIFO eviction — Map preserves insertion order.
+        const oldest = deletedIds.keys().next().value
         if (oldest !== undefined) deletedIds.delete(oldest)
       }
+      get().hideConversationFromSidebar(id)
+    },
+
+    // Room ownership only changes sidebar visibility. Viewer tabs and later
+    // upserts after an explicit import restore can still use the same row id.
+    hideConversationFromSidebar: (id) => {
       const prev = get().conversations
       const idx = prev.findIndex((c) => c.id === id)
       if (idx < 0) return

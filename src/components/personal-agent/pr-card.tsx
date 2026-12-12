@@ -45,10 +45,10 @@ import { cn } from "@/lib/utils"
 
 import type { MessageItem } from "./message-items"
 import { MessageRow } from "./message-row"
+import { CardActions } from "./ignored-actions"
 import {
   CardMessage,
   SHEET_TITLE,
-  SheetActions,
   SheetNote,
   SheetPart,
   str,
@@ -414,6 +414,7 @@ export function PrCard({ item }: { item: NoticeItem }) {
       }}
     >
       <CardMessage
+        tone="indigo"
         data-pa-pr={event}
         data-pa-pr-state={state}
         // Moved on since: a step back, the newer card the one to read.
@@ -534,7 +535,7 @@ export function PrCard({ item }: { item: NoticeItem }) {
         {/* Who is fixing it, or that nobody could. */}
         {fix ? <FixLine fix={fix} /> : null}
         {url || (current && !readOnly && !settles(event)) ? (
-          <SheetActions>
+          <CardActions rowId={row.id} waiting={current}>
             {asksFix && !readOnly ? (
               <Button
                 size="sm"
@@ -595,7 +596,7 @@ export function PrCard({ item }: { item: NoticeItem }) {
                 ) : null}
               </>
             ) : null}
-          </SheetActions>
+          </CardActions>
         ) : null}
         {failed ? (
           <SheetNote>

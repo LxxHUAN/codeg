@@ -14,7 +14,13 @@ import { COLLAB_AGENT_TOOL_NAME } from "@/lib/collab-tool"
  * path (where `inferLiveToolName` has already collapsed to the canonical
  * name); the suffix regexes cover the historical path (raw tool name).
  */
-const DELEGATE_TO_AGENT_SUFFIX_RE = /[^a-z0-9]delegate_to_agent$/
+const DELEGATION_LAUNCH_NAME =
+  /(?:^|[^a-z0-9])(delegate_to_agent|continue_delegation|retry_delegation)$/i
+
+/** Each of these broker calls creates a new task ID, including a retry. */
+export function delegationLaunchToolName(raw: string): string | null {
+  return raw.trim().match(DELEGATION_LAUNCH_NAME)?.[1].toLowerCase() ?? null
+}
 const GET_DELEGATION_STATUS_SUFFIX_RE = /[^a-z0-9]get_delegation_status$/
 const CANCEL_DELEGATION_SUFFIX_RE = /[^a-z0-9]cancel_delegation$/
 const CREATE_GOAL_SUFFIX_RE = /[^a-z0-9]create_goal$/
@@ -42,9 +48,10 @@ const CODEG_MCP_WORKBENCH_NAMES: ReadonlySet<string> = new Set([
   "create_automation",
   "create_work_task",
   "resume_delegation",
+  "steer_delegation",
 ])
 const CODEG_MCP_WORKBENCH_SUFFIX_RE =
-  /[^a-z0-9](?:get_session_info|task_progress|task_complete|create_automation|create_work_task|resume_delegation)$/
+  /[^a-z0-9](?:get_session_info|task_progress|task_complete|create_automation|create_work_task|resume_delegation|steer_delegation)$/
 
 export function isAgentLikeToolName(toolName: string): boolean {
   const name = toolName.toLowerCase().trim()
@@ -53,7 +60,6 @@ export function isAgentLikeToolName(toolName: string): boolean {
   // compact card, like the other agent-like tools.
   if (name === COLLAB_AGENT_TOOL_NAME) return true
   if (
-    name === "delegate_to_agent" ||
     name === "get_delegation_status" ||
     name === "cancel_delegation" ||
     name === "create_goal" ||
@@ -82,7 +88,7 @@ export function isAgentLikeToolName(toolName: string): boolean {
     name === "check_user_feedback"
   )
     return true
-  if (DELEGATE_TO_AGENT_SUFFIX_RE.test(name)) return true
+  if (delegationLaunchToolName(name)) return true
   if (GET_DELEGATION_STATUS_SUFFIX_RE.test(name)) return true
   if (CANCEL_DELEGATION_SUFFIX_RE.test(name)) return true
   if (CREATE_GOAL_SUFFIX_RE.test(name)) return true

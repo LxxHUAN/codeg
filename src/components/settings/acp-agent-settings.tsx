@@ -39,7 +39,7 @@ import {
   Wrench,
 } from "lucide-react"
 import { parse as parseTomlDocument } from "smol-toml"
-import { isDesktop, openUrl } from "@/lib/platform"
+import { isDesktop, openUrl, subscribe } from "@/lib/platform"
 import { getActiveRemoteConnectionId } from "@/lib/transport"
 import { toast } from "sonner"
 import {
@@ -54,7 +54,6 @@ import {
   AgentPanelGroup,
   AgentPanelSaveBar,
 } from "@/components/settings/agent-panel-layout"
-import { SettingNote } from "@/components/shared/setting-card"
 import { CustomAgentMcpToggle } from "@/components/settings/custom-agent-mcp-toggle"
 import { CustomAgentSkillsToggle } from "@/components/settings/custom-agent-skills-toggle"
 import {
@@ -202,7 +201,9 @@ import {
   type OpenCodeProviderBlock,
 } from "@/lib/opencode-connect"
 import { parseJsoncObject, patchJsoncText } from "@/lib/jsonc-edit"
-import { toErrorMessage } from "@/lib/app-error"
+import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
+import { WORKBUDDY_DESKTOP_REQUIRED } from "@/lib/acp-error-presentation"
+import { WorkBuddyDesktopRequiredBanner } from "@/components/chat/workbuddy-desktop-required-banner"
 import { getInstallErrorHintKey } from "@/lib/agent-install-error"
 import { useAgentInstallStream } from "@/hooks/use-agent-install-stream"
 import { useProviderModels } from "@/hooks/use-provider-models"
@@ -246,10 +247,12 @@ import { MiniMaxCodeConfigPanel } from "./minimax-code-config-panel"
 import { KimiCodeConfigPanel } from "./kimi-code-config-panel"
 import { PiConfigPanel } from "./pi-config-panel"
 import { QoderConfigPanel } from "./qoder-config-panel"
+import { WorkBuddyConfigPanel } from "./workbuddy-config-panel"
 
 interface AgentCheckState {
   result?: PreflightResult
   error?: string
+  errorCode?: string
 }
 
 const CLAUDE_AUTH_MODES = [
@@ -398,6 +401,11 @@ interface AgentDraft {
   hermesHome: string
   hermesSetupCommand: string
   hermesModelCommand: string
+}
+
+interface RefreshAgentsOptions {
+  background?: boolean
+  reseed?: { agentType: AgentType; onlyIfStill?: AgentDraft }
 }
 
 type RunningActionKind =
@@ -687,6 +695,15 @@ function patchEnvText(
     kept.push(...tail)
   }
   return kept.join("\n")
+}
+
+const WORKBUDDY_NO_AUTO_LAUNCH_ENV = "CODEG_WORKBUDDY_NO_AUTO_LAUNCH"
+
+function rebaseWorkBuddyEnvDraft(draft: AgentDraft, value: string | undefined) {
+  const envText = patchEnvText(draft.envText, {
+    [WORKBUDDY_NO_AUTO_LAUNCH_ENV]: value,
+  })
+  return envText === draft.envText ? draft : { ...draft, envText }
 }
 
 /**
@@ -5171,6 +5188,20 @@ export function getAgentChecks(
   const remoteChecks: UiCheckItem[] = (current?.result?.checks ?? []).map(
     (check) => ({
       ...check,
+      ...(check.check_id === "workbuddy_ipc"
+        ? {
+            label: acpText("workbuddy.ipcLabel", check.label),
+            message:
+              check.status === "fail"
+                ? check.message
+                : acpText(
+                    check.status === "pass"
+                      ? "workbuddy.ipcReady"
+                      : "workbuddy.ipcUnavailable",
+                    check.message
+                  ),
+          }
+        : {}),
       fixes: [...check.fixes],
     })
   )
@@ -5316,6 +5347,8 @@ export function AcpAgentSettings() {
   acpTranslator = (key, values) => rawTranslator(key, values)
   const searchParams = useSearchParams()
   const [agents, setAgents] = useState<AcpAgentInfo[]>([])
+  const agentsRequestId = useRef(0)
+  const appliedAgentsRequestId = useRef(0)
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [addCustomOpen, setAddCustomOpen] = useState(false)
   // Registry id of the custom agent being edited; non-null renders the edit
@@ -5329,6 +5362,7 @@ export function AcpAgentSettings() {
   const [checkState, setCheckState] = useState<
     Partial<Record<AgentType, AgentCheckState>>
   >({})
+  const workBuddyPreflightRequest = useRef(0)
   const [checking, setChecking] = useState<Partial<Record<AgentType, boolean>>>(
     {}
   )
@@ -5492,21 +5526,35 @@ export function AcpAgentSettings() {
     [searchParams]
   )
 
-  const refreshAgents = useCallback(async () => {
-    setLoadingAgents(true)
-    setLoadingError(null)
+  const refreshAgents = useCallback(async (options?: RefreshAgentsOptions) => {
+    const { background = false, reseed } = options ?? {}
+    const requestId = ++agentsRequestId.current
+    if (!background) {
+      setLoadingAgents(true)
+      setLoadingError(null)
+    }
     try {
       const [next, providers] = await Promise.all([
         acpListAgents(),
-        listModelProviders().catch(() => [] as ModelProviderInfo[]),
+        background
+          ? undefined
+          : listModelProviders().catch(() => [] as ModelProviderInfo[]),
       ])
+      if (providers) setModelProviders(providers)
+      if (requestId <= appliedAgentsRequestId.current) return
+      appliedAgentsRequestId.current = requestId
       setAgents(next)
       publishAgentDisplay(next)
-      setModelProviders(providers)
+      setLoadingError(null)
       setDrafts((prev) => {
         const updated = { ...prev }
         for (const agent of next) {
-          if (!updated[agent.agent_type]) {
+          const existing = updated[agent.agent_type]
+          if (
+            !existing ||
+            (reseed?.agentType === agent.agent_type &&
+              (!reseed.onlyIfStill || existing === reseed.onlyIfStill))
+          ) {
             updated[agent.agent_type] = buildAgentDraft(agent)
             continue
           }
@@ -5517,9 +5565,13 @@ export function AcpAgentSettings() {
           // values would restore them over whatever another window (or
           // another surface here) just saved. Rebase only those keys; every
           // other key, and every unsaved edit to them, is untouched.
-          const existing = updated[agent.agent_type]
-          if (agent.agent_type === "deepseek" && existing) {
+          if (agent.agent_type === "deepseek") {
             updated[agent.agent_type] = rebaseDeepSeekDraft(existing, agent)
+          } else if (agent.agent_type === "workbuddy") {
+            updated.workbuddy = rebaseWorkBuddyEnvDraft(
+              existing,
+              agent.env[WORKBUDDY_NO_AUTO_LAUNCH_ENV]
+            )
           }
           const current = updated[agent.agent_type]
           if (current) {
@@ -5542,15 +5594,22 @@ export function AcpAgentSettings() {
         return updated
       })
     } catch (err) {
-      const message = toErrorMessage(err)
-      setLoadingError(message)
+      if (!background && requestId > appliedAgentsRequestId.current) {
+        setLoadingError(toErrorMessage(err))
+      } else if (background) {
+        console.error("[Settings] refresh agents failed:", err)
+      }
     } finally {
-      setLoadingAgents(false)
+      if (!background) setLoadingAgents(false)
     }
   }, [])
 
   const runPreflight = useCallback(
     async (agentType: AgentType, forceRefresh?: boolean) => {
+      const request =
+        agentType === "workbuddy" ? ++workBuddyPreflightRequest.current : null
+      const isCurrent = () =>
+        request === null || request === workBuddyPreflightRequest.current
       setChecking((prev) => ({ ...prev, [agentType]: true }))
       try {
         const [resultState, versionState, statusState] =
@@ -5559,6 +5618,7 @@ export function AcpAgentSettings() {
             acpDetectAgentLocalVersion(agentType),
             acpGetAgentStatus(agentType),
           ])
+        if (!isCurrent()) return
 
         if (versionState.status === "fulfilled") {
           setAgents((prev) => {
@@ -5599,20 +5659,21 @@ export function AcpAgentSettings() {
             [agentType]: { result: resultState.value },
           }))
         } else {
-          const message =
-            resultState.reason instanceof Error
-              ? resultState.reason.message
-              : String(resultState.reason)
           setCheckState((prev) => ({
             ...prev,
-            [agentType]: { error: message },
+            [agentType]: {
+              error: toErrorMessage(resultState.reason),
+              errorCode: extractAppCommandError(resultState.reason)?.code,
+            },
           }))
         }
       } catch (err) {
         const message = toErrorMessage(err)
         setCheckState((prev) => ({ ...prev, [agentType]: { error: message } }))
       } finally {
-        setChecking((prev) => ({ ...prev, [agentType]: false }))
+        if (isCurrent()) {
+          setChecking((prev) => ({ ...prev, [agentType]: false }))
+        }
       }
     },
     []
@@ -5660,10 +5721,29 @@ export function AcpAgentSettings() {
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- initial agent list fetch
-    refreshAgents().catch((err) => {
-      console.error("[Settings] refresh agents failed:", err)
-    })
-  }, [refreshAgents])
+    void refreshAgents()
+    let disposed = false
+    let unsubscribe: (() => void) | undefined
+    void subscribe<{ agent_type?: AgentType | null }>(
+      "app://acp-agents-updated",
+      ({ agent_type }) => {
+        if (disposed || agent_type !== "workbuddy") return
+        void refreshAgents({ background: true })
+        void runPreflight("workbuddy")
+      }
+    )
+      .then((cleanup) => {
+        if (disposed) cleanup()
+        else unsubscribe = cleanup
+      })
+      .catch((err) => {
+        console.error("[Settings] subscribe to agent updates failed:", err)
+      })
+    return () => {
+      disposed = true
+      unsubscribe?.()
+    }
+  }, [refreshAgents, runPreflight])
 
   useEffect(() => {
     if (loadingAgents || !agentTypesKey) return
@@ -5808,19 +5888,25 @@ export function AcpAgentSettings() {
         })
         const modelProviderId = binding?.modelProviderId ?? null
         setAgents((prev) =>
-          prev.map((agent) =>
-            agent.agent_type === agentType
-              ? {
-                  ...agent,
-                  enabled,
-                  env: parsedEnv,
-                  model_provider_id: modelProviderId,
-                  model_provider_protocol:
-                    binding?.modelProviderProtocol ?? null,
-                  model_provider_model: binding?.modelProviderModel ?? null,
-                }
-              : agent
-          )
+          prev.map((agent) => {
+            if (agent.agent_type !== agentType) return agent
+            const workBuddyToggle = agent.env[WORKBUDDY_NO_AUTO_LAUNCH_ENV]
+            const env =
+              agentType === "workbuddy" && workBuddyToggle !== undefined
+                ? {
+                    ...parsedEnv,
+                    [WORKBUDDY_NO_AUTO_LAUNCH_ENV]: workBuddyToggle,
+                  }
+                : parsedEnv
+            return {
+              ...agent,
+              enabled,
+              env,
+              model_provider_id: modelProviderId,
+              model_provider_protocol: binding?.modelProviderProtocol ?? null,
+              model_provider_model: binding?.modelProviderModel ?? null,
+            }
+          })
         )
         // A structured panel writes env the raw editor never sees, and the
         // agents refetch deliberately preserves existing drafts (to protect
@@ -6094,29 +6180,9 @@ export function AcpAgentSettings() {
   // editor and the structured dropdowns could drift out of sync with disk (the
   // structured merge and the raw editor each write keys the other doesn't echo).
   const reseedAgentDraft = useCallback(
-    async (agentType: AgentType, onlyIfStill?: AgentDraft) => {
-      try {
-        const fresh = await acpListAgents()
-        setAgents(fresh)
-        publishAgentDisplay(fresh)
-        const agent = fresh.find((a) => a.agent_type === agentType)
-        if (agent) {
-          // `onlyIfStill`: the draft a save submitted. An edit made while the
-          // save was in flight replaced it, and is kept — with the draft's own
-          // baseline, which still matches its text.
-          setDrafts((prev) =>
-            onlyIfStill && prev[agentType] && prev[agentType] !== onlyIfStill
-              ? prev
-              : { ...prev, [agentType]: buildAgentDraft(agent) }
-          )
-        }
-      } catch (err) {
-        // Non-fatal: the save already committed, and the agents-updated
-        // subscription will resync shortly — never surface this as a save failure.
-        console.error(`[Settings] reseed ${agentType} draft failed:`, err)
-      }
-    },
-    []
+    (agentType: AgentType, onlyIfStill?: AgentDraft) =>
+      refreshAgents({ background: true, reseed: { agentType, onlyIfStill } }),
+    [refreshAgents]
   )
 
   const reseedGrokDraft = useCallback(
@@ -9323,12 +9389,14 @@ export function AcpAgentSettings() {
 
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
                 <div className="space-y-2">
-                  {selectedCurrent?.error && (
+                  {selectedCurrent?.errorCode === WORKBUDDY_DESKTOP_REQUIRED ? (
+                    <WorkBuddyDesktopRequiredBanner />
+                  ) : selectedCurrent?.error ? (
                     <div className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-400 flex items-start gap-2">
                       <AlertCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
                       <span className="break-all">{selectedCurrent.error}</span>
                     </div>
-                  )}
+                  ) : null}
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-2xs text-muted-foreground flex items-center gap-1">
                       <CheckCircle2 className="h-3 w-3" />
@@ -12360,7 +12428,48 @@ base_url = "https://api.openai.com/v1"`}
                 ) : selectedAgent.agent_type === "minimax_code" ? (
                   <MiniMaxCodeConfigPanel />
                 ) : selectedAgent.agent_type === "workbuddy" ? (
-                  <SettingNote>{t("workbuddy.loginHint")}</SettingNote>
+                  <WorkBuddyConfigPanel
+                    noAutoLaunch={
+                      selectedAgent.workbuddy_no_auto_launch ?? false
+                    }
+                    onSaved={(enabled) => {
+                      // A list already in flight may have read the old value.
+                      appliedAgentsRequestId.current = ++agentsRequestId.current
+                      const value = enabled ? "1" : "0"
+                      setAgents((prev) =>
+                        prev.map((agent) =>
+                          agent.agent_type === "workbuddy"
+                            ? {
+                                ...agent,
+                                workbuddy_no_auto_launch: enabled,
+                                env: {
+                                  ...agent.env,
+                                  [WORKBUDDY_NO_AUTO_LAUNCH_ENV]: value,
+                                },
+                              }
+                            : agent
+                        )
+                      )
+                      setDrafts((prev) =>
+                        prev.workbuddy
+                          ? {
+                              ...prev,
+                              workbuddy: rebaseWorkBuddyEnvDraft(
+                                prev.workbuddy,
+                                value
+                              ),
+                            }
+                          : prev
+                      )
+                      void refreshAgents({ background: true })
+                      void runPreflight("workbuddy")
+                    }}
+                    onOpenCodeBuddy={
+                      agents.some((agent) => agent.agent_type === "code_buddy")
+                        ? () => setSelectedAgentType("code_buddy")
+                        : undefined
+                    }
+                  />
                 ) : selectedAgent.agent_type === "kimi_code" ? (
                   <KimiCodeConfigPanel
                     agent={selectedAgent}

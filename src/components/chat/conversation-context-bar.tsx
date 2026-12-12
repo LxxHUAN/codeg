@@ -243,6 +243,7 @@ ConversationHeaderFolderPicker.displayName = "ConversationHeaderFolderPicker"
 // ============================================================================
 
 interface ConversationFolderBranchPickerProps {
+  openWorktreeRef?: React.RefObject<(() => void) | null>
   tabId?: string | null
   /**
    * Identity and switching for a surface that ISN'T a tab. Supplied, it
@@ -270,6 +271,7 @@ export const ConversationFolderBranchPicker = memo(
   function ConversationFolderBranchPicker({
     tabId,
     override,
+    openWorktreeRef,
   }: ConversationFolderBranchPickerProps) {
     const t = useTranslations("Folder.conversationContextBar")
     const tabs = useTabStore((s) => s.tabs)
@@ -408,7 +410,11 @@ export const ConversationFolderBranchPicker = memo(
             Mounted per tile with the tile's OWN folder so a tiled view keeps
             every tile's chip live; self-hides in chat mode and offers an init
             option for a non-git folder. */}
-        <BranchDropdown folder={ownFolder} isChatMode={isChatMode} />
+        <BranchDropdown
+          folder={ownFolder}
+          isChatMode={isChatMode}
+          openWorktreeRef={openWorktreeRef}
+        />
       </>
     )
   }

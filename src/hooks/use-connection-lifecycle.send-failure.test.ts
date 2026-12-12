@@ -18,6 +18,7 @@ import { act, renderHook } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { TurnBusyError } from "@/lib/turn-busy"
+import { admittedOrThrow, PromptDeniedError } from "@/lib/extensions/acp-compat"
 
 const toastError = vi.fn()
 
@@ -172,11 +173,12 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
 
     const { result } = renderLifecycle()
     await act(async () => {
-      result.current.handleSend(draft(), null, {
-        onTurnInProgress,
-        onSendFailed,
-      })
-      await flush()
+      await expect(
+        result.current.handleSend(draft(), null, {
+          onTurnInProgress,
+          onSendFailed,
+        })
+      ).resolves.toBe(false)
     })
 
     expect(onTurnInProgress).toHaveBeenCalledTimes(1)
@@ -184,16 +186,108 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
     expect(toastError).not.toHaveBeenCalled()
   })
 
-  it("does not toast on a successful send", async () => {
-    sendPrompt.mockResolvedValue(undefined)
+  it("reports whether a prompt was sent without toasting", async () => {
+    sendPrompt.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const onNotSent = vi.fn()
 
     const { result } = renderLifecycle()
     await act(async () => {
-      result.current.handleSend(draft())
-      await flush()
+      await expect(
+        result.current.handleSend(draft(), null, { onNotSent })
+      ).resolves.toBe(false)
+      await expect(
+        result.current.handleSend(draft(), null, { onNotSent })
+      ).resolves.toBe(true)
     })
 
-    expect(sendPrompt).toHaveBeenCalledTimes(1)
+    expect(onNotSent).toHaveBeenCalledTimes(1)
     expect(toastError).not.toHaveBeenCalled()
+  })
+  it("only acknowledges a consumed prompt, preserving TODO opt-out on denial or reroute", async () => {
+    const denied = new PromptDeniedError({ reason: "policy" })
+    const held = { handle: "ph-2", display: { text: "checked", blocks: [] } }
+    const opts = {
+      trackTodoGoal: false,
+      onRerouted: vi.fn(),
+      onPromptDenied: vi.fn(),
+      onNotSent: vi.fn(),
+    }
+    sendPrompt
+      .mockRejectedValueOnce(denied)
+      .mockImplementationOnce(async () =>
+        admittedOrThrow({ kind: "rerouted", ...held })
+      )
+      .mockResolvedValueOnce(true)
+    const { result } = renderLifecycle()
+    await act(async () => {
+      await expect(
+        result.current.handleSend(draft(), null, opts)
+      ).resolves.toBe(false)
+      await expect(
+        result.current.handleSend(draft(), null, opts)
+      ).resolves.toBe(false)
+      await expect(
+        result.current.handleSend(draft(), null, {
+          ...opts,
+          promptHandle: held.handle,
+        })
+      ).resolves.toBe(true)
+    })
+    expect(sendPrompt).toHaveBeenCalledTimes(3)
+    expect(sendPrompt).toHaveBeenLastCalledWith(
+      draft().blocks,
+      expect.objectContaining({
+        trackTodoGoal: false,
+        promptHandle: held.handle,
+      })
+    )
+    expect(opts.onPromptDenied).toHaveBeenCalledWith(denied)
+    expect(opts.onRerouted).toHaveBeenCalledWith(held)
+    expect(opts.onNotSent).not.toHaveBeenCalled()
+    expect(toastError).not.toHaveBeenCalled()
+  })
+
+  // E2Efix7 (E2E-R-mac O5): once a send went to the backend and until it
+  // answers (the extensions are still admitting it), the composer offers its
+  // stop. Not while the send still waits for a selector change: a stop then
+  // would not reach it.
+  it("reports a sent prompt as admitting until the backend answers", async () => {
+    let releaseSetter: () => void = () => {}
+    const setter = new Promise<void>((resolve) => {
+      releaseSetter = resolve
+    })
+    let answer: (sent: boolean) => void = () => {}
+    sendPrompt.mockImplementation(
+      async (_blocks: unknown, opts?: { onDispatch?: () => void }) => {
+        await setter
+        opts?.onDispatch?.()
+        return new Promise<boolean>((resolve) => {
+          answer = resolve
+        })
+      }
+    )
+
+    const { result } = renderLifecycle()
+    expect(result.current.admitting).toBe(false)
+    let sent!: Promise<boolean>
+    await act(async () => {
+      sent = result.current.handleSend(draft())
+      await flush()
+    })
+    // Still waiting for the selector change: nothing went out yet.
+    expect(result.current.admitting).toBe(false)
+
+    await act(async () => {
+      releaseSetter()
+      await setter
+      await flush()
+    })
+    expect(result.current.admitting).toBe(true)
+
+    await act(async () => {
+      answer(true)
+      await expect(sent).resolves.toBe(true)
+    })
+    expect(result.current.admitting).toBe(false)
   })
 })

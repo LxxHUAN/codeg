@@ -14,8 +14,12 @@ import { clearPendingTodoChromeActions } from "@/components/todo/todo-chrome-act
 import { getActiveRemoteConnectionId } from "@/lib/transport"
 import {
   clearAutomationsFocus,
+  clearConversationTurnFocus,
+  clearGroupChatFocus,
   clearTasksFocus,
   peekAutomationsFocus,
+  peekConversationTurnFocus,
+  peekGroupChatFocus,
   peekTasksFocus,
 } from "@/lib/workbench-focus"
 import { useWorkbenchRouteStore } from "@/stores/workbench-route-store"
@@ -38,8 +42,12 @@ export type WorkbenchRouteId =
   | "groupChat"
   | "forge"
   | "tokenUsage"
+  | "usageLimits"
   | "canvas"
   | "harness"
+  /** An extension's full page (plan deltas D44): which one is kept in
+   *  memory by the extensions store (`pageTarget`), not in the route. */
+  | "extension"
 
 interface WorkbenchRouteContextValue {
   routeId: WorkbenchRouteId
@@ -129,6 +137,9 @@ export function WorkbenchRouteProvider({ children }: { children: ReactNode }) {
   const setRoute = useCallback((id: WorkbenchRouteId) => {
     // A route can be left before its chunk arrives and consumes the hand-off.
     if (id !== "automations") clearAutomationsFocus(peekAutomationsFocus())
+    if (id !== "conversations")
+      clearConversationTurnFocus(peekConversationTurnFocus())
+    if (id !== "groupChat") clearGroupChatFocus(peekGroupChatFocus())
     if (id !== "tasks") clearTasksFocus(peekTasksFocus())
     if (id !== "todo") clearPendingTodoChromeActions()
     setRouteId(id)

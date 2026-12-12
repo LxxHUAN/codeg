@@ -2,6 +2,9 @@
 
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
+import { extractEmbeddedJsonObject } from "@/lib/embedded-json"
+import { useConversationWorktreeAction } from "@/components/chat/composer/worktree-action-context"
+import { Button } from "@/components/ui/button"
 import { ActivityIcon, BanIcon, RotateCcwIcon } from "lucide-react"
 
 import {
@@ -25,7 +28,13 @@ import { previewLine } from "@/lib/activity/format"
 import type { ActivityStep, StepStatus } from "@/lib/activity/types"
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
 import { parseCodegMcpToolCall } from "@/lib/codeg-mcp-tool"
-import { delegateCallTaskId, isRefusedResume } from "@/lib/delegation-card"
+import {
+  delegateCallTaskId,
+  delegationConflictSuggestion,
+  delegationAdmissionReason,
+  parseToolOutput,
+  isRefusedResume,
+} from "@/lib/delegation-card"
 import {
   buildDelegationTaskRows,
   deriveBadge,
@@ -84,20 +93,33 @@ export const DelegationRow = memo(function DelegationRow({
   // is no longer working — and, with nothing live or stored to go by, how it
   // ended. The polls were handed over by this call's own task id.
   const latest = useLatestTaskRow(step.laterPolls, delegateCallTaskId(part))
-  const source = useMemo(
-    () => ({
+  const source = useMemo(() => {
+    const report =
+      parseToolOutput(part.errorText, true) ??
+      parseToolOutput(part.output, part.state === "output-error")
+    const error =
+      report?.kind === "outcome" && report.isError
+        ? extractEmbeddedJsonObject(report.text)
+        : null
+    return {
       parentToolUseId: part.toolCallId,
       input: part.input,
       output: part.output ?? null,
       errorText: part.errorText ?? null,
       state: part.state,
-      meta: part.meta ?? null,
+      meta:
+        typeof error?.code === "string" && error.data
+          ? { "codeg.delegation.admission": { error }, ...part.meta }
+          : (part.meta ?? null),
       laterReport: latest?.report ?? null,
-    }),
-    [part, latest]
-  )
+    }
+  }, [part, latest])
   const model = useDelegationCardModel(source)
-  if (!model.hasModel) return pinnedOnly ? null : <GenericRow step={step} />
+  if (
+    !model.hasModel &&
+    !delegationAdmissionReason(source.meta, model.errorCode)
+  )
+    return pinnedOnly ? null : <GenericRow step={step} />
   return (
     <DelegationStepRow
       step={step}
@@ -190,6 +212,15 @@ function DelegationStepRow({
 }) {
   const t = useTranslations("Folder.chat.activity")
   const tDelegation = useTranslations("Folder.chat.delegation")
+  const tParallel = useTranslations("DelegationParallel")
+  const worktree = useConversationWorktreeAction()
+  const [canChooseWorktree, setCanChooseWorktree] = useState(false)
+  const tBackend = useTranslations("Folder.chat.acpConnections.backendErrors")
+  const admissionReason = delegationAdmissionReason(
+    source.meta,
+    model.errorCode
+  )
+  const suggestion = delegationConflictSuggestion(source.meta)
   const statusText = useStatusText()
   const { pinnedOnly } = useActivityRender()
   const viewerHost = useSessionViewerHost()
@@ -349,6 +380,55 @@ function DelegationStepRow({
           ) : null}
         </span>
       </ActivityRow>
+      {admissionReason && (
+        <details
+          className="ms-6 rounded border px-2 py-1 text-xs text-muted-foreground"
+          onToggle={(e) => {
+            if (e.currentTarget.open)
+              setCanChooseWorktree(Boolean(worktree?.current))
+          }}
+        >
+          <summary className="cursor-pointer">
+            {tParallel(`reason.${admissionReason}`)}
+          </summary>
+          <p className="py-1">
+            {!suggestion &&
+            admissionReason === "session_busy" &&
+            model.identity.agentType === "codex"
+              ? tBackend("sessionLoadBusyCodex")
+              : tParallel(
+                  suggestion === "use_isolated_worktree"
+                    ? "waitHint"
+                    : suggestion === "use_isolated_clone_or_queue"
+                      ? "cloneOrQueueHint"
+                      : suggestion === "wait_for_release"
+                        ? "sharedWikiWaitHint"
+                        : "retryAfterReleaseHint"
+                )}
+          </p>
+          {suggestion === "use_isolated_worktree" && canChooseWorktree && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => worktree?.current?.()}
+            >
+              {tParallel("isolatedWorktree")}
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            onClick={(e) => {
+              const card = e.currentTarget.closest("details")
+              if (card) card.open = false
+            }}
+          >
+            {tParallel("wait")}
+          </Button>
+        </details>
+      )}
       {viewerHost == null && model.childConversationId != null ? (
         <SubAgentSessionDialog
           open={dialogOpen}

@@ -5,23 +5,30 @@
 //! Restore therefore runs in two phases:
 //!
 //! 1. **Stage** (while running) — decrypt + extract + checksum-verify the
-//!    archive into `<data_dir>/.codeg-restore-staging/<op_id>/`, then write a
+//!    archive into `<data_dir>/.codeg-restore-staging-v7/<op_id>/`, then write a
 //!    pending-restore marker. Live data is untouched until this fully succeeds.
-//! 2. **Swap** (next startup) — [`apply_pending_restore_on_startup`] runs as the
+//! 2. **Swap** (next startup) — [`prepare_database_startup`] runs as the
 //!    first step of `db::init_database`, before any connection is opened: it
 //!    takes a safety snapshot of the current data, moves the staged files into
 //!    place, then lets the normal `Migrator::up` bring a possibly-older
 //!    restored DB up to the current schema.
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::Utc;
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::acp::delegation::ledger::{lock_new_owner, try_lock_owner_file, OWNER_DIR};
 use crate::app_error::{AppCommandError, BACKUP_I18N_KEY_ALREADY_PENDING};
+use crate::db::error::DbError;
+use crate::db::DatabaseOwner;
 
 use super::archive;
 use super::core;
@@ -31,8 +38,33 @@ use crate::web::event_bridge::{emit_event, EventEmitter};
 
 /// Marker committing a staged restore; consumed on next startup.
 pub const PENDING_MARKER: &str = ".codeg-restore-pending.json";
+const PENDING_MARKER_V4: &str = ".codeg-restore-pending-v4.json";
+const PENDING_MARKER_V5: &str = ".codeg-restore-pending-v5.json";
+const PENDING_MARKER_V6: &str = ".codeg-restore-pending-v6.json";
+pub(super) const PENDING_MARKER_V7: &str = ".codeg-restore-pending-v7.json";
+const PENDING_MARKERS: [&str; 5] = [
+    PENDING_MARKER_V7,
+    PENDING_MARKER_V6,
+    PENDING_MARKER_V5,
+    PENDING_MARKER_V4,
+    PENDING_MARKER,
+];
+const RESTORE_LOCK: &str = ".codeg-restore.lock";
+/// Survives a restart between swapping the database and rebuilding its projection.
+const GROUP_CHAT_RESTORE_MARKER: &str = ".codeg-restore-group-chat-projection";
 /// Root for staged (extracted, verified, not-yet-applied) restore payloads.
 pub const STAGING_DIR: &str = ".codeg-restore-staging";
+const STAGING_DIR_V4: &str = ".codeg-restore-staging-v4";
+const STAGING_DIR_V5: &str = ".codeg-restore-staging-v5";
+const STAGING_DIR_V6: &str = ".codeg-restore-staging-v6";
+pub(super) const STAGING_DIR_V7: &str = ".codeg-restore-staging-v7";
+const STAGING_DIRS: [&str; 5] = [
+    STAGING_DIR,
+    STAGING_DIR_V4,
+    STAGING_DIR_V5,
+    STAGING_DIR_V6,
+    STAGING_DIR_V7,
+];
 /// Root for pre-restore safety snapshots of the previous live data.
 pub const SAFETY_DIR: &str = ".codeg-restore-backup";
 /// Side location external transcripts are restored to (never clobbers the
@@ -102,6 +134,12 @@ pub struct StagedRestore {
     /// not touched.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_external: Vec<super::external::RefusedExternal>,
+    /// Files in the archive whose names cannot be file names on this system
+    /// (a Linux `a\b` restored on Windows), as the archive names them. They
+    /// were not restored; everything else was. At most
+    /// [`archive::MAX_UNSUPPORTED_NAMES`] — past that, staging fails instead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_unsupported_names: Vec<String>,
     /// Set when the requested external mode could not be honored and a safer
     /// one was used instead. Never an error: the core restore is already
     /// committed by this point, so failing the call would tell the UI "don't
@@ -144,6 +182,8 @@ struct PendingRestore {
     created_at: String,
     app_version: String,
     latest_migration: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u32>,
     /// Which codeg-owned sections this restore is allowed to replace.
     ///
     /// It has to live HERE rather than be re-derived at apply time: the swap
@@ -166,12 +206,23 @@ struct PendingRestore {
 
 impl PendingRestore {
     /// Sections this marker authorizes, normalized against the table this
-    /// binary knows.
+    /// binary knows. The extensions' part is not a section: it is read from
+    /// the raw list ([`Self::extensions_declared`]).
     fn sections(&self) -> Vec<String> {
         match self.managed_sections.as_deref() {
-            Some(list) => sections::normalize_section_ids(list),
+            Some(list) => {
+                sections::normalize_section_ids(&super::extensions::without_extensions(list))
+            }
             None => legacy_section_ids(),
         }
+    }
+
+    /// Whether this marker authorizes replacing the extensions root
+    /// (`super::extensions`), as one more unit after the sections.
+    fn extensions_declared(&self) -> bool {
+        self.managed_sections
+            .as_deref()
+            .is_some_and(super::extensions::declares_extensions)
     }
 }
 
@@ -180,6 +231,13 @@ fn legacy_section_ids() -> Vec<String> {
         .iter()
         .map(|s| (*s).to_string())
         .collect()
+}
+
+fn pending_marker(data_dir: &Path) -> Option<PathBuf> {
+    PENDING_MARKERS
+        .into_iter()
+        .map(|name| data_dir.join(name))
+        .find(|path| path.exists())
 }
 
 /// Decrypt + extract + verify a backup into a staging dir and write the pending
@@ -194,13 +252,15 @@ pub(crate) async fn stage_restore_core(
     emitter: &EventEmitter,
     op_id: &str,
     cancel: &CancellationToken,
+    current_owner: Option<&str>,
 ) -> Result<StagedRestore, AppCommandError> {
     // 0. Only one restore may be staged at a time. Fail fast if one is already
     //    pending (the real guard is the atomic no-clobber marker write in step
     //    4; this just avoids wasting extraction work in the common case).
-    if data_dir.join(PENDING_MARKER).exists() {
+    if pending_marker(data_dir).is_some() {
         return Err(already_pending_error());
     }
+    check_stage_owners(data_dir, current_owner)?;
 
     // 1. The archive arrives already decrypted — `source::prepare_source_core`
     //    did that once for the whole restore flow.
@@ -221,7 +281,8 @@ pub(crate) async fn stage_restore_core(
 
     // 3. Extract into a fresh staging dir + verify every checksum. Extraction
     //    is manifest-bounded, so the staged set equals the checksum-covered set.
-    let staging_root = data_dir.join(STAGING_DIR).join(op_id);
+    // Older binaries sweep their staging roots when their marker is absent.
+    let staging_root = data_dir.join(STAGING_DIR_V7).join(op_id);
     let _ = tokio::fs::remove_dir_all(&staging_root).await;
     tokio::fs::create_dir_all(&staging_root)
         .await
@@ -237,7 +298,7 @@ pub(crate) async fn stage_restore_core(
     // The manifest already knows the plaintext total, so extraction reports a
     // real fraction rather than sitting indeterminate.
     let total = manifest.total_bytes();
-    tokio::task::spawn_blocking(move || -> Result<(), AppCommandError> {
+    let skipped_unsupported_names = tokio::task::spawn_blocking(move || {
         let mut prog = |path: &str, processed: u64| {
             emit_progress(
                 &emitter_c,
@@ -248,11 +309,22 @@ pub(crate) async fn stage_restore_core(
                 Some(path.to_string()),
             );
         };
-        archive::extract_all(&zip_c, &staging_c, &manifest_c, &cancel_c, &mut prog)?;
-        archive::verify_checksums(&staging_c, &manifest_c, &cancel_c)
+        let skipped = archive::extract_all(&zip_c, &staging_c, &manifest_c, &cancel_c, &mut prog)?;
+        archive::verify_checksums(&staging_c, &manifest_c, &skipped, &cancel_c)?;
+        // The links of the extensions' installed revisions, which the
+        // archive carries as a list (`super::extensions`).
+        super::extensions::restore_links(&staging_c)?;
+        Ok::<_, AppCommandError>(skipped)
     })
     .await
     .map_err(spawn_err)??;
+    if !skipped_unsupported_names.is_empty() {
+        tracing::warn!(
+            "[RESTORE] skipped {} file(s) whose names this system cannot use: {:?}",
+            skipped_unsupported_names.len(),
+            skipped_unsupported_names
+        );
+    }
     emit(emitter, op_id, BackupPhase::Verifying);
 
     // Force-create the staged directory of every `AlwaysReplace` section this
@@ -274,7 +346,17 @@ pub(crate) async fn stage_restore_core(
 
     // 4. Commit core restore by writing the pending marker FIRST. The marker is
     //    the point of no return for the DB/uploads swap (applied next startup).
-    write_pending_marker(data_dir, &staging_root, &manifest)?;
+    let stage_data_dir = data_dir.to_owned();
+    let stage_owner = current_owner.map(str::to_owned);
+    let stage_root = staging_root.clone();
+    let stage_manifest = manifest.clone();
+    tokio::task::spawn_blocking(move || {
+        let _restore_lock = restore_lock(&stage_data_dir).map_err(AppCommandError::io)?;
+        check_stage_owners(&stage_data_dir, stage_owner.as_deref())?;
+        write_pending_marker(&stage_data_dir, &stage_root, &stage_manifest)
+    })
+    .await
+    .map_err(spawn_err)??;
 
     emit(emitter, op_id, BackupPhase::Done);
 
@@ -284,6 +366,7 @@ pub(crate) async fn stage_restore_core(
         restored_external_path: None,
         skipped_conflicts: Vec::new(),
         refused_external: Vec::new(),
+        skipped_unsupported_names,
         external_downgraded: None,
     })
 }
@@ -339,7 +422,16 @@ pub(crate) async fn dispatch_external_after_stage(
         }
     }
 
-    match handle_external(&staging_root, data_dir, &staged.manifest, effective, cancel).await {
+    match handle_external(
+        &staging_root,
+        data_dir,
+        &staged.manifest,
+        &staged.skipped_unsupported_names,
+        effective,
+        cancel,
+    )
+    .await
+    {
         Ok((path, report)) => {
             if let (Some(d), Some(p)) = (staged.external_downgraded.as_mut(), path.as_ref()) {
                 d.path = p.clone();
@@ -387,9 +479,9 @@ pub(crate) async fn active_agent_names(
 /// Remove transient backup/restore scratch dirs left behind by an interrupted
 /// process (export archives whose reaper never fired, uploads whose stage never
 /// completed, and orphaned staging with no pending marker). Best-effort; called
-/// at startup after [`apply_pending_restore_on_startup`]. No-op on desktop,
+/// at startup after the pending restore is applied. No-op on desktop,
 /// which uses neither transient dir.
-pub fn cleanup_transient_dirs(data_dir: &Path) {
+pub(super) fn cleanup_transient_dirs(data_dir: &Path) {
     let _ = std::fs::remove_dir_all(data_dir.join(EXPORT_TMP_DIR));
     let _ = std::fs::remove_dir_all(data_dir.join(UPLOAD_TMP_DIR));
     // Nothing is prepared across a process boundary, so any decrypted archive
@@ -397,8 +489,10 @@ pub fn cleanup_transient_dirs(data_dir: &Path) {
     super::source::cleanup_prepared_sources(data_dir);
     // A staging dir is only valid while its pending marker exists; once the
     // marker is gone (applied or never committed), staging is orphaned.
-    if !data_dir.join(PENDING_MARKER).exists() {
-        let _ = std::fs::remove_dir_all(data_dir.join(STAGING_DIR));
+    if pending_marker(data_dir).is_none() {
+        for dir in STAGING_DIRS {
+            let _ = std::fs::remove_dir_all(data_dir.join(dir));
+        }
     }
     prune_safety_snapshots(data_dir, SAFETY_SNAPSHOT_KEEP);
 }
@@ -411,7 +505,7 @@ pub fn prune_safety_snapshots(data_dir: &Path, keep: usize) {
     // and a failed apply must not have its evidence swept. (A failed apply
     // returns Err from `init_database` before this is reached anyway; this
     // covers the staged-then-not-yet-restarted case.)
-    if data_dir.join(PENDING_MARKER).exists() {
+    if pending_marker(data_dir).is_some() {
         return;
     }
     let root = data_dir.join(SAFETY_DIR);
@@ -503,7 +597,13 @@ pub fn list_safety_snapshots_core(data_dir: &Path) -> Vec<SafetySnapshot> {
 fn read_snapshot_manifest(dir: &Path) -> Option<SnapshotManifest> {
     let raw = std::fs::read_to_string(dir.join(SNAPSHOT_MANIFEST)).ok()?;
     let m: SnapshotManifest = serde_json::from_str(&raw).ok()?;
-    (m.v == 1 && m.layout == "staging").then_some(m)
+    let compatible = match m.v {
+        1 => true,
+        2 => m.format_version.is_some_and(|version| version <= super::manifest::BACKUP_FORMAT_VERSION)
+            && m.latest_migration.as_deref().is_some_and(core::known_migration),
+        _ => false,
+    };
+    (compatible && m.layout == "staging").then_some(m)
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -524,6 +624,7 @@ fn dir_size(dir: &Path) -> u64 {
 pub fn rollback_to_snapshot_core(
     data_dir: &Path,
     snapshot_id: &str,
+    current_owner: Option<&str>,
 ) -> Result<String, AppCommandError> {
     if snapshot_id.is_empty()
         || snapshot_id.contains('/')
@@ -532,6 +633,8 @@ pub fn rollback_to_snapshot_core(
     {
         return Err(AppCommandError::invalid_input("Invalid snapshot id"));
     }
+    let _restore_lock = restore_lock(data_dir).map_err(AppCommandError::io)?;
+    check_stage_owners(data_dir, current_owner)?;
     let dir = data_dir.join(SAFETY_DIR).join(snapshot_id);
     if !dir.is_dir() {
         return Err(AppCommandError::not_found("Safety snapshot not found"));
@@ -547,13 +650,16 @@ pub fn rollback_to_snapshot_core(
     // anything else.
     let mut declared: Vec<String> = manifest.present.clone();
     declared.extend(manifest.absent.iter().cloned());
+    // The extensions root is a unit of its own (`super::extensions`), kept
+    // through the normalization so a rollback puts it back or removes it too.
     let pending = PendingRestore {
         staging_dir: dir.to_string_lossy().into_owned(),
         created_at: Utc::now().to_rfc3339(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        latest_migration: String::new(),
-        managed_sections: Some(sections::normalize_section_ids(&declared)),
-        absent_sections: sections::normalize_section_ids(&manifest.absent),
+        latest_migration: manifest.latest_migration.unwrap_or_default(),
+        format_version: Some(manifest.format_version.unwrap_or(super::manifest::BACKUP_FORMAT_VERSION)),
+        managed_sections: Some(super::extensions::normalize_declaration(&declared)),
+        absent_sections: super::extensions::normalize_declaration(&manifest.absent),
     };
     commit_pending_marker(data_dir, &pending)?;
     Ok(dir.to_string_lossy().into_owned())
@@ -563,10 +669,10 @@ pub fn rollback_to_snapshot_core(
 /// staging dir. Without this, a failed `relaunchApp()` leaves the user pinned
 /// on `alreadyPending` with no way out.
 pub fn discard_pending_restore_core(data_dir: &Path) -> Result<bool, AppCommandError> {
-    let marker = data_dir.join(PENDING_MARKER);
-    if !marker.is_file() {
+    let _restore_lock = restore_lock(data_dir).map_err(AppCommandError::io)?;
+    let Some(marker) = pending_marker(data_dir) else {
         return Ok(false);
-    }
+    };
     let staging = std::fs::read_to_string(&marker)
         .ok()
         .and_then(|raw| serde_json::from_str::<PendingRestore>(&raw).ok())
@@ -579,7 +685,10 @@ pub fn discard_pending_restore_core(data_dir: &Path) -> Result<bool, AppCommandE
         // marker points at a safety snapshot instead, and deleting that would
         // destroy the very data the user was trying to recover — the escape
         // hatch would eat the parachute.
-        if staging.starts_with(data_dir.join(STAGING_DIR)) {
+        if STAGING_DIRS
+            .iter()
+            .any(|root| staging.starts_with(data_dir.join(root)))
+        {
             let _ = std::fs::remove_dir_all(staging);
         } else {
             tracing::info!(
@@ -591,27 +700,121 @@ pub fn discard_pending_restore_core(data_dir: &Path) -> Result<bool, AppCommandE
     Ok(true)
 }
 
-/// Apply a staged restore if a pending marker exists. MUST run before the DB
-/// connection is opened. Pure filesystem; crash-safe and idempotent.
-///
-/// Resolves the live uploads root + preferences path via the env-aware
-/// `paths::*` resolvers (production), then delegates to
-/// [`apply_pending_restore_with_paths`]. Tests call the inner fn with temp
-/// paths so they never touch the real `~/.codeg`.
-pub fn apply_pending_restore_on_startup(
-    data_dir: &Path,
-) -> Result<RestoreApplied, std::io::Error> {
-    apply_pending_restore_with_paths(data_dir, &LiveRoots::resolve(data_dir))
+fn restore_lock(data_dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join(RESTORE_LOCK))?;
+    file.lock()?;
+    Ok(file)
 }
 
+fn has_live_owner(data_dir: &Path, current_owner: Option<&str>) -> io::Result<bool> {
+    let owners = match std::fs::read_dir(data_dir.join(OWNER_DIR)) {
+        Ok(owners) => owners,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in owners {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|id| uuid::Uuid::parse_str(id).is_ok()) else {
+            continue;
+        };
+        if current_owner == Some(id) {
+            continue;
+        }
+        match try_lock_owner_file(&entry.path()) {
+            Ok(None) => return Ok(true),
+            Ok(Some(_)) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+fn check_stage_owners(data_dir: &Path, current_owner: Option<&str>) -> Result<(), AppCommandError> {
+    if has_live_owner(data_dir, current_owner).map_err(AppCommandError::io)? {
+        return Err(DbError::RestoreSessionBusy.into());
+    }
+    Ok(())
+}
+
+/// Apply pending work and claim this runtime's owner under one gate, before
+/// either the migration connection or the main pool opens SQLite.
+pub(crate) fn prepare_database_startup(data_dir: &Path) -> Result<DatabaseOwner, DbError> {
+    let _restore_lock = restore_lock(data_dir)?;
+    let result = apply_pending_restore_locked(
+        data_dir,
+        &LiveRoots::resolve(data_dir),
+        &super::extensions::live_extensions,
+    )?;
+    // A peer may be using the shared backup scratch dirs while we start.
+    if matches!(result, RestoreApplied::Applied { .. })
+        || matches!(has_live_owner(data_dir, None), Ok(false))
+    {
+        cleanup_transient_dirs(data_dir);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let lock = Arc::new(lock_new_owner(data_dir, &id)?);
+    Ok(DatabaseOwner { id, lock })
+}
+
+// Keep tests on isolated live roots while exercising the same restore gate.
+#[cfg(test)]
 pub(crate) fn apply_pending_restore_with_paths(
     data_dir: &Path,
     live_roots: &LiveRoots,
-) -> Result<RestoreApplied, std::io::Error> {
-    let marker = data_dir.join(PENDING_MARKER);
-    if !marker.is_file() {
+) -> Result<RestoreApplied, DbError> {
+    apply_pending_restore_with(data_dir, live_roots, &super::extensions::live_extensions)
+}
+
+#[cfg(test)]
+pub(crate) fn apply_pending_restore_with(
+    data_dir: &Path,
+    live_roots: &LiveRoots,
+    extensions: &super::extensions::ExtensionsSide,
+) -> Result<RestoreApplied, DbError> {
+    let _restore_lock = restore_lock(data_dir)?;
+    apply_pending_restore_locked(data_dir, live_roots, extensions)
+}
+
+/// [`apply_pending_restore_with_paths`] with the installer's backup side
+/// given: `extensions(data_dir)` names the live extensions root and takes
+/// `extensions.lock`. Called only when the marker carries the extensions'
+/// part.
+///
+/// Lock order (plan deltas D35): plugins → skills → extensions. The
+/// extensions lock is taken last and held until every unit has moved; not
+/// had in time, nothing moves and the marker stays for the next start, like
+/// the other two.
+fn apply_pending_restore_locked(
+    data_dir: &Path,
+    live_roots: &LiveRoots,
+    extensions: &super::extensions::ExtensionsSide,
+) -> Result<RestoreApplied, DbError> {
+    let Some(marker) = pending_marker(data_dir) else {
         return Ok(RestoreApplied::None);
+    };
+    if PENDING_MARKERS.iter().map(|name| data_dir.join(name))
+        .any(|other| other != marker && other.exists())
+    {
+        return Err(DbError::Migration("Multiple restores are staged".into()));
     }
+    let marker_max_format = if marker.ends_with(PENDING_MARKER_V7) {
+        7
+    } else if marker.ends_with(PENDING_MARKER_V6) {
+        6
+    } else if marker.ends_with(PENDING_MARKER_V5) {
+        5
+    } else if marker.ends_with(PENDING_MARKER_V4) {
+        4
+    } else {
+        3
+    };
     let raw = std::fs::read_to_string(&marker)?;
     let pending: PendingRestore = match serde_json::from_str(&raw) {
         Ok(p) => p,
@@ -623,10 +826,36 @@ pub(crate) fn apply_pending_restore_with_paths(
         }
     };
     let staging = PathBuf::from(&pending.staging_dir);
+    // Legacy safety snapshots have no recorded migration. Version 2 must
+    // also agree with the pending marker before anything moves.
+    let versioned_marker = marker_max_format >= 4;
+    let safety_snapshot = staging.starts_with(data_dir.join(SAFETY_DIR));
+    let staged_archive = versioned_marker && !safety_snapshot;
+    if (versioned_marker && pending.format_version.is_none())
+        || pending.format_version.is_some_and(|version| version > marker_max_format)
+        || ((staged_archive || !pending.latest_migration.is_empty())
+            && !core::known_migration(&pending.latest_migration))
+    {
+        return Err(DbError::Migration(
+            "Staged restore is incompatible with this version".into(),
+        ));
+    }
     if !staging.is_dir() {
         tracing::info!("[RESTORE] staging dir missing, discarding marker");
         let _ = std::fs::remove_file(&marker);
         return Ok(RestoreApplied::None);
+    }
+    if safety_snapshot && versioned_marker {
+        let snapshot = read_snapshot_manifest(&staging)
+            .ok_or_else(|| DbError::Migration("Staged safety snapshot is incompatible".into()))?;
+        if snapshot.v == 2 && (snapshot.format_version != pending.format_version
+            || snapshot.latest_migration.as_deref() != Some(pending.latest_migration.as_str()))
+        {
+            return Err(DbError::Migration("Staged safety snapshot version changed".into()));
+        }
+    }
+    if has_live_owner(data_dir, None)? {
+        return Err(DbError::RestoreSessionBusy);
     }
 
     tracing::info!(
@@ -641,11 +870,23 @@ pub(crate) fn apply_pending_restore_with_paths(
     let backup_dir = data_dir.join(SAFETY_DIR).join(snapshot_dir_name(&pending));
     std::fs::create_dir_all(&backup_dir)?;
 
-    let units = swap_units(&staging, data_dir, live_roots, &backup_dir, &pending);
-    // Written once, before anything moves — on a retry the live tree is already
-    // half-swapped and would misreport what was originally there.
-    write_snapshot_manifest(&backup_dir, &pending.created_at, &units)?;
-
+    let extensions_backup = pending.extensions_declared().then(|| extensions(data_dir));
+    let mut units = swap_units(&staging, data_dir, live_roots, &backup_dir, &pending);
+    if let Some(backup) = &extensions_backup {
+        units.push(extensions_unit(
+            &staging,
+            &backup_dir,
+            &backup.extensions_root(),
+            &pending,
+        ));
+    }
+    let group_unit = units
+        .iter()
+        .find(|unit| unit.id == sections::GROUP_CHATS_SECTION);
+    if let Some(unit) = group_unit {
+        is_local_directory(&unit.staged)?;
+        is_local_directory(&unit.live)?;
+    }
     let state_dir = staging.join(SWAP_STATE_DIR);
     // The plugins' files, their record and the skills-only members in the
     // skill store are one state: replaced under the plugins lock (taken
@@ -676,8 +917,38 @@ pub(crate) fn apply_pending_restore_with_paths(
         })?),
         None => None,
     };
+    // The extensions root is replaced under `extensions.lock`, taken after
+    // the plugins and skills locks (D35) and held until the last move.
+    let extensions_lock = match &extensions_backup {
+        Some(backup) => Some(
+            backup
+                .lock_blocking(crate::skills::lock::RESTORE_LOCK_WAIT)
+                .map_err(|err| {
+                    std::io::Error::other(format!(
+                        "{err}; the restore will be applied at the next start"
+                    ))
+                })?,
+        ),
+        None => None,
+    };
+    // Written once, before anything moves — on a retry the live tree is already
+    // half-swapped and would misreport what was originally there. Under the
+    // locks, so what it records (the extensions root's presence included)
+    // cannot change before the swap, and a start that cannot have them leaves
+    // no rollback-capable snapshot behind.
+    write_snapshot_manifest(&backup_dir, &pending.created_at, &units)?;
+    // A restore without the extensions' part keeps the live extensions, so it
+    // keeps the user's "Extensions: off" with them (see
+    // `remember_live_extensions_off`).
+    let keeps_live_extensions = extensions_backup.is_none();
+    if keeps_live_extensions {
+        remember_live_extensions_off(&state_dir, data_dir)?;
+    }
     for unit in &units {
         swap_unit(&state_dir, unit)?;
+    }
+    if keeps_live_extensions {
+        carry_extensions_off(&state_dir, data_dir)?;
     }
     if let Some(unit) = skills_unit {
         // The link record from before the restore knows the copies made
@@ -697,7 +968,17 @@ pub(crate) fn apply_pending_restore_with_paths(
             .map(|unit| unit.snapshot.clone());
         mark_plugins_restored(ctx, guard, before.as_deref())?;
     }
+    drop(extensions_lock);
     drop(plugins_lock);
+
+    // Only the archive's own registry may seed a pre-cutover database. Older
+    // archives never declared group-chats and leave the destination's Wiki
+    // tree in place. Its existing registry may belong to newer DB state.
+    let has_restored_group_chats = match group_unit {
+        Some(unit) => is_local_directory(&unit.live)?,
+        None => false,
+    };
+    mark_group_chat_restore(data_dir, has_restored_group_chats)?;
 
     // Commit only after a fully successful swap. On a mid-swap crash we return
     // Err with marker + staging + safety snapshot all intact, so the next boot
@@ -711,6 +992,101 @@ pub(crate) fn apply_pending_restore_with_paths(
     Ok(RestoreApplied::Applied {
         safety_snapshot: Some(backup_dir),
     })
+}
+
+fn mark_group_chat_restore(data_dir: &Path, has_restored_group_chats: bool) -> std::io::Result<()> {
+    let mut marker = tempfile::NamedTempFile::new_in(data_dir)?;
+    marker.write_all(if has_restored_group_chats {
+        b"restored"
+    } else {
+        b"absent"
+    })?;
+    marker.as_file().sync_all()?;
+    marker.persist(data_dir.join(GROUP_CHAT_RESTORE_MARKER))?;
+    #[cfg(unix)]
+    std::fs::File::open(data_dir)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) async fn finish_group_chat_restore(
+    conn: &DatabaseConnection,
+    data_dir: &Path,
+) -> Result<(), DbError> {
+    let marker = data_dir.join(GROUP_CHAT_RESTORE_MARKER);
+    let has_restored_group_chats = match std::fs::read(&marker) {
+        Ok(flag) if flag == b"restored" => true,
+        Ok(flag) if flag == b"absent" => false,
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid group chat projection restore marker",
+            )
+            .into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    crate::group_chat::authority::ensure_after_restore(conn, data_dir, has_restored_group_chats)
+        .await
+        .map_err(|error| {
+            std::io::Error::other(format!("Restoring group chat projection: {error}"))
+        })?;
+    if has_restored_group_chats {
+        rebase_internal_room_workspaces(conn, data_dir).await?;
+    }
+    std::fs::remove_file(marker)?;
+    Ok(())
+}
+
+async fn rebase_internal_room_workspaces(
+    conn: &DatabaseConnection,
+    data_dir: &Path,
+) -> Result<(), DbError> {
+    let rows = conn.query_all_raw(Statement::from_string(DbBackend::Sqlite,
+        "SELECT DISTINCT f.id, f.path, c.group_room_id FROM folder f JOIN conversation c ON c.folder_id=f.id
+         WHERE f.kind='chat' AND c.group_room_id IS NOT NULL")).await?;
+    let mut rebased = Vec::new();
+    for row in rows {
+        let id: i32 = row.try_get("", "id")?;
+        let before: String = row.try_get("", "path")?;
+        let room: String = row.try_get("", "group_room_id")?;
+        if let Some(path) = crate::group_chat::restored_room_workspace(data_dir, &room, &before)? {
+            if before != path { rebased.push((id, before, path)); }
+        }
+    }
+    if rebased.is_empty() { return Ok(()); }
+    let tx = conn.begin().await?;
+    for (id, before, path) in rebased {
+        let change = tx.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "UPDATE folder SET path = ? WHERE id = ? AND path = ?
+                AND NOT EXISTS (SELECT 1 FROM folder WHERE path = ? AND id <> ?)",
+            [path.clone().into(), id.into(), before.clone().into(), path.into(), id.into()],
+        )).await?;
+        if change.rows_affected() == 1 {
+            tx.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
+                "UPDATE conversation SET origin_cwd = COALESCE(origin_cwd, ?)
+                 WHERE folder_id = ? AND external_id IS NOT NULL",
+                [before.into(), id.into()],
+            )).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+fn is_local_directory(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !archive::is_link_or_reparse(&meta) => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Expected a local group chat directory at {}",
+                path.display()
+            ),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// The sections that hold the plugins' state (see `sections.rs`).
@@ -828,6 +1204,26 @@ fn swap_units(
     units
 }
 
+/// The extensions root as one unit (`super::extensions`): staged, and kept in
+/// the safety snapshot, under the unit id like a section, so a rollback
+/// replays the snapshot as it replays a staging directory. Removed rather
+/// than replaced when a rollback returns to a state without a root.
+fn extensions_unit(
+    staging: &Path,
+    backup_dir: &Path,
+    live: &Path,
+    pending: &PendingRestore,
+) -> SwapUnit {
+    let id = super::extensions::EXTENSIONS_SECTION_ID;
+    SwapUnit {
+        id: id.to_string(),
+        staged: staging.join(id),
+        live: live.to_path_buf(),
+        snapshot: backup_dir.join(id),
+        evict_when_absent: pending.absent_sections.iter().any(|absent| absent == id),
+    }
+}
+
 /// Move `live` aside, then move `staged` into place — at most once per unit,
 /// however many times the swap is retried.
 ///
@@ -838,13 +1234,18 @@ fn swap_units(
 /// see `live.exists()` and move the *already-restored* data into the snapshot,
 /// destroying the pre-restore copy it is supposed to preserve.
 fn swap_unit(state_dir: &Path, unit: &SwapUnit) -> std::io::Result<()> {
+    let mode = if unit.id == super::extensions::EXTENSIONS_SECTION_ID {
+        CopyMode::ExtensionsRoot
+    } else {
+        CopyMode::Plain
+    };
     match read_swap_state(state_dir, &unit.id) {
         Some(SwapState::Published) => return Ok(()),
         // The backup step is done; touching it again is exactly the hazard.
         Some(SwapState::BackedUp) => {}
         None => {
             if (unit.evict_when_absent || unit.staged.exists()) && unit.live.exists() {
-                move_path(&unit.live, &unit.snapshot)?;
+                move_path(&unit.live, &unit.snapshot, mode)?;
             }
             // Durable BEFORE the next move: if this record were lost while the
             // move survived, the retry would fall back into the case above.
@@ -852,7 +1253,7 @@ fn swap_unit(state_dir: &Path, unit: &SwapUnit) -> std::io::Result<()> {
         }
     }
     if unit.staged.exists() {
-        move_path(&unit.staged, &unit.live)?;
+        move_path(&unit.staged, &unit.live, mode)?;
     }
     write_swap_state(state_dir, &unit.id, SwapState::Published)
 }
@@ -870,6 +1271,99 @@ impl SwapState {
             SwapState::Published => "published",
         }
     }
+}
+
+/// The swap-state entry recording whether the live database had
+/// "Experimental: Extensions" turned off before this restore replaced it.
+/// Not a unit id: no unit is named like this.
+const EXTENSIONS_OFF_STATE: &str = "experimental-extensions";
+
+/// Before anything moves, when the restore keeps the live extensions: note
+/// whether the live database stores "Experimental: Extensions" as off.
+///
+/// Extensions are on unless `"false"` is stored, and a backup made before
+/// extensions existed has no value at all; restored as it is, it would turn
+/// back on the extensions the user had turned off, which this restore keeps.
+/// Written once, before the database moves: a retry finds the record (the
+/// live database may already be the restored one by then). A record missing
+/// after the database unit started moving (a marker this build did not
+/// start) is not guessed at. An unreadable live database is no opt-out.
+fn remember_live_extensions_off(state_dir: &Path, data_dir: &Path) -> std::io::Result<()> {
+    if state_dir.join(EXTENSIONS_OFF_STATE).exists()
+        || read_swap_state(state_dir, DB_STAGING_DIR).is_some()
+    {
+        return Ok(());
+    }
+    let live_db = data_dir.join(crate::db::database_file_name());
+    let off = match read_extensions_switch(&live_db) {
+        Ok(stored) => stored.as_deref() == Some("false"),
+        Err(err) => {
+            tracing::warn!("[RESTORE] could not read the live extensions switch: {err}");
+            false
+        }
+    };
+    write_state_file(
+        state_dir,
+        EXTENSIONS_OFF_STATE,
+        if off { "off" } else { "on" },
+    )
+}
+
+/// The stored "Experimental: Extensions" value of the database at `db`
+/// (`None`: not stored, or no database there). Read-only.
+fn read_extensions_switch(db: &Path) -> rusqlite::Result<Option<String>> {
+    use rusqlite::{OpenFlags, OptionalExtension};
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.query_row(
+        "SELECT value FROM app_metadata WHERE key = ?1 AND deleted_at IS NULL",
+        [crate::commands::experimental::KEY_EXPERIMENTAL_EXTENSIONS],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// After the swap: when the live database had extensions off and the
+/// restored one stores no value, store `"false"` in it. A value the backup
+/// does store is the backup's to keep. Repeating it is harmless. A failure
+/// fails the restore like any other step: the marker and the record stay,
+/// startup stops, and the next start writes it (the swaps are not
+/// repeated) — booting without it would start the extensions the user
+/// turned off.
+fn carry_extensions_off(state_dir: &Path, data_dir: &Path) -> std::io::Result<()> {
+    let recorded = std::fs::read_to_string(state_dir.join(EXTENSIONS_OFF_STATE));
+    if recorded.ok().as_deref().map(str::trim) != Some("off") {
+        return Ok(());
+    }
+    let live_db = data_dir.join(crate::db::database_file_name());
+    store_extensions_off_if_unset(&live_db).map_err(|err| {
+        std::io::Error::other(format!(
+            "could not keep \"Experimental: Extensions\" off in the restored database: {err}; \
+             the restore will be finished at the next start"
+        ))
+    })
+}
+
+fn store_extensions_off_if_unset(db: &Path) -> rusqlite::Result<()> {
+    let conn = rusqlite::Connection::open(db)?;
+    // The timestamp as the app's own writes store it.
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    conn.execute(
+        "INSERT INTO app_metadata (key, value, created_at, updated_at) \
+         VALUES (?1, 'false', ?2, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = ?2, deleted_at = NULL \
+         WHERE app_metadata.deleted_at IS NOT NULL",
+        rusqlite::params![
+            crate::commands::experimental::KEY_EXPERIMENTAL_EXTENSIONS,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 fn read_swap_state(state_dir: &Path, id: &str) -> Option<SwapState> {
@@ -890,10 +1384,16 @@ fn read_swap_state(state_dir: &Path, id: &str) -> Option<SwapState> {
 /// machine exists to prevent. A rename is all-or-nothing, so the file is
 /// always one of the two valid values.
 fn write_swap_state(state_dir: &Path, id: &str, state: SwapState) -> std::io::Result<()> {
+    write_state_file(state_dir, id, state.as_str())
+}
+
+/// One entry of the swap-state directory, written durably and atomically
+/// ([`write_swap_state`]).
+fn write_state_file(state_dir: &Path, id: &str, contents: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(state_dir)?;
     let tmp = state_dir.join(format!(".{id}.tmp"));
     let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(state.as_str().as_bytes())?;
+    f.write_all(contents.as_bytes())?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, state_dir.join(id))?;
@@ -909,6 +1409,10 @@ fn write_swap_state(state_dir: &Path, id: &str, state: SwapState) -> std::io::Re
 #[derive(Debug, Serialize, Deserialize)]
 struct SnapshotManifest {
     v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_migration: Option<String>,
     /// Snapshots are laid out exactly like a staging dir, so a rollback is
     /// "apply this directory as if it had been staged".
     layout: String,
@@ -938,7 +1442,9 @@ fn write_snapshot_manifest(
     }
     let (present, absent): (Vec<_>, Vec<_>) = units.iter().partition(|u| u.live.exists());
     let manifest = SnapshotManifest {
-        v: 1,
+        v: 2,
+        format_version: Some(super::manifest::BACKUP_FORMAT_VERSION),
+        latest_migration: Some(core::latest_migration_name()),
         layout: "staging".to_string(),
         created_at: created_at.to_string(),
         present: present.iter().map(|u| u.id.clone()).collect(),
@@ -974,16 +1480,27 @@ fn snapshot_dir_name(pending: &PendingRestore) -> String {
     format!("{stamp}-{op}")
 }
 
+/// How a move across filesystems creates what it copies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyMode {
+    /// As it always has.
+    Plain,
+    /// The extensions root (`super::extensions`): an extension's private
+    /// data is created owner-only from the start and keeps that mode. Only
+    /// this unit's copy judges paths that way, so no other tree is affected.
+    ExtensionsRoot,
+}
+
 /// Rename `src` → `dst`, falling back to recursive copy + remove across
 /// filesystem boundaries (CODEG_HOME / CODEG_DATA_DIR may differ).
-fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn move_path(src: &Path, dst: &Path, mode: CopyMode) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    copy_recursive(src, dst)?;
+    copy_recursive(src, dst, mode)?;
     if src.is_dir() {
         std::fs::remove_dir_all(src)?;
     } else {
@@ -992,7 +1509,7 @@ fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_recursive(src: &Path, dst: &Path, mode: CopyMode) -> std::io::Result<()> {
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
         // Every directory that gains an entry has to be flushed, not just the
@@ -1014,14 +1531,28 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             let rel = entry.path().strip_prefix(src).unwrap_or(entry.path());
             let target = dst.join(rel);
             if entry.file_type().is_dir() {
-                std::fs::create_dir_all(&target)?;
+                // An extension's private data directory is created owner-only
+                // (`super::extensions`); every other one as it always was.
+                let private = mode == CopyMode::ExtensionsRoot
+                    && super::extensions::create_copied_dir(entry.path(), &target)?;
+                if !private {
+                    std::fs::create_dir_all(&target)?;
+                }
                 dirs.insert(target);
             } else if entry.file_type().is_file() {
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                     dirs.insert(parent.to_path_buf());
                 }
-                copy_durable(entry.path(), &target)?;
+                copy_durable(entry.path(), &target, mode)?;
+            } else if mode == CopyMode::ExtensionsRoot && entry.file_type().is_symlink() {
+                // A package's links are part of its revision (its tree hash
+                // covers them); every other tree skips links as it always has.
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                    dirs.insert(parent.to_path_buf());
+                }
+                super::extensions::copy_link(entry.path(), &target)?;
             }
         }
         // Deepest first — a child must exist before the parent entry naming it
@@ -1034,7 +1565,7 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        copy_durable(src, dst)?;
+        copy_durable(src, dst, mode)?;
         if let Some(parent) = dst.parent() {
             sync_dir(parent)?;
         }
@@ -1050,14 +1581,24 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// loss can leave "the snapshot is recorded as taken" while the snapshot's
 /// bytes were never written — and the retry, trusting the record, skips the
 /// backup step and the pre-restore data is gone for good.
-fn copy_durable(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_durable(src: &Path, dst: &Path, mode: CopyMode) -> std::io::Result<()> {
     // Copied by hand rather than with `fs::copy` so we end up holding a
     // WRITE handle: `sync_all` is `FlushFileBuffers` on Windows, which
     // requires `GENERIC_WRITE` and fails with ACCESS_DENIED on the read-only
     // handle `File::open` would give — that would break every
     // cross-filesystem move on Windows, not just the durability of one.
     let mut input = std::fs::File::open(src)?;
-    let mut out = std::fs::File::create(dst)?;
+    // An extension's private data is created owner-only from the start
+    // (`super::extensions`); every other file as it always was.
+    let private = match mode {
+        CopyMode::ExtensionsRoot => super::extensions::create_copied_file(src, dst)?,
+        CopyMode::Plain => None,
+    };
+    let owner_only = private.is_some();
+    let mut out = match private {
+        Some(file) => file,
+        None => std::fs::File::create(dst)?,
+    };
     std::io::copy(&mut input, &mut out)?;
     // Carry the source's mode across, as `fs::copy` would have. BEFORE the
     // flush, so the fsync covers it and the change cannot be lost to a crash —
@@ -1065,7 +1606,11 @@ fn copy_durable(src: &Path, dst: &Path) -> std::io::Result<()> {
     // whatever the umask allows is not an acceptable way to copy it. Setting
     // it on the path while our write handle is still open keeps a read-only
     // mode from blocking the flush.
-    std::fs::set_permissions(dst, input.metadata()?.permissions())?;
+    // An owner-only file keeps the mode it was created with: the source's
+    // could be wider.
+    if !owner_only {
+        std::fs::set_permissions(dst, input.metadata()?.permissions())?;
+    }
     out.sync_all()?;
     Ok(())
 }
@@ -1094,6 +1639,7 @@ async fn handle_external(
     staging_root: &Path,
     data_dir: &Path,
     manifest: &BackupManifest,
+    unextracted: &[String],
     mode: ExternalRestoreMode,
     cancel: &CancellationToken,
 ) -> Result<(Option<String>, super::external::ExternalRestoreReport), AppCommandError> {
@@ -1113,7 +1659,7 @@ async fn handle_external(
             let dest = data_dir.join(RESTORED_TRANSCRIPTS_DIR).join(stamp);
             let staged_c = staged_external.clone();
             let dest_c = dest.clone();
-            tokio::task::spawn_blocking(move || move_path(&staged_c, &dest_c))
+            tokio::task::spawn_blocking(move || move_path(&staged_c, &dest_c, CopyMode::Plain))
                 .await
                 .map_err(spawn_err)?
                 .map_err(AppCommandError::io)?;
@@ -1121,9 +1667,15 @@ async fn handle_external(
         }
         ExternalRestoreMode::OriginalLocations { on_conflict } => {
             let staged_c = staged_external.clone();
+            let unextracted_c = unextracted.to_vec();
             let cancel_c = cancel.clone();
             let report = tokio::task::spawn_blocking(move || {
-                super::external::restore_external_from_staging(&staged_c, on_conflict, &cancel_c)
+                super::external::restore_external_from_staging(
+                    &staged_c,
+                    &unextracted_c,
+                    on_conflict,
+                    &cancel_c,
+                )
             })
             .await
             .map_err(spawn_err)??;
@@ -1145,6 +1697,7 @@ fn write_pending_marker(
             created_at: Utc::now().to_rfc3339(),
             app_version: manifest.app_version.clone(),
             latest_migration: manifest.latest_migration.clone(),
+            format_version: Some(manifest.format_version),
             managed_sections: Some(manifest_section_ids(manifest)),
             absent_sections: Vec::new(),
         },
@@ -1155,9 +1708,12 @@ fn commit_pending_marker(
     data_dir: &Path,
     pending: &PendingRestore,
 ) -> Result<(), AppCommandError> {
+    if pending_marker(data_dir).is_some() {
+        return Err(already_pending_error());
+    }
     let json = serde_json::to_vec_pretty(pending)
         .map_err(|e| AppCommandError::task_execution_failed("Serialize restore marker").with_detail(e.to_string()))?;
-    let marker = data_dir.join(PENDING_MARKER);
+    let marker = data_dir.join(PENDING_MARKER_V7);
     // Atomic, no-clobber claim: `create_new` lets exactly one concurrent stage
     // commit. A second one fails with AlreadyExists rather than racing a rename
     // and silently committing a different staging dir. A crash mid-write leaves
@@ -1177,9 +1733,11 @@ fn commit_pending_marker(
 /// Sections an archive declares, normalized to this binary's table. An archive
 /// written before the field existed is normalized to the legacy three — the
 /// only sections that format ever managed — rather than to the full table.
+/// The extensions' part, when declared, stays in the list (last) for the
+/// marker; it is no section, so `sections::find_section` skips it.
 fn manifest_section_ids(manifest: &BackupManifest) -> Vec<String> {
     match manifest.managed_sections.as_deref() {
-        Some(list) => sections::normalize_section_ids(list),
+        Some(list) => super::extensions::normalize_declaration(list),
         None => legacy_section_ids(),
     }
 }
@@ -1238,6 +1796,35 @@ fn spawn_err(e: tokio::task::JoinError) -> AppCommandError {
     AppCommandError::task_execution_failed("Restore task failed").with_detail(e.to_string())
 }
 
+/// The swap's private steps, for the extensions' tests (`super::extensions`).
+#[cfg(test)]
+pub(crate) mod test_access {
+    use std::path::Path;
+
+    /// `move_path`'s fallback across filesystems, as the extensions unit
+    /// moves its root.
+    pub(crate) fn copy_extensions_root(src: &Path, dst: &Path) -> std::io::Result<()> {
+        super::copy_recursive(src, dst, super::CopyMode::ExtensionsRoot)
+    }
+
+    /// `move_path`'s fallback across filesystems, as every other unit moves.
+    /// Only the Unix-only symlink test uses it.
+    #[cfg(unix)]
+    pub(crate) fn copy_plain(src: &Path, dst: &Path) -> std::io::Result<()> {
+        super::copy_recursive(src, dst, super::CopyMode::Plain)
+    }
+
+    /// Records the unit `id` of the restore staged at `staging` as moved
+    /// aside, as a start that stopped right after that step leaves it.
+    pub(crate) fn mark_backed_up(staging: &Path, id: &str) -> std::io::Result<()> {
+        super::write_swap_state(
+            &staging.join(super::SWAP_STATE_DIR),
+            id,
+            super::SwapState::BackedUp,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,7 +1840,21 @@ mod tests {
     /// Build a plaintext archive with exactly `files` and the given section
     /// declaration — `None` reproduces a pre-`managedSections` archive.
     fn write_archive(dest: &Path, managed: Option<Vec<String>>, files: &[(&str, &[u8])]) {
-        use super::super::manifest::{BACKUP_FORMAT_VERSION, BACKUP_KIND};
+        write_archive_with_version(
+            dest,
+            managed,
+            files,
+            super::super::manifest::BACKUP_FORMAT_VERSION,
+        );
+    }
+
+    fn write_archive_with_version(
+        dest: &Path,
+        managed: Option<Vec<String>>,
+        files: &[(&str, &[u8])],
+        format_version: u32,
+    ) {
+        use super::super::manifest::BACKUP_KIND;
         let cancel = CancellationToken::new();
         let scratch = dest.parent().unwrap().join(format!(
             "src-{}",
@@ -1268,7 +1869,7 @@ mod tests {
             b.add_file(name, &p, &cancel, &mut prog).unwrap();
         }
         b.finish(BackupManifest {
-            format_version: BACKUP_FORMAT_VERSION,
+            format_version,
             kind: BACKUP_KIND.to_string(),
             created_at: "2026-06-06T00:00:00Z".to_string(),
             app_version: "0.15.0".to_string(),
@@ -1292,10 +1893,11 @@ mod tests {
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let src = dir.path().join("legacy.zip");
-        write_archive(
+        write_archive_with_version(
             &src,
             None,
             &[("db/codeg.db", b"NEW-DB"), ("uploads/a.txt", b"A")],
+            1,
         );
 
         let live_base = dir.path().join("live");
@@ -1304,17 +1906,18 @@ mod tests {
         std::fs::write(&transcript, b"KEEP-ME").unwrap();
 
         let cancel = CancellationToken::new();
-        stage_restore_core(
+        let staged = stage_restore_core(
             &src,
             &data_dir,
-                        &EventEmitter::Noop,
+            &EventEmitter::Noop,
             "lg",
             &cancel,
+            None,
         )
         .await
         .unwrap();
 
-        let staging = data_dir.join(STAGING_DIR).join("lg");
+        let staging = Path::new(&staged.staging_dir);
         assert!(
             staging.join("uploads").is_dir(),
             "uploads is legacy-managed and must still be force-created"
@@ -1328,9 +1931,185 @@ mod tests {
         assert_eq!(std::fs::read(&transcript).unwrap(), b"KEEP-ME");
     }
 
-    /// Same guarantee one layer down: a marker written by the previous build
-    /// has no `managedSections` key at all, and apply runs in the process that
-    /// already has the new table.
+    #[tokio::test]
+    async fn stage_nine_still_stages_and_swaps_v2_and_v3_archives() {
+        let root = tempfile::tempdir().unwrap();
+        for version in [2, 3] {
+            let data_dir = root.path().join(version.to_string());
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let archive = root.path().join(format!("v{version}.zip"));
+            write_archive_with_version(
+                &archive,
+                Some(Vec::new()),
+                &[("db/codeg.db", b"LEGACY-DB")],
+                version,
+            );
+            let live = LiveRoots::rooted_at(&data_dir);
+            stage_restore_core(
+                &archive,
+                &data_dir,
+                &EventEmitter::Noop,
+                "legacy",
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            apply_pending_restore_with_paths(&data_dir, &live).unwrap();
+            assert_eq!(
+                std::fs::read(data_dir.join(crate::db::database_file_name())).unwrap(),
+                b"LEGACY-DB"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v7_pending_survives_legacy_cleanup_and_rechecks_compatibility_before_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path();
+        let archive = data_dir.join("v7.zip");
+        write_archive(&archive, Some(Vec::new()), &[("db/codeg.db", b"NEW-DB")]);
+        let live = data_dir.join(crate::db::database_file_name());
+        std::fs::write(&live, b"LIVE-DB").unwrap();
+        let cancel = CancellationToken::new();
+        let stage = |op: &'static str| {
+            stage_restore_core(&archive, data_dir, &EventEmitter::Noop, op, &cancel, None)
+        };
+        let staged = stage("v7").await.unwrap();
+        assert!(Path::new(&staged.staging_dir).starts_with(data_dir.join(STAGING_DIR_V7)));
+        // Older binaries sweep their own staging roots without a marker.
+        for (old_marker, old_staging) in [
+            (PENDING_MARKER, STAGING_DIR),
+            (PENDING_MARKER_V4, STAGING_DIR_V4),
+            (PENDING_MARKER_V5, STAGING_DIR_V5),
+            (PENDING_MARKER_V6, STAGING_DIR_V6),
+        ] {
+            assert!(!data_dir.join(old_marker).exists());
+            let _ = std::fs::remove_dir_all(data_dir.join(old_staging));
+        }
+        assert!(Path::new(&staged.staging_dir).is_dir());
+        assert!(stage("second").await.is_err());
+
+        let marker = data_dir.join(PENDING_MARKER_V7);
+        let raw = std::fs::read(&marker).unwrap();
+        let pending: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(pending["format_version"], 7);
+        let roots = LiveRoots::rooted_at(data_dir);
+        for (key, value) in [
+            ("format_version", serde_json::json!(8)),
+            ("latest_migration", serde_json::json!("unknown")),
+        ] {
+            let mut invalid = pending.clone();
+            invalid[key] = value;
+            std::fs::write(&marker, invalid.to_string()).unwrap();
+            assert!(matches!(
+                apply_pending_restore_with_paths(data_dir, &roots),
+                Err(DbError::Migration(_))
+            ));
+            assert_eq!(std::fs::read(&live).unwrap(), b"LIVE-DB");
+        }
+        std::fs::write(&marker, &raw).unwrap();
+        let v6_marker = data_dir.join(PENDING_MARKER_V6);
+        std::fs::rename(&marker, &v6_marker).unwrap();
+        assert!(matches!(
+            apply_pending_restore_with_paths(data_dir, &roots),
+            Err(DbError::Migration(_))
+        ));
+        assert_eq!(std::fs::read(&live).unwrap(), b"LIVE-DB");
+        std::fs::rename(&v6_marker, &marker).unwrap();
+
+        apply_pending_restore_with_paths(data_dir, &roots).unwrap();
+        assert_eq!(std::fs::read(&live).unwrap(), b"NEW-DB");
+        assert!(!marker.exists());
+        let staged = stage("discard-v7").await.unwrap();
+        assert!(discard_pending_restore_core(data_dir).unwrap());
+        assert!(!marker.exists());
+        assert!(!Path::new(&staged.staging_dir).exists());
+    }
+
+    #[tokio::test]
+    async fn v7_restores_v1_through_v6_archives_and_old_versioned_markers() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path();
+        let live = data_dir.join(crate::db::database_file_name());
+        let roots = LiveRoots::rooted_at(data_dir);
+        let cancel = CancellationToken::new();
+        for version in 1..=6 {
+            let archive = data_dir.join(format!("v{version}.zip"));
+            let bytes = format!("V{version}-DB");
+            write_archive_with_version(
+                &archive,
+                (version >= 2).then(Vec::new),
+                &[("db/codeg.db", bytes.as_bytes())],
+                version,
+            );
+            let op = format!("archive-v{version}");
+            let restore =
+                stage_restore_core(&archive, data_dir, &EventEmitter::Noop, &op, &cancel, None)
+                    .await
+                    .unwrap();
+            let marker = data_dir.join(PENDING_MARKER_V7);
+            assert!(marker.exists());
+            if let Some((old_dir, old_marker)) = match version {
+                4 => Some((STAGING_DIR_V4, PENDING_MARKER_V4)),
+                5 => Some((STAGING_DIR_V5, PENDING_MARKER_V5)),
+                6 => Some((STAGING_DIR_V6, PENDING_MARKER_V6)),
+                _ => None,
+            } {
+                let old_staging = data_dir.join(old_dir).join(&op);
+                std::fs::create_dir_all(old_staging.parent().unwrap()).unwrap();
+                std::fs::rename(&restore.staging_dir, &old_staging).unwrap();
+                let mut pending: PendingRestore =
+                    serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+                pending.staging_dir = old_staging.to_string_lossy().into_owned();
+                std::fs::write(
+                    data_dir.join(old_marker),
+                    serde_json::to_vec(&pending).unwrap(),
+                )
+                .unwrap();
+                std::fs::remove_file(&marker).unwrap();
+            }
+            std::fs::write(&live, b"LIVE-DB").unwrap();
+            apply_pending_restore_with_paths(data_dir, &roots).unwrap();
+            assert_eq!(std::fs::read(&live).unwrap(), bytes.as_bytes());
+            assert!(pending_marker(data_dir).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn v8_archive_is_rejected_before_staging_even_with_a_known_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path();
+        let archive = data_dir.join("v8.zip");
+        write_archive_with_version(
+            &archive,
+            Some(Vec::new()),
+            &[("db/codeg.db", b"NEW-DB")],
+            8,
+        );
+        let live_db = data_dir.join(crate::db::database_file_name());
+        std::fs::write(&live_db, b"LIVE-DB").unwrap();
+
+        let error = stage_restore_core(
+            &archive,
+            data_dir,
+            &EventEmitter::Noop,
+            "future",
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.i18n_key.as_deref(),
+            Some(crate::app_error::BACKUP_I18N_KEY_UNKNOWN_FORMAT)
+        );
+        assert!(pending_marker(data_dir).is_none());
+        assert!(!data_dir.join(STAGING_DIR_V7).exists());
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"LIVE-DB");
+    }
+
+    /// A marker written before managed sections can still reach startup.
     #[test]
     fn legacy_marker_without_sections_field_falls_back_to_three_sections() {
         let dir = tempfile::tempdir().unwrap();
@@ -1390,6 +2169,7 @@ mod tests {
             created_at: "2026-06-06T00:00:00Z".to_string(),
             app_version: "0.15.0".to_string(),
             latest_migration: "m20260522_000001_delegation_columns".to_string(),
+            format_version: None,
             managed_sections: Some(vec!["uploads".to_string()]),
             absent_sections: Vec::new(),
         };
@@ -1436,6 +2216,108 @@ mod tests {
         assert_eq!(std::fs::read(&unit.snapshot).unwrap(), b"old");
     }
 
+    /// A database with the `app_metadata` table, storing `switch` (when
+    /// given) as "Experimental: Extensions".
+    fn metadata_db(path: &Path, switch: Option<&str>) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        metadata_db_table(path);
+        let conn = rusqlite::Connection::open(path).unwrap();
+        if let Some(value) = switch {
+            conn.execute(
+                "INSERT INTO app_metadata (key, value, created_at, updated_at) \
+                 VALUES (?1, ?2, 'x', 'x')",
+                rusqlite::params![
+                    crate::commands::experimental::KEY_EXPERIMENTAL_EXTENSIONS,
+                    value
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Adds the `app_metadata` table to the database at `path`.
+    fn metadata_db_table(path: &Path) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE app_metadata (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 key TEXT NOT NULL UNIQUE, value TEXT NOT NULL, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, deleted_at TEXT NULL)",
+            )
+            .unwrap();
+    }
+
+    /// Restores a backup without the extensions' part (one made before
+    /// extensions existed) whose database stores `staged`, over a live
+    /// database storing `live`; returns what the restored database stores.
+    fn restore_switch_over(live: Option<&str>, staged: Option<&str>) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        metadata_db(&data_dir.join(crate::db::database_file_name()), live);
+        let staging = data_dir.join(STAGING_DIR).join("op1");
+        metadata_db(&staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME), staged);
+        write_marker(data_dir, &staging, &[]);
+
+        let roots = LiveRoots::rooted_at(&dir.path().join("live"));
+        apply_pending_restore_with_paths(data_dir, &roots).unwrap();
+        read_extensions_switch(&data_dir.join(crate::db::database_file_name())).unwrap()
+    }
+
+    /// Extensions are on unless "false" is stored, and a restore that keeps
+    /// the live extensions keeps the user's opt-out with them: a backup from
+    /// before extensions existed must not turn them back on.
+    #[test]
+    fn restore_keeping_live_extensions_keeps_them_off() {
+        assert_eq!(
+            restore_switch_over(Some("false"), None).as_deref(),
+            Some("false")
+        );
+    }
+
+    /// Only an opt-out is carried, and only into a database that stores no
+    /// value: one the backup stores is the backup's.
+    #[test]
+    fn restore_carries_only_an_opt_out_into_an_unset_switch() {
+        assert_eq!(restore_switch_over(None, None), None);
+        assert_eq!(restore_switch_over(Some("true"), None), None);
+        assert_eq!(
+            restore_switch_over(Some("false"), Some("true")).as_deref(),
+            Some("true")
+        );
+    }
+
+    /// A failed write of the carried opt-out fails the restore with the
+    /// marker and the record kept, and the next start writes it.
+    #[test]
+    fn restore_retries_a_failed_opt_out_write_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let live_db = data_dir.join(crate::db::database_file_name());
+        metadata_db(&live_db, Some("false"));
+        let staging = data_dir.join(STAGING_DIR).join("op1");
+        // A database without the table: the write fails.
+        let staged_db = staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME);
+        std::fs::create_dir_all(staged_db.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&staged_db)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (id INTEGER)")
+            .unwrap();
+        write_marker(data_dir, &staging, &[]);
+        let roots = LiveRoots::rooted_at(&dir.path().join("live"));
+
+        assert!(apply_pending_restore_with_paths(data_dir, &roots).is_err());
+        assert!(data_dir.join(PENDING_MARKER).is_file(), "marker survives");
+
+        // The restored database becomes writable; the next start finishes.
+        metadata_db_table(&live_db);
+        apply_pending_restore_with_paths(data_dir, &roots).unwrap();
+        assert!(!data_dir.join(PENDING_MARKER).exists());
+        assert_eq!(
+            read_extensions_switch(&live_db).unwrap().as_deref(),
+            Some("false")
+        );
+    }
+
     /// Write a marker for a staging dir under `data_dir`, declaring `sections`.
     fn write_marker(data_dir: &Path, staging: &Path, sections: &[&str]) {
         let marker = PendingRestore {
@@ -1443,6 +2325,7 @@ mod tests {
             created_at: "2026-06-06T00:00:00Z".to_string(),
             app_version: "0.15.0".to_string(),
             latest_migration: "m20260522_000001_delegation_columns".to_string(),
+            format_version: None,
             managed_sections: Some(sections.iter().map(|s| (*s).to_string()).collect()),
             absent_sections: Vec::new(),
         };
@@ -1451,6 +2334,107 @@ mod tests {
             serde_json::to_vec(&marker).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn live_delegation_owner_blocks_restore_without_touching_db_or_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let owners = data_dir.join("delegation-owners");
+        std::fs::create_dir(&owners).unwrap();
+        let owner = std::fs::File::create(owners.join(uuid::Uuid::new_v4().to_string())).unwrap();
+        owner.try_lock().unwrap();
+
+        let live_db = data_dir.join(crate::db::database_file_name());
+        let live_wal = live_db.with_extension("db-wal");
+        let live_shm = live_db.with_extension("db-shm");
+        std::fs::write(&live_db, b"live DB").unwrap();
+        std::fs::write(&live_wal, b"live WAL").unwrap();
+        std::fs::write(&live_shm, b"live SHM").unwrap();
+        let staging = data_dir.join(STAGING_DIR).join("busy-restore");
+        std::fs::create_dir_all(staging.join(DB_STAGING_DIR)).unwrap();
+        let staged_db = staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME);
+        std::fs::write(&staged_db, b"staged DB").unwrap();
+        write_marker(data_dir, &staging, &[]);
+        let marker = data_dir.join(PENDING_MARKER);
+        let marker_before = std::fs::read(&marker).unwrap();
+
+        let roots = LiveRoots::rooted_at(data_dir);
+        assert!(matches!(
+            apply_pending_restore_with_paths(data_dir, &roots),
+            Err(DbError::RestoreSessionBusy)
+        ));
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"live DB");
+        assert_eq!(std::fs::read(&live_wal).unwrap(), b"live WAL");
+        assert_eq!(std::fs::read(&live_shm).unwrap(), b"live SHM");
+        assert_eq!(std::fs::read(&staged_db).unwrap(), b"staged DB");
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
+        assert!(!data_dir.join(SAFETY_DIR).exists());
+
+        drop(owner);
+        assert!(matches!(
+            apply_pending_restore_with_paths(data_dir, &roots).unwrap(),
+            RestoreApplied::Applied { .. }
+        ));
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"staged DB");
+    }
+
+    #[tokio::test]
+    async fn idle_open_database_blocks_restore_startup_and_other_runtime_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let (db, owner) = crate::db::init_database(data_dir, "test").await.unwrap();
+        let (peer_db, peer_owner) = crate::db::init_database(data_dir, "test").await.unwrap();
+        assert_ne!(owner.id, peer_owner.id);
+
+        let zip = data_dir.join("backup.zip");
+        write_archive(&zip, Some(Vec::new()), &[("db/codeg.db", b"staged DB")]);
+        let cancel = CancellationToken::new();
+        let error = stage_restore_core(
+            &zip,
+            data_dir,
+            &EventEmitter::Noop,
+            "shared-runtime",
+            &cancel,
+            Some(&owner.id),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, crate::app_error::AppErrorCode::SessionBusy);
+        assert!(error
+            .message
+            .contains("Close all other running Codeg instances"));
+        assert!(pending_marker(data_dir).is_none());
+        assert!(!data_dir.join(STAGING_DIR_V7).exists());
+
+        peer_db.conn.close().await.unwrap();
+        drop(peer_owner);
+        let staged = stage_restore_core(
+            &zip,
+            data_dir,
+            &EventEmitter::Noop,
+            "shared-runtime",
+            &cancel,
+            Some(&owner.id),
+        )
+        .await
+        .unwrap();
+        let staged_db = Path::new(&staged.staging_dir)
+            .join(DB_STAGING_DIR)
+            .join(DB_STAGING_NAME);
+        let live_db = data_dir.join(crate::db::database_file_name());
+        let live_before = std::fs::read(&live_db).unwrap();
+
+        // Another runtime can start after staging. It must see the staged
+        // restore and the idle original runtime before touching the live DB.
+        assert!(matches!(
+            crate::db::init_database(data_dir, "test").await,
+            Err(DbError::RestoreSessionBusy)
+        ));
+        assert_eq!(std::fs::read(&live_db).unwrap(), live_before);
+        assert_eq!(std::fs::read(&staged_db).unwrap(), b"staged DB");
+        assert!(data_dir.join(PENDING_MARKER_V7).exists());
+        db.conn.close().await.unwrap();
     }
 
     /// A restore interrupted part-way and retried must keep ONE snapshot.
@@ -1625,6 +2609,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = SnapshotManifest {
             v: 1,
+            format_version: None,
+            latest_migration: None,
             layout: "staging".to_string(),
             created_at: "2026-06-06T00:00:00Z".to_string(),
             present: present.iter().map(|s| (*s).to_string()).collect(),
@@ -1636,6 +2622,78 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn backup_stage_and_rollback_routes_report_session_busy() {
+        use crate::app_state::AppState;
+        use axum::http::StatusCode;
+        use axum_test::TestServer;
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, data_dir.to_owned()));
+        state
+            .delegation_broker
+            .ledger()
+            .unwrap()
+            .ensure_room_owner()
+            .unwrap();
+        let peer = lock_new_owner(data_dir, &uuid::Uuid::new_v4().to_string()).unwrap();
+
+        let zip = data_dir.join("backup.zip");
+        write_archive(&zip, Some(Vec::new()), &[("db/codeg.db", b"archive DB")]);
+        let prepared = super::super::source::prepare_source_core(&zip, data_dir, None, false)
+            .await
+            .unwrap();
+        let snapshot_id = "20260101-000000-http-busy";
+        let snapshot = write_snapshot(data_dir, snapshot_id, &["db"], &[]);
+        let snapshot_db = snapshot.join(DB_STAGING_DIR).join(DB_STAGING_NAME);
+        std::fs::create_dir(snapshot_db.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot_db, b"snapshot DB").unwrap();
+        let token = "backup-restore-token";
+        let server = TestServer::new(crate::web::router::build_router(
+            state.clone(),
+            token.into(),
+            data_dir.to_owned(),
+            state.web_server_state.shutdown_signal(),
+        ))
+        .unwrap();
+
+        let rollback = json!({"snapshotId": snapshot_id});
+        for (path, params) in [
+            (
+                "/api/backup_restore_stage",
+                json!({"sourceId": prepared.source_id.unwrap()}),
+            ),
+            ("/api/backup_rollback", rollback.clone()),
+        ] {
+            let response = server
+                .post(path)
+                .authorization_bearer(token)
+                .json(&params)
+                .await;
+            assert_eq!(response.status_code(), StatusCode::CONFLICT);
+            let body: Value = response.json();
+            assert_eq!(body["code"], "session_busy");
+            assert!(body["message"]
+                .as_str()
+                .unwrap()
+                .contains("Close all other running Codeg instances"));
+        }
+        assert!(pending_marker(data_dir).is_none());
+        assert_eq!(std::fs::read(snapshot_db).unwrap(), b"snapshot DB");
+
+        drop(peer);
+        server
+            .post("/api/backup_rollback")
+            .authorization_bearer(token)
+            .json(&rollback)
+            .await
+            .assert_status_ok();
+        assert!(data_dir.join(PENDING_MARKER_V7).exists());
     }
 
     /// A snapshot that only recorded what WAS there could never undo a restore
@@ -1657,7 +2715,7 @@ mod tests {
         let live_tokens = live_base.join("tokens.json");
         std::fs::write(&live_tokens, b"THEIR-CREDENTIALS").unwrap();
 
-        rollback_to_snapshot_core(data_dir, "20260101-000000-op1").unwrap();
+        rollback_to_snapshot_core(data_dir, "20260101-000000-op1", None).unwrap();
         apply_pending_restore_with_paths(data_dir, &LiveRoots::rooted_at(&live_base)).unwrap();
 
         assert_eq!(std::fs::read(data_dir.join(db_name)).unwrap(), b"OLD-DB");
@@ -1675,6 +2733,27 @@ mod tests {
             std::fs::read(recovered.expect("rollback snapshot")).unwrap(),
             b"THEIR-CREDENTIALS"
         );
+    }
+
+    #[test]
+    fn v7_safety_snapshot_version_is_rechecked_before_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let live = data_dir.join(crate::db::database_file_name());
+        std::fs::write(&live, b"LIVE").unwrap();
+        let snapshot = data_dir.join(SAFETY_DIR).join("20261211-000000-todo-audit");
+        std::fs::create_dir_all(snapshot.join(DB_STAGING_DIR)).unwrap();
+        std::fs::write(snapshot.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"OLD").unwrap();
+        write_snapshot_manifest(&snapshot, "2026-12-11T00:00:00Z", &[]).unwrap();
+        let manifest_path = snapshot.join(SNAPSHOT_MANIFEST);
+        let mut manifest = read_snapshot_manifest(&snapshot).unwrap();
+        assert_eq!(manifest.v, 2);
+        assert_eq!(manifest.format_version, Some(7));
+        rollback_to_snapshot_core(data_dir, "20261211-000000-todo-audit", None).unwrap();
+        manifest.format_version = Some(6);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(apply_pending_restore_with_paths(data_dir, &LiveRoots::rooted_at(data_dir)).is_err());
+        assert_eq!(std::fs::read(live).unwrap(), b"LIVE");
     }
 
     /// A rollback snapshot carries the DB's WAL sidecars; putting the database
@@ -1695,7 +2774,7 @@ mod tests {
         .unwrap();
         std::fs::write(data_dir.join(db_name), b"RESTORED-DB").unwrap();
 
-        rollback_to_snapshot_core(data_dir, "20260101-000000-op1").unwrap();
+        rollback_to_snapshot_core(data_dir, "20260101-000000-op1", None).unwrap();
         let live_base = dir.path().join("live");
         apply_pending_restore_with_paths(data_dir, &LiveRoots::rooted_at(&live_base)).unwrap();
 
@@ -1710,8 +2789,8 @@ mod tests {
     fn rollback_refuses_a_legacy_layout_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(SAFETY_DIR).join("20260101-000000-old")).unwrap();
-        assert!(rollback_to_snapshot_core(dir.path(), "20260101-000000-old").is_err());
-        assert!(rollback_to_snapshot_core(dir.path(), "../escape").is_err());
+        assert!(rollback_to_snapshot_core(dir.path(), "20260101-000000-old", None).is_err());
+        assert!(rollback_to_snapshot_core(dir.path(), "../escape", None).is_err());
 
         let listed = list_safety_snapshots_core(dir.path());
         assert_eq!(listed.len(), 1);
@@ -1756,6 +2835,7 @@ mod tests {
             restored_external_path: None,
             skipped_conflicts: Vec::new(),
             refused_external: Vec::new(),
+            skipped_unsupported_names: Vec::new(),
             external_downgraded: None,
         };
 
@@ -1801,7 +2881,7 @@ mod tests {
         std::fs::create_dir_all(snap.join(DB_STAGING_DIR)).unwrap();
         std::fs::write(snap.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"OLD-DB").unwrap();
 
-        rollback_to_snapshot_core(data_dir, "20260101-000000-op1").unwrap();
+        rollback_to_snapshot_core(data_dir, "20260101-000000-op1", None).unwrap();
         assert!(discard_pending_restore_core(data_dir).unwrap());
 
         assert!(!data_dir.join(PENDING_MARKER).exists());
@@ -1898,7 +2978,7 @@ mod tests {
     fn apply_is_noop_without_marker() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
-            apply_pending_restore_on_startup(dir.path()).unwrap(),
+            apply_pending_restore_with_paths(dir.path(), &LiveRoots::rooted_at(dir.path())).unwrap(),
             RestoreApplied::None
         ));
     }
@@ -1908,7 +2988,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(PENDING_MARKER), b"{not json").unwrap();
         assert!(matches!(
-            apply_pending_restore_on_startup(dir.path()).unwrap(),
+            apply_pending_restore_with_paths(dir.path(), &LiveRoots::rooted_at(dir.path())).unwrap(),
             RestoreApplied::None
         ));
         assert!(!dir.path().join(PENDING_MARKER).exists());
@@ -1932,6 +3012,7 @@ mod tests {
             created_at: "2026-06-06T00:00:00Z".to_string(),
             app_version: "0.15.0".to_string(),
             latest_migration: "m20260522_000001_delegation_columns".to_string(),
+            format_version: None,
             managed_sections: Some(vec![]),
             absent_sections: Vec::new(),
         };
@@ -2006,6 +3087,7 @@ mod tests {
             &EventEmitter::Noop,
             "pl",
             &CancellationToken::new(),
+            None,
         ))
         .unwrap();
         apply_pending_restore_with_paths(&data_dir, &LiveRoots::rooted_at(live)).unwrap();

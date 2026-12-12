@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import type { TodoGoalDetail } from "@/lib/types"
 import {
   buildDispatchPrompt,
   buildGoalExportFilename,
@@ -10,8 +11,9 @@ import {
   insertChildSubgoal,
   parseSubgoalsMd,
   serializeSubgoalsMd,
+  stripTodoPromptComments,
+  resolveTodoSubgoalBlocks,
 } from "./todo-markdown"
-import type { TodoGoalDetail } from "@/lib/types"
 
 const md = `### Phase
 - [ ] Parent
@@ -23,6 +25,49 @@ const md = `### Phase
 Plain note`
 
 describe("TODO Markdown", () => {
+  it("retains line boundaries while removing hidden dispatch comments", () => {
+    expect(
+      stripTodoPromptComments(
+        "A<!-- secret\r\nmetadata -->B<!-- unfinished\nsecret"
+      )
+    ).toBe("A\r\nB\n")
+    const goal = {
+      title: "Release <!-- internal -->",
+      descriptionMd: "Review\n<!-- metadata -->",
+      subgoalsMd: "<!-- internal\n- [ ] Hidden item\n-->\n- [ ] Visible item",
+      attachments: [],
+    }
+    const dispatch = buildDispatchPrompt(goal, { scope: "all" })
+    expect(dispatch).toContain("Visible item")
+    expect(dispatch).not.toMatch(/internal|metadata|Hidden item/)
+    const subtree = buildDispatchPrompt(goal, {
+      scope: "subtree",
+      subgoalIndex: 1,
+    })
+    expect(subtree).not.toMatch(/Hidden item|Visible item/)
+    const visible = buildDispatchPrompt(goal, {
+      scope: "subtree",
+      subgoalIndex: 3,
+    })
+    expect(visible).toContain("Visible item")
+    expect(visible).not.toContain("Hidden item")
+  })
+
+  it("maps saved subgoal ordinals to checklist rows and refuses incomplete identity data", () => {
+    const blocks = parseSubgoalsMd(
+      "### Roadmap\n- [ ] Review\n\n  - [x] Review\nA note"
+    )
+    const identities = [
+      { id: "parent", ordinal: 0 },
+      { id: "child", ordinal: 1 },
+    ]
+    expect([...resolveTodoSubgoalBlocks(blocks, identities)]).toEqual([
+      [1, "parent"],
+      [3, "child"],
+    ])
+    expect(resolveTodoSubgoalBlocks(blocks, identities.slice(1)).size).toBe(0)
+  })
+
   it("round trips headings, five levels, descriptions and plain lines", () => {
     const source = `${md}\n        - [ ] Deep\n`
     expect(serializeSubgoalsMd(parseSubgoalsMd(source))).toBe(source)

@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
+import { toast } from "sonner"
 import type { TodoConversationContext } from "@/lib/types"
 import { announceTodoChanged } from "./todo-shared"
 import { useConversationTodo } from "./use-conversation-todo"
@@ -11,10 +12,12 @@ vi.mock("next-intl", () => {
 
 const getContext = vi.fn<() => Promise<TodoConversationContext>>()
 const updateState = vi.fn<() => Promise<TodoConversationContext>>()
+const undoTurn = vi.fn<() => Promise<TodoConversationContext>>()
 
 vi.mock("@/lib/api", () => ({
   todoGetConversationContext: () => getContext(),
   todoUpdateConversationState: () => updateState(),
+  todoUndoConversationTurnEvent: () => undoTurn(),
 }))
 vi.mock("@/lib/platform", () => ({
   subscribe: async () => () => {},
@@ -46,6 +49,74 @@ function context(title: string): TodoConversationContext {
 }
 
 describe("useConversationTodo", () => {
+  it("reads a saved conversation even when its draft could not track TODOs", async () => {
+    getContext.mockReset().mockResolvedValue({
+      ...context("Reference"),
+      policy: {
+        enabled: true,
+        mode: "off",
+        origin: "default",
+        effect: "reference",
+        ownerFolderId: null,
+        ownerSource: "unassigned_bucket",
+        canTrack: false,
+        canAddMessage: true,
+      },
+    })
+    const { result } = renderHook(() =>
+      useConversationTodo({ conversationId: 1, enabled: false })
+    )
+    await waitFor(() => expect(result.current.canAddMessage).toBe(true))
+    expect(result.current.eligible).toBe(false)
+    expect(result.current.context?.linkedGoals[0].title).toBe("Reference")
+    expect(getContext).toHaveBeenCalledTimes(1)
+  })
+
+  it("keeps the live context and shows the localized undo conflict", async () => {
+    const failure = vi.spyOn(toast, "error").mockImplementation(() => "")
+    getContext.mockReset().mockResolvedValue(context("Current"))
+    undoTurn.mockRejectedValueOnce({
+      code: "undo_conflict",
+      message: "Unsafe to undo",
+      data: {
+        conflicts: [{ goalId: "goal", reason: "legacy_version_unknown" }],
+      },
+    })
+    try {
+      const { result } = renderHook(() =>
+        useConversationTodo({ conversationId: 1, enabled: true })
+      )
+      await waitFor(() =>
+        expect(result.current.context?.linkedGoals[0].title).toBe("Current")
+      )
+      act(() => result.current.undoEvent("old-turn"))
+      await waitFor(() =>
+        expect(failure).toHaveBeenCalledWith("sessionUndoLegacyConflict")
+      )
+      expect(result.current.context?.linkedGoals[0].title).toBe("Current")
+    } finally {
+      failure.mockRestore()
+    }
+  })
+
+  it("refreshes the context after replaying a stored undo result", async () => {
+    getContext
+      .mockReset()
+      .mockResolvedValueOnce(context("Current"))
+      .mockResolvedValueOnce(context("Refreshed"))
+    undoTurn.mockResolvedValueOnce(context("Historical undo result"))
+    const { result } = renderHook(() =>
+      useConversationTodo({ conversationId: 1, enabled: true })
+    )
+    await waitFor(() =>
+      expect(result.current.context?.linkedGoals[0].title).toBe("Current")
+    )
+    act(() => result.current.undoEvent("already-undone"))
+    await waitFor(() =>
+      expect(result.current.context?.linkedGoals[0].title).toBe("Refreshed")
+    )
+  })
+
   it("keeps a draft opt-out while the persisted context loads and resets it when returning to draft", async () => {
     getContext.mockReset()
     let finishLoad!: (value: TodoConversationContext) => void

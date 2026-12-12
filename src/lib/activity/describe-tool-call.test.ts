@@ -56,6 +56,12 @@ describe("toolStepKind", () => {
     ["mcp__linear__get_issue", { id: "HVAC-1" }, "mcp"],
     // codeg's own MCP companions are never third-party MCP rows
     ["mcp__codeg-mcp__delegate_to_agent", { task: "t" }, "delegation"],
+    [
+      "mcp__codeg-mcp__continue_delegation",
+      { task_id: "old", task: "t" },
+      "delegation",
+    ],
+    ["codeg-mcp/retry_delegation", { task_id: "old" }, "delegation"],
     // opencode 2.x code-mode: the delegation call rides inside the `execute`
     // tool's `code` source string, so only the input shape can classify it.
     [
@@ -710,6 +716,46 @@ describe("describeToolCall: MCP and generic tools", () => {
     )
     expect(tool.mcp).toEqual({ server: "github", tool: "search_code" })
     expect(tool.detail).toBe("useMemo")
+  })
+
+  it("previews codex's live call by its arguments, as its history twin", () => {
+    // codex-acp's live input wraps the arguments; history keeps them bare.
+    const live = describeToolCall(
+      call("mcp__github__create_issue", {
+        server: "github",
+        tool: "create_issue",
+        arguments: { title: "Leak in report" },
+      })
+    )
+    const history = describeToolCall(
+      call("mcp__github__create_issue", { title: "Leak in report" })
+    )
+    expect(live.mcp).toEqual({ server: "github", tool: "create_issue" })
+    expect(live.detail).toBe("Leak in report")
+    expect(live.detail).toBe(history.detail)
+    // No arguments: nothing to preview, not the server's name.
+    expect(
+      describeToolCall(
+        call("mcp__github__list_repos", {
+          server: "github",
+          tool: "list_repos",
+          arguments: null,
+        })
+      ).detail
+    ).toBeNull()
+  })
+
+  it("keeps a gateway tool's own arguments whole", () => {
+    // Another server's tool whose arguments name the call it forwards.
+    const tool = describeToolCall(
+      call("mcp__gateway__call_tool", {
+        server: "github",
+        tool: "get_issue",
+        arguments: { id: "ENG-42" },
+      })
+    )
+    expect(tool.mcp).toEqual({ server: "gateway", tool: "call_tool" })
+    expect(tool.detail).toBe("github")
   })
 
   it("names an unknown tool by its raw name and first argument", () => {

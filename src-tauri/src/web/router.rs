@@ -102,6 +102,7 @@ pub fn build_router_with_srn(
             "/get_delegation_settings",
             post(handlers::delegation::get_delegation_settings),
         )
+        .route("/delegation_list_observability", post(handlers::delegation::delegation_list_observability))
         .route(
             "/set_delegation_settings",
             post(handlers::delegation::set_delegation_settings),
@@ -129,6 +130,10 @@ pub fn build_router_with_srn(
         .route(
             "/submit_session_feedback",
             post(handlers::feedback::submit_session_feedback),
+        )
+        .route(
+            "/exchange_session_feedback_handle",
+            post(handlers::feedback::exchange_session_feedback_handle),
         )
         .route(
             "/get_question_settings",
@@ -1003,6 +1008,26 @@ pub fn build_router_with_srn(
             "/delete_commit_message_settings",
             post(handlers::commit_message::delete_commit_message_settings),
         )
+        .route(
+            "/work_task_generate_pr_text",
+            post(handlers::pr_text::work_task_generate_pr_text),
+        )
+        .route(
+            "/work_task_generate_pr_text_cancel",
+            post(handlers::pr_text::work_task_generate_pr_text_cancel),
+        )
+        .route(
+            "/get_pr_text_settings",
+            post(handlers::pr_text::get_pr_text_settings),
+        )
+        .route(
+            "/set_pr_text_settings",
+            post(handlers::pr_text::set_pr_text_settings),
+        )
+        .route(
+            "/delete_pr_text_settings",
+            post(handlers::pr_text::delete_pr_text_settings),
+        )
         .route("/git_fetch_remote", post(handlers::git::git_fetch_remote))
         .route("/git_delete_branch", post(handlers::git::git_delete_branch))
         .route(
@@ -1474,6 +1499,10 @@ pub fn build_router_with_srn(
         .route("/acp_prompt", post(handlers::acp::acp_prompt))
         .route("/acp/prompt", post(handlers::acp::acp_prompt))
         .route("/rewrite_prompt", post(handlers::acp::rewrite_prompt))
+        .route(
+            "/acp_get_prompt_original",
+            post(handlers::acp::acp_get_prompt_original),
+        )
         .route("/acp_preflight", post(handlers::acp::acp_preflight))
         .route("/acp_set_mode", post(handlers::acp::acp_set_mode))
         .route(
@@ -1537,6 +1566,10 @@ pub fn build_router_with_srn(
         .route(
             "/acp_update_agent_env",
             post(handlers::acp::acp_update_agent_env),
+        )
+        .route(
+            "/acp_set_workbuddy_no_auto_launch",
+            post(handlers::acp::acp_set_workbuddy_no_auto_launch),
         )
         .route(
             "/acp_update_agent_config",
@@ -2189,7 +2222,37 @@ pub fn build_router_with_srn(
             "/token_usage_sync",
             post(handlers::token_usage::token_usage_sync),
         )
-        // ─── TODO panel ───
+        // ─── Group chat ───
+        .route(
+            "/group_chat_send",
+            post(handlers::group_chat::group_chat_send),
+        )
+        .route(
+            "/group_chat_continue_round",
+            post(handlers::group_chat::group_chat_continue_round),
+        )
+        .route("/group_chat_set_mention_policy", post(handlers::group_chat::group_chat_set_mention_policy))
+        .route("/group_chat_request_summary", post(handlers::group_chat::group_chat_request_summary))
+        .route(
+            "/group_chat_get_delivery_receipts",
+            post(handlers::group_chat::group_chat_get_delivery_receipts),
+        )
+        .route(
+            "/group_chat_list_messages",
+            post(handlers::group_chat::group_chat_list_messages),
+        )
+        .route(
+            "/group_chat_publish_blind",
+            post(handlers::group_chat::group_chat_publish_blind),
+        )
+        .route(
+            "/group_chat_read_legacy_history",
+            post(handlers::group_chat::group_chat_read_legacy_history),
+        )
+        .route(
+            "/group_chat_read_message_session",
+            post(handlers::group_chat::group_chat_read_message_session),
+        )
         .route(
             "/group_chat_list_rooms",
             post(handlers::group_chat::group_chat_list_rooms),
@@ -2203,6 +2266,10 @@ pub fn build_router_with_srn(
             post(handlers::group_chat::group_chat_update_room),
         )
         .route(
+            "/group_chat_rebind_folder",
+            post(handlers::group_chat::group_chat_rebind_folder),
+        )
+        .route(
             "/ensure_group_chat_binding",
             post(handlers::group_chat::ensure_group_chat_binding),
         )
@@ -2213,6 +2280,18 @@ pub fn build_router_with_srn(
         .route(
             "/group_chat_delete_room",
             post(handlers::group_chat::group_chat_delete_room),
+        )
+        .route(
+            "/group_chat_get_room_run",
+            post(handlers::group_chat::group_chat_get_room_run),
+        )
+        .route(
+            "/group_chat_collect",
+            post(handlers::group_chat::group_chat_collect),
+        )
+        .route(
+            "/group_chat_stop_round",
+            post(handlers::group_chat::group_chat_stop_round),
         )
         .route(
             "/group_chat_list_workbuddy_teams",
@@ -2230,9 +2309,20 @@ pub fn build_router_with_srn(
             "/group_chat_read_wiki_file",
             post(handlers::group_chat::group_chat_read_wiki_file),
         )
+        // ─── TODO panel ───
         .route("/todo_list_goals", post(handlers::todo::todo_list_goals))
         .route("/todo_list_turn_events", post(handlers::todo::todo_list_turn_events))
+        .route("/todo_review_turn_events", post(handlers::todo::todo_review_turn_events))
+        .route("/todo_get_goal_tombstone", post(handlers::todo::todo_get_goal_tombstone))
         .route("/todo_get_conversation_context", post(handlers::todo::todo_get_conversation_context))
+        .route("/todo_get_policy_v2", post(handlers::todo::todo_get_policy_v2))
+        .route("/todo_set_policy_v2", post(handlers::todo::todo_set_policy_v2))
+        .route("/todo_get_room_policy", post(handlers::todo::todo_get_room_policy))
+        .route("/todo_set_room_policy", post(handlers::todo::todo_set_room_policy))
+        .route("/todo_list_suggestions", post(handlers::todo::todo_list_suggestions))
+        .route("/todo_resolve_suggestion", post(handlers::todo::todo_resolve_suggestion))
+        .route("/todo_assign_goals", post(handlers::todo::todo_assign_goals))
+        .route("/todo_add_message", post(handlers::todo::todo_add_message))
         .route("/todo_update_conversation_state", post(handlers::todo::todo_update_conversation_state))
         .route("/todo_link_conversation_goal", post(handlers::todo::todo_link_conversation_goal))
         .route("/todo_unlink_conversation_goal", post(handlers::todo::todo_unlink_conversation_goal))
@@ -2242,6 +2332,10 @@ pub fn build_router_with_srn(
         .route("/todo_create_goal", post(handlers::todo::todo_create_goal))
         .route("/todo_update_goal", post(handlers::todo::todo_update_goal))
         .route("/todo_delete_goal", post(handlers::todo::todo_delete_goal))
+        .route("/todo_dispatch", post(handlers::todo::todo_dispatch))
+        .route("/todo_get_dispatch", post(handlers::todo::todo_get_dispatch))
+        .route("/todo_list_dispatches", post(handlers::todo::todo_list_dispatches))
+        .route("/todo_reopen_goal", post(handlers::todo::todo_reopen_goal))
         .route(
             "/todo_add_attachment_paths",
             post(handlers::todo::todo_add_attachment_paths),
@@ -2269,6 +2363,19 @@ pub fn build_router_with_srn(
         .route(
             "/todo_sync_markdown_now",
             post(handlers::todo::todo_sync_markdown_now),
+        )
+        // ─── Usage limits ───
+        .route(
+            "/usage_limits_snapshot",
+            post(handlers::usage_limits::usage_limits_snapshot),
+        )
+        .route(
+            "/usage_limits_refresh",
+            post(handlers::usage_limits::usage_limits_refresh),
+        )
+        .route(
+            "/usage_limits_save_settings",
+            post(handlers::usage_limits::usage_limits_save_settings),
         )
         // ─── Work tasks ───
         .route("/work_task_list", post(handlers::work_task::work_task_list))
@@ -2426,6 +2533,14 @@ pub fn build_router_with_srn(
         .route(
             "/work_task_merge_unqueue",
             post(handlers::work_task::work_task_merge_unqueue),
+        )
+        .route(
+            "/work_task_guide",
+            post(handlers::work_task::work_task_guide),
+        )
+        .route(
+            "/work_task_add_note",
+            post(handlers::work_task::work_task_add_note),
         )
         .route(
             "/work_task_stop_background_wait",
@@ -2594,6 +2709,172 @@ pub fn build_router_with_srn(
             "/cli_access_set_enabled",
             post(handlers::cli_access::cli_access_set_enabled),
         )
+        // ─── Experimental settings ───
+        .route(
+            "/get_experimental_settings",
+            post(handlers::experimental::get_experimental_settings),
+        )
+        .route(
+            "/set_experimental_feature",
+            post(handlers::experimental::set_experimental_feature),
+        )
+        // ─── Extensions ───
+        // Every one answers "not enabled" while "Experimental: Extensions" is
+        // off. The CLI's `extension` commands and the MCP relay are not here:
+        // they are served on the loopback listener only (`cli_run::listener`).
+        .route(
+            "/extensions_contributions",
+            post(handlers::extensions::extensions_contributions),
+        )
+        .route(
+            "/extensions_set_shown_locale",
+            post(handlers::extensions::extensions_set_shown_locale),
+        )
+        .route(
+            "/extensions_contribution_deltas",
+            post(handlers::extensions::extensions_contribution_deltas),
+        )
+        .route(
+            "/extensions_panel_request",
+            post(handlers::extensions::extensions_panel_request),
+        )
+        .route(
+            "/extensions_command_invoke",
+            post(handlers::extensions::extensions_command_invoke),
+        )
+        .route(
+            "/extensions_frame_open",
+            post(handlers::extensions::extensions_frame_open),
+        )
+        .route(
+            "/extensions_frame_call",
+            post(handlers::extensions::extensions_frame_call),
+        )
+        .route(
+            "/extensions_frame_close",
+            post(handlers::extensions::extensions_frame_close),
+        )
+        .route(
+            "/extensions_list",
+            post(handlers::extensions::extensions_list),
+        )
+        .route(
+            "/extensions_get",
+            post(handlers::extensions::extensions_get),
+        )
+        .route(
+            "/extensions_parse_source",
+            post(handlers::extensions::extensions_parse_source),
+        )
+        .route(
+            "/extensions_preview_install",
+            post(handlers::extensions::extensions_preview_install),
+        )
+        .route(
+            "/extensions_preview_update",
+            post(handlers::extensions::extensions_preview_update),
+        )
+        .route(
+            "/extensions_confirm_install",
+            post(handlers::extensions::extensions_confirm_install),
+        )
+        .route(
+            "/extensions_discard_preview",
+            post(handlers::extensions::extensions_discard_preview),
+        )
+        .route(
+            "/extensions_set_enabled",
+            post(handlers::extensions::extensions_set_enabled),
+        )
+        .route(
+            "/extensions_uninstall",
+            post(handlers::extensions::extensions_uninstall),
+        )
+        .route(
+            "/extensions_restart",
+            post(handlers::extensions::extensions_restart),
+        )
+        .route(
+            "/extensions_check_updates",
+            post(handlers::extensions::extensions_check_updates),
+        )
+        .route(
+            "/extensions_logs",
+            post(handlers::extensions::extensions_logs),
+        )
+        .route(
+            "/extensions_settings_get",
+            post(handlers::extensions::extensions_settings_get),
+        )
+        .route(
+            "/extensions_settings_save",
+            post(handlers::extensions::extensions_settings_save),
+        )
+        .route(
+            "/extensions_settings_reset",
+            post(handlers::extensions::extensions_settings_reset),
+        )
+        .route(
+            "/extensions_settings_set_secret",
+            post(handlers::extensions::extensions_settings_set_secret),
+        )
+        .route(
+            "/extensions_set_auto_answer_permissions",
+            post(handlers::extensions::extensions_set_auto_answer_permissions),
+        )
+        .route(
+            "/extensions_open_url_origins",
+            post(handlers::extensions::extensions_open_url_origins),
+        )
+        .route(
+            "/extensions_set_open_url_origin",
+            post(handlers::extensions::extensions_set_open_url_origin),
+        )
+        .route(
+            "/extensions_sources_get",
+            post(handlers::extensions::extensions_sources_get),
+        )
+        .route(
+            "/extensions_index_add",
+            post(handlers::extensions::extensions_index_add),
+        )
+        .route(
+            "/extensions_index_remove",
+            post(handlers::extensions::extensions_index_remove),
+        )
+        .route(
+            "/extensions_index_refresh",
+            post(handlers::extensions::extensions_index_refresh),
+        )
+        .route(
+            "/extensions_index_entries",
+            post(handlers::extensions::extensions_index_entries),
+        )
+        .route(
+            "/extensions_npm_set_registry",
+            post(handlers::extensions::extensions_npm_set_registry),
+        )
+        .route(
+            "/extensions_npm_set_token",
+            post(handlers::extensions::extensions_npm_set_token),
+        )
+        .route(
+            "/extensions_dev_link",
+            post(handlers::extensions::extensions_dev_link),
+        )
+        .route(
+            "/extensions_dev_unlink",
+            post(handlers::extensions::extensions_dev_unlink),
+        )
+        // Phase two (plan §8.5).
+        .route(
+            "/extensions_contrib_request",
+            post(handlers::extensions::extensions_contrib_request),
+        )
+        .route(
+            "/extensions_timeline_items",
+            post(handlers::extensions::extensions_timeline_items),
+        )
         // `codeg-cli` against this runtime with the main token (how CI reaches
         // a remote server); the loopback listener serves the same handlers.
         .merge(crate::cli_run::http::routes(state.cli_runs.clone()))
@@ -2645,6 +2926,15 @@ pub fn build_router_with_srn(
             "/backup_download/{ticket}",
             get(handlers::backup::backup_download),
         )
+        // iframe panels' resources (extensions plan §8.4 P7b): an iframe's
+        // sub-resource request cannot carry a Bearer header, so every URL
+        // carries a short-lived capability bound to one frame and only
+        // reaches that revision's `ui/` files. See
+        // `extensions::frame::resources`.
+        .route(
+            "/extensions/frame/{capability}/{*path}",
+            get(crate::extensions::frame::resources::frame_resource),
+        )
         // Office watch preview proxy (server mode): the iframe can't carry a
         // Bearer header, so these self-authenticate via a per-watch `?cap=`
         // capability + an SSRF port whitelist. `any` so OPTIONS (CORS preflight)
@@ -2676,7 +2966,9 @@ pub fn build_router_with_srn(
     let api = public_api.merge(api).layer(middleware::from_fn(
         |req: axum::extract::Request, next: Next| async move {
             let method = req.method().clone();
-            let path = req.uri().path().to_string();
+            // A frame resource's path carries its capability: never logged.
+            let path = crate::extensions::frame::resources::redact_resource_path(req.uri().path())
+                .into_owned();
             let request_id = uuid::Uuid::new_v4();
             let span = tracing::info_span!("http", %method, %path, %request_id);
             next.run(req).instrument(span).await
@@ -2806,7 +3098,9 @@ async fn health_check() -> impl IntoResponse {
 }
 
 async fn api_not_found(uri: axum::http::Uri) -> impl IntoResponse {
-    let command = uri.path().trim_start_matches('/');
+    // A mistyped frame resource URL carries a capability: never logged.
+    let path = crate::extensions::frame::resources::redact_resource_path(uri.path());
+    let command = path.trim_start_matches('/');
     tracing::info!("[WEB] Unimplemented API endpoint: {}", command);
     (
         StatusCode::NOT_IMPLEMENTED,

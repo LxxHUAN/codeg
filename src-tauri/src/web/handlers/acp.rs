@@ -15,6 +15,7 @@ use crate::acp::types::{
 use crate::app_error::{AppCommandError, AppErrorCode};
 use crate::app_state::AppState;
 use crate::commands::acp as acp_commands;
+use crate::commands::agent_skills as agent_skill_commands;
 use crate::commands::custom_agents as custom_agent_commands;
 use crate::commands::deepseek_settings as deepseek_settings_commands;
 use crate::models::agent::AgentType;
@@ -104,8 +105,29 @@ pub async fn acp_connect(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpConnectParams>,
 ) -> Result<Json<String>, AppCommandError> {
+    if let Some(id) = params.conversation_id {
+        crate::group_chat::timeline::authorize_web_conversation(&state, id).await?;
+    }
+    if let Some(session_id) = params.session_id.as_deref() {
+        crate::group_chat::timeline::authorize_web_native_session(
+            &state,
+            params.agent_type,
+            session_id,
+        )
+        .await?;
+    }
     let db = &state.db;
     let manager = &state.connection_manager;
+    let group_chat = crate::group_chat::acp_connect_target(
+        &db.conn,
+        &state.data_dir,
+        params.conversation_id,
+        params.agent_type,
+        params.session_id.as_deref(),
+        params.working_dir.as_deref(),
+    )
+    .await
+    .map_err(acp_command_error)?;
 
     let runtime_env = acp_commands::build_session_runtime_env(
         db,
@@ -124,7 +146,7 @@ pub async fn acp_connect(
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
 
     let emitter = state.emitter.clone();
-    let connection_id = acp_commands::spawn_with_conversation_selection(
+    let spawned = acp_commands::spawn_and_bind_conversation_selection(
         manager,
         &db.conn,
         params.agent_type,
@@ -136,11 +158,19 @@ pub async fn acp_connect(
         params.conversation_id,
         params.preferred_mode_id,
         params.preferred_config_values.unwrap_or_default(),
+        group_chat,
     )
     .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    .map_err(acp_command_error)?;
+    spawned.bound.map_err(acp_command_error)?;
 
-    Ok(Json(connection_id))
+    Ok(Json(spawned.connection_id))
+}
+
+fn acp_command_error(error: AcpError) -> AppCommandError {
+    error
+        .command_error()
+        .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -230,15 +260,23 @@ pub struct AcpPromptParams {
     /// An edited message's rewind (see the Tauri command of the same name).
     #[serde(default)]
     pub rewind: Option<crate::acp::rewind::RewindTarget>,
+    /// A queued prompt sent by the one-shot handle its admission left (plan
+    /// §7.3); `blocks` is then ignored (see the Tauri command).
+    #[serde(default)]
+    pub prompt_handle: Option<crate::acp::types::PromptHandle>,
 }
 
 pub async fn acp_prompt(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpPromptParams>,
-) -> Result<Json<()>, AppCommandError> {
+) -> Result<Json<crate::acp::types::PromptSendOutcome>, AppCommandError> {
+    if let Some(id) = params.conversation_id {
+        crate::group_chat::timeline::authorize_web_conversation(&state, id).await?;
+    }
+    crate::group_chat::timeline::authorize_web_connection(&state, &params.connection_id).await?;
     let sent = state
         .connection_manager
-        .send_user_prompt(
+        .send_user_prompt_with_handle(
             &state.db,
             &params.connection_id,
             params.blocks,
@@ -248,15 +286,20 @@ pub async fn acp_prompt(
             params.rewind,
             params.track_todo_goal,
             params.internal_context,
-            params.group_chat_context.map(|context| crate::group_chat::GroupChatPromptSource {
-                data_dir: state.data_dir.clone(),
-                context,
-                web: true,
-            }),
+            params
+                .group_chat_context
+                .map(|context| crate::group_chat::GroupChatPromptSource {
+                    data_dir: state.data_dir.clone(),
+                    context,
+                    web: true,
+                }),
+            &state.data_dir,
+            true,
+            params.prompt_handle,
         )
         .await;
-    sent.map_err(|e| {
-        if let Some(error) = e.group_chat_not_sent_error() {
+    let outcome = sent.map_err(|e| {
+        if let Some(error) = e.command_error() {
             return error;
         }
         let message = e.to_string();
@@ -273,13 +316,45 @@ pub async fn acp_prompt(
             AcpError::ConversationMoved { .. } => {
                 AppCommandError::new(AppErrorCode::InvalidInput, message)
             }
+            // A stale or foreign queued handle: expected, nothing was sent.
+            AcpError::PromptHandleRejected(_) => {
+                AppCommandError::new(AppErrorCode::InvalidInput, message)
+            }
             _ => AppCommandError::task_execution_failed(message),
         }
     })?;
     // A person typed this in a codeg window: a dispatch they write in is
-    // theirs from now on.
-    crate::personal_agent::note_owner_prompt(&params.connection_id, params.conversation_id);
-    Ok(Json(()))
+    // theirs from now on — once it went out.
+    if matches!(
+        outcome,
+        crate::acp::types::PromptSendOutcome::Admitted { .. }
+    ) {
+        crate::personal_agent::note_owner_prompt(&params.connection_id, params.conversation_id);
+    }
+    Ok(Json(outcome))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpGetPromptOriginalParams {
+    pub conversation_id: i32,
+    pub send_id: String,
+}
+
+/// "View original" for a prompt an extension rewrote (the Tauri command of
+/// the same name): `null` when the send id names nothing in the conversation.
+pub async fn acp_get_prompt_original(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpGetPromptOriginalParams>,
+) -> Result<Json<Option<crate::acp::types::PromptOriginal>>, AppCommandError> {
+    let original = acp_commands::acp_get_prompt_original_core(
+        &state.db,
+        params.conversation_id,
+        &params.send_id,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(original))
 }
 
 // --- Pattern A: Pure function handlers ---
@@ -295,9 +370,10 @@ pub async fn acp_preflight(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpPreflightParams>,
 ) -> Result<Json<PreflightResult>, AppCommandError> {
-    let result = acp_commands::acp_preflight_core(&state.db, params.agent_type, params.force_refresh)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    let result =
+        acp_commands::acp_preflight_core(&state.db, params.agent_type, params.force_refresh)
+            .await
+            .map_err(acp_command_error)?;
     Ok(Json(result))
 }
 
@@ -323,7 +399,7 @@ pub struct AcpListAgentSkillsParams {
 pub async fn acp_list_agent_skills(
     Json(params): Json<AcpListAgentSkillsParams>,
 ) -> Result<Json<AgentSkillsListResult>, AppCommandError> {
-    let result = acp_commands::acp_list_agent_skills_with(
+    let result = agent_skill_commands::acp_list_agent_skills_with(
         params.agent_type,
         params.workspace_path,
         params.include_broken.unwrap_or(false),
@@ -337,7 +413,7 @@ pub async fn acp_list_agent_runtime_skills(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpListAgentSkillsParams>,
 ) -> Result<Json<AgentSkillsListResult>, AppCommandError> {
-    let result = acp_commands::acp_list_agent_runtime_skills_core(
+    let result = agent_skill_commands::acp_list_agent_runtime_skills_core(
         params.agent_type,
         params.workspace_path,
         &state.db,
@@ -359,7 +435,7 @@ pub struct AcpReadAgentSkillParams {
 pub async fn acp_read_agent_skill(
     Json(params): Json<AcpReadAgentSkillParams>,
 ) -> Result<Json<AgentSkillContent>, AppCommandError> {
-    let result = acp_commands::acp_read_agent_skill(
+    let result = agent_skill_commands::acp_read_agent_skill(
         params.agent_type,
         params.scope,
         params.skill_id,
@@ -388,7 +464,7 @@ pub async fn acp_save_agent_skill(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpSaveAgentSkillParams>,
 ) -> Result<Json<AgentSkillItem>, AppCommandError> {
-    let skill = acp_commands::acp_save_agent_skill_core(
+    let skill = agent_skill_commands::acp_save_agent_skill_core(
         &state.emitter,
         params.agent_type,
         params.scope,
@@ -421,14 +497,14 @@ pub struct AcpDeleteAgentSkillParams {
 pub async fn acp_delete_agent_skill(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpDeleteAgentSkillParams>,
-) -> Result<Json<acp_commands::SkillPageDeleteResult>, AppCommandError> {
-    let result = acp_commands::acp_delete_agent_skill_core(
+) -> Result<Json<agent_skill_commands::SkillPageDeleteResult>, AppCommandError> {
+    let result = agent_skill_commands::acp_delete_agent_skill_core(
         &state.emitter,
         params.agent_type,
         params.scope,
         params.skill_id,
         params.workspace_path,
-        acp_commands::SkillPageDeleteConfirm {
+        agent_skill_commands::SkillPageDeleteConfirm {
             preflight: params.preflight.unwrap_or(false),
             ack: params.ack,
         },
@@ -589,6 +665,9 @@ pub async fn acp_fork(
         )
         .await
         .map_err(|e| {
+            if let Some(error) = e.command_error() {
+                return error;
+            }
             let message = e.to_string();
             // A fork requested while a turn is in flight is an expected,
             // recoverable condition (409) — the frontend re-queues — not a
@@ -635,13 +714,13 @@ pub struct AcpRespondPermissionParams {
 pub async fn acp_respond_permission(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpRespondPermissionParams>,
-) -> Result<Json<()>, AppCommandError> {
+) -> Result<Json<crate::acp::ext_permission::PermissionSettlement>, AppCommandError> {
     let manager = &state.connection_manager;
-    manager
+    let settlement = manager
         .respond_permission(&params.connection_id, &params.request_id, &params.option_id)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
+    Ok(Json(settlement))
 }
 
 #[derive(Deserialize)]
@@ -688,8 +767,16 @@ pub async fn acp_list_connections(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<Vec<ConnectionInfo>>, AppCommandError> {
     let manager = &state.connection_manager;
-    let result = manager.list_connections().await;
-    Ok(Json(result))
+    let mut visible = Vec::new();
+    for connection in manager.list_connections().await {
+        if crate::group_chat::timeline::authorize_web_connection(&state, &connection.id)
+            .await
+            .is_ok()
+        {
+            visible.push(connection);
+        }
+    }
+    Ok(Json(visible))
 }
 
 #[derive(Deserialize)]
@@ -702,6 +789,7 @@ pub async fn acp_get_session_snapshot(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpGetSessionSnapshotParams>,
 ) -> Result<Json<Option<crate::acp::LiveSessionSnapshot>>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_connection(&state, &params.connection_id).await?;
     let snap = acp_commands::acp_get_session_snapshot_core(
         &state.connection_manager,
         &params.connection_id,
@@ -721,6 +809,7 @@ pub async fn acp_get_session_snapshot_by_conversation(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpGetSessionSnapshotByConversationParams>,
 ) -> Result<Json<Option<crate::acp::LiveSessionSnapshot>>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_conversation(&state, params.conversation_id).await?;
     let snap = acp_commands::acp_get_session_snapshot_by_conversation_core(
         &state.connection_manager,
         params.conversation_id,
@@ -746,6 +835,15 @@ pub async fn acp_find_connection_for_conversation(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpFindConnectionForConversationParams>,
 ) -> Result<Json<Option<crate::acp::ConversationConnectionInfo>>, AppCommandError> {
+    crate::group_chat::timeline::authorize_web_conversation(&state, params.conversation_id).await?;
+    if let Some(session_id) = params.session_id.as_deref() {
+        crate::group_chat::timeline::authorize_web_native_session(
+            &state,
+            params.agent_type,
+            session_id,
+        )
+        .await?;
+    }
     let info = acp_commands::acp_find_connection_for_conversation_core(
         &state.connection_manager,
         &state.db.conn,
@@ -830,6 +928,27 @@ pub async fn acp_update_agent_env(
     .await
     .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(affected))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWorkBuddyNoAutoLaunchParams {
+    request: acp_commands::SetWorkBuddyNoAutoLaunchRequest,
+}
+
+pub async fn acp_set_workbuddy_no_auto_launch(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<SetWorkBuddyNoAutoLaunchParams>,
+) -> Result<Json<acp_commands::SetWorkBuddyNoAutoLaunchResponse>, AppCommandError> {
+    acp_commands::acp_set_workbuddy_no_auto_launch_core(
+        &state.db,
+        &state.connection_manager,
+        &state.data_dir,
+        &state.emitter,
+        params.request,
+    )
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -1736,9 +1855,230 @@ mod tests {
 
     use crate::acp::agent_mentions::append_agent_routes;
 
+    #[tokio::test]
+    async fn workbuddy_http_toggle_counts_actual_launch_values_and_updates_the_stale_banner() {
+        use axum::http::StatusCode;
+        use serde_json::{json, Value};
+
+        use crate::acp::{types::ConnectionStatus, workbuddy};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, temp.path().into()));
+        let manager = &state.connection_manager;
+        let _active = manager
+            .insert_test_connection_live(
+                "active",
+                AgentType::WorkBuddy,
+                None,
+                state.emitter.clone(),
+            )
+            .await;
+        let _pending = manager
+            .insert_test_connection_live(
+                "pending",
+                AgentType::WorkBuddy,
+                None,
+                state.emitter.clone(),
+            )
+            .await;
+        manager
+            .get_state("pending")
+            .await
+            .unwrap()
+            .write()
+            .await
+            .status = crate::acp::types::ConnectionStatus::Connecting;
+        let _other = manager
+            .insert_test_connection_live("other", AgentType::CodeBuddy, None, state.emitter.clone())
+            .await;
+        acp_commands::acp_update_agent_env_core(
+            AgentType::WorkBuddy,
+            true,
+            BTreeMap::from([
+                (
+                    "WORKBUDDY_HOME".into(),
+                    temp.path().join("offline").to_string_lossy().into_owned(),
+                ),
+                (workbuddy::NO_AUTO_LAUNCH_ENV.into(), "0".into()),
+            ]),
+            None,
+            &state.db,
+            &state.emitter,
+        )
+        .await
+        .unwrap();
+        let runtime_env = acp_commands::build_runtime_env_for_agent(
+            &state.db,
+            AgentType::WorkBuddy,
+            None,
+            temp.path(),
+            false,
+        )
+        .await
+        .unwrap();
+        let fingerprint = acp_commands::fingerprint_config(AgentType::WorkBuddy, &runtime_env);
+        let active_state = manager.get_state("active").await.unwrap();
+        for id in ["active", "pending"] {
+            let mut connections = manager.connections.lock().await;
+            let connection = connections.get_mut(id).unwrap();
+            connection.workbuddy_no_auto_launch = Some(false);
+            connection.config_fingerprint = fingerprint.clone();
+            connection.last_observed_fingerprint = fingerprint.clone();
+        }
+        active_state.write().await.status = ConnectionStatus::Prompting;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        let token = "workbuddy-no-auto-launch-test";
+        let shutdown = state.web_server_state.shutdown_signal();
+        let router =
+            crate::web::router::build_router(state, token.into(), temp.path().into(), shutdown);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |route: &str, body: Value| {
+            client
+                .post(format!("{base}/{route}"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+        };
+        for (enabled, count, stale) in [(false, 0, false), (true, 1, true), (true, 0, true)] {
+            let save = post(
+                "acp_set_workbuddy_no_auto_launch",
+                json!({"request": {"enabled": enabled}}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(save.status(), StatusCode::OK);
+            assert_eq!(
+                save.json::<Value>().await.unwrap(),
+                json!({"enabled": enabled, "staleConnectionCount": count})
+            );
+            assert_eq!(active_state.read().await.config_stale, stale);
+        }
+
+        let installed = workbuddy::installed_executable().is_some();
+        let probe = post("acp_preflight", json!({"agentType": "workbuddy"}))
+            .await
+            .unwrap();
+        if installed {
+            assert_eq!(probe.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                probe.json::<Value>().await.unwrap()["code"],
+                "workbuddy_desktop_required"
+            );
+        } else {
+            assert_eq!(probe.status(), StatusCode::OK);
+            let result: Value = probe.json().await.unwrap();
+            assert_eq!(result["passed"], false);
+            assert_eq!(result["checks"][0]["check_id"], "system_cli");
+        }
+
+        active_state.write().await.status = ConnectionStatus::Connected;
+        let revert = post(
+            "acp_set_workbuddy_no_auto_launch",
+            json!({"request": {"enabled": false}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(revert.status(), StatusCode::OK);
+        assert_eq!(
+            revert.json::<Value>().await.unwrap(),
+            json!({"enabled": false, "staleConnectionCount": 0})
+        );
+        assert!(!active_state.read().await.config_stale);
+        let launch = post("workbuddy_launch_desktop", json!({})).await.unwrap();
+        assert_eq!(launch.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            launch.json::<Value>().await.unwrap()["code"],
+            "not_implemented"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn group_chat_acp_rejects_an_old_working_directory_without_context() {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, data.to_owned()));
+        let room = crate::group_chat::test_prompt_room(data, None, None);
+        let binding = crate::group_chat::ensure_group_chat_binding(
+            state.db.conn.clone(),
+            state.emitter.clone(),
+            data.to_owned(),
+            room.id,
+        )
+        .await
+        .unwrap();
+        let old_dir = data.join("old-workspace");
+        std::fs::create_dir(&old_dir).unwrap();
+        let mut commands = state
+            .connection_manager
+            .insert_test_connection_live(
+                "old-window",
+                AgentType::Codex,
+                Some(old_dir.clone()),
+                state.emitter.clone(),
+            )
+            .await;
+        state
+            .connection_manager
+            .get_state("old-window")
+            .await
+            .unwrap()
+            .write()
+            .await
+            .selection_conversation_id = Some(binding.conversation_id);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        let token = "group-chat-cwd-test";
+        let shutdown = state.web_server_state.shutdown_signal();
+        let router =
+            crate::web::router::build_router(state, token.into(), data.to_owned(), shutdown);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let prompt = json!({
+            "connectionId": "old-window",
+            "blocks": [{"type": "text", "text": "Continue"}]
+        });
+        let connect = json!({
+            "agentType": "codex", "conversationId": binding.conversation_id, "workingDir": old_dir
+        });
+        for (route, body) in [
+            ("acp_prompt", &prompt),
+            ("acp/prompt", &prompt),
+            ("acp_connect", &connect),
+        ] {
+            let response = client
+                .post(format!("{base}/{route}"))
+                .bearer_auth(token)
+                .json(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::CONFLICT,
+                "{route}"
+            );
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["code"],
+                "group_chat_session_changed",
+                "{route}"
+            );
+        }
+        assert!(commands.try_recv().is_err());
+        server.abort();
+    }
+
     /// The editor reopens what it just saved from this response, so the web
     /// endpoint must return the saved item as the desktop command does.
-    #[cfg(not(windows))] // a home of its own: `skills::tests::with_hermetic_home`
+    #[cfg(not(windows))] // a home of its own: `skills::test_support::hermetic_home_vars`
     #[tokio::test]
     async fn skill_save_returns_the_item_the_web_editor_needs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1756,8 +2096,8 @@ mod tests {
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let state = Arc::new(AppState::new_for_test(db, tmp.path().join("data")));
         let home = tempfile::tempdir().unwrap();
-        let response = crate::skills::tests::with_hermetic_home(
-            home.path(),
+        let response = temp_env::async_with_vars(
+            crate::skills::test_support::hermetic_home_vars(home.path()),
             acp_save_agent_skill(Extension(state), Json(params)),
         )
         .await

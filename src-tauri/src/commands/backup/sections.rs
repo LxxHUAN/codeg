@@ -54,6 +54,15 @@ pub struct ManagedSection {
     pub live_path: fn(data_dir: &Path) -> PathBuf,
 }
 
+impl ManagedSection {
+    pub fn excludes(&self, rel: &Path) -> bool {
+        is_excluded_section_entry(rel)
+            || (self.id == GROUP_CHATS_SECTION && excludes_group_chat_entry(rel))
+    }
+}
+
+pub const GROUP_CHATS_SECTION: &str = "group-chats";
+
 /// Sections the *previous* archive format managed implicitly. An archive or a
 /// marker written before `managedSections` existed is normalized to exactly
 /// this set, so restoring an old backup can never clear a section that format
@@ -97,6 +106,15 @@ pub const MANAGED_SECTIONS: &[ManagedSection] = &[
         kind: SectionKind::Dir,
         policy: SectionPolicy::AlwaysReplace,
         live_path: |_| crate::paths::codeg_pets_root(),
+    },
+    ManagedSection {
+        // The legacy room registry, app-owned Wiki trees and folderless room
+        // workspaces live here. Project
+        // and custom Wikis are only referenced by the registry and stay outside.
+        id: GROUP_CHATS_SECTION,
+        kind: SectionKind::Dir,
+        policy: SectionPolicy::AlwaysReplace,
+        live_path: |data_dir| data_dir.join(GROUP_CHATS_SECTION),
     },
     ManagedSection {
         // Includes user-authored skills, which exist nowhere else. Built-in
@@ -205,6 +223,46 @@ pub fn is_excluded_section_entry(rel: &Path) -> bool {
         }
         _ => false,
     })
+}
+
+fn excludes_group_chat_entry(rel: &Path) -> bool {
+    use std::path::Component::Normal;
+
+    let mut parts = rel.components();
+    let Some(Normal(first)) = parts.next() else {
+        return true;
+    };
+    if let Some(second) = parts.next() {
+        let content_root = match second {
+            Normal(name) if name == "collab" => true,
+            Normal(name) if name == "workspaces" => match parts.next() {
+                Some(Normal(id)) => id.to_str().is_some_and(|id| {
+                    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }),
+                _ => false,
+            },
+            _ => false,
+        };
+        return first.to_string_lossy().starts_with('.')
+            || !content_root
+            || parts.as_path().as_os_str().is_empty()
+            || parts.any(|part| {
+                let Normal(name) = part else {
+                    return true;
+                };
+                let name = name.to_string_lossy();
+                name.starts_with('.') && name.to_ascii_lowercase().ends_with(".lock")
+            });
+    }
+    // Legacy send receipts are migration input alongside the room registry.
+    let first = first.to_string_lossy();
+    first != "rooms.json"
+        && !first
+            .strip_prefix(".send-")
+            .and_then(|name| name.strip_suffix(".json"))
+            .is_some_and(|key| {
+                key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
 }
 
 /// Live location of every managed section, resolved once so backup and restore
@@ -335,6 +393,62 @@ mod tests {
         assert!(find_section("skills").is_some());
         // The MCP record stays out (its agents' configs do not travel).
         assert!(MANAGED_SECTIONS.iter().all(|s| s.id != "harness-mcp.json"));
+    }
+
+    /// The copies the MCP engine takes hold tokens, and its lock is per user:
+    /// neither may be swept into codeg's own backup.
+    #[test]
+    fn codegs_backup_takes_neither_the_copies_nor_the_locks() {
+        use crate::commands::mcp_engine::{agents, lock};
+        let codeg = agents::real_codeg_dir();
+        let private = [
+            codeg.join("mcp").join("backups"),
+            codeg.join("locks").join(lock::LOCK_FILE),
+            codeg.join("harness").join("mcp.json"),
+        ];
+        // With the data directory at its default, `~/.codeg` itself.
+        let data_dir = codeg.clone();
+        for section in MANAGED_SECTIONS {
+            let live = (section.live_path)(&data_dir);
+            for path in &private {
+                assert!(
+                    !path.starts_with(&live),
+                    "backup section `{}` ({}) would pack {}",
+                    section.id,
+                    live.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// The Harness cache is refetchable and must stay out of backups. Backup
+    /// is an allowlist of sections; under one data root, none of them is,
+    /// holds, or lies inside the Harness cache. (Where the cache and its
+    /// entries live is pinned by `harness::cache`'s own tests.)
+    #[test]
+    fn the_harness_cache_is_outside_the_backup() {
+        // the root the sections themselves resolve against in this process
+        let data_dir = crate::paths::codeg_uploads_root()
+            .parent()
+            .expect("uploads has a parent")
+            .to_path_buf();
+        let cache = crate::harness::cache_dir(&data_dir);
+        for section in MANAGED_SECTIONS {
+            let live = (section.live_path)(&data_dir);
+            assert!(
+                !cache.starts_with(&live) && !live.starts_with(&cache),
+                "backup section {:?} ({}) overlaps the Harness cache ({})",
+                section.id,
+                live.display(),
+                cache.display()
+            );
+            assert!(
+                !live.starts_with(data_dir.join("cache")),
+                "backup section {:?} is under cache/",
+                section.id
+            );
+        }
     }
 
     #[test]

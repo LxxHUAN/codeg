@@ -1,6 +1,13 @@
 "use client"
 
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import {
   Plus,
   Upload,
@@ -17,15 +24,20 @@ import {
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { todoImportMarkdown, todoUpdateGoal } from "@/lib/api"
+import {
+  todoAssignGoals,
+  todoImportMarkdown,
+  todoSetPolicyV2,
+  todoUpdateGoal,
+} from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import type {
   TodoGoalDetail as TodoGoalDetailModel,
-  TodoConversationTurnEventItem,
   UpdateTodoGoalRequest,
 } from "@/lib/types"
 import { useTodoGoalSync } from "./use-todo-goal-sync"
 import { useTodoTriageEvents } from "./use-todo-triage-events"
+import { useTodoPolicyRelease } from "./use-todo-policy-release"
 import { isTodoVersionConflict, toErrorMessage } from "@/lib/app-error"
 import { getActiveTransportGeneration } from "@/lib/transport"
 import { Button } from "@/components/ui/button"
@@ -54,9 +66,6 @@ import {
 } from "./todo-chrome-action"
 import {
   announceTodoChanged,
-  loadReviewedTurnEvents,
-  saveReviewedTurnEvents,
-  turnEventReviewSignature,
   loadTodoFocusIds,
   saveTodoFocusIds,
   nextTodoValue,
@@ -67,7 +76,14 @@ import {
   consumePendingTodoGoalId,
 } from "./todo-shared"
 
-type View = "triage" | "all" | "active" | "focus" | "pinned" | number
+type View =
+  | "triage"
+  | "all"
+  | "active"
+  | "focus"
+  | "pinned"
+  | "unassigned"
+  | number
 
 export function TodoPage() {
   const t = useTranslations("Todo")
@@ -81,10 +97,11 @@ export function TodoPage() {
     hasMoreEvents,
     loadingEvents,
     refreshEvents,
+    scheduleRefresh,
     loadMoreEvents,
     resetEvents,
+    reviewEvents,
   } = useTodoTriageEvents()
-  const [reviewed, setReviewed] = useState(loadReviewedTurnEvents)
   const [focusIds, setFocusIds] = useState(loadTodoFocusIds)
   const [view, setView] = useState<View>("all")
   const [board, setBoard] = useState(false)
@@ -97,6 +114,7 @@ export function TodoPage() {
   const [newOpen, setNewOpen] = useState(false)
   const [commands, setCommands] = useState(false)
   const [help, setHelp] = useState(false)
+  const [changingRelease, setChangingRelease] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const dirtyGoal = useRef<string | null>(null)
@@ -162,8 +180,11 @@ export function TodoPage() {
     "todo-page",
     onList,
     onGoal,
-    refreshEvents
+    refreshEvents,
+    scheduleRefresh
   )
+  const { release, setRelease } = useTodoPolicyRelease()
+  const policyEnabled = release?.enabled === true
   const onDirtyChange = useCallback(
     (dirty: boolean) => {
       dirtyGoal.current = dirty ? selectedId : null
@@ -199,8 +220,6 @@ export function TodoPage() {
     const storage = (e: StorageEvent) => {
       if (!e.key || e.key === "codeg:todo:focus-ids")
         setFocusIds(loadTodoFocusIds())
-      if (!e.key || e.key === "codeg:todo:reviewed-events")
-        setReviewed(loadReviewedTurnEvents())
     }
     window.addEventListener("storage", storage)
     window.addEventListener(TODO_SELECT_GOAL_EVENT, selectGoal)
@@ -239,14 +258,6 @@ export function TodoPage() {
     saveTodoFocusIds(next)
     setFocusIds(next)
   }
-  const approve = (ev: TodoConversationTurnEventItem) => {
-    const next = {
-      ...loadReviewedTurnEvents(),
-      [ev.id]: turnEventReviewSignature(ev),
-    }
-    saveReviewedTurnEvents(next)
-    setReviewed(next)
-  }
   const importFile = async (file: File) => {
     try {
       const markdown = await file.text()
@@ -272,19 +283,34 @@ export function TodoPage() {
     []
   )
 
-  const pending = new Map<string, number>()
-  let unread = 0
-  for (const ev of events) {
-    if (!isPendingTurn(ev, reviewed)) continue
-    unread++
-    for (const id of new Set([ev.goalId, ...ev.ops.map((op) => op.goalId)])) {
-      if (id) pending.set(id, (pending.get(id) ?? 0) + 1)
+  const { pending, unread } = useMemo(() => {
+    const pending = new Map<string, number>()
+    let unread = 0
+    for (const ev of events) {
+      if (!isPendingTurn(ev)) continue
+      unread++
+      for (const id of new Set([ev.goalId, ...ev.ops.map((op) => op.goalId)])) {
+        if (id) pending.set(id, (pending.get(id) ?? 0) + 1)
+      }
     }
+    return { pending, unread }
+  }, [events])
+  const projects = new Map(
+    (policyEnabled ? folders.filter((f) => f.kind === "regular") : folders).map(
+      (f) => [f.id, f.name]
+    )
+  )
+  if (!policyEnabled) {
+    for (const g of goals)
+      if (g.folderId !== null && !projects.has(g.folderId))
+        projects.set(g.folderId, g.folderName || "#" + g.folderId)
   }
-  const projects = new Map(folders.map((f) => [f.id, f.name]))
-  for (const g of goals)
-    if (g.folderId !== null && !projects.has(g.folderId))
-      projects.set(g.folderId, g.folderName || "#" + g.folderId)
+  const unassigned = policyEnabled
+    ? goals.filter(
+        (goal) => goal.folderId === null || !projects.has(goal.folderId)
+      )
+    : []
+  const currentView = view === "unassigned" && !policyEnabled ? "all" : view
   const projectFolders = Array.from(projects, ([id, name]) => ({ id, name }))
   const navigation = [
     { id: "triage", label: t("triage"), icon: Inbox },
@@ -292,19 +318,56 @@ export function TodoPage() {
     { id: "active", label: t("inProgress"), icon: CircleDot },
     { id: "focus", label: t("focus"), icon: Crosshair },
     { id: "pinned", label: t("pinned"), icon: Star },
+    ...(policyEnabled
+      ? [{ id: "unassigned" as const, label: t("unassigned"), icon: Inbox }]
+      : []),
     ...Array.from(projects, ([id, label]) => ({ id, label, icon: Folder })),
   ] as const
-  const scoped = goals.filter((g) =>
-    view === "active"
-      ? g.status === "active"
-      : view === "focus"
-        ? focusIds.includes(g.id)
-        : view === "pinned"
-          ? g.pinned
-          : typeof view === "number"
-            ? g.folderId === view
-            : true
-  )
+  const scoped =
+    currentView === "unassigned"
+      ? unassigned
+      : goals.filter((g) =>
+          view === "active"
+            ? g.status === "active"
+            : view === "focus"
+              ? focusIds.includes(g.id)
+              : view === "pinned"
+                ? g.pinned
+                : typeof view === "number"
+                  ? g.folderId === view
+                  : true
+        )
+  const assign = async (goalIds: string[], folderId: number) => {
+    try {
+      const updated = await todoAssignGoals({ goalIds, folderId })
+      if (backend !== getActiveTransportGeneration()) return false
+      updated.forEach(changed)
+      announceTodoChanged({ source: "todo-page" })
+      if (selectedId && goalIds.includes(selectedId)) select(null)
+      toast.success(t("assignedGoals", { count: updated.length }))
+      return true
+    } catch (error) {
+      if (backend === getActiveTransportGeneration())
+        toast.error(toErrorMessage(error))
+      return false
+    }
+  }
+  const changeRelease = async () => {
+    if (release == null || changingRelease) return
+    setChangingRelease(true)
+    try {
+      const updated = await todoSetPolicyV2(!release.enabled)
+      if (backend !== getActiveTransportGeneration()) return
+      setRelease(updated)
+      if (!updated.enabled && view === "unassigned") navigate("all")
+      announceTodoChanged()
+    } catch (error) {
+      if (backend === getActiveTransportGeneration())
+        toast.error(toErrorMessage(error))
+    } finally {
+      setChangingRelease(false)
+    }
+  }
   const selected = goals.find((g) => g.id === selectedId)
   const toggleBoard = () => {
     if (view !== "triage") setBoard((b) => !b)
@@ -479,15 +542,26 @@ export function TodoPage() {
           <PanelLeft />
         </Button>
         <h2 className="me-auto truncate text-sm font-semibold">
-          {navigation.find((v) => v.id === view)?.label}{" "}
+          {navigation.find((v) => v.id === currentView)?.label}{" "}
           <span className="text-muted-foreground">
             {view === "triage" ? events.length : scoped.length}
           </span>
         </h2>
-        {view !== "triage" && (
+        {currentView !== "triage" && currentView !== "unassigned" && (
           <Button size="sm" variant="outline" onClick={toggleBoard}>
             {board ? <List /> : <Columns3 />}
             {t(board ? "list" : "board")}
+          </Button>
+        )}
+        {release && (
+          <Button
+            size="sm"
+            variant="outline"
+            aria-pressed={release.enabled}
+            disabled={changingRelease}
+            onClick={() => void changeRelease()}
+          >
+            {t("policyRelease")}
           </Button>
         )}
         <Button
@@ -517,15 +591,20 @@ export function TodoPage() {
             {navigation.map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
-                aria-current={id === view ? "page" : undefined}
+                aria-current={id === currentView ? "page" : undefined}
                 onClick={() => navigate(id)}
-                className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-start text-xs ${id === view ? "bg-accent font-semibold" : "hover:bg-muted"}`}
+                className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-start text-xs ${id === currentView ? "bg-accent font-semibold" : "hover:bg-muted"}`}
               >
                 <Icon className="size-4 shrink-0" />
                 <span className="truncate">{label}</span>
                 {id === "triage" && unread > 0 && (
                   <span className="ms-auto rounded-full bg-red-600 px-1.5 text-[10px] text-white">
                     {unread}
+                  </span>
+                )}
+                {id === "unassigned" && unassigned.length > 0 && (
+                  <span className="ms-auto text-muted-foreground">
+                    {unassigned.length}
                   </span>
                 )}
               </button>
@@ -535,26 +614,29 @@ export function TodoPage() {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[64rem]/workbench:flex-row">
           {view === "triage" ? (
             <TodoTriageView
+              key={backend}
+              policyEnabled={policyEnabled}
               events={events}
               loadingEvents={loadingEvents}
               hasMoreEvents={hasMoreEvents}
               onLoadMore={() => void loadMoreEvents()}
-              reviewed={reviewed}
               goals={goals}
-              onReview={approve}
+              onReviewEvents={reviewEvents}
               onSelect={select}
               onRefresh={refresh}
               onChanged={changed}
             />
           ) : (
             <TodoGoalList
+              key={currentView === "unassigned" ? "unassigned" : "goals"}
               goals={scoped}
               folders={projectFolders}
               selectedId={selectedId}
               focusedId={focusedId}
               focusIds={focusIds}
               pending={pending}
-              board={board}
+              board={board && currentView !== "unassigned"}
+              onAssign={currentView === "unassigned" ? assign : undefined}
               onFocus={setFocusedId}
               onSelect={select}
               onUpdate={update}
@@ -573,6 +655,7 @@ export function TodoPage() {
                 onSelect={select}
                 onRefresh={refresh}
                 eventsVersion={eventsVersion}
+                policyEnabled={policyEnabled}
                 focus={focusIds.includes(selected.id)}
                 onToggleFocus={() => toggleFocus(selected.id)}
                 onDirtyChange={onDirtyChange}
@@ -592,7 +675,11 @@ export function TodoPage() {
           open={newOpen}
           defaults={newDefaults}
           onOpenChange={setNewOpen}
-          folders={folders}
+          folders={
+            policyEnabled
+              ? folders.filter((folder) => folder.kind === "regular")
+              : folders
+          }
           onCreated={(goal) => {
             if (backend !== getActiveTransportGeneration()) return
             if (view === "focus") toggleFocus(goal.id)
