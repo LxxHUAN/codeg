@@ -16,6 +16,7 @@
 pub use codeg_acp::acp;
 pub use codeg_history::acp_transcript;
 pub use codeg_acp::agent_turn_files;
+pub use acp::scratch_dir::scratch_sweep_task;
 pub use acp::{
     idle_sweep_task, idle_timeout_from_env, lifecycle_subscriber_task, SWEEP_INTERVAL_SECS,
 };

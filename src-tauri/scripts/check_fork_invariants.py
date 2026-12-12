@@ -50,6 +50,16 @@ def check_sidecars():
         print(f"{pkg}: {len(deps)} packages, dependency boundary OK")
 
 
+def check_export(directory):
+    index = directory / "index.html"
+    require(index.is_file(), f"Missing exported home page: {index}")
+    size = index.stat().st_size
+    total = sum(path.stat().st_size for path in directory.rglob("*") if path.is_file())
+    print(f"Static export: {size:,} bytes for index.html, {total:,} bytes total")
+    require(0 < size < 150_000, "Expected index.html below 150 KB")
+    require(size < total < 100 * 1024 * 1024, "Expected full static export below 100 MiB")
+
+
 def check_frontend():
     layout = read(WEB / "app/layout.tsx")
     require("<AppI18nProvider" in layout and "NextIntlClientProvider" not in layout
@@ -144,9 +154,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--parent", action="append", default=[])
     parser.add_argument("--database", type=Path)
+    parser.add_argument("--export-dir", type=Path, help="Check sizes after a static build")
     args = parser.parse_args()
     check_runtime()
     check_api_registration()
     check_frontend()
+    if args.export_dir:
+        check_export(args.export_dir)
     check_schema(args.parent, args.database)
     check_sidecars()
