@@ -176,7 +176,7 @@ function statusTone(
 function goalStatusLabel(
   status: string | null,
   normalizedStatus: string | null,
-  t: ReturnType<typeof useTranslations>
+  t: ReturnType<typeof useTranslations<"Folder.chat.contentParts.goal">>
 ): string | null {
   switch (normalizedStatus) {
     case "active":
