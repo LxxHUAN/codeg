@@ -6,7 +6,7 @@ use sea_orm::DatabaseConnection;
 use tokio::sync::{mpsc, Mutex};
 
 use super::error::ChatChannelError;
-use super::session_bridge::SessionBridge;
+use super::session_bridge::{ImConnections, SessionBridge};
 use super::traits::ChatChannelBackend;
 use super::types::*;
 use crate::acp::manager::ConnectionManager;
@@ -26,6 +26,9 @@ struct Inner {
     command_tx: mpsc::Sender<IncomingCommand>,
     command_rx: Mutex<Option<mpsc::Receiver<IncomingCommand>>>,
     broadcaster: Mutex<Option<Arc<WebEventBroadcaster>>>,
+    /// The connections the IM sessions drive (plan deltas D11), kept by the
+    /// session bridge `start_background` builds.
+    im_connections: ImConnections,
 }
 
 pub struct ChatChannelManager {
@@ -47,8 +50,19 @@ impl ChatChannelManager {
                 command_tx,
                 command_rx: Mutex::new(Some(command_rx)),
                 broadcaster: Mutex::new(None),
+                im_connections: ImConnections::default(),
             }),
         }
+    }
+
+    /// The probe the extensions' permission seam asks whether a connection is
+    /// driven by an IM channel session (plan deltas D11): such a session is
+    /// under the channel's own policy (`auto_approve`, `/approve`, `/deny`).
+    /// Synchronous and cheap; answers `false` until `start_background` runs.
+    pub fn explicit_permission_policy(
+        &self,
+    ) -> Arc<dyn crate::acp::ext_bridge::ExplicitPermissionPolicy> {
+        Arc::new(self.inner.im_connections.clone())
     }
 
     /// Shallow clone sharing the same state (like ConnectionManager::clone_ref).
@@ -352,7 +366,9 @@ impl ChatChannelManager {
         let db_conn2 = db_conn.clone();
 
         // Create shared session bridge
-        let bridge = Arc::new(Mutex::new(SessionBridge::new()));
+        let bridge = Arc::new(Mutex::new(SessionBridge::with_connections(
+            self.inner.im_connections.clone(),
+        )));
 
         // Spawn event subscriber
         let manager_for_events = self.clone_ref();
@@ -471,6 +487,38 @@ impl ChatChannelManager {
                 tracing::info!("[ChatChannel] auto-connected '{}' (id={})", ch.name, ch.id);
             }
         }
+    }
+}
+
+/// How the ACP layer and the board reach the chat channels (installed on the
+/// connection manager at startup, passed to the board's task edits). Both
+/// methods forward to the title syncs in `commands::conversations`, the
+/// detached one and the inline one, as those callers used to call them.
+#[async_trait::async_trait]
+impl crate::acp::chat_bridge::ChatChannelBridge for ChatChannelManager {
+    fn spawn_sync_conversation_title_until_current(
+        &self,
+        conn: DatabaseConnection,
+        conversation_id: i32,
+    ) {
+        crate::commands::conversations::spawn_sync_conversation_title_until_current(
+            conn,
+            self.clone_ref(),
+            conversation_id,
+        );
+    }
+
+    async fn sync_conversation_title_to_channels(
+        &self,
+        conn: &DatabaseConnection,
+        conversation_id: i32,
+    ) {
+        crate::commands::conversations::sync_conversation_title_to_channels_core(
+            conn,
+            self,
+            conversation_id,
+        )
+        .await;
     }
 }
 

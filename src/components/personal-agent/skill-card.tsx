@@ -23,10 +23,10 @@ import type { MessageItem } from "./message-items"
 import { splitLine } from "./list-row"
 import { MessageRow } from "./message-row"
 import { OutcomeLine, type OutcomeTone } from "./outcome-line"
+import { CardActions } from "./ignored-actions"
 import {
   CardMessage,
   SHEET_TITLE,
-  SheetActions,
   SheetField,
   SheetFields,
   SheetNote,
@@ -128,6 +128,7 @@ export function SkillCard({ item }: { item: NoticeItem }) {
       actions={{ rowId: row.id, text: row.body || null, at: row.created_at }}
     >
       <CardMessage
+        tone="violet"
         data-pa-skill-card={state}
         data-pa-skill-off={off ? "" : undefined}
         head={
@@ -218,7 +219,7 @@ export function SkillCard({ item }: { item: NoticeItem }) {
           </div>
         ) : null}
         {content || (diff && status !== "added") || standing || draft ? (
-          <SheetActions>
+          <CardActions rowId={row.id} waiting={draft}>
             {draft ? (
               <>
                 <Button
@@ -335,7 +336,7 @@ export function SkillCard({ item }: { item: NoticeItem }) {
                 </Button>
               )
             ) : null}
-          </SheetActions>
+          </CardActions>
         ) : null}
         {failed ? (
           <SheetNote>

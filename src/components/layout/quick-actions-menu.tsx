@@ -60,6 +60,7 @@ import {
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { HarnessUpdatesBadge } from "@/components/harness/harness-updates-badge"
+import { ExtensionQuickActionRows } from "@/components/extensions/nav-rows"
 import { UserRoundStar } from "@/components/icons/user-round-star"
 import { LabelWithHint } from "@/components/layout/label-with-hint"
 import {
@@ -67,7 +68,6 @@ import {
   MenuRow,
   MenuSub,
 } from "@/components/layout/status-bar-menu-rows"
-import { BetaBadge } from "@/components/ui/beta-badge"
 import { DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { useAutomationsView } from "@/contexts/automations-view-context"
 import { useHarnessView } from "@/contexts/harness-view-context"
@@ -226,15 +226,7 @@ export function QuickActionsItems({ actions }: { actions: QuickActions }) {
           to its page. */}
       <MenuRow
         icon={<UserRoundStar />}
-        label={
-          // "Beta" hugs the name, as beside the sidebar's "Assistants".
-          <span className="inline-flex max-w-full items-center gap-1.5">
-            <span className="min-w-0 truncate">
-              {tSidebar("personalAgent")}
-            </span>
-            <BetaBadge />
-          </span>
-        }
+        label={tSidebar("personalAgent")}
         onSelect={() => setRoute("personalAgent")}
       />
       <MenuRow
@@ -296,6 +288,10 @@ export function QuickActionsItems({ actions }: { actions: QuickActions }) {
         }
         onSelect={() => setRoute("harness")}
       />
+      {/* The extension pages the sidebar lists (plan §8.2), with the same
+          badges and grey extension names: reachable here even when hidden
+          in the sidebar. Nothing while extensions are off. */}
+      <ExtensionQuickActionRows />
 
       {/* No Search row: it now has a permanent button in the window's
           top-left chrome (`LeftEdgeChrome`, and `FolderTitleBar` on mobile),

@@ -93,6 +93,7 @@ pub(crate) async fn create_backup_core(
 
     let live_roots = inputs.live_roots.clone();
     let include_external = options.include_external_transcripts;
+    let data_dir_c = inputs.data_dir.to_path_buf();
 
     let zip_tmp_c = zip_tmp.clone();
     let db_snapshot_c = db_snapshot.clone();
@@ -146,6 +147,15 @@ pub(crate) async fn create_backup_core(
             }
         }
         let mut manifest = manifest_template;
+        // The extensions' part, snapshotted under their own lock (see
+        // `extensions`); adds nothing while there is none.
+        super::extensions::pack_extensions(
+            &mut builder,
+            &mut manifest,
+            &data_dir_c,
+            &cancel_c,
+            &mut prog,
+        )?;
         if include_external {
             let pack = external::add_external_sources(
                 &mut builder,
@@ -217,7 +227,7 @@ pub(crate) async fn snapshot_db_to(
     }
     let dest_lit = dest.to_string_lossy().replace('\'', "''");
     let sql = format!("VACUUM INTO '{dest_lit}';");
-    conn.execute(Statement::from_string(DbBackend::Sqlite, sql))
+    conn.execute_raw(Statement::from_string(DbBackend::Sqlite, sql))
         .await
         .map_err(|e| AppCommandError::database_error("VACUUM INTO failed").with_detail(e.to_string()))?;
     Ok(())
@@ -332,7 +342,7 @@ mod tests {
         let url = format!("sqlite:{}?mode=ro", db_path.to_string_lossy());
         let conn = Database::connect(url).await.expect("open restored db");
         let row = conn
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS c FROM folder;".to_owned(),
             ))
@@ -1011,9 +1021,24 @@ mod tests {
     }
 
     #[test]
+    fn merged_reader_accepts_both_histories_and_fences_new_backups() {
+        // Older fork readers do not know the extension migration. Upstream
+        // readers share that name, so v7 must also fence the added fork DDL.
+        let upstream = "m20261209_000001_work_task_extension_source";
+        let fork = "m20261209_000001_group_chat_delivery_confirmation";
+        assert_eq!(latest_migration_name(), upstream);
+        assert_eq!(BACKUP_FORMAT_VERSION, 7);
+        for (name, version) in [(upstream, 2), (fork, 7), (upstream, 7)] {
+            assert_eq!(
+                evaluate_compat(&manifest_with_migration(name, version)),
+                (true, None),
+            );
+        }
+    }
+
+    #[test]
     fn stage_twelve_reader_accepts_v1_through_v7_with_the_same_latest_migration() {
         let known = "m20261209_000001_group_chat_delivery_confirmation";
-        assert_eq!(latest_migration_name(), known);
         for version in 1..=7 {
             assert_eq!(
                 evaluate_compat(&manifest_with_migration(known, version)),

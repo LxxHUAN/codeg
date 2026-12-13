@@ -8,6 +8,7 @@
  * request: once it is answered in either place, both say so.
  */
 
+import { useState } from "react"
 import { useTranslations } from "next-intl"
 import { CircleCheck, CircleSlash, Undo2 } from "lucide-react"
 import { toast } from "sonner"
@@ -20,6 +21,7 @@ import {
   personalAgentRespondPermission,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import { permissionRefusalOf } from "@/lib/extensions/acp-compat"
 import type {
   AgentType,
   BotAvatar as AvatarValue,
@@ -33,6 +35,11 @@ import type { MessageItem } from "./message-items"
 import { MessageRow } from "./message-row"
 import { FLAT_REQUEST } from "./ask-card"
 import { QuoteBar } from "./quote-bar"
+import {
+  CardIgnoreButton,
+  IgnoredFold,
+  useIgnoredPrompts,
+} from "./ignored-actions"
 import {
   CardMessage,
   num,
@@ -73,6 +80,7 @@ export function MirrorCard({ item }: { item: MirrorItem }) {
 
 function MirrorCardBody({ item }: { item: MirrorItem }) {
   const t = useTranslations("PersonalAgent.mirror")
+  const tExt = useTranslations("extensions.X3")
   const botId = useBotId()
   const { readOnly } = usePageScope()
   const row = item.row
@@ -92,6 +100,55 @@ function MirrorCardBody({ item }: { item: MirrorItem }) {
   const forRow = num(data, "for_row")
   const refId = row.ref_id ?? ""
   const fail = (e: unknown) => toast.error(toErrorMessage(e))
+  // An answer the request did not take (plan deltas D52: an extension's
+  // answer may not settle it): the card stays, with the reason under it.
+  const [refusal, setRefusal] = useState<{
+    requestId: string
+    reason: string
+  } | null>(null)
+  // What it asks, answered here — the request's own card.
+  const request =
+    row.kind === "permission" ? (
+      <>
+        <PermissionDialog
+          permission={{
+            request_id: refId,
+            tool_call: data.tool_call ?? null,
+            options: (data.options as PermissionOptionInfo[]) ?? [],
+          }}
+          agentType={(str(data, "agent_type") as AgentType) ?? "claude_code"}
+          onRespond={(requestId, optionId) => {
+            setRefusal(null)
+            personalAgentRespondPermission(requestId, optionId, botId).catch(
+              (e: unknown) => {
+                const reason = permissionRefusalOf(e)
+                if (reason === null) fail(e)
+                else setRefusal({ requestId, reason })
+              }
+            )
+          }}
+        />
+        {refusal && refusal.requestId === refId ? (
+          <p role="alert" className="text-xs break-words text-destructive">
+            {tExt("answerRefused", { reason: refusal.reason })}
+          </p>
+        ) : null}
+      </>
+    ) : (
+      <AskQuestionCard
+        question={{
+          question_id: refId,
+          questions: (data.questions as QuestionSpec[]) ?? [],
+          created_at: row.created_at,
+        }}
+        onAnswer={(questionId, answer) =>
+          personalAgentAnswerQuestion(questionId, answer, botId)
+        }
+      />
+    )
+  // Ignored as it stands — the request it is a copy of, from its row or
+  // its own [Ignore]: folded away.
+  const ignored = useIgnoredPrompts().has(refId)
   const heading =
     row.kind === "permission"
       ? t("permission", { name })
@@ -116,11 +173,19 @@ function MirrorCardBody({ item }: { item: MirrorItem }) {
       actions={{ rowId: row.id, text: row.body, at: row.created_at }}
     >
       <CardMessage
+        tone="amber"
         data-pa-mirror={state}
         head={
           <>
             <BotAvatar avatar={avatar} name={name} size={16} />
             <span className="font-medium">{heading}</span>
+            {pending && !readOnly && refId && !ignored ? (
+              <CardIgnoreButton
+                rowId={null}
+                askedUnder={refId}
+                className="-my-1.5"
+              />
+            ) : null}
           </>
         }
       >
@@ -132,39 +197,14 @@ function MirrorCardBody({ item }: { item: MirrorItem }) {
         ) : null}
         {/* What it asks: to answer here — the request's own card as a band
             of this one — or as it was asked. */}
-        {pending && !readOnly && refId ? (
-          <SheetPart className={FLAT_REQUEST}>
-            {row.kind === "permission" ? (
-              <PermissionDialog
-                permission={{
-                  request_id: refId,
-                  tool_call: data.tool_call ?? null,
-                  options: (data.options as PermissionOptionInfo[]) ?? [],
-                }}
-                agentType={
-                  (str(data, "agent_type") as AgentType) ?? "claude_code"
-                }
-                onRespond={(requestId, optionId) => {
-                  personalAgentRespondPermission(
-                    requestId,
-                    optionId,
-                    botId
-                  ).catch(fail)
-                }}
-              />
-            ) : (
-              <AskQuestionCard
-                question={{
-                  question_id: refId,
-                  questions: (data.questions as QuestionSpec[]) ?? [],
-                  created_at: row.created_at,
-                }}
-                onAnswer={(questionId, answer) =>
-                  personalAgentAnswerQuestion(questionId, answer, botId)
-                }
-              />
-            )}
-          </SheetPart>
+        {pending && !readOnly && refId && ignored ? (
+          <IgnoredFold
+            contentClassName={cn("-mx-3 -mb-3 min-w-0", FLAT_REQUEST)}
+          >
+            {request}
+          </IgnoredFold>
+        ) : pending && !readOnly && refId ? (
+          <SheetPart className={FLAT_REQUEST}>{request}</SheetPart>
         ) : (
           <SheetPart>
             <p className="text-sm leading-5 break-words">{row.body}</p>

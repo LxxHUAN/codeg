@@ -5,6 +5,8 @@ import dynamic from "next/dynamic"
 import { useTranslations } from "next-intl"
 
 const loaders = {
+  usageLimits: () => import("@/components/usage-limits/usage-limits-page"),
+  extension: () => import("@/components/extensions/extension-page"),
   automations: () => import("@/components/automations/automations-page"),
   canvas: () => import("@/components/canvas/canvas-page"),
   forge: () => import("@/components/forge/forge-page"),
@@ -47,6 +49,20 @@ export const LazyForgePage = dynamic(
 )
 
 export const lazyWorkbenchPages = {
+  usageLimits: dynamic(
+    () =>
+      import("@/components/usage-limits/usage-limits-page").then(
+        (mod) => mod.UsageLimitsPage
+      ),
+    { ssr: false, loading: WorkbenchRouteLoading }
+  ),
+  extension: dynamic(
+    () =>
+      import("@/components/extensions/extension-page").then(
+        (mod) => mod.ExtensionPage
+      ),
+    { ssr: false, loading: WorkbenchRouteLoading }
+  ),
   automations: dynamic(
     () =>
       import("@/components/automations/automations-page").then(

@@ -23,10 +23,13 @@ describe("branch selector placement", () => {
     )
     // Mounted per tile with the tile's OWN folder (not gated to the active tile)
     // so a tiled view keeps every tile's branch chip live.
-    expect(contextBarSource).toContain(
-      "<BranchDropdown folder={ownFolder} isChatMode={isChatMode} />"
+    const mounts = contextBarSource.match(/<BranchDropdown\b[^>]*\/>/g) ?? []
+    expect(mounts.map((tag) => tag.replace(/\s+/g, " "))).toEqual([
+      "<BranchDropdown folder={ownFolder} isChatMode={isChatMode} openWorktreeRef={openWorktreeRef} />",
+    ])
+    expect(contextBarSource).not.toMatch(
+      /isActiveTab\s*&&\s*\(?\s*<BranchDropdown/
     )
-    expect(contextBarSource).not.toContain("isActiveTab && <BranchDropdown")
   })
 
   it("retires the basic BranchPicker and the status-bar variant", () => {

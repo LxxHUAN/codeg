@@ -21,9 +21,7 @@ use std::path::PathBuf;
 #[cfg(any(test, feature = "tauri-runtime"))]
 use std::sync::Arc;
 
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
 use crate::acp::delegation::broker::{DelegationBroker, DelegationConfig};
@@ -40,7 +38,10 @@ mod observability;
 pub(crate) use observability::list_observability;
 pub use observability::{DelegationObservabilityPage, DelegationObservabilityQuery};
 
-pub const KEY_DELEGATION_ENABLED: &str = "delegation.enabled";
+pub use codeg_acp::commands::delegation::KEY_DELEGATION_ENABLED;
+use codeg_acp::commands::delegation::{
+    delegation_features, DESIRED_FEATURES_REV_KEY, FOLLOWUP_TOOLS_KEY,
+};
 pub const KEY_DELEGATION_DEPTH: &str = "delegation.depth_limit";
 /// Single JSON-serialized key for the per-agent delegation overrides.
 /// Stored as one blob (rather than one row per agent×option) because the
@@ -48,8 +49,6 @@ pub const KEY_DELEGATION_DEPTH: &str = "delegation.depth_limit";
 pub const KEY_DELEGATION_AGENT_DEFAULTS: &str = "delegation.agent_defaults";
 /// Per-parent completed-result cache budget, in MB. `0` = unlimited.
 pub const KEY_DELEGATION_COMPLETED_CACHE_MB: &str = "delegation.completed_cache_max_mb";
-pub(crate) const FOLLOWUP_TOOLS_KEY: &str = "delegation_followup_tools";
-const DESIRED_FEATURES_REV_KEY: &str = "delegation.desired_features_rev";
 
 pub const DEPTH_MIN: u32 = 1;
 pub const DEPTH_MAX: u32 = 8;
@@ -148,34 +147,6 @@ pub struct DelegationSettingsPatch {
     parallel_policy: Option<ParallelPolicy>,
     #[serde(rename = "followupToolsEnabled")]
     followup_tools_enabled: Option<bool>,
-}
-
-pub(crate) async fn delegation_features(
-    conn: &impl ConnectionTrait,
-) -> Result<(Option<bool>, bool, u64), AppCommandError> {
-    use crate::db::entities::app_metadata::{Column, Entity};
-    let rows = Entity::find()
-        .filter(Column::Key.is_in([
-            KEY_DELEGATION_ENABLED,
-            FOLLOWUP_TOOLS_KEY,
-            DESIRED_FEATURES_REV_KEY,
-        ]))
-        .filter(Column::DeletedAt.is_null())
-        .all(conn)
-        .await
-        .map_err(crate::db::error::DbError::from)?;
-    let mut enabled = None;
-    let mut followup = false;
-    let mut rev = 0;
-    for row in rows {
-        match row.key.as_str() {
-            KEY_DELEGATION_ENABLED => enabled = Some(row.value == "true"),
-            FOLLOWUP_TOOLS_KEY => followup = row.value == "true",
-            DESIRED_FEATURES_REV_KEY => rev = row.value.parse().unwrap_or_default(),
-            _ => {}
-        }
-    }
-    Ok((enabled, followup, rev))
 }
 
 pub async fn load_delegation_preferences(conn: &DatabaseConnection) -> DelegationPreferences {

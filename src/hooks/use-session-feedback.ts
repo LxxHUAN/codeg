@@ -38,15 +38,52 @@ import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
 import { useAcpEvent } from "@/contexts/acp-connections-context"
-import { acpGetSessionSnapshot, submitSessionFeedback } from "@/lib/api"
+import {
+  acpGetSessionSnapshot,
+  exchangeSessionFeedbackHandle,
+  submitSessionFeedback,
+} from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import { heldPromptOf, PromptDeniedError } from "@/lib/extensions/acp-compat"
 import { notify } from "@/lib/notify"
 import { isNoActiveTurnRejection } from "@/lib/turn-busy"
 import type {
   ConnectionStatus,
   FeedbackItem,
   PromptInputBlock,
+  PromptReroute,
 } from "@/lib/types"
+
+/** A note resent as an ordinary prompt of its own text: nothing is held for
+ *  it (`handle: null`), the way every resend went before extensions. */
+function plainResend(text: string): PromptReroute {
+  return { handle: null, display: { text, blocks: [{ type: "text", text }] } }
+}
+
+const PROMPT_HANDLE_REJECTED_MARKER = "prompt handle rejected"
+
+/** The backend's definitive "no handle for this note" (`PromptHandleRejected`:
+ *  the note is gone or was consumed) — as opposed to a failure worth a retry. */
+function isPromptHandleRejection(error: unknown): boolean {
+  if (typeof error === "string") {
+    return error.includes(PROMPT_HANDLE_REJECTED_MARKER)
+  }
+  if (error && typeof error === "object") {
+    if ((error as { code?: unknown }).code === "prompt_handle_rejected") {
+      return true
+    }
+    const message = (error as { message?: unknown }).message
+    return (
+      typeof message === "string" &&
+      message.includes(PROMPT_HANDLE_REJECTED_MARKER)
+    )
+  }
+  return false
+}
+
+type FeedbackSettlement =
+  | { status: "delivered"; delivered_at: string }
+  | { status: "failed"; delivery_error: string }
 
 /** Merge snapshot-hydrated notes with live ones, keyed by id; live entries win
  *  (they carry the most recent status). Snapshot order first, live-only after. */
@@ -56,7 +93,15 @@ function mergeNotes(
 ): FeedbackItem[] {
   const byId = new Map<string, FeedbackItem>()
   for (const n of base) byId.set(n.id, n)
-  for (const n of live) byId.set(n.id, n)
+  for (const n of live) {
+    const stored = byId.get(n.id)
+    if (
+      (stored?.status === "delivered" || stored?.status === "failed") &&
+      (n.status === "pending" || n.status === "sent")
+    )
+      continue
+    byId.set(n.id, n)
+  }
   return [...byId.values()]
 }
 
@@ -80,8 +125,24 @@ export interface UseSessionFeedbackArgs {
    */
   steeredMessageIds?: readonly string[]
   /** Reroute a note as an ordinary prompt when the turn ended before it could be
-   *  submitted (turn-end race). */
-  onResendAsPrompt?: (text: string) => void
+   *  submitted (turn-end race), or when the user resends an unread or failed
+   *  one. With a `handle`, the backend holds the prompt (an extension admitted
+   *  it; plan §7.3): queue the handle with `display`. With `handle: null`,
+   *  queue `blocks` (the note's own draft, attachments included) or else
+   *  `display.text` as an ordinary prompt, as before extensions. */
+  onResendAsPrompt?: (
+    resend: PromptReroute,
+    blocks?: PromptInputBlock[]
+  ) => void
+  /** The "Experimental: Extensions" switch. While it is off a resend never
+   *  asks the backend for a handle. */
+  extensionsEnabled?: boolean
+  /** A resend is trading its note for a handle (`true`) or is done (`false`).
+   *  The host holds its queue's flush meanwhile: a turn starting would clear
+   *  the note before the backend kept its original. Only while the exchange
+   *  is in flight: a note whose exchange failed is an unread note again, and
+   *  like every unread note it lasts until the next turn. */
+  onResendExchange?: (pending: boolean) => void
 }
 
 export interface UseSessionFeedback {
@@ -143,8 +204,11 @@ export function useSessionFeedback({
   watchCapabilityChanges = false,
   steeredMessageIds,
   onResendAsPrompt,
+  extensionsEnabled = false,
+  onResendExchange,
 }: UseSessionFeedbackArgs): UseSessionFeedback {
   const t = useTranslations("LiveFeedback")
+  const tExt = useTranslations("extensions.X3")
   const [notes, setNotes] = useState<FeedbackItem[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -175,15 +239,14 @@ export function useSessionFeedback({
   // verify read that resolves after the user switched connections must not
   // latch the NEW connection's state.
   const connectionIdRef = useRef(connectionId)
-  // Tombstones for notes consumed via `feedback_consumed` whose
-  // `feedback_submitted` we never held (a consume event that lands BEFORE the
-  // matching submit — e.g. before snapshot hydration resolves, or out-of-order
-  // broadcast). Applied so a stale snapshot or a late submit can't resurrect a
-  // note as `pending` after the agent already read it.
-  const consumedRef = useRef<Map<string, string>>(new Map())
+  // Settlement events may precede the submit result or snapshot containing the note.
+  const settlements = useRef(new Map<string, FeedbackSettlement>())
+  // Keep the sender's original attachment blocks for an explicit retry if the
+  // adapter rejects a submitted prompt. Snapshots may trim large attachments.
+  const submittedBlocks = useRef(new Map<string, PromptInputBlock[]>())
   // Ids the user retired from the expired list (resent as a message, or
   // dismissed). Tombstoned rather than merely filtered out of `notes` for the
-  // same reason as `consumedRef`: a reconnect re-hydrates from the snapshot,
+  // same reason as the settlement records: a reconnect re-hydrates from the snapshot,
   // which still carries the note until the next turn clears it backend-side,
   // and a row the user already dealt with must not come back.
   const dismissedRef = useRef<Set<string>>(new Set())
@@ -207,6 +270,14 @@ export function useSessionFeedback({
 
   const isPrompting = connStatus === "prompting"
 
+  const rememberNote = useCallback((item: FeedbackItem) => {
+    if (dismissedRef.current.has(item.id)) return
+    const reconciled = { ...item, ...settlements.current.get(item.id) }
+    setNotes((prev) =>
+      prev.some((n) => n.id === item.id) ? prev : [...prev, reconciled]
+    )
+  }, [])
+
   // Reset on connection change, then hydrate from the snapshot: recover pending
   // notes (a refresh / second mid-turn viewer won't get the one-shot
   // `feedback_submitted` events) AND read the agent's real feedback-tool
@@ -222,7 +293,8 @@ export function useSessionFeedback({
     setCapabilityConnectionId(connectionId)
     /* eslint-enable react-hooks/set-state-in-effect */
     steeringDowngradedRef.current = false
-    consumedRef.current = new Map()
+    settlements.current.clear()
+    submittedBlocks.current.clear()
     // `dismissedRef` deliberately survives this reset: note ids are uuids, so a
     // carried-over tombstone can never suppress another connection's row, and
     // keeping it is what stops a re-hydrate (same connection, feature flag
@@ -249,12 +321,10 @@ export function useSessionFeedback({
           (n) => !dismissedRef.current.has(n.id)
         )
         if (hydrated.length === 0) return
-        const reconciled = hydrated.map((n) => {
-          const at = consumedRef.current.get(n.id)
-          return at
-            ? { ...n, status: "delivered" as const, delivered_at: at }
-            : n
-        })
+        const reconciled = hydrated.map((n) => ({
+          ...n,
+          ...settlements.current.get(n.id),
+        }))
         setNotes((prev) => mergeNotes(reconciled, prev))
       })
       .catch(() => {})
@@ -312,25 +382,20 @@ export function useSessionFeedback({
         switch (envelope.type) {
           case "feedback_submitted": {
             if (watchCapabilityChanges) verifyNativeSteering()
-            // A broadcast that lands after the user retired the row (dismissed
-            // or resent) must not re-add it.
-            if (dismissedRef.current.has(envelope.item.id)) break
-            // If a consume already arrived for this id (out-of-order broadcast),
-            // honor the tombstone so it never shows as pending.
-            const at = consumedRef.current.get(envelope.item.id)
-            const item: FeedbackItem = at
-              ? { ...envelope.item, status: "delivered", delivered_at: at }
-              : envelope.item
-            setNotes((prev) =>
-              prev.some((n) => n.id === item.id) ? prev : [...prev, item]
-            )
+            rememberNote(envelope.item)
             break
           }
           case "feedback_consumed": {
             if (watchCapabilityChanges) verifyNativeSteering()
             const ids = new Set(envelope.ids)
             const at = envelope.delivered_at
-            for (const id of envelope.ids) consumedRef.current.set(id, at)
+            for (const id of ids) {
+              settlements.current.set(id, {
+                status: "delivered",
+                delivered_at: at,
+              })
+              submittedBlocks.current.delete(id)
+            }
             setNotes((prev) =>
               prev.map((n) =>
                 ids.has(n.id)
@@ -340,13 +405,39 @@ export function useSessionFeedback({
             )
             break
           }
+          case "feedback_failed": {
+            const failure = {
+              status: "failed" as const,
+              delivery_error: envelope.message,
+            }
+            settlements.current.set(envelope.id, failure)
+            setNotes((prev) =>
+              prev.map((n) => (n.id === envelope.id ? { ...n, ...failure } : n))
+            )
+            break
+          }
           case "user_message": {
             // A new turn started — notes are turn-scoped, mirror the backend
             // clear so a fresh turn begins empty. Bump the generation so an
             // in-flight snapshot fetch from the previous turn can't re-add them.
+            //
+            // Except a rejected native prompt: the composer cleared its draft
+            // on submit, so the note is the user's only copy, and a queued
+            // message can start this turn before they saw the rejection. It
+            // stays here (with its blocks) until resent or dismissed.
             turnGenRef.current += 1
-            setNotes([])
-            consumedRef.current = new Map()
+            const failed = new Set(
+              [...settlements.current]
+                .filter(([, settlement]) => settlement.status === "failed")
+                .map(([id]) => id)
+            )
+            setNotes((prev) =>
+              prev.filter((n) => n.status === "failed" || failed.has(n.id))
+            )
+            for (const id of settlements.current.keys())
+              if (!failed.has(id)) settlements.current.delete(id)
+            for (const id of submittedBlocks.current.keys())
+              if (!failed.has(id)) submittedBlocks.current.delete(id)
             // The backend cleared these notes too, so their tombstones have
             // nothing left to guard — dropping them bounds the set.
             dismissedRef.current = new Set()
@@ -354,7 +445,7 @@ export function useSessionFeedback({
           }
         }
       },
-      [connectionId, verifyNativeSteering, watchCapabilityChanges]
+      [connectionId, rememberNote, verifyNativeSteering, watchCapabilityChanges]
     )
   )
 
@@ -410,19 +501,35 @@ export function useSessionFeedback({
         return
       }
       setSubmitting(true)
+      const generation = turnGenRef.current
       try {
         const item = await submitSessionFeedback(connectionId, text)
-        reconcileChannel(item)
-        // Optimistically add; the broadcast event dedups against this by id.
-        setNotes((prev) =>
-          prev.some((n) => n.id === item.id) ? prev : [...prev, item]
-        )
+        if (
+          connectionIdRef.current === connectionId &&
+          generation === turnGenRef.current
+        ) {
+          reconcileChannel(item)
+          rememberNote(item)
+        }
         setDialogOpen(false)
       } catch (err: unknown) {
-        if (isNoActiveTurnRejection(err) && onResendAsPrompt) {
+        if (err instanceof PromptDeniedError) {
+          // An extension refused the note (or the turn was stopped while it
+          // was admitted): nothing was recorded. The dialog stays open with
+          // the text, and says why when it was refused.
+          if (!err.cancelled) {
+            notify({
+              level: "warning",
+              key: `feedback-denied:${connectionId}`,
+              title: tExt("noteDenied"),
+              description: err.reason,
+            })
+          }
+        } else if (isNoActiveTurnRejection(err) && onResendAsPrompt) {
           // The turn ended between opening the dialog and sending. Fall back to
-          // a normal prompt so the user's intent isn't lost.
-          onResendAsPrompt(text)
+          // a normal prompt so the user's intent isn't lost — the prompt the
+          // backend already admitted and holds, when it does.
+          onResendAsPrompt(heldPromptOf(err) ?? plainResend(text))
           setDialogOpen(false)
           toast.info(t("turnEndedResent"))
         } else {
@@ -445,7 +552,9 @@ export function useSessionFeedback({
       nativeSteering,
       onResendAsPrompt,
       reconcileChannel,
+      rememberNote,
       t,
+      tExt,
     ]
   )
 
@@ -463,20 +572,31 @@ export function useSessionFeedback({
       if (!text || !connectionId) {
         throw new Error("nothing to steer")
       }
+      const generation = turnGenRef.current
       const item = await submitSessionFeedback(connectionId, text, blocks)
       // A resolution that landed after a connection switch must not touch the
       // new connection's channel state or note list (reconcileChannel guards
       // itself too; the append needs the same protection).
-      if (connectionIdRef.current === connectionId) {
+      if (connectionIdRef.current !== connectionId) return item
+      // A rejection can arrive, and a queued message start the next turn,
+      // before this response does. The failed note outlives that turn, so it
+      // still needs the original draft for its retry.
+      const failed = settlements.current.get(item.id)?.status === "failed"
+      if (generation === turnGenRef.current || failed) {
         reconcileChannel(item)
         // Optimistically add; the broadcast event dedups against this by id.
-        setNotes((prev) =>
-          prev.some((n) => n.id === item.id) ? prev : [...prev, item]
-        )
+        if (
+          blocks &&
+          item.status === "sent" &&
+          settlements.current.get(item.id)?.status !== "delivered"
+        ) {
+          submittedBlocks.current.set(item.id, blocks)
+        }
+        rememberNote(item)
       }
       return item
     },
-    [connectionId, reconcileChannel]
+    [connectionId, reconcileChannel, rememberNote]
   )
 
   const openDialog = useCallback(() => setDialogOpen(true), [])
@@ -487,6 +607,10 @@ export function useSessionFeedback({
   // the user is still being asked about.
   const dismissNote = useCallback((id: string) => {
     dismissedRef.current.add(id)
+    // Retired for good: a failure settlement would otherwise carry the row
+    // past the next turn, whose reset drops this tombstone.
+    settlements.current.delete(id)
+    submittedBlocks.current.delete(id)
     setNotes((prev) => prev.filter((n) => n.id !== id))
   }, [])
 
@@ -494,6 +618,13 @@ export function useSessionFeedback({
   // same queue hand-off the dialog's turn-end race uses, and the queue
   // auto-flushes against a connected session — so on an already-finished turn
   // this sends immediately rather than parking.
+  //
+  // With extensions on, the note was admitted when it was submitted, so it is
+  // not resent as text (its hooks would run twice): it is traded for a
+  // one-time prompt handle, and the queue sends that (plan §7.3 "resend").
+  // Each resend gets a handle of its own, and the backend keeps each original
+  // until it is sent, so a second queued resend outlives the turn the first
+  // one starts.
   const resendNote = useCallback(
     (id: string) => {
       // Tombstone first, not `notesRef`: two clicks landing in the same tick
@@ -503,10 +634,62 @@ export function useSessionFeedback({
       const note = notesRef.current.find((n) => n.id === id)
       if (!note) return
       dismissedRef.current.add(id)
+      settlements.current.delete(id)
       setNotes((prev) => prev.filter((n) => n.id !== id))
-      onResendAsPrompt?.(note.text)
+      // The note's own draft, attachments included: what a resend without a
+      // handle sends.
+      const blocks = submittedBlocks.current.get(id) ?? note.blocks
+      submittedBlocks.current.delete(id)
+      const draft = blocks?.length ? blocks : undefined
+      const resend = onResendAsPrompt
+      if (!resend) return
+      // A native prompt the agent rejected never reached it and was never
+      // kept as an admitted original: the composer let go of its draft on
+      // submit, so this note's draft (attachments included) is the only copy.
+      // It goes as a fresh prompt and is admitted like one.
+      if (!extensionsEnabled || !connectionId || note.status === "failed") {
+        resend(plainResend(note.text), draft)
+        return
+      }
+      const startGen = turnGenRef.current
+      onResendExchange?.(true)
+      void exchangeSessionFeedbackHandle(connectionId, id)
+        .then(
+          (reroute) =>
+            reroute.handle
+              ? resend(reroute)
+              : resend(plainResend(reroute.display.text), draft),
+          (error: unknown) => {
+            // No handle this time. The note's text is the display copy,
+            // extension additions included, so it is never resent in the
+            // original's place; the user is told. A failure worth a retry
+            // brings the note back as the unread note it still is (while its
+            // turn and connection last, and unless the agent read it
+            // meanwhile); a definitive one (the note is gone) does not.
+            console.error("[LiveFeedback] exchange feedback handle:", error)
+            notify({
+              level: "error",
+              key: `feedback-resend-failed:${connectionId}`,
+              title: tExt("resendFailed"),
+              description: toErrorMessage(error),
+            })
+            if (
+              !isPromptHandleRejection(error) &&
+              turnGenRef.current === startGen &&
+              connectionIdRef.current === connectionId &&
+              settlements.current.get(id)?.status !== "delivered"
+            ) {
+              dismissedRef.current.delete(id)
+              if (draft) submittedBlocks.current.set(id, draft)
+              setNotes((prev) =>
+                prev.some((n) => n.id === id) ? prev : [...prev, note]
+              )
+            }
+          }
+        )
+        .finally(() => onResendExchange?.(false))
     },
-    [onResendAsPrompt]
+    [onResendAsPrompt, extensionsEnabled, connectionId, onResendExchange, tExt]
   )
 
   // `connectionId` belongs here, not only in `canSubmit`: a note rides
@@ -525,7 +708,9 @@ export function useSessionFeedback({
   const unadoptedNotes = useMemo(() => {
     if (!steeredMessageIds || steeredMessageIds.length === 0) return notes
     const adopted = new Set(steeredMessageIds)
-    const remaining = notes.filter((n) => !adopted.has(n.id))
+    const remaining = notes.filter(
+      (n) => n.status === "failed" || !adopted.has(n.id)
+    )
     return remaining.length === notes.length ? notes : remaining
   }, [notes, steeredMessageIds])
   // Past the turn, only an UNREAD note still has something to offer: a
@@ -533,8 +718,11 @@ export function useSessionFeedback({
   // ones stay up in the expired form — the list used to require `isPrompting`
   // outright, which is how a note the agent never got to vanished without a
   // word (and the next turn then cleared it for good).
-  const unreadNotes = useMemo(
-    () => unadoptedNotes.filter((n) => n.status === "pending"),
+  const unsettledNotes = useMemo(
+    () =>
+      unadoptedNotes.filter(
+        (n) => n.status === "pending" || n.status === "failed"
+      ),
     [unadoptedNotes]
   )
   // A live, IDLE session is the only proof the turn actually ended. Not merely
@@ -546,9 +734,10 @@ export function useSessionFeedback({
   // resends a copy, the agent then reads the original, and the same
   // instruction lands twice. So the ambiguous states keep the historical hide.
   const turnEnded = connStatus === "connected"
-  const visibleNotes = turnEnded ? unreadNotes : unadoptedNotes
+  const visibleNotes = turnEnded ? unsettledNotes : unadoptedNotes
   const showList = visibleNotes.length > 0 && (isPrompting || turnEnded)
-  const notesExpired = turnEnded && visibleNotes.length > 0
+  const notesExpired =
+    turnEnded && visibleNotes.some((n) => n.status === "pending")
 
   return useMemo(
     () => ({

@@ -169,20 +169,21 @@ describe("task drawer pull-request delivery", () => {
     ).toBeInTheDocument()
   })
 
-  it("offers nothing where codeg cannot deliver", async () => {
-    // A remote it cannot read (Bitbucket, Gitee …), and no remote at all.
+  it("still offers it where the remote cannot take one yet", async () => {
+    // A remote it cannot read (Bitbucket, Gitee …), and no remote at all: the
+    // dialog says why and what fixes it — a missing button would say nothing.
     folderForgeRemote.mockResolvedValue(remote({ supported: false }))
     const first = mount(task())
     await waitFor(() => expect(folderForgeRemote).toHaveBeenCalled())
-    expect(button("Open pull request")).toBeNull()
-    expect(button("Merge")).not.toBeNull()
+    expect(button("Open pull request")).not.toBeNull()
+    expect(button("Merge")).toHaveAttribute("data-variant", "default")
     first.view.unmount()
 
     resetForgeProviderCacheForTests()
     folderForgeRemote.mockResolvedValue(null)
     mount(task())
     await waitFor(() => expect(folderForgeRemote).toHaveBeenCalledTimes(2))
-    expect(button("Open pull request")).toBeNull()
+    expect(button("Open pull request")).not.toBeNull()
   })
 
   it("does not ask about a task with nothing to deliver", async () => {
@@ -234,6 +235,33 @@ describe("task drawer pull-request delivery", () => {
     expect(button("Update merge request")).not.toBeNull()
     expect(
       screen.getByTitle("https://gitlab.com/acme/app/-/merge_requests/5")
+    ).toBeInTheDocument()
+  })
+
+  // An extension's task is an ordinary local task to the delivery; the drawer
+  // names what it is about, out to it, and which extension made it.
+  it("treats an extension's task as an ordinary one and names its source", async () => {
+    folderForgeRemote.mockResolvedValue(remote())
+    mount(
+      task({
+        ext_instance: "acme.jira",
+        ext_source: {
+          label: "Jira",
+          key: "WEB-142",
+          url: "https://acme.atlassian.net/browse/WEB-142",
+        },
+      })
+    )
+    await waitFor(() => expect(button("Open pull request")).not.toBeNull())
+    const link = screen.getByTitle("https://acme.atlassian.net/browse/WEB-142")
+    expect(link).toHaveAttribute(
+      "href",
+      "https://acme.atlassian.net/browse/WEB-142"
+    )
+    expect(link).toHaveTextContent("WEB-142")
+    expect(link).toHaveTextContent("Jira")
+    expect(
+      screen.getByText("Created by the extension acme.jira")
     ).toBeInTheDocument()
   })
 })

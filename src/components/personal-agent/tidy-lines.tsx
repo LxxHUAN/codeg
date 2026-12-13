@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils"
 import { BotAvatar } from "./bot-avatar"
 import { LIST_ROW, ROW_ACTIONS, ROW_BODY, ROW_MAIN, RowLines } from "./list-row"
 import { memoryFilesOf, useMemorySummary } from "./memory-card"
+import { useMessageCorners } from "./message-corners"
 import { CARD_TITLE_BAND, str, useBotName, usePageScope } from "./shared"
 
 /** The tidy-up rows of a brief: those of kind `tidy`. */
@@ -52,12 +53,16 @@ export function TidyLines({
   more?: React.ReactNode
 }) {
   const t = useTranslations("PersonalAgent.tidy")
+  // A card of their own under a brief: a bubble's corners, as the brief's.
+  const corners = useMessageCorners()
   if (rows.length === 0) return null
   return (
     <section
       data-pa-brief-tidied
       // A card of its own: its buttons their own colours, as a card's are.
       data-pa-surface={framed ? "" : undefined}
+      // The colour of what the assistant keeps of itself (`CardTone`).
+      data-pa-card-tone={framed ? "violet" : undefined}
       className={cn(
         "flex min-w-0 flex-col",
         // On a card of their own: its title a band across it, as an
@@ -65,7 +70,10 @@ export function TidyLines({
         // close the rows — none of their own over the first or under the
         // last.
         framed
-          ? "overflow-hidden rounded-xl border bg-card text-card-foreground [&_[data-pa-tidy-line]:first-child]:border-t-0 [&_[data-pa-tidy-line]:last-child]:border-b-0"
+          ? cn(
+              "overflow-hidden rounded-xl border bg-card text-card-foreground [&_[data-pa-tidy-line]:first-child]:border-t-0 [&_[data-pa-tidy-line]:last-child]:border-b-0",
+              corners
+            )
           : "gap-2"
       )}
     >
@@ -77,7 +85,10 @@ export function TidyLines({
         }
       >
         <Sparkles
-          className="size-3.5 shrink-0 text-muted-foreground"
+          className={cn(
+            "size-3.5 shrink-0",
+            framed ? "text-(--pa-card-ink)" : "text-muted-foreground"
+          )}
           aria-hidden
         />
         {t("lines")}

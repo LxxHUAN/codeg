@@ -74,7 +74,12 @@ function readFeedbackEntries(
   const text = payload?.text?.trimStart()
   if (!text) return null
   if (/^no new feedback\b/i.test(text)) return []
-  if (!/^the user sent\b/i.test(text)) return null
+  if (
+    !/^(?:the user sent\b|\d+ message\(s\) arrived while you were working\b)/i.test(
+      text
+    )
+  )
+    return null
   const notes = [...text.matchAll(NUMBERED_NOTE_RE)]
   const entries = notes
     .map((match, index) => ({

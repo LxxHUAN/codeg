@@ -30,6 +30,7 @@ vi.mock("@/hooks/use-active-project-folder", () => ({
 }))
 vi.mock("@/contexts/workbench-route-context", () => ({
   useWorkbenchRoute: () => ({ setRoute: scene.setRoute }),
+  useOptionalWorkbenchRoute: () => null,
 }))
 vi.mock("@/components/forge/forge-page", async () => {
   scene.loadPage()

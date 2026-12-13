@@ -32,6 +32,7 @@ use crate::acp::manager::ConnectionManager;
 use crate::acp::plan_approval::{PlanApprovalAnswer, PlanApprovalDecision};
 use crate::acp::question::QuestionAnswer;
 use crate::acp::session_state::TurnStatusWriter;
+use crate::acp::types::TurnCompletionOrigin;
 use crate::acp::types::{
     AcpEvent, ConnectionStatus, EventEnvelope, PermissionAnswerOrigin, PermissionOptionInfo,
     PromptInputBlock, SessionConfigKindInfo, SessionConfigOptionInfo,
@@ -54,12 +55,11 @@ use super::wire::{
     PermissionVerdict, PromptBlock, QuestionVerdict, ReserveResponse, RunEvent, RunResult,
     RunState, RuntimeKind, StartRequest, StartResponse, Subtype,
 };
-pub use super::wire::{MAX_PROMPT_BYTES, MIN_RUN_PREFIX};
 use super::worktree::RunWorktree;
 
-/// Owner label of every CLI connection: not a window, so closing one never
-/// takes a run with it (`disconnect_by_owner_window`).
-pub const CLI_OWNER_LABEL: &str = "cli";
+pub use codeg_protocol::cli_run::service::*;
+
+pub use super::CLI_OWNER_LABEL;
 
 /// How long a reservation waits for its `start` — room to upload a 10 MiB
 /// prompt over a slow link.
@@ -75,6 +75,7 @@ const MAX_EVENTS_PER_RUN: usize = 10_000;
 
 /// Longest a poll waits for something new.
 const MAX_POLL_WAIT: Duration = Duration::from_secs(25);
+
 
 /// How long the launch waits for the agent's initial selectors before it
 /// checks explicit selections against them.
@@ -103,6 +104,8 @@ const LOST_TURN_SEQ: u64 = 0;
 /// run from inside that one would be 2.
 const MAX_DEPTH: u8 = 1;
 
+/// The most runs `cli_run_find` answers with (the fewest characters of a run
+/// id it takes is [`MIN_RUN_PREFIX`]).
 const MAX_FOUND_RUNS: usize = 20;
 
 /// How the desktop runtime brings a conversation to the front (`--open`).
@@ -174,6 +177,7 @@ impl AgentLauncher for ManagerLauncher {
     ) -> Result<String, CliError> {
         self.manager
             .spawn_cli_root(
+                crate::acp::ext_launch::LaunchPurpose::Session,
                 agent,
                 Some(working_dir),
                 env,
@@ -320,6 +324,13 @@ struct RunInner {
     assistant: Option<AssistantRef>,
     /// The run's own worktree (`--worktree`), once made.
     worktree: Option<RunWorktree>,
+    /// Once the worktree is registered — and `worktree.created` said so —
+    /// its folder and the workspace's root folder it sits under.
+    worktree_folders: Option<(i32, i32)>,
+    /// The launch got as far as its conversation, which was then dropped (an
+    /// extension refused the prompt): a failed launch keeps the worktree, as
+    /// it does once a conversation exists, though no conversation is named.
+    keeps_worktree: bool,
     /// Whether the run was given `--output-schema`, and the schema once the
     /// launch compiled it.
     structured: bool,
@@ -905,14 +916,21 @@ impl CliRunService {
             .map(|t| t.chars().take(200).collect::<String>());
         let locked_title = title.is_some();
         let folder_id = match &worktree {
-            Some(w) => self.worktree_folder(folder.id, w).await?,
+            Some(w) => {
+                let (id, root_id) = self.worktree_folder(folder.id, w).await?;
+                run.inner.lock().await.worktree_folders = Some((id, root_id));
+                id
+            }
             None => folder.id,
         };
-        let conversation_id = crate::commands::conversations::create_conversation_core(
+        // Created by `codeg-cli`: said with the extensions' `conversation.created`
+        // (the `source` written below may come after the event is read).
+        let conversation_id = crate::commands::conversations::create_conversation_core_from(
             &self.db.conn,
             folder_id,
             agent_type,
             title,
+            Some(codeg_extension::hooks::Origin::Cli),
         )
         .await
         .map_err(|e| CliError::execution("conversation_create_failed", e.to_string()))?;
@@ -1018,7 +1036,8 @@ impl CliRunService {
             }
         }
 
-        self.manager
+        let sent = self
+            .manager
             .send_prompt_linked_with_suffix(
                 &self.db,
                 &connection_id,
@@ -1027,9 +1046,40 @@ impl CliRunService {
                 Some(conversation_id),
                 None,
                 suffix,
+                crate::acp::prompt_admission::PromptSource::cli(),
             )
             .await
-            .map_err(|e| CliError::execution("prompt_failed", e.to_string()))?;
+            .and_then(crate::acp::types::PromptSendOutcome::into_result);
+        if let Err(e) = sent {
+            if matches!(e, crate::acp::error::AcpError::PromptDenied(_)) {
+                // An extension refused the prompt before anything changed
+                // (plan §7.3): the row made for this run above holds nothing,
+                // so it goes rather than staying behind empty, and the run
+                // stops naming it (its result and snapshot link no deleted
+                // conversation). The failed launch is otherwise unwound as any
+                // prompt failure is (`fail_launch`): a `--worktree` checkout
+                // and its folder stay.
+                if crate::commands::conversations::discard_refused_conversation(
+                    &self.emitter,
+                    &self.db.conn,
+                    conversation_id,
+                    None,
+                )
+                .await
+                {
+                    let mut inner = run.inner.lock().await;
+                    inner.conversation_id = None;
+                    inner.keeps_worktree = true;
+                    // A run that already settled meanwhile (its agent went
+                    // away while the hook ran) keeps its result without it.
+                    if let Some(result) = inner.result.as_mut() {
+                        result.conversation_id = None;
+                        result.link = None;
+                    }
+                }
+            }
+            return Err(CliError::execution("prompt_failed", e.to_string()));
+        }
 
         if req.open {
             if let Some(opener) = self.opener.get() {
@@ -1091,12 +1141,14 @@ impl CliRunService {
     /// row, and settle the run with the launch's error (unless a stop already
     /// settled it).
     async fn fail_launch(&self, run: &Arc<Run>, err: &CliError) {
-        let (conn, conversation_id, worktree) = {
+        let (conn, conversation_id, worktree, worktree_folders) = {
             let inner = run.inner.lock().await;
             (
                 inner.connection_id.clone(),
                 inner.conversation_id,
-                inner.worktree.clone(),
+                // Kept, as once a conversation exists (see `keeps_worktree`).
+                inner.worktree.clone().filter(|_| !inner.keeps_worktree),
+                inner.worktree_folders,
             )
         };
         if let Some(conn) = conn {
@@ -1106,7 +1158,9 @@ impl CliRunService {
             self.converge_cancelled(cid).await;
         } else if let Some(worktree) = worktree {
             // Nothing ran in it, and no conversation points at it.
-            super::worktree::remove(&worktree).await;
+            if super::worktree::remove(&worktree).await {
+                super::worktree::emit_archived(&worktree, worktree_folders);
+            }
             run.inner.lock().await.worktree = None;
         }
         let mut inner = run.inner.lock().await;
@@ -1124,11 +1178,12 @@ impl CliRunService {
     /// The folder of a run's worktree: under the workspace's root folder, and
     /// open in the workspace only if that root is — a CLI run opens nothing
     /// the user has not. Open, it is announced, as an automation's is.
+    /// Returns the worktree's folder and the root folder it was put under.
     async fn worktree_folder(
         &self,
         source_folder_id: i32,
         worktree: &RunWorktree,
-    ) -> Result<i32, CliError> {
+    ) -> Result<(i32, i32), CliError> {
         let unavailable = |e: String| CliError::execution("workspace_unavailable", e);
         let source = folder_service::get_folder_by_id(&self.db.conn, source_folder_id)
             .await
@@ -1148,7 +1203,8 @@ impl CliRunService {
             .map_err(|e| unavailable(e.to_string()))?;
             let id = detail.id;
             crate::commands::folders::emit_folder_upsert(&self.emitter, detail);
-            return Ok(id);
+            emit_worktree_created(worktree, id, root_id);
+            return Ok((id, root_id));
         }
         let entry = folder_service::ensure_worktree_folder_closed(
             &self.db.conn,
@@ -1159,7 +1215,8 @@ impl CliRunService {
         .map_err(|e| unavailable(e.to_string()))?;
         crate::commands::folders::seed_worktree_alias(&self.db, entry.id, &worktree.workspace)
             .await;
-        Ok(entry.id)
+        emit_worktree_created(worktree, entry.id, root_id);
+        Ok((entry.id, root_id))
     }
 
     // ── resolution ───────────────────────────────────────────────────────────
@@ -1645,7 +1702,11 @@ impl CliRunService {
         env: &EventEnvelope,
     ) -> Option<TurnEnd> {
         match &env.payload {
-            AcpEvent::TurnComplete { stop_reason, .. } => {
+            AcpEvent::TurnComplete {
+                origin: TurnCompletionOrigin::Prompt,
+                stop_reason,
+                ..
+            } => {
                 self.settle_turn(run, stop_reason).await;
                 return Some(TurnEnd {
                     seq: env.seq,
@@ -1811,7 +1872,7 @@ impl CliRunService {
                             .claim_turn_status(turn.seq, TurnStatusWriter::CliFallback);
                     }
                     // The connection was spawned with this emitter.
-                    crate::web::event_bridge::emit_with_state(
+                    crate::acp::emit::emit_with_state(
                         state,
                         &self.emitter,
                         AcpEvent::ConversationStatusChanged {
@@ -1944,9 +2005,13 @@ impl CliRunService {
                     );
                 }
                 drop(inner);
+                // Not waiting for the settlement: this runs on the run's
+                // event loop, and nothing here depends on the outcome (the
+                // result records the answer that took effect from
+                // `PermissionResolved`).
                 let _ = self
                     .manager
-                    .respond_permission_from(conn, request_id, &option_id, origin)
+                    .submit_permission_answer(conn, request_id, &option_id, origin)
                     .await;
             }
             PermissionDecision::AnswerThenFail { option_id } => {
@@ -1978,9 +2043,10 @@ impl CliRunService {
                 }
                 drop(inner);
                 if let Some(option_id) = option_id {
+                    // As above: handed over, not waited for.
                     let _ = self
                         .manager
-                        .respond_permission_from(conn, request_id, &option_id, origin)
+                        .submit_permission_answer(conn, request_id, &option_id, origin)
                         .await;
                 }
                 if !settled && !waits {
@@ -2027,7 +2093,11 @@ impl CliRunService {
         };
         let decided_by = match origin {
             None => DecidedBy::Withdrawn,
-            Some(PermissionAnswerOrigin::CliPolicy { .. }) => DecidedBy::Policy,
+            // An extension answers only requests under no explicit policy, so
+            // a run's never sees one; were it to, it was no person's answer.
+            Some(
+                PermissionAnswerOrigin::CliPolicy { .. } | PermissionAnswerOrigin::Extension { .. },
+            ) => DecidedBy::Policy,
             Some(
                 PermissionAnswerOrigin::User
                 | PermissionAnswerOrigin::ChatChannel
@@ -2810,6 +2880,8 @@ impl RunInner {
             agent: None,
             assistant: None,
             worktree: None,
+            worktree_folders: None,
+            keeps_worktree: false,
             structured,
             output_schema: None,
             launch: Launch::default(),
@@ -2835,6 +2907,22 @@ impl RunInner {
 struct TurnEnd {
     seq: u64,
     stop_reason: String,
+}
+
+/// `worktree.created` (plan §6.4, §7.6) for a run's worktree, once it is
+/// registered as folder `folder_id` under the workspace's root folder.
+fn emit_worktree_created(worktree: &RunWorktree, folder_id: i32, root_id: i32) {
+    if codeg_extension::events::backend_events_enabled() {
+        codeg_extension::events::emit_backend_event(
+            codeg_extension::events::BackendEvent::WorktreeCreated {
+                folder_id: Some(folder_id),
+                repository_folder_id: Some(root_id),
+                path: worktree.root.to_string_lossy().into_owned(),
+                branch: Some(worktree.branch.clone()),
+                origin: codeg_extension::hooks::Origin::Cli,
+            },
+        );
+    }
 }
 
 /// The subtype and error a stop settles a run with.
@@ -3163,7 +3251,8 @@ mod tests {
     use crate::acp::types::{SessionConfigSelectInfo, SessionConfigSelectOptionInfo};
     use crate::acp::EventBusMetrics;
     use crate::db::test_helpers;
-    use crate::web::event_bridge::{emit_with_state, WebEventBroadcaster};
+    use crate::acp::emit::emit_with_state;
+    use crate::web::event_bridge::WebEventBroadcaster;
 
     type SetterAnswer = dyn Fn(&ConnectionCommand) -> Result<SetterOutcome, String> + Send + Sync;
 
@@ -3208,6 +3297,7 @@ mod tests {
                 request_id,
                 option_id,
                 origin,
+                ..
             } => format!("respond:{request_id}:{option_id}:{origin:?}"),
             ConnectionCommand::SetConfigOption {
                 config_id,
@@ -3498,6 +3588,7 @@ mod tests {
 
     fn turn_complete(stop_reason: &str) -> AcpEvent {
         AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "s1".into(),
             stop_reason: stop_reason.into(),
             agent_type: "claude_code".into(),
@@ -3947,6 +4038,51 @@ mod tests {
             .expect("settled");
         assert!(result.is_error);
         assert_eq!(result.worktree, None, "no worktree left to name");
+    }
+
+    /// A failed launch that takes its worktree away tells extensions it is
+    /// gone (`worktree.archived`, from the command line).
+    #[tokio::test]
+    async fn a_launch_that_fails_says_its_worktree_is_archived() {
+        use codeg_extension::events::{capture, BackendEvent};
+        let h = Harness::with(Script {
+            dead_on_arrival: true,
+            ..Script::default()
+        })
+        .await;
+        let (_outer, repo) = super::super::worktree::test_support::repository();
+        let run_id = h.svc.reserve().expect("reserve").run_id;
+        let mut req = h.request(&run_id, PermissionPolicy::Deny);
+        req.workspace = repo.to_string_lossy().into_owned();
+        req.worktree = Some("gone".into());
+        let (recorder, _guard) = capture::record();
+        h.svc
+            .start(req)
+            .await
+            .expect_err("the session never comes up");
+
+        let archived: Vec<BackendEvent> = recorder
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, BackendEvent::WorktreeArchived { .. }))
+            .collect();
+        match &archived[..] {
+            [BackendEvent::WorktreeArchived {
+                folder_id,
+                repository_folder_id,
+                path,
+                branch,
+                origin,
+            }] => {
+                // It failed before the worktree was registered as a folder.
+                assert_eq!(*folder_id, None);
+                assert_eq!(*repository_folder_id, None);
+                assert!(path.ends_with("repo-cli-gone"), "{path}");
+                assert_eq!(branch.as_deref(), Some("cli/gone"));
+                assert_eq!(*origin, codeg_extension::hooks::Origin::Cli);
+            }
+            other => panic!("one worktree.archived expected: {other:?}"),
+        }
     }
 
     #[tokio::test]

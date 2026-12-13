@@ -17,7 +17,11 @@ export function TodoGoalReference({
   const goal = context.linkedGoals.find(
     (goal) => goal.id === context.activeGoalId
   )
-  if (!goal) return null
+  if (
+    goal?.status !== "active" ||
+    !goal.linkedConversationIds.includes(context.conversationId)
+  )
+    return null
   const { done, total } = countSubgoalProgress(goal.subgoalsMd)
   return (
     <details className="border-b px-3 py-1.5 text-xs">

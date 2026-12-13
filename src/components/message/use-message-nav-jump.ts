@@ -22,6 +22,9 @@ interface MessageNavJumpOptions {
     conversationId: number,
     throughIndex: number
   ) => Promise<boolean>
+  /** The transcript is holding an old snapshot while off screen, so
+   *  `threadIndexByTurnId` may not have the rows the paging brought in yet. */
+  held?: boolean
 }
 
 interface PendingReveal {
@@ -54,6 +57,7 @@ export function useMessageNavJump({
   smooth,
   isVisible = true,
   loadOlderTurnsThrough,
+  held = false,
 }: MessageNavJumpOptions): {
   select: (entry: MessageNavTarget) => void
   revealingTurnId: string | null
@@ -67,16 +71,23 @@ export function useMessageNavJump({
     active != null ? (threadIndexByTurnId.get(active.turnId) ?? null) : null
 
   // Nothing left to wait for: the conversation changed under the reveal, or
-  // the paging is over and the message still isn't in the thread.
+  // the paging is over and the message still isn't in the thread. While the
+  // thread is held its rows are stale, so a settled reveal waits for them.
   if (
     reveal != null &&
-    (active == null || (active.settled && targetIndex == null))
+    (active == null || (active.settled && targetIndex == null && !held))
   ) {
     setReveal(null)
   }
 
   useEffect(() => {
-    if (!isVisible || document.hidden || active == null || targetIndex == null)
+    if (
+      held ||
+      !isVisible ||
+      document.hidden ||
+      active == null ||
+      targetIndex == null
+    )
       return
     const { token } = active
     const frame = requestAnimationFrame(() => {
@@ -92,7 +103,7 @@ export function useMessageNavJump({
       setReveal((current) => (current?.token === token ? null : current))
     })
     return () => cancelAnimationFrame(frame)
-  }, [active, isVisible, targetIndex, scrollApiRef])
+  }, [held, active, isVisible, targetIndex, scrollApiRef])
 
   const select = useCallback(
     (entry: MessageNavTarget) => {

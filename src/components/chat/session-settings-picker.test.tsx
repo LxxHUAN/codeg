@@ -131,11 +131,13 @@ const CLAUDE: SessionConfigOptionInfo[] = [
 ]
 
 function renderPicker({
+  agentType = "claude_code",
   configOptions = CLAUDE,
   modes = [],
   currentModeId = null,
   loadingLabel = null,
 }: {
+  agentType?: "claude_code" | "codex"
   configOptions?: SessionConfigOptionInfo[]
   modes?: SessionModeInfo[]
   currentModeId?: string | null
@@ -145,7 +147,7 @@ function renderPicker({
   const tree = (options: SessionConfigOptionInfo[]) => (
     <NextIntlClientProvider locale="en" messages={enMessages}>
       <SessionSettingsPicker
-        agentType="claude_code"
+        agentType={agentType}
         settings={buildSessionSettings({
           configOptions: options,
           modes,
@@ -289,6 +291,40 @@ describe("SessionSettingsPicker — the popover", () => {
     expect(opus).not.toHaveTextContent(MSGS.recommendedBadge)
     expect(sonnet).not.toHaveAttribute("aria-current")
     expect(sonnet).toHaveTextContent(MSGS.recommendedBadge)
+  })
+
+  it("flags a Codex model without catalog metadata until its settings arrive", async () => {
+    const user = userEvent.setup()
+    const model = select("model", "Model", "model", "gpt-6.3-astra", [
+      "gpt-6.3-astra",
+      {
+        value: "gpt-6.2-sol",
+        name: "6.2 Sol",
+        description: null,
+        reasoning_efforts: { values: ["low", "high"], recommended: null },
+      },
+    ])
+    const { update } = renderPicker({
+      agentType: "codex",
+      configOptions: [model],
+    })
+    const panel = await openPopover(user)
+    expect(within(panel).getByRole("status")).toHaveTextContent(
+      MSGS.codexMissingEffort
+    )
+    update([
+      model,
+      select("reasoning_effort", "Reasoning effort", "thought_level", "high", [
+        "low",
+        "high",
+      ]),
+    ])
+    expect(within(panel).queryByRole("status")).toBeNull()
+    update([select("model", "Model", "model", "custom", ["custom"])])
+    expect(within(panel).queryByRole("status")).toBeNull()
+    cleanup()
+    renderPicker({ configOptions: [model] })
+    expect(within(await openPopover(user)).queryByRole("status")).toBeNull()
   })
 
   it("sets each model's effort range on its row when the models differ", async () => {

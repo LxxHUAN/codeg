@@ -16,6 +16,7 @@ use crate::app_error::AppCommandError;
 use crate::db::service::app_metadata_service;
 use crate::db::AppDatabase;
 use crate::models::FolderDetail;
+use crate::web::event_bridge::RetainedAppHandle;
 
 /// Base traffic-light position (logical px) at 100 % zoom, tuned for the
 /// standard h-8 (32px) overlay title bar shared by the auxiliary windows
@@ -283,6 +284,214 @@ fn ensure_windows_undecorated(_window: &tauri::WebviewWindow) {}
 /// Apply platform-specific post-creation setup.
 pub(crate) fn post_window_setup(window: &tauri::WebviewWindow) {
     ensure_windows_undecorated(window);
+    // Keep WebView2's own visibility in step with the window (minimise, tray
+    // hide, restore). See `crate::webview_visibility` for why wry does not.
+    crate::webview_visibility::watch(window);
+    #[cfg(target_os = "windows")]
+    renderer_recovery::watch(window);
+}
+
+/// What brings an app window back when its WebView2 renderer process dies.
+///
+/// WebView2 does not reload a page whose renderer exited — an out-of-memory
+/// crash, a killed process — it leaves an error page, or nothing at all, in
+/// the window until the host navigates. wry never listens for
+/// `ProcessFailed`, so codeg's window stayed blank while everything behind it
+/// (the window, the backend, the agents) carried on as if nothing had
+/// happened. Each window built through [`post_window_setup`] reloads its page
+/// when that renderer exits, and says why in the log.
+#[cfg(any(target_os = "windows", test))]
+mod renderer_recovery {
+    use std::time::{Duration, Instant};
+
+    /// A renderer that dies again this soon after a reload is taken as a page
+    /// that cannot load at all, and the window is left on the error page
+    /// rather than reloading it in a loop.
+    const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+
+    pub(super) fn should_reload(last_reload: Option<Instant>, now: Instant) -> bool {
+        last_reload.is_none_or(|at| now.saturating_duration_since(at) >= MIN_RELOAD_INTERVAL)
+    }
+
+    /// Once per window: [`super::post_window_setup`] also runs on a window
+    /// that is only being brought back to the front.
+    #[cfg(target_os = "windows")]
+    pub(super) fn watch(window: &tauri::WebviewWindow) {
+        use std::collections::HashSet;
+        use std::sync::{LazyLock, Mutex};
+
+        static WATCHED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+        fn forget(label: &str) {
+            if let Ok(mut watched) = WATCHED.lock() {
+                watched.remove(label);
+            }
+        }
+
+        let label = window.label().to_string();
+        {
+            let Ok(mut watched) = WATCHED.lock() else {
+                return;
+            };
+            if !watched.insert(label.clone()) {
+                return;
+            }
+        }
+        {
+            let label = label.clone();
+            window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    forget(&label);
+                }
+            });
+        }
+        // A window that could not be watched is let go of, so the next time it
+        // is set up tries again.
+        let asked = {
+            let label = label.clone();
+            window.with_webview(move |platform| {
+                if let Err(err) = add_handler(&platform.controller(), label.clone()) {
+                    forget(&label);
+                    tracing::warn!(
+                        "[window] {label}: cannot watch its renderer process; a crash will \
+                         leave the window blank: {err}"
+                    );
+                }
+            })
+        };
+        if let Err(err) = asked {
+            forget(&label);
+            tracing::warn!(
+                "[window] {label}: cannot reach its webview to watch its renderer: {err}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn add_handler(
+        controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+        label: String,
+    ) -> windows::core::Result<()> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        };
+        use webview2_com::ProcessFailedEventHandler;
+
+        let mut last_reload: Option<Instant> = None;
+        let mut token = 0i64;
+        // SAFETY: main thread (`with_webview` runs its closure there), live
+        // controller; the handler is owned by the webview from here on and
+        // holds nothing of it — the webview to reload is handed in as `sender`.
+        unsafe {
+            controller.CoreWebView2()?.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+                    let (Some(sender), Some(args)) = (sender, args) else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    args.ProcessFailedKind(&mut kind)?;
+                    let why = describe(&args);
+                    // Only the page's own renderer is the page: a subframe's,
+                    // the GPU's or a utility process's loss is recovered by the
+                    // engine, and a renderer that is merely unresponsive may
+                    // come back by itself.
+                    if kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                        tracing::warn!(
+                            "[window] {label}: a webview process failed (kind {}, {why})",
+                            kind.0
+                        );
+                        return Ok(());
+                    }
+                    let now = Instant::now();
+                    if !should_reload(last_reload, now) {
+                        tracing::error!(
+                            "[window] {label}: its renderer exited ({why}) again within {} s of \
+                             the last reload; not reloading",
+                            MIN_RELOAD_INTERVAL.as_secs()
+                        );
+                        return Ok(());
+                    }
+                    last_reload = Some(now);
+                    tracing::error!("[window] {label}: its renderer exited ({why}); reloading");
+                    sender.Reload()
+                })),
+                &mut token,
+            )
+        }
+    }
+
+    /// The reason and exit code, from runtimes new enough to say.
+    #[cfg(target_os = "windows")]
+    fn describe(
+        args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2ProcessFailedEventArgs,
+    ) -> String {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2ProcessFailedEventArgs2, COREWEBVIEW2_PROCESS_FAILED_REASON,
+            COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED,
+            COREWEBVIEW2_PROCESS_FAILED_REASON_LAUNCH_FAILED,
+            COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY,
+            COREWEBVIEW2_PROCESS_FAILED_REASON_PROFILE_DELETED,
+            COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED,
+            COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE,
+        };
+        use windows::core::Interface;
+
+        let Ok(args) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() else {
+            return "no reason given".to_string();
+        };
+        let mut reason = COREWEBVIEW2_PROCESS_FAILED_REASON::default();
+        let mut exit_code = 0i32;
+        // SAFETY: live event args, read during the event.
+        let (reason, exit_code) = unsafe {
+            (
+                args.Reason(&mut reason).map(|()| reason),
+                args.ExitCode(&mut exit_code).map(|()| exit_code),
+            )
+        };
+        let reason = match reason {
+            Ok(COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE) => "unresponsive".to_string(),
+            Ok(COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED) => "terminated".to_string(),
+            Ok(COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED) => "crashed".to_string(),
+            Ok(COREWEBVIEW2_PROCESS_FAILED_REASON_LAUNCH_FAILED) => "launch failed".to_string(),
+            Ok(COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY) => "out of memory".to_string(),
+            Ok(COREWEBVIEW2_PROCESS_FAILED_REASON_PROFILE_DELETED) => "profile deleted".to_string(),
+            Ok(other) => format!("reason {}", other.0),
+            Err(_) => "no reason given".to_string(),
+        };
+        match exit_code {
+            Ok(code) => format!("{reason}, exit code {code:#x}"),
+            Err(_) => reason,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn first_crash_reloads() {
+            assert!(should_reload(None, Instant::now()));
+        }
+
+        #[test]
+        fn crash_soon_after_a_reload_does_not_reload_again() {
+            let reloaded = Instant::now();
+            assert!(!should_reload(
+                Some(reloaded),
+                reloaded + MIN_RELOAD_INTERVAL - Duration::from_secs(1)
+            ));
+        }
+
+        #[test]
+        fn crash_long_after_a_reload_reloads_again() {
+            let reloaded = Instant::now();
+            assert!(should_reload(
+                Some(reloaded),
+                reloaded + MIN_RELOAD_INTERVAL
+            ));
+        }
+    }
 }
 
 impl SettingsWindowState {
@@ -911,6 +1120,9 @@ pub(crate) fn show_and_focus_window(app: &AppHandle, label: &str) {
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    // Showing sends no resize, so nothing else would tell WebView2 that this
+    // window is on screen again.
+    crate::webview_visibility::sync(&window);
     // A `main` hidden to the tray is back, so the next launch reopens it too.
     // Not left to the focus event: `set_focus` is skipped where the app is not
     // allowed to take focus, and the window is open all the same.
@@ -2826,13 +3038,11 @@ pub fn refresh_tray_menu(
     apply_tray_menu(app)
 }
 
-/// Rebuild the tray's menu from what it is built from. One rebuild at a
-/// time (off the main thread: building waits on it), so the last change
-/// is the menu shown.
+/// Rebuild the tray's menu from what it is built from. On the main thread
+/// only (see [`on_main_thread`]), which also keeps rebuilds one at a time,
+/// so the last change is the menu shown.
 #[cfg(feature = "tauri-runtime")]
 fn apply_tray_menu(app: &AppHandle) -> tauri::Result<()> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(tray) = app.tray_by_id(TRAY_ICON_ID) else {
         return Ok(());
     };
@@ -2877,18 +3087,8 @@ pub fn tray_open_bot(app: &AppHandle, bot: i32) {
     }
 }
 
-/// An assistant in the tray's menu (10.10).
 #[cfg(feature = "tauri-runtime")]
-#[derive(Debug, Clone)]
-pub struct TrayBotRow {
-    pub id: i32,
-    /// As the owner named it; empty: the default name.
-    pub name: String,
-    pub primary: bool,
-    pub unread: bool,
-    /// Its face, open-eyed.
-    pub icon: Option<crate::personal_agent::menubar::Rgba>,
-}
+pub use crate::personal_agent::menubar::TrayBotRow;
 
 /// What the tray's menu is built from: the locale, and the latest
 /// assistants (`None`: the menu bar's switch is off — the menu as it was).
@@ -2989,31 +3189,53 @@ fn build_tray_menu(
         .build()
 }
 
+/// Run `f` on the main thread, without waiting for it. The tray, dock and
+/// menu bar setters below are called from worker threads (the menu bar's
+/// sink and its face animation), but what they touch must not be: the
+/// `TrayIcon` that `tray_by_id` clones holds `tray-icon`'s non-atomic
+/// `Rc` (and an `AppHandle`, with `tao`'s non-atomic `Rc` — see
+/// `EventEmitter`), so clones dropped off the main thread race the main
+/// thread's. A lost count drops the last clone early, and that drop
+/// removes the `NSStatusItem` — off the main thread AppKit aborts the
+/// process (#1373). The retained handle crosses threads on an atomic
+/// count.
+#[cfg(feature = "tauri-runtime")]
+fn on_main_thread(app: &RetainedAppHandle, f: impl FnOnce(&AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || f(&handle)) {
+        tracing::warn!("[Tray] not run on the main thread: {e}");
+    }
+}
+
 /// The latest assistants in the tray's menu (`None`: the menu as it was).
 #[cfg(feature = "tauri-runtime")]
-pub fn set_tray_bots(app: &AppHandle, bots: Option<Vec<TrayBotRow>>) {
+pub fn set_tray_bots(app: &RetainedAppHandle, bots: Option<Vec<TrayBotRow>>) {
     tray_menu_state().bots = bots;
-    if let Err(e) = apply_tray_menu(app) {
-        tracing::warn!("[Tray] menu not set: {e}");
-    }
+    on_main_thread(app, |app| {
+        if let Err(e) = apply_tray_menu(app) {
+            tracing::warn!("[Tray] menu not set: {e}");
+        }
+    });
 }
 
 /// The tray's icon: an assistant's face (`None`: codeg's own, as it was).
 #[cfg(feature = "tauri-runtime")]
-pub fn set_tray_face(app: &AppHandle, frame: Option<&crate::personal_agent::menubar::Rgba>) {
+pub fn set_tray_face(
+    app: &RetainedAppHandle,
+    frame: Option<&crate::personal_agent::menubar::Rgba>,
+) {
+    let face = frame.map(|f| tauri::image::Image::new_owned(f.data.clone(), f.width, f.height));
+    on_main_thread(app, move |app| show_tray_face(app, face));
+}
+
+#[cfg(feature = "tauri-runtime")]
+fn show_tray_face(app: &AppHandle, face: Option<tauri::image::Image<'static>>) {
     let Some(tray) = app.tray_by_id(TRAY_ICON_ID) else {
         return;
     };
-    let done = match frame {
+    let done = match face {
         // In colour: on macOS no longer a template the bar tints.
-        Some(f) => tray.set_icon_with_as_template(
-            Some(tauri::image::Image::new_owned(
-                f.data.clone(),
-                f.width,
-                f.height,
-            )),
-            false,
-        ),
+        Some(icon) => tray.set_icon_with_as_template(Some(icon), false),
         None => {
             #[cfg(target_os = "macos")]
             {
@@ -3043,48 +3265,232 @@ pub fn set_tray_face(app: &AppHandle, frame: Option<&crate::personal_agent::menu
 /// Windows shows no text there: the tooltip says it; Linux shows it where
 /// the panel shows a label at all (no tooltips there).
 #[cfg(feature = "tauri-runtime")]
-pub fn set_tray_count(app: &AppHandle, count: u32) {
-    let Some(tray) = app.tray_by_id(TRAY_ICON_ID) else {
-        return;
-    };
-    let title = (count > 0).then(|| count.to_string());
-    if let Err(e) = tray.set_title(title.as_deref()) {
-        tracing::warn!("[Tray] title not set: {e}");
-    }
-    let tooltip = match count {
-        0 => "Codeg".to_string(),
-        n => format!("Codeg ({n})"),
-    };
-    if let Err(e) = tray.set_tooltip(Some(tooltip)) {
-        tracing::warn!("[Tray] tooltip not set: {e}");
-    }
+pub fn set_tray_count(app: &RetainedAppHandle, count: u32) {
+    on_main_thread(app, move |app| {
+        let Some(tray) = app.tray_by_id(TRAY_ICON_ID) else {
+            return;
+        };
+        let title = (count > 0).then(|| count.to_string());
+        if let Err(e) = tray.set_title(title.as_deref()) {
+            tracing::warn!("[Tray] title not set: {e}");
+        }
+        let tooltip = match count {
+            0 => "Codeg".to_string(),
+            n => format!("Codeg ({n})"),
+        };
+        if let Err(e) = tray.set_tooltip(Some(tooltip)) {
+            tracing::warn!("[Tray] tooltip not set: {e}");
+        }
+    });
 }
 
 /// The dock's badge (0: none). On Windows the taskbar button's overlay
 /// icon stands in for it.
 #[cfg(feature = "tauri-runtime")]
-pub fn set_dock_badge(app: &AppHandle, count: u32) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
+pub fn set_dock_badge(app: &RetainedAppHandle, count: u32) {
+    // `get_webview_window` clones the window, `AppHandle` and all.
+    on_main_thread(app, move |app| {
+        let Some(window) = app.get_webview_window("main") else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        let done = window.set_overlay_icon((count > 0).then(|| {
+            let icon = crate::personal_agent::menubar::badge_icon(count);
+            tauri::image::Image::new_owned(icon.data, icon.width, icon.height)
+        }));
+        #[cfg(not(target_os = "windows"))]
+        let done = window.set_badge_count((count > 0).then_some(i64::from(count)));
+        if let Err(e) = done {
+            tracing::warn!("[Tray] badge not set: {e}");
+        }
+    });
+}
+
+// ── the personal agent's menu bar on the tray (10.10) ───────────────────────
+
+#[cfg(feature = "tauri-runtime")]
+pub use tray_sink::TraySink;
+
+/// Have the personal agent's engine host draw its menu bar and dock on this
+/// tray when it starts (10.10). Call once at desktop startup, before the
+/// host runs; without it the host draws nothing, as on the server.
+#[cfg(feature = "tauri-runtime")]
+pub fn install_tray_sink() {
+    crate::personal_agent::menubar::install_tray_sink(tray_sink::make);
+}
+
+/// The desktop's tray as the personal agent's menu bar sink. Moved here from
+/// `personal_agent::menubar` for the crate layering: it draws through this
+/// module's tray functions.
+#[cfg(feature = "tauri-runtime")]
+mod tray_sink {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use rand::SeedableRng;
+    use tokio::sync::watch;
+
+    use crate::commands::windows::{self, TrayBotRow};
+    use crate::personal_agent::menubar::{
+        idle_move, load_frames, scaled, Frame, MenuBarSink, Rgba, TrayView, FACE_FRAMES,
     };
-    #[cfg(target_os = "windows")]
-    let done = window.set_overlay_icon((count > 0).then(|| {
-        let icon = crate::personal_agent::menubar::badge_icon(count);
-        tauri::image::Image::new_owned(icon.data, icon.width, icon.height)
-    }));
-    #[cfg(not(target_os = "windows"))]
-    let done = window.set_badge_count((count > 0).then_some(i64::from(count)));
-    if let Err(e) = done {
-        tracing::warn!("[Tray] badge not set: {e}");
+    use crate::web::event_bridge::RetainedAppHandle;
+
+    /// The bar's frames are drawn this big (18 pt at 2×).
+    const BAR_PX: u32 = 36;
+    /// A menu row's picture: Windows draws it as it is; the others scale.
+    const ROW_PX: u32 = if cfg!(target_os = "windows") {
+        16
+    } else {
+        BAR_PX
+    };
+
+    type Frames = Arc<Vec<Rgba>>;
+
+    #[derive(Default)]
+    struct Drawn {
+        last: Option<TrayView>,
+        /// Each assistant's frames, as last read (cleared with each new
+        /// picture).
+        frames: HashMap<i32, Option<Frames>>,
+    }
+
+    /// The desktop's tray and dock.
+    pub struct TraySink {
+        // The process's one retained handle: this lives on worker threads,
+        // where a bare `AppHandle` must not be cloned or dropped.
+        app: RetainedAppHandle,
+        data_dir: PathBuf,
+        face: watch::Sender<Option<Frames>>,
+        drawn: Mutex<Drawn>,
+    }
+
+    impl TraySink {
+        /// The tray's sink, its face animated on its own task.
+        pub fn new(app: RetainedAppHandle, data_dir: PathBuf) -> Arc<Self> {
+            let (face, rx) = watch::channel(None);
+            tokio::spawn(animate(app.clone(), rx));
+            Arc::new(Self {
+                app,
+                data_dir,
+                face,
+                drawn: Mutex::new(Drawn::default()),
+            })
+        }
+
+        fn frames(&self, drawn: &mut Drawn, bot: i32) -> Option<Frames> {
+            drawn
+                .frames
+                .entry(bot)
+                .or_insert_with(|| load_frames(&self.data_dir, bot, BAR_PX).map(Arc::new))
+                .clone()
+        }
+    }
+
+    impl MenuBarSink for TraySink {
+        fn show(&self, view: &TrayView) {
+            let mut drawn = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = drawn.last.take().unwrap_or_default();
+            if prev.pictures != view.pictures {
+                drawn.frames.clear();
+            }
+            let pictures = prev.pictures != view.pictures;
+            if prev.face != view.face || prev.menubar != view.menubar || pictures {
+                let frames = view.face.and_then(|b| self.frames(&mut drawn, b));
+                self.face.send_replace(frames);
+            }
+            if prev.count != view.count || prev.menubar != view.menubar {
+                windows::set_tray_count(&self.app, view.count);
+            }
+            if prev.recent != view.recent || prev.menubar != view.menubar || pictures {
+                let rows = view.menubar.then(|| {
+                    view.recent
+                        .iter()
+                        .map(|r| TrayBotRow {
+                            id: r.id,
+                            name: r.name.clone(),
+                            primary: r.primary,
+                            unread: r.unread,
+                            icon: self
+                                .frames(&mut drawn, r.id)
+                                .and_then(|f| f.first().map(|open| scaled(open, ROW_PX))),
+                        })
+                        .collect()
+                });
+                windows::set_tray_bots(&self.app, rows);
+            }
+            if prev.badge != view.badge {
+                windows::set_dock_badge(&self.app, view.badge);
+            }
+            drawn.last = Some(view.clone());
+        }
+    }
+
+    /// The tray's face while one is shown: open, and now and then a blink
+    /// or a glance (a single picture stays as it is).
+    async fn animate(app: RetainedAppHandle, mut rx: watch::Receiver<Option<Frames>>) {
+        let mut rng = rand::rngs::StdRng::from_entropy();
+        loop {
+            let frames = rx.borrow_and_update().clone();
+            match &frames {
+                None => windows::set_tray_face(&app, None),
+                Some(f) => {
+                    let at = |frame: Frame| f.get(frame as usize).or_else(|| f.first());
+                    windows::set_tray_face(&app, at(Frame::Open));
+                    if f.len() >= FACE_FRAMES {
+                        'moves: loop {
+                            let (wait, steps) = idle_move(&mut rng);
+                            match changed_within(&mut rx, wait).await {
+                                Some(true) => break 'moves,
+                                None => return,
+                                Some(false) => {}
+                            }
+                            for (frame, hold) in steps {
+                                windows::set_tray_face(&app, at(frame));
+                                match changed_within(&mut rx, hold).await {
+                                    Some(true) => break 'moves,
+                                    None => return,
+                                    Some(false) => {}
+                                }
+                            }
+                            windows::set_tray_face(&app, at(Frame::Open));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Whether the face changes within `d` (`None`: the tray is gone).
+    async fn changed_within(
+        rx: &mut watch::Receiver<Option<Frames>>,
+        d: std::time::Duration,
+    ) -> Option<bool> {
+        tokio::select! {
+            r = rx.changed() => r.ok().map(|_| true),
+            _ = tokio::time::sleep(d) => Some(false),
+        }
+    }
+
+    /// The tray's sink, as the menu bar is handed it.
+    pub(super) fn make(app: RetainedAppHandle, data_dir: PathBuf) -> Arc<dyn MenuBarSink> {
+        TraySink::new(app, data_dir)
     }
 }
 
 /// Push the current effective UI locale to the system tray. Called by
 /// the i18n provider whenever the resolved app locale changes — covers
-/// both manual selection and OS-driven changes in system mode.
+/// both manual selection and OS-driven changes in system mode. Not `async`:
+/// a blocking command runs on the main thread, where the tray must be
+/// touched (see [`on_main_thread`]).
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn set_tray_locale(
+pub fn set_tray_locale(
     app: AppHandle,
     locale: crate::models::system::AppLocale,
 ) -> Result<(), AppCommandError> {

@@ -6,6 +6,8 @@ import { useTranslations } from "next-intl"
 import { useConnectionStore } from "@/contexts/acp-connections-context"
 import { useTabStore } from "@/contexts/tab-context"
 import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
+import { ComposerUsageLimits } from "@/components/usage-limits/composer-usage-limits"
+import type { AgentType } from "@/lib/types"
 import { formatTokenCount } from "@/lib/token-format"
 import { formatContextWindowPercent } from "@/lib/context-window"
 import {
@@ -30,8 +32,17 @@ const ICON_CIRCUMFERENCE = 2 * Math.PI * ICON_RADIUS
  * window comes from that tab's connection (`contextKey`), and the fallback /
  * token breakdown from that conversation's own runtime-store session stats — so
  * every loaded/tiled composer shows its own context, not the active one's.
+ *
+ * With `agentType`, the popover ends with the limits of the account that
+ * agent draws on — the session's own login's, once the backend bound it.
  */
-export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
+export function ComposerContextUsage({
+  tabId,
+  agentType = null,
+}: {
+  tabId: string | null
+  agentType?: AgentType | null
+}) {
   const t = useTranslations("Folder.statusBar.tokens")
   const store = useConnectionStore()
   // This tab's own conversation → its per-conversation session stats, read
@@ -59,18 +70,34 @@ export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
     },
     [store, tabId]
   )
-  const getConnSnapshot = useCallback(
-    () => (tabId ? store.getConnection(tabId) : undefined),
+  // The connection's `usage` alone, not the connection: the connection is a
+  // new object on every event a streaming reply brings, and reading it whole
+  // drew this ring and its popover again some forty times a second for figures
+  // that change once a turn or so.
+  const getUsageSnapshot = useCallback(
+    () => (tabId ? store.getConnection(tabId)?.usage : undefined),
     [store, tabId]
   )
-  const conn = useSyncExternalStore(
+  const liveUsage = useSyncExternalStore(
     subscribeConn,
-    getConnSnapshot,
-    getConnSnapshot
+    getUsageSnapshot,
+    getUsageSnapshot
+  )
+  // The usage report this session's own login draws on, when the backend
+  // bound one (a hook may have moved the agent off its configured account):
+  // the limits below are that login's.
+  const getUsageReportId = useCallback(
+    () => (tabId ? (store.getConnection(tabId)?.usageReportId ?? null) : null),
+    [store, tabId]
+  )
+  const usageReportId = useSyncExternalStore(
+    subscribeConn,
+    getUsageReportId,
+    getUsageReportId
   )
 
-  const rawLiveUsed = conn?.usage?.used ?? null
-  const rawLiveSize = conn?.usage?.size ?? null
+  const rawLiveUsed = liveUsage?.used ?? null
+  const rawLiveSize = liveUsage?.size ?? null
   // Treat live used=0 as "no data" so we fall back to sessionStats —
   // Claude Code sends used=0 for synthetic local commands (/context etc.)
   const liveContextUsed =
@@ -292,6 +319,9 @@ export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
               ))}
             </div>
           </>
+        ) : null}
+        {agentType ? (
+          <ComposerUsageLimits agentType={agentType} reportId={usageReportId} />
         ) : null}
       </PopoverContent>
     </Popover>

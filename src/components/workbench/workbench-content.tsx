@@ -12,6 +12,8 @@ import {
   ForgePageTitle,
 } from "@/components/forge/forge-chrome-actions"
 import { GroupChatPageTitle } from "@/components/group-chat/group-chat-page-title"
+import { ExtensionPageTitle } from "@/components/extensions/extension-page-chrome"
+import { ExtensionChromeActions } from "@/components/extensions/page-actions"
 import {
   PersonalAgentChromeActions,
   PersonalAgentPage,
@@ -25,6 +27,11 @@ import { TodoPageTitle, TodoChromeActions } from "@/components/todo/todo-chrome"
 import { TokenUsagePageTitle } from "@/components/token-usage/token-usage-page-title"
 import { lazyWorkbenchPages } from "./workbench-route-pages"
 import { WorkbenchRouteErrorBoundary } from "./workbench-route-error-boundary"
+import { TokenUsageChromeActions } from "@/components/token-usage/token-usage-chrome-actions"
+import {
+  UsageLimitsChromeActions,
+  UsageLimitsPageTitle,
+} from "@/components/usage-limits/usage-limits-chrome"
 
 /**
  * Registry of full-page routes that take over the main content region. The
@@ -49,8 +56,10 @@ const WORKBENCH_ROUTE_STRIPS: Partial<Record<WorkbenchRouteId, ComponentType>> =
     groupChat: GroupChatPageTitle,
     forge: ForgePageTitle,
     tokenUsage: TokenUsagePageTitle,
+    usageLimits: UsageLimitsPageTitle,
     canvas: CanvasPageTitle,
     harness: HarnessPageTitle,
+    extension: ExtensionPageTitle,
   }
 
 /** What a chrome cluster hands its route's buttons: the host's own button
@@ -73,6 +82,9 @@ const WORKBENCH_ROUTE_CHROME_ACTIONS: Partial<
   tasks: TasksChromeActions,
   todo: TodoChromeActions,
   harness: HarnessChromeActions,
+  tokenUsage: TokenUsageChromeActions,
+  usageLimits: UsageLimitsChromeActions,
+  extension: ExtensionChromeActions,
 }
 
 /**

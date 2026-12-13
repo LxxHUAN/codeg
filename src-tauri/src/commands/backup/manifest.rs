@@ -41,6 +41,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// **7** — The TODO audit v2 and tombstone migration fills an earlier reserved
 /// slot. A v6 reader must reject the archive even with a known latest migration.
+/// The merged schema also keeps this floor: upstream knows the last extension
+/// migration but lacks the TODO and room history. Earlier v7 readers on the
+/// fork reject the merged archive by its new latest migration.
 pub const BACKUP_FORMAT_VERSION: u32 = 7;
 
 /// Magic discriminator stored in every manifest so a stray ZIP can't be

@@ -28,6 +28,7 @@ import {
 import { toErrorMessage } from "@/lib/app-error"
 import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
 import { extractRoundProjections, roleSections } from "@/lib/group-chat-prompt"
+import { snapshotImageRoot } from "@/lib/markdown-local-image"
 import { subscribe } from "@/lib/platform"
 import type {
   DbConversationDetail,
@@ -909,6 +910,7 @@ function LegacyHistory({
               conversationId={result.detail.summary.id}
               agentType={result.detail.summary.agent_type}
               snapshot={result.detail}
+              imageRoot={snapshotImageRoot(result.detail.summary, room)}
               availableCommands={[]}
             />
           </div>

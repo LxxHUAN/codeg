@@ -14,7 +14,7 @@ use crate::app_state::AppState;
 use crate::db::entities::{conversation, folder, group_chat_room_state, personal_agent};
 use crate::db::error::DbError;
 use crate::group_chat::{room_run::GroupChatRuntime, timeline};
-use crate::web::handlers::todo::ensure_web_path_allowed;
+use crate::db::service::todo_service::ensure_web_path_allowed;
 
 const PAGE_SIZE: u32 = 100;
 const SQL_BATCH: usize = 100;

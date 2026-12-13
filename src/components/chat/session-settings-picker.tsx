@@ -201,6 +201,26 @@ export function SessionSettingsPicker({
                   {separated ? (
                     <div aria-hidden className="mx-2 h-px shrink-0 bg-border" />
                   ) : null}
+                  {/* Codex can prepend a configured model absent from its
+                      catalog. Missing metadata alone cannot prove rejection. */}
+                  {agentType === "codex" &&
+                  setting.kind === "list" &&
+                  setting.isModel &&
+                  !setting.currentDescription &&
+                  setting.effortRanges &&
+                  !setting.effortRanges.has(setting.currentValue) &&
+                  !settings.some(
+                    (item) =>
+                      item.target.type === "config" &&
+                      item.target.configId === "reasoning_effort"
+                  ) ? (
+                    <p
+                      role="status"
+                      className="px-2 py-1 text-xs text-muted-foreground"
+                    >
+                      {t("codexMissingEffort")}
+                    </p>
+                  ) : null}
                   {setting.kind === "switch" ? (
                     <SwitchSetting setting={setting} onChange={onChange} />
                   ) : setting.kind === "segmented" ? (

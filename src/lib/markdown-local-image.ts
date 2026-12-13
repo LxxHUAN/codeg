@@ -1,5 +1,19 @@
 import { isAbsoluteFilePath } from "@/lib/file-path-display"
 import { isPathUnderRoot, normalizeAbsPath } from "@/lib/file-open-target"
+import type { DbConversationSummary, GroupChatRoom } from "@/lib/types"
+
+/** Images in a snapshot belong to its recorded directory. A room may
+ * have been rebound since then, so only use its workspace for the same
+ * folder. Undefined lets MessageListView look up the snapshot's folder. */
+export function snapshotImageRoot(
+  summary: Pick<DbConversationSummary, "origin_cwd" | "folder_id">,
+  room?: Pick<GroupChatRoom, "folderId" | "workspacePath">
+): string | undefined {
+  if (summary.origin_cwd) return summary.origin_cwd
+  if (room?.folderId != null && room.folderId === summary.folder_id)
+    return room.workspacePath ?? undefined
+  return undefined
+}
 
 const IMAGE_MIMES: Record<string, string> = {
   png: "image/png",

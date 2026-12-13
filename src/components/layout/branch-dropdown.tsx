@@ -13,6 +13,7 @@ import {
   GitBranch,
   GitCommitHorizontal,
   GitFork,
+  X,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
@@ -76,6 +77,12 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabActions } from "@/contexts/tab-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useGitCredential } from "@/contexts/git-credential-context"
+import { ExtensionNewWorkspaceItems } from "@/components/extensions/mounts/new-workspace-items"
+import { useExtensionUiEnabled } from "@/components/extensions/use-extension-ui"
+import type {
+  NewWorkspaceDraft,
+  NewWorkspacePatch,
+} from "@/lib/extensions/types.gen"
 
 type ConfirmAction = {
   type:
@@ -207,6 +214,34 @@ export function BranchDropdown({
   const [worktreeOpen, setWorktreeOpen] = useState(false)
   const [worktreeBranchName, setWorktreeBranchName] = useState("")
   const [worktreePath, setWorktreePath] = useState("")
+  // What the new worktree's branch starts from: only ever a starting point an
+  // extension's field proposed and `checkNewWorkspacePatch` let through
+  // (extensions plan §8.5 `newWorkspaceItems`). `null` = git's default, HEAD
+  // when the worktree is created — exactly as without extensions (also once
+  // the switch is turned off with the dialog open); it is never pieced
+  // together from the cached branch name or a short sha.
+  const [worktreeBaseRef, setWorktreeBaseRef] = useState<string | null>(null)
+  const extensionsUi = useExtensionUiEnabled()
+  const effectiveBase: string | null = extensionsUi ? worktreeBaseRef : null
+  const tExtensionItems = useTranslations("extensions.B6")
+  // The form as extension fields see it. `baseRef: null` tells them "Codeg's
+  // default: HEAD at creation".
+  const worktreeDraft = useMemo<NewWorkspaceDraft>(
+    () => ({
+      target: "worktree",
+      path: worktreePath.trim() || null,
+      branch: worktreeBranchName.trim() || null,
+      baseRef: effectiveBase,
+      repositoryPath: folderPath || null,
+    }),
+    [worktreePath, worktreeBranchName, effectiveBase, folderPath]
+  )
+  // A checked patch fills the form; the person still presses "Create".
+  const applyWorktreePatch = useCallback((patch: NewWorkspacePatch) => {
+    if (patch.path) setWorktreePath(patch.path)
+    if (patch.branch) setWorktreeBranchName(patch.branch)
+    if (patch.baseRef) setWorktreeBaseRef(patch.baseRef)
+  }, [])
 
   // Task running, credential retry, pull/fetch/window openers and the
   // conflict/stash dialogs all live in the shared hook, so the aux-panel git
@@ -274,6 +309,7 @@ export function BranchDropdown({
 
   useEffect(() => {
     if (!folderId) return
+    let disposed = false
     let unlisten: (() => void) | null = null
     subscribe<GitCommitSucceededEventPayload>(
       "folder://git-commit-succeeded",
@@ -293,18 +329,22 @@ export function BranchDropdown({
       }
     )
       .then((fn) => {
-        unlisten = fn
+        // Gone before the listener was in: let go of it now.
+        if (disposed) fn()
+        else unlisten = fn
       })
       .catch((err) => {
         console.error("[BranchDropdown] failed to listen commit event:", err)
       })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [folderId, refresh, t])
 
   useEffect(() => {
     if (!folderId) return
+    let disposed = false
     let unlisten: (() => void) | null = null
     subscribe<GitPushSucceededEventPayload>(
       "folder://git-push-succeeded",
@@ -327,12 +367,15 @@ export function BranchDropdown({
       }
     )
       .then((fn) => {
-        unlisten = fn
+        // Gone before the listener was in: let go of it now.
+        if (disposed) fn()
+        else unlisten = fn
       })
       .catch((err) => {
         console.error("[BranchDropdown] failed to listen push event:", err)
       })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [folderId, refresh, t])
@@ -407,6 +450,7 @@ export function BranchDropdown({
     setWorktreePath(
       siblingFsPath(folderPath, `${folderName}-${currentBranch}-${random}`)
     )
+    setWorktreeBaseRef(null)
     setWorktreeOpen(true)
   }, [folderPath, branch])
   useImperativeHandle<(() => void) | null, (() => void) | null>(
@@ -422,13 +466,20 @@ export function BranchDropdown({
     if (!name || !wtPath) return
     setWorktreeOpen(false)
     await runGitTask(t("tasks.newWorktree", { name }), async () => {
-      await gitWorktreeAdd(folderPath, name, wtPath)
+      // The path the worktree was created at: an extension's
+      // `worktree.create.before` may have chosen another (extensions plan
+      // §7.6); `wtPath` itself while extensions are off, or from a server
+      // that predates it (no answer).
+      const createdPath =
+        (await (effectiveBase
+          ? gitWorktreeAdd(folderPath, name, wtPath, effectiveBase)
+          : gitWorktreeAdd(folderPath, name, wtPath))) ?? wtPath
       // Register the worktree as a folder parented to this repo (flattened to
       // the root), then open a draft conversation in it. Once child folders are
       // merged under their parent in the sidebar, a worktree with no
       // conversations would otherwise be unreachable; this also lands the new
       // session with its cwd set to the worktree directory (detail.path).
-      const detail = await openWorktreeFolder(wtPath, folderId)
+      const detail = await openWorktreeFolder(createdPath, folderId)
       // Return to the conversation workspace if a route (e.g. Automations)
       // was covering the content region, else the new tab opens unseen.
       openConversations()
@@ -858,6 +909,29 @@ export function BranchDropdown({
                 onValueChange={setWorktreePath}
               />
             </div>
+            {effectiveBase ? (
+              <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                <GitCommitHorizontal className="size-3.5 shrink-0" />
+                <span className="min-w-0 truncate">
+                  {tExtensionItems("startsFrom", { ref: effectiveBase })}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={tExtensionItems("startFromHead")}
+                  title={tExtensionItems("startFromHead")}
+                  onClick={() => setWorktreeBaseRef(null)}
+                >
+                  <X />
+                </Button>
+              </div>
+            ) : null}
+            <ExtensionNewWorkspaceItems
+              target="worktree"
+              draft={worktreeDraft}
+              onApplyPatch={applyWorktreePatch}
+            />
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setWorktreeOpen(false)}>
