@@ -41,7 +41,7 @@ export function AppTitleBar({
   return (
     <div
       className={cn(
-        "relative shrink-0 border-b bg-muted/70 select-none",
+        "gv-titlebar relative shrink-0 border-b bg-muted/70 select-none",
         isMobile ? "h-11" : "h-8",
         className
       )}
@@ -71,7 +71,7 @@ export function AppTitleBar({
       ) : null}
 
       {usesRightControls ? (
-        <div className="absolute inset-y-0 right-0 z-30 flex items-stretch">
+        <div className="gv-window-controls absolute inset-y-0 right-0 z-30 flex items-stretch">
           <WindowControls />
         </div>
       ) : null}

@@ -48,6 +48,7 @@ export function LeftEdgeChrome() {
 
   return (
     <div
+      data-gv-sidebar-open={isOpen || undefined}
       className="flex h-full items-center"
       style={{ width: leftChromeReserve(showMacInset, zoomLevel) }}
     >

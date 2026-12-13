@@ -1,5 +1,6 @@
 "use client"
 
+import { APP_THEMES, APP_NAME, GV_THEME, themeSwatch } from "@/lib/app-themes"
 import {
   LayoutGrid,
   Monitor,
@@ -38,10 +39,7 @@ import {
 import { cn } from "@/lib/utils"
 import {
   DEFAULT_ZOOM_LEVEL,
-  THEME_COLOR_PREVIEW,
-  THEME_COLORS,
   ZOOM_LEVELS,
-  type ThemeColor,
   type ZoomLevel,
 } from "@/lib/theme-presets"
 import { PetManagerSection } from "./pet-manager-section"
@@ -152,7 +150,7 @@ export function AppearanceSettings() {
           <div className="flex items-center gap-2">
             <span
               className="size-4 rounded-full border"
-              style={{ backgroundColor: THEME_COLOR_PREVIEW[themeColor] }}
+              style={{ background: themeSwatch(themeColor) }}
               aria-hidden
             />
             <h2 className="text-sm font-semibold">
@@ -165,13 +163,13 @@ export function AppearanceSettings() {
           </p>
 
           <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6">
-            {THEME_COLORS.map((color) => {
+            {APP_THEMES.map((color) => {
               const isActive = themeColor === color
               return (
                 <button
                   key={color}
                   type="button"
-                  onClick={() => setThemeColor(color as ThemeColor)}
+                  onClick={() => setThemeColor(color)}
                   aria-pressed={isActive}
                   className={cn(
                     "flex items-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors",
@@ -181,11 +179,13 @@ export function AppearanceSettings() {
                 >
                   <span
                     className="size-4 shrink-0 rounded-full border"
-                    style={{ backgroundColor: THEME_COLOR_PREVIEW[color] }}
+                    style={{ background: themeSwatch(color) }}
                     aria-hidden
                   />
                   <span className="truncate">
-                    {t(`themeColor.options.${color}`)}
+                    {color === GV_THEME
+                      ? APP_NAME
+                      : t(`themeColor.options.${color}`)}
                   </span>
                 </button>
               )
@@ -194,7 +194,10 @@ export function AppearanceSettings() {
 
           <p className="text-2xs text-muted-foreground">
             {t("themeColor.current", {
-              color: t(`themeColor.options.${themeColor}`),
+              color:
+                themeColor === GV_THEME
+                  ? APP_NAME
+                  : t(`themeColor.options.${themeColor}`),
             })}
           </p>
         </section>

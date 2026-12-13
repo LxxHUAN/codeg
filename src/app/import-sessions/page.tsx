@@ -7,6 +7,7 @@ import { AppTitleBar } from "@/components/layout/app-title-bar"
 import { AppToaster } from "@/components/ui/app-toaster"
 import { ImportSessionsWindow } from "@/components/import-sessions/import-sessions-window"
 import { RemoteConnectionGate } from "@/contexts/remote-connection-context"
+import { APP_NAME } from "@/lib/app-themes"
 import { isDesktop } from "@/lib/platform"
 
 const TOAST_DURATION_MS = 6000
@@ -30,7 +31,7 @@ function ImportSessionsPageInner() {
   }, [])
 
   useEffect(() => {
-    document.title = `${t("title")} - codeg`
+    document.title = `${t("title")} - ${APP_NAME}`
   }, [t])
 
   return (

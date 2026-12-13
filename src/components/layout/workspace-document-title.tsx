@@ -5,6 +5,7 @@ import { useEffect } from "react"
 import { useAssistantsBadge } from "@/components/layout/sidebar"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { usePrimaryAgent } from "@/contexts/personal-agent-context"
+import { APP_NAME } from "@/lib/app-themes"
 import { isDesktop } from "@/lib/platform"
 
 /** The page's title: the folder, and on the web — no dock to badge — how
@@ -20,7 +21,7 @@ export function WorkspaceDocumentTitle() {
   const count = isDesktop() ? 0 : unreadBots
 
   useEffect(() => {
-    const base = activeFolder ? `${activeFolder.name} - codeg` : "codeg"
+    const base = activeFolder ? `${activeFolder.name} - ${APP_NAME}` : APP_NAME
     document.title = count > 0 ? `(${count}) ${base}` : base
   }, [activeFolder, count])
 

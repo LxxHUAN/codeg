@@ -447,6 +447,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                 }
               >
                 <div
+                  data-gv-selected={isSelected || undefined}
                   className={cn(
                     "group relative flex h-[1.9375rem] w-full items-center",
                     "rounded-full text-sidebar-foreground",

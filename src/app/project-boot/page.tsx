@@ -5,12 +5,13 @@ import { useTranslations } from "next-intl"
 import { AppTitleBar } from "@/components/layout/app-title-bar"
 import { AppToaster } from "@/components/ui/app-toaster"
 import { ProjectBootWorkspace } from "@/components/project-boot/project-boot-workspace"
+import { APP_NAME } from "@/lib/app-themes"
 
 function ProjectBootPageInner() {
   const t = useTranslations("ProjectBoot")
 
   useEffect(() => {
-    document.title = `${t("title")} - codeg`
+    document.title = `${t("title")} - ${APP_NAME}`
   }, [t])
 
   return (

@@ -1987,7 +1987,7 @@ export function MessageInput({
             className="h-8 w-8 rounded-r-none"
             title={t("queueMessage")}
           >
-            <Send className="size-4" />
+            <Send className="gv-send size-4" />
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -2057,7 +2057,7 @@ export function MessageInput({
         className="h-8 w-8"
         title={t("send")}
       >
-        <Send className="size-4" />
+        <Send className="gv-send size-4" />
       </Button>
     </div>
   )

@@ -60,7 +60,7 @@ export function ComputerMarker() {
         <div
           key={mark.id}
           data-action={mark.action}
-          className="relative size-24 animate-[computer-marker-fade_1100ms_ease-out_forwards]"
+          className="gv-marker relative size-24 animate-[computer-marker-fade_1100ms_ease-out_forwards]"
         >
           <span className="absolute inset-0 m-auto size-8 animate-[computer-marker-ring_900ms_ease-out_forwards] rounded-full border-2 border-violet-500" />
           <span className="absolute inset-0 m-auto size-2.5 rounded-full bg-violet-500 shadow-[0_0_0_2px_white]" />

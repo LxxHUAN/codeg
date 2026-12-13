@@ -30,6 +30,7 @@ import { useRouter } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { AppToaster } from "@/components/ui/app-toaster"
+import { APP_NAME } from "@/lib/app-themes"
 import { cn } from "@/lib/utils"
 import {
   detectEnvironment,
@@ -176,7 +177,7 @@ export function SettingsShell({ children }: SettingsShellProps) {
   const [navOpen, setNavOpen] = useState(false)
 
   useEffect(() => {
-    document.title = `${t("title")} - codeg`
+    document.title = `${t("title")} - ${APP_NAME}`
   }, [t])
 
   const navigateTo = useCallback(

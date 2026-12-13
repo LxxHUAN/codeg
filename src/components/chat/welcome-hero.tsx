@@ -103,7 +103,7 @@ const TIPS: TipDef[] = [
 ]
 
 const highlightTitle = (chunks: ReactNode) => (
-  <span className="bg-gradient-to-br from-primary via-primary/85 to-chart-3 bg-clip-text text-transparent">
+  <span className="gv-greeting bg-gradient-to-br from-primary via-primary/85 to-chart-3 bg-clip-text text-transparent">
     {chunks}
   </span>
 )
