@@ -1,5 +1,6 @@
 "use client"
 
+import { GV_THEME, resolveAppTheme, type AppThemeColor } from "@/lib/app-themes"
 import {
   createContext,
   useCallback,
@@ -9,9 +10,6 @@ import {
   useState,
 } from "react"
 import {
-  THEME_COLORS,
-  DEFAULT_THEME_COLOR,
-  type ThemeColor,
   ZOOM_LEVELS,
   DEFAULT_ZOOM_LEVEL,
   type ZoomLevel,
@@ -123,8 +121,8 @@ function syncAppearanceMode(mode: string) {
 export type FontSelection = { id: string; custom: string }
 
 type AppearanceContextValue = {
-  themeColor: ThemeColor
-  setThemeColor: (color: ThemeColor) => void
+  themeColor: AppThemeColor
+  setThemeColor: (color: AppThemeColor) => void
   zoomLevel: ZoomLevel
   setZoomLevel: (zoom: ZoomLevel) => void
   /** 新会话欢迎页是否显示「模式选择区域」（QuickActions 快捷卡片），默认开启 */
@@ -403,15 +401,11 @@ export function AppearanceProvider({
 }) {
   // 初始值从 DOM 读取（appearance-script.ts 在 hydration 前已经写好），
   // 而不是从 localStorage 读 —— 避免 SSR 与 CSR 不一致导致的双闪烁。
-  const [themeColor, setThemeColorState] = useState<ThemeColor>(() => {
-    if (typeof document === "undefined") return DEFAULT_THEME_COLOR
-    const attr = document.documentElement.getAttribute(
-      "data-theme"
-    ) as ThemeColor | null
-    return attr && (THEME_COLORS as readonly string[]).includes(attr)
-      ? attr
-      : DEFAULT_THEME_COLOR
-  })
+  const [themeColor, setThemeColorState] = useState<AppThemeColor>(() =>
+    typeof document === "undefined"
+      ? GV_THEME
+      : resolveAppTheme(document.documentElement.getAttribute("data-theme"))
+  )
 
   const [zoomLevel, setZoomLevelState] = useState<ZoomLevel>(() => {
     if (typeof document === "undefined") return DEFAULT_ZOOM_LEVEL
@@ -563,7 +557,7 @@ export function AppearanceProvider({
       : document.documentElement.classList.contains("dark")
   )
 
-  const setThemeColor = useCallback((color: ThemeColor) => {
+  const setThemeColor = useCallback((color: AppThemeColor) => {
     setThemeColorState(color)
     document.documentElement.setAttribute("data-theme", color)
     persist(STORAGE_KEY_THEME_COLOR, color)
@@ -1038,12 +1032,10 @@ export function AppearanceProvider({
     }
 
     const onStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY_THEME_COLOR && e.newValue) {
-        const color = e.newValue as ThemeColor
-        if ((THEME_COLORS as readonly string[]).includes(color)) {
-          setThemeColorState(color)
-          document.documentElement.setAttribute("data-theme", color)
-        }
+      if (e.key === STORAGE_KEY_THEME_COLOR) {
+        const color = resolveAppTheme(e.newValue)
+        setThemeColorState(color)
+        document.documentElement.setAttribute("data-theme", color)
       }
       if (e.key === STORAGE_KEY_ZOOM_LEVEL && e.newValue) {
         const zoom = parseInt(e.newValue, 10) as ZoomLevel

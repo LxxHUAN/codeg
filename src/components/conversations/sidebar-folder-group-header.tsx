@@ -1,5 +1,6 @@
 "use client"
 
+import { themeSwatch, type AppThemeColor } from "@/lib/app-themes"
 import { memo, useCallback, useState } from "react"
 import {
   ChevronRight,
@@ -19,7 +20,6 @@ import {
   THEME_COLORS,
   folderTitleTintVars,
   type FolderThemeColor,
-  type ThemeColor,
 } from "@/lib/theme-presets"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -109,7 +109,7 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
   onOpenFolder?: (groupId: number) => void
   onCloneRepository?: (groupId: number) => void
   themeColor: FolderThemeColor
-  appThemeColor: ThemeColor
+  appThemeColor: AppThemeColor
   isDragging?: boolean
   /**
    * Starts a reorder gesture from the row. Omitted on the drag surface (already
@@ -385,7 +385,7 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
                   aria-hidden
                   className="h-[1.125rem] w-[1.125rem] shrink-0 rounded-[0.25rem] border border-border"
                   style={{
-                    backgroundColor: THEME_COLOR_PREVIEW[appThemeColor],
+                    background: themeSwatch(appThemeColor),
                   }}
                 />
                 <span className="min-w-0 flex-1 truncate">

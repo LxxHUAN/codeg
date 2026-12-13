@@ -1,5 +1,6 @@
 "use client"
 
+import { themeSwatch, type AppThemeColor } from "@/lib/app-themes"
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
 import {
   memo,
@@ -110,7 +111,6 @@ import {
   folderTitleTintVars,
   normalizeFolderThemeColor,
   type FolderThemeColor,
-  type ThemeColor,
 } from "@/lib/theme-presets"
 import {
   SidebarConversationCard,
@@ -321,7 +321,7 @@ const FolderHeader = memo(function FolderHeader({
   awaitingCount: number
   expanded: boolean
   themeColor: FolderThemeColor
-  appThemeColor: ThemeColor
+  appThemeColor: AppThemeColor
   currentDefaultAgent: AgentType | null
   availableAgents: AgentType[]
   /**
@@ -854,7 +854,7 @@ const FolderHeader = memo(function FolderHeader({
                   aria-hidden
                   className="h-[1.125rem] w-[1.125rem] shrink-0 rounded-[0.25rem] border border-border"
                   style={{
-                    backgroundColor: THEME_COLOR_PREVIEW[appThemeColor],
+                    background: themeSwatch(appThemeColor),
                   }}
                 />
                 <span className="min-w-0 flex-1 truncate">

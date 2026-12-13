@@ -1,6 +1,8 @@
 import type { Metadata, Viewport } from "next"
 import "katex/dist/katex.min.css"
 import "./globals.css"
+import "./gv-agent.css"
+import { APP_NAME, GV_THEME } from "@/lib/app-themes"
 import { AppI18nProvider } from "@/components/i18n-provider"
 import { resolveRequestLocale } from "@/i18n/resolve-request-locale"
 import { ThemeProvider } from "@/components/theme-provider"
@@ -37,7 +39,7 @@ export const viewport: Viewport = {
 }
 
 export const metadata: Metadata = {
-  title: "codeg",
+  title: APP_NAME,
   description: "AI Coding Agent Conversation Manager",
   icons: {
     icon: [
@@ -63,7 +65,7 @@ export default async function RootLayout({
   const initialLocale = toIntlLocale(appLocale)
 
   return (
-    <html lang={initialLocale} suppressHydrationWarning>
+    <html lang={initialLocale} data-theme={GV_THEME} suppressHydrationWarning>
       <head>
         {/* Written by hand rather than via `metadata.manifest`: Next only adds
             `crossOrigin="use-credentials"` there on Vercel preview builds.

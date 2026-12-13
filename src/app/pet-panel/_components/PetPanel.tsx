@@ -79,7 +79,7 @@ export function PetPanel() {
       ref={wrapperRef}
       className="flex w-screen flex-col border border-border"
     >
-      <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
+      <header className="gv-titlebar flex items-center justify-between gap-2 border-b border-border px-3 py-2">
         <div className="text-sm font-semibold">
           {t("panel.title")}
           {sorted.length > 0 ? (

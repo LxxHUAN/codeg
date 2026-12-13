@@ -18,6 +18,7 @@ import {
   THEME_COLOR_MEDIA_DARK,
   THEME_COLOR_MEDIA_LIGHT,
 } from "./theme-color"
+import { THEME_COLORS } from "./theme-presets"
 
 /**
  * 这段脚本跑在第一帧渲染之前、任何模块加载之前，是整个外观体系里最脆弱的一环：
@@ -51,6 +52,32 @@ beforeEach(() => {
     "matchMedia",
     vi.fn().mockReturnValue({ matches: false }) as unknown as typeof matchMedia
   )
+})
+
+describe("APPEARANCE_INIT_SCRIPT — application theme", () => {
+  it("defaults to GV Agent before hydration without saving a preference", () => {
+    runInitScript()
+
+    expect(document.documentElement.getAttribute("data-theme")).toBe("gv-agent")
+    expect(localStorage.getItem(STORAGE_KEY_THEME_COLOR)).toBeNull()
+  })
+
+  it("falls back to GV Agent for a stored unknown preset", () => {
+    localStorage.setItem(STORAGE_KEY_THEME_COLOR, "unknown-preset")
+
+    runInitScript()
+
+    expect(document.documentElement.getAttribute("data-theme")).toBe("gv-agent")
+  })
+
+  it.each(THEME_COLORS)("preserves the explicitly stored %s theme", (color) => {
+    localStorage.setItem(STORAGE_KEY_THEME_COLOR, color)
+
+    runInitScript()
+
+    expect(document.documentElement.getAttribute("data-theme")).toBe(color)
+    expect(localStorage.getItem(STORAGE_KEY_THEME_COLOR)).toBe(color)
+  })
 })
 
 describe("APPEARANCE_INIT_SCRIPT — custom theme tokens", () => {

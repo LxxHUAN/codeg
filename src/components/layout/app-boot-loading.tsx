@@ -1,5 +1,6 @@
 "use client"
 
+import { APP_NAME } from "@/lib/app-themes"
 import { Loader2 } from "lucide-react"
 
 export function AppBootLoading() {
@@ -7,7 +8,7 @@ export function AppBootLoading() {
     <div className="flex min-h-screen items-center justify-center bg-background text-foreground">
       <div className="flex items-center gap-3 px-2 py-1">
         <Loader2 className="h-4 w-4 animate-spin text-primary" />
-        <span className="text-sm font-medium tracking-tight">codeg</span>
+        <span className="text-sm font-medium tracking-tight">{APP_NAME}</span>
       </div>
     </div>
   )

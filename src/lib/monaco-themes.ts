@@ -1,5 +1,6 @@
 "use client"
 
+import { GV_THEME } from "@/lib/app-themes"
 import { useEffect, useState } from "react"
 import type { BeforeMount, Monaco } from "@monaco-editor/react"
 import type { editor as MonacoEditorNs } from "monaco-editor"
@@ -599,7 +600,8 @@ export function useMonacoThemeSync() {
 
     const syncTheme = () => {
       const dark = root.classList.contains("dark")
-      const attr = root.getAttribute("data-theme")
+      const selected = root.getAttribute("data-theme")
+      const attr = selected === GV_THEME ? "blue" : selected
       const color = (THEME_COLORS as readonly string[]).includes(attr ?? "")
         ? (attr as ThemeColor)
         : DEFAULT_THEME_COLOR

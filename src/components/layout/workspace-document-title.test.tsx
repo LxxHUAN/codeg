@@ -34,19 +34,19 @@ describe("the workspace's title", () => {
   it("names the folder, and on the web counts the assistants with unread", () => {
     h.folder = { name: "codeg" }
     const { rerender } = render(<WorkspaceDocumentTitle />)
-    expect(document.title).toBe("codeg - codeg")
+    expect(document.title).toBe("codeg - GV-Agent")
     h.unread = 2
     rerender(<WorkspaceDocumentTitle />)
-    expect(document.title).toBe("(2) codeg - codeg")
+    expect(document.title).toBe("(2) codeg - GV-Agent")
     h.unread = 0
     rerender(<WorkspaceDocumentTitle />)
-    expect(document.title).toBe("codeg - codeg")
+    expect(document.title).toBe("codeg - GV-Agent")
   })
 
   it("leaves the count to the dock on the desktop", () => {
     h.desktop = true
     h.unread = 3
     render(<WorkspaceDocumentTitle />)
-    expect(document.title).toBe("codeg")
+    expect(document.title).toBe("GV-Agent")
   })
 })

@@ -1,5 +1,7 @@
 "use client"
 
+import { GvBrand } from "@/components/gv-brand"
+
 import {
   useCallback,
   useEffect,
@@ -399,7 +401,7 @@ export function Sidebar() {
     <aside className="@container/sidebar flex h-full min-h-0 flex-col overflow-hidden text-sidebar-foreground select-none">
       <div
         className={cn(
-          "flex h-10 shrink-0 items-center gap-2 pr-2",
+          "gv-sidebar-head flex h-10 shrink-0 items-center gap-2 pr-2",
           // Desktop: the fixed left window-chrome overlay (reserved below) owns
           // the top-left, so drop the header's own left padding. Off-image the
           // divider is border-border/50, matching the conversation / file detail
@@ -441,8 +443,13 @@ export function Sidebar() {
         )}
         {/* Draggable filler between the two clusters — the header is the
             window's top edge, so its empty space must move the window. */}
-        <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
-        <div className="flex items-center gap-0.5">
+        <div
+          data-tauri-drag-region
+          className="gv-brand-slot h-full min-w-0 flex-1"
+        >
+          <GvBrand />
+        </div>
+        <div className="gv-sidebar-tools flex items-center gap-0.5">
           {/* Locate the active conversation in the list below (moved here from
               the conversation detail header). Always shown, leading the header
               cluster. The sidebar is unmounted while collapsed, so `listRef` is
@@ -643,7 +650,7 @@ export function Sidebar() {
           center on the same 0.875rem rail axis as the folder/conversation icons in
           the list below. Each row is a `group` so its shortcut hint reveals on
           hover / keyboard focus. */}
-      <div className="flex shrink-0 flex-col gap-0.5 px-1.5 pt-1.5">
+      <div className="gv-nav flex shrink-0 flex-col gap-0.5 px-1.5 pt-1.5">
         <SidebarNavButton
           icon={SquarePen}
           label={t("newChat")}

@@ -1,6 +1,6 @@
 {
-  "name": "codeg",
-  "short_name": "codeg",
+  "name": "GV-Agent",
+  "short_name": "GV-Agent",
   "description": "AI Coding Agent Conversation Manager",
   "id": "/",
   "start_url": "/",

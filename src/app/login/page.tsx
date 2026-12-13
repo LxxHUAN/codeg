@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import { useTranslations } from "next-intl"
+import { GvMark } from "@/components/gv-brand"
+import { APP_NAME } from "@/lib/app-themes"
 import { workspacePathAfterLogin } from "@/lib/harness-link"
 import { withSrnResultAfterLogin } from "@/lib/srn-account/web-result"
 import { isDesktop } from "@/lib/platform"
@@ -35,7 +37,7 @@ export default function LoginPage() {
   )
 
   useEffect(() => {
-    document.title = t("documentTitle")
+    document.title = t("documentTitle", { appName: APP_NAME })
   }, [t])
 
   // Signed in through a proxy in front of Codeg (CODEG_AUTH=proxy-jwt), there
@@ -98,7 +100,10 @@ export default function LoginPage() {
     <div className="flex min-h-screen items-center justify-center bg-background">
       <div className="w-full max-w-sm space-y-6 px-4">
         <div className="space-y-2 text-center">
-          <h1 className="text-2xl font-bold tracking-tight">{t("brand")}</h1>
+          <div className="flex items-center justify-center gap-3" dir="ltr">
+            <GvMark className="gv-login-mark" />
+            <h1 className="text-2xl font-bold tracking-tight">{APP_NAME}</h1>
+          </div>
           <p className="text-sm text-muted-foreground">{t("subtitle")}</p>
         </div>
 

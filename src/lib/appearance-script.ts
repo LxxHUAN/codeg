@@ -6,6 +6,7 @@ import {
   SAFE_STYLE_QUERY_PARAM,
   TOKEN_VALUE_PATTERN_SOURCE,
 } from "./custom-style"
+import { APP_THEMES, GV_THEME } from "./app-themes"
 import { THEME_COLOR_DARK, THEME_COLOR_LIGHT } from "./theme-color"
 
 /**
@@ -103,11 +104,11 @@ export const STORAGE_KEY_CUSTOM_STYLE_SUSPENDED = "codeg-custom-style-suspended"
 const SCRIPT = `
 (function() {
   try {
-    var VALID_COLORS = ["neutral","zinc","slate","stone","gray","red","rose","orange","green","blue","yellow","violet"];
+    var VALID_COLORS = ${JSON.stringify(APP_THEMES)};
     var VALID_ZOOMS = [80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
 
     var storedColor = localStorage.getItem("${STORAGE_KEY_THEME_COLOR}");
-    var color = VALID_COLORS.indexOf(storedColor) >= 0 ? storedColor : "neutral";
+    var color = VALID_COLORS.indexOf(storedColor) >= 0 ? storedColor : "${GV_THEME}";
     document.documentElement.setAttribute("data-theme", color);
 
     var storedZoom = parseInt(localStorage.getItem("${STORAGE_KEY_ZOOM_LEVEL}") || "", 10);

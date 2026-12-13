@@ -12,6 +12,7 @@ import {
 
 import { AppearanceProvider } from "./appearance-provider"
 import {
+  useAppearance,
   useChatAnimationsEnabled,
   useChatAnimationsSetting,
   useChatContentWidth,
@@ -21,6 +22,7 @@ import {
   STORAGE_KEY_CHAT_ANIMATIONS,
   STORAGE_KEY_CHAT_CONTENT_WIDTH,
   STORAGE_KEY_CUSTOM_THEME,
+  STORAGE_KEY_THEME_COLOR,
   STORAGE_KEY_ZOOM_LEVEL,
 } from "@/lib/appearance-script"
 
@@ -54,6 +56,7 @@ function storedPrimary(): string | undefined {
 beforeEach(() => {
   localStorage.clear()
   document.documentElement.removeAttribute("style")
+  document.documentElement.removeAttribute("data-theme")
   document.documentElement.classList.remove("dark")
   localStorage.setItem(
     STORAGE_KEY_CUSTOM_THEME,
@@ -65,6 +68,69 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   document.documentElement.removeAttribute("style")
+  document.documentElement.removeAttribute("data-theme")
+})
+
+describe("application theme", () => {
+  function ThemeProbe() {
+    const { themeColor, setThemeColor } = useAppearance()
+    return (
+      <>
+        <span data-testid="app-theme">{themeColor}</span>
+        <button onClick={() => setThemeColor("gv-agent")}>Use GV Agent</button>
+      </>
+    )
+  }
+
+  function renderTheme() {
+    render(
+      <AppearanceProvider>
+        <ThemeProbe />
+      </AppearanceProvider>
+    )
+  }
+
+  it("defaults to GV Agent when no preset is on the document", () => {
+    renderTheme()
+
+    expect(screen.getByTestId("app-theme").textContent).toBe("gv-agent")
+  })
+
+  it("uses the pre-hydration preset and persists an explicit GV Agent choice", () => {
+    document.documentElement.setAttribute("data-theme", "neutral")
+    renderTheme()
+
+    expect(screen.getByTestId("app-theme").textContent).toBe("neutral")
+    fireEvent.click(screen.getByRole("button", { name: "Use GV Agent" }))
+
+    expect(screen.getByTestId("app-theme").textContent).toBe("gv-agent")
+    expect(document.documentElement.getAttribute("data-theme")).toBe("gv-agent")
+    expect(localStorage.getItem(STORAGE_KEY_THEME_COLOR)).toBe("gv-agent")
+  })
+
+  it.each([
+    ["violet", "violet"],
+    ["gv-agent", "gv-agent"],
+    ["unknown-preset", "gv-agent"],
+    [null, "gv-agent"],
+  ])("applies a theme storage event for %j as %s", (newValue, expected) => {
+    document.documentElement.setAttribute("data-theme", "neutral")
+    renderTheme()
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: STORAGE_KEY_THEME_COLOR,
+          oldValue: "neutral",
+          newValue,
+          storageArea: localStorage,
+        })
+      )
+    })
+
+    expect(screen.getByTestId("app-theme").textContent).toBe(expected)
+    expect(document.documentElement.getAttribute("data-theme")).toBe(expected)
+  })
 })
 
 describe("debounced persistence", () => {
