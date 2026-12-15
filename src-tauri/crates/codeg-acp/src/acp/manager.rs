@@ -4042,11 +4042,7 @@ impl ConnectionManager {
             .map(|delivery| delivery.turn_key.as_str());
         let group_todo_allowed = if group_prompt {
             match (conversation_id_for_status, group_turn_key) {
-                (Some(cid), Some(key))
-                    if todo_service::policy::enabled(&db.conn)
-                        .await
-                        .unwrap_or(false) =>
-                {
+                (Some(cid), Some(key)) => {
                     todo_service::policy::group_turn_can_use_todo(&db.conn, cid, key)
                         .await
                         .unwrap_or(false)
@@ -11820,7 +11816,8 @@ mod tests {
                 &EventEmitter::Noop,
                 AcpEvent::ContentDelta {
                     text: format!(
-                        r#"Reply\n<codeg-todo>{{"relation":"create_goal","summary":"{key}","ops":[{{"op":"create_goal","title":"{key}"}}]}}</codeg-todo>"#
+                        r#"Reply
+<codeg-todo>{{"relation":"create_goal","summary":"{key}","ops":[{{"op":"create_goal","title":"{key}"}}]}}</codeg-todo>"#
                     ),
                     parent_tool_use_id: None,
                 },

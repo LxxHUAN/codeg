@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { TodoGoalDetail } from "@/lib/types"
 import {
-  buildDispatchPrompt,
   buildGoalExportFilename,
   collectSubgoalSubtree,
   computeSubgoalBlockKeys,
@@ -11,7 +9,6 @@ import {
   insertChildSubgoal,
   parseSubgoalsMd,
   serializeSubgoalsMd,
-  stripTodoPromptComments,
   resolveTodoSubgoalBlocks,
 } from "./todo-markdown"
 
@@ -25,34 +22,6 @@ const md = `### Phase
 Plain note`
 
 describe("TODO Markdown", () => {
-  it("retains line boundaries while removing hidden dispatch comments", () => {
-    expect(
-      stripTodoPromptComments(
-        "A<!-- secret\r\nmetadata -->B<!-- unfinished\nsecret"
-      )
-    ).toBe("A\r\nB\n")
-    const goal = {
-      title: "Release <!-- internal -->",
-      descriptionMd: "Review\n<!-- metadata -->",
-      subgoalsMd: "<!-- internal\n- [ ] Hidden item\n-->\n- [ ] Visible item",
-      attachments: [],
-    }
-    const dispatch = buildDispatchPrompt(goal, { scope: "all" })
-    expect(dispatch).toContain("Visible item")
-    expect(dispatch).not.toMatch(/internal|metadata|Hidden item/)
-    const subtree = buildDispatchPrompt(goal, {
-      scope: "subtree",
-      subgoalIndex: 1,
-    })
-    expect(subtree).not.toMatch(/Hidden item|Visible item/)
-    const visible = buildDispatchPrompt(goal, {
-      scope: "subtree",
-      subgoalIndex: 3,
-    })
-    expect(visible).toContain("Visible item")
-    expect(visible).not.toContain("Hidden item")
-  })
-
   it("maps saved subgoal ordinals to checklist rows and refuses incomplete identity data", () => {
     const blocks = parseSubgoalsMd(
       "### Roadmap\n- [ ] Review\n\n  - [x] Review\nA note"
@@ -111,37 +80,17 @@ describe("TODO Markdown", () => {
     })
   })
 
-  it("collects a subtree with descriptions and assembles dispatch context", () => {
-    const goal = {
-      title: "Ship panel",
-      descriptionMd: "Why it matters",
-      subgoalsMd: md,
-      attachments: [
-        {
-          id: "a",
-          displayName: "Spec",
-          originalPath: "C:/spec.md",
-          storedPath: null,
-          storageMode: "ref",
-          includeInDispatch: true,
-        },
-      ],
-    } as TodoGoalDetail
+  it("collects a subtree with descriptions", () => {
     const blocks = parseSubgoalsMd(md)
     const parent = blocks.findIndex((b) => b.kind === "task")
     expect(
       collectSubgoalSubtree(blocks, parent).filter((b) => b.kind === "task")
     ).toHaveLength(3)
-    const prompt = buildDispatchPrompt(goal, {
-      scope: "subtree",
-      subgoalIndex: parent,
-      attachmentIds: ["a"],
+    const [top] = collectSubgoalSubtree(blocks, parent)
+    expect(top).toMatchObject({
+      kind: "task",
+      description: expect.stringContaining("Second line"),
     })
-    expect(prompt).toContain("Why it matters")
-    expect(prompt).toContain("Second line")
-    expect(prompt).toContain("Grandchild")
-    expect(prompt).toContain("C:/spec.md")
-    expect(prompt).not.toContain("Plain note")
   })
 
   it("creates a safe Markdown filename", () => {

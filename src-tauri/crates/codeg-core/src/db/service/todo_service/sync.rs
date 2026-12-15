@@ -260,11 +260,9 @@ async fn read_conversation_context<C: ConnectionTrait>(db: &C, conversation_id: 
     let eligible = policy.can_track;
     let lineage_epoch = state_row.as_ref().map_or(1, |r| r.lineage_epoch);
     let mut rows = linked_rows(db, conversation_id).await?;
-    if policy.enabled {
-        if let Some(id) = policy.active_goal_id.as_deref().filter(|id| !rows.iter().any(|r| r.id == *id)) {
-            if let Some(row) = goal::Entity::find_by_id(id).one(db).await? {
-                rows.push(row);
-            }
+    if let Some(id) = policy.active_goal_id.as_deref().filter(|id| !rows.iter().any(|r| r.id == *id)) {
+        if let Some(row) = goal::Entity::find_by_id(id).one(db).await? {
+            rows.push(row);
         }
     }
     let goal_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
@@ -280,11 +278,7 @@ async fn read_conversation_context<C: ConnectionTrait>(db: &C, conversation_id: 
             .limit(20).all(db).await?.into_iter().map(|r| item(r, None)).collect();
         fill_event_metadata(db, &mut recent_events).await?;
     }
-    let tracking_enabled = if policy.enabled {
-        matches!(policy.effect, TodoPolicyEffect::Sync | TodoPolicyEffect::Suggest)
-    } else {
-        state_row.as_ref().map_or(eligible, |row| row.tracking_enabled)
-    };
+    let tracking_enabled = matches!(policy.effect, TodoPolicyEffect::Sync | TodoPolicyEffect::Suggest);
     Ok((TodoConversationContext {
         conversation_id, eligible, tracking_enabled, active_goal_id: policy.active_goal_id.clone(),
         linked_goals, recent_events, policy,
@@ -310,9 +304,7 @@ async fn save_conversation_state<C: ConnectionTrait>(db: &C, req: UpdateConversa
             return Err(DbError::Validation("Active goal must be linked to this conversation".into()));
         }
     }
-    let tracking = req.tracking_enabled.unwrap_or_else(|| {
-        if policy.enabled { policy.mode != TodoTrackingPolicy::Off } else { old.as_ref().is_none_or(|row| row.tracking_enabled) }
-    });
+    let tracking = req.tracking_enabled.unwrap_or(policy.mode != TodoTrackingPolicy::Off);
     if let Some(old) = old {
         let mut m: state::ActiveModel = old.into();
         m.active_goal_id = Set(active.clone());
@@ -321,10 +313,8 @@ async fn save_conversation_state<C: ConnectionTrait>(db: &C, req: UpdateConversa
             m.policy = Set(Some(TodoTrackingPolicy::from_tracking(tracking).as_str().into()));
             m.policy_origin = Set(Some("user".into()));
         }
-        if policy.enabled {
-            m.owner_folder_id = Set(policy.owner_folder_id);
-            m.owner_source = Set(Some(policy.owner_source.as_str().into()));
-        }
+        m.owner_folder_id = Set(policy.owner_folder_id);
+        m.owner_source = Set(Some(policy.owner_source.as_str().into()));
         m.updated_at = Set(Utc::now());
         m.update(db).await?;
     } else {
@@ -335,11 +325,11 @@ async fn save_conversation_state<C: ConnectionTrait>(db: &C, req: UpdateConversa
             policy: Set(if req.tracking_enabled.is_some() {
                 Some(TodoTrackingPolicy::from_tracking(tracking).as_str().into())
             } else {
-                policy.enabled.then(|| policy.mode.as_str().into())
+                Some(policy.mode.as_str().into())
             }),
             policy_origin: Set(Some(if req.tracking_enabled.is_some() { "user" } else { &policy.origin }.into())),
             owner_folder_id: Set(policy.owner_folder_id),
-            owner_source: Set(policy.enabled.then(|| policy.owner_source.as_str().into())),
+            owner_source: Set(Some(policy.owner_source.as_str().into())),
             updated_at: Set(Utc::now()),
             ..Default::default()
         }.insert(db).await?;
@@ -362,10 +352,59 @@ pub async fn ensure_link<C: ConnectionTrait>(db: &C, cid: i32, goal_id: &str, pr
     bump_goal_for_link(db, goal_id).await?;
     Ok(Some(CreatedLinkSnapshot::Exact { goal_id: goal_id.into(), conversation_id: cid, link_id: id }))
 }
+// Runs under the same SQLite write lock as validation. Never promote a
+// historical participant or a dispatch link just because a goal is active.
+async fn select_assistant_reference(
+    db: &sea_orm::DatabaseTransaction, cid: i32, goal_id: &str,
+) -> Result<(), DbError> {
+    let selected = link::Entity::find()
+        .filter(link::Column::ConversationId.eq(cid))
+        .filter(link::Column::Role.eq(policy::ASSISTANT_SELECTION))
+        .all(db).await?;
+    for prior in selected {
+        if prior.goal_id != goal_id {
+            link::Entity::delete_by_id(prior.id).exec(db).await?;
+            bump_goal_for_link(db, &prior.goal_id).await?;
+        }
+    }
+    let inserted = ensure_link(db, cid, goal_id, false).await?.is_some();
+    let updated = link::Entity::update_many()
+        .filter(link::Column::ConversationId.eq(cid))
+        .filter(link::Column::GoalId.eq(goal_id))
+        .filter(link::Column::Role.ne(policy::ASSISTANT_SELECTION))
+        .col_expr(link::Column::Role, Expr::value(policy::ASSISTANT_SELECTION))
+        .col_expr(link::Column::UpdatedAt, Expr::value(Utc::now()))
+        .exec(db).await?;
+    if !inserted && updated.rows_affected > 0 {
+        bump_goal_for_link(db, goal_id).await?;
+    }
+    Ok(())
+}
+
 #[codeg_macros::boxed_async]
 pub async fn link_conversation_goal(db: &DatabaseConnection, req: LinkConversationGoalRequest, emitter: Option<&EventEmitter>) -> Result<TodoConversationContext, DbError> {
-    let txn = db.begin().await?;
+    let txn = begin_turn_write(db).await?;
     let cid = req.conversation_id;
+    let personal = conversation::Entity::find_by_id(cid)
+        .filter(conversation::Column::DeletedAt.is_null())
+        .filter(conversation::Column::GroupRoomId.is_null())
+        .filter(conversation::Column::Kind.eq(conversation::ConversationKind::Personal))
+        .one(&txn).await?.is_some();
+    if personal {
+        if req.set_active != Some(true) {
+            return Err(DbError::Validation("An explicit assistant goal selection is required".into()));
+        }
+        if goal::Entity::find_by_id(&req.goal_id)
+            .filter(goal::Column::Status.eq("active")).one(&txn).await?.is_none()
+        {
+            return Err(DbError::NotFound("Active TODO goal".into()));
+        }
+        select_assistant_reference(&txn, cid, &req.goal_id).await?;
+        txn.commit().await?;
+        let context = get_conversation_context(db, cid).await?;
+        emit(emitter, cid, context.active_goal_id.clone(), None);
+        return Ok(context);
+    }
     if !is_conversation_todo_eligible(&txn, cid).await? { return Err(DbError::Validation("Conversation is not eligible".into())); }
     if goal::Entity::find_by_id(&req.goal_id).one(&txn).await?.is_none() { return Err(DbError::NotFound(format!("TODO goal {}", req.goal_id))); }
     let primary = linked_rows(&txn, cid).await?.is_empty();
@@ -442,7 +481,7 @@ pub async fn configure_turn_tracking<C: ConnectionTrait>(
     let requested = track_todo_goal.filter(|_| policy.can_track);
     let tracking = requested.unwrap_or(matches!(policy.effect, TodoPolicyEffect::Sync | TodoPolicyEffect::Suggest));
     let mode = requested.map(TodoTrackingPolicy::from_tracking)
-        .or_else(|| policy.enabled.then_some(policy.mode));
+        .or(Some(policy.mode));
     match old {
         Some(existing) if existing.lineage_epoch != lineage_epoch => return Ok(None),
         Some(existing) if requested.is_some()
@@ -468,7 +507,7 @@ pub async fn configure_turn_tracking<C: ConnectionTrait>(
                 policy: Set(mode.map(|mode| mode.as_str().into())),
                 policy_origin: Set(Some(if requested.is_some() { "user" } else { &policy.origin }.into())),
                 owner_folder_id: Set(policy.owner_folder_id),
-                owner_source: Set(policy.enabled.then(|| policy.owner_source.as_str().into())),
+                owner_source: Set(Some(policy.owner_source.as_str().into())),
                 updated_at: Set(Utc::now()),
                 ..Default::default()
             }).on_conflict(OnConflict::column(state::Column::ConversationId).do_nothing().to_owned())
@@ -502,10 +541,9 @@ pub async fn build_turn_injection_in(
     user_prompt_preview: Option<String>,
 ) -> Result<Option<(String, PendingTodoTurnMeta)>, DbError> {
     let (context, lineage_epoch) = read_conversation_context(txn, cid, false).await?;
-    let v2 = context.policy.enabled;
-    let reference_only = v2 && context.policy.effect == TodoPolicyEffect::Reference;
+    let reference_only = context.policy.effect == TodoPolicyEffect::Reference;
     let Some(conversation) = conversation::Entity::find_by_id(cid).one(txn).await? else { return Ok(None); };
-    let dispatch = if v2 && conversation.group_room_id.is_some() {
+    let dispatch = if conversation.group_room_id.is_some() {
         let Some(request_id) = policy::room_turn_request_id(txn, cid, &turn_key).await? else {
             return Ok(None);
         };
@@ -515,8 +553,8 @@ pub async fn build_turn_injection_in(
         }
         dispatch
     } else { None };
-    if dispatch.is_none() && !reference_only && (!context.tracking_enabled || (!v2 && !context.eligible)) { return Ok(None); }
-    let suggestion_only = if dispatch.is_some() { !context.policy.can_track } else { v2 && context.policy.effect == TodoPolicyEffect::Suggest };
+    if dispatch.is_none() && !reference_only && !context.tracking_enabled { return Ok(None); }
+    let suggestion_only = if dispatch.is_some() { !context.policy.can_track } else { context.policy.effect == TodoPolicyEffect::Suggest };
     let mut linked = context.linked_goals;
     let active = if let Some((id, _)) = &dispatch {
         let Some(goal) = goal::Entity::find_by_id(id).one(txn).await? else { return Ok(None); };
@@ -525,14 +563,14 @@ pub async fn build_turn_injection_in(
     } else {
         context.active_goal_id.as_ref().and_then(|id| linked.iter().position(|g| &g.id == id)).map(|idx| linked.remove(idx))
     };
-    let folder_id = if reference_only || dispatch.is_some() { None } else if v2 { context.policy.owner_folder_id } else { Some(conversation.folder_id) };
+    let folder_id = if reference_only || dispatch.is_some() { None } else { context.policy.owner_folder_id };
     let mut recent = Vec::new();
     if let Some(folder_id) = folder_id {
         for row in goal::Entity::find().filter(goal::Column::FolderId.eq(folder_id)).filter(goal::Column::Status.ne("archived")).order_by_desc(goal::Column::UpdatedAt).limit(12).all(txn).await? {
             recent.push(summary(&row, vec![]));
         }
     }
-    let ids = if v2 && !reference_only {
+    let ids = if !reference_only {
         match &active {
             Some(goal) => subgoals::active_identities(txn, &goal.id, &goal.subgoals_md).await?,
             None => Vec::new(),
@@ -541,10 +579,8 @@ pub async fn build_turn_injection_in(
     let (suffix, refs) = if reference_only {
         let Some(goal) = &active else { return Ok(None); };
         todo_sync::build_todo_reference_suffix(goal)
-    } else if v2 {
-        todo_sync::build_budgeted_todo_prompt_suffix(active.as_ref(), &linked, &recent, &ids)
     } else {
-        todo_sync::build_todo_prompt_suffix(active.as_ref(), &linked, &recent)
+        todo_sync::build_budgeted_todo_prompt_suffix(active.as_ref(), &linked, &recent, &ids)
     };
     Ok(Some((
         suffix,
@@ -565,7 +601,6 @@ pub async fn build_turn_injection_in(
             frozen_active_goal_id: active.as_ref().map(|goal| goal.id.clone()),
             frozen_active_goal_version: active.as_ref().map(|goal| goal.write_version),
             frozen_policy: Some(FrozenTodoTurnPolicy {
-                v2,
                 effect: if reference_only { TodoPolicyEffect::Reference }
                     else if suggestion_only { TodoPolicyEffect::Suggest }
                     else { TodoPolicyEffect::Sync },
@@ -579,11 +614,14 @@ pub async fn build_turn_injection_in(
 
 pub async fn build_personal_todo_reference(db: &DatabaseConnection, cid: i32) -> Result<Option<String>, DbError> {
     let txn = db.begin().await?;
-    if !policy::enabled(&txn).await? { return Ok(None); }
     let Some(row) = conversation::Entity::find_by_id(cid).filter(conversation::Column::DeletedAt.is_null()).one(&txn).await? else { return Ok(None); };
     if row.group_room_id.is_some() || (row.kind != conversation::ConversationKind::Personal
         && row.source.as_deref() != Some(conversation::SOURCE_PERSONAL_AGENT)) { return Ok(None); }
     let (context, _) = read_conversation_context(&txn, cid, false).await?;
+    if context.policy.effect != TodoPolicyEffect::Reference
+        || context.policy.origin != policy::ASSISTANT_SELECTION {
+        return Ok(None);
+    }
     let Some(active) = context.active_goal_id.as_ref().and_then(|id| context.linked_goals.iter().find(|goal| &goal.id == id)) else { return Ok(None); };
     let (suffix, _) = todo_sync::build_todo_reference_suffix(active);
     txn.commit().await?;
@@ -880,9 +918,11 @@ async fn apply_conversation_turn_todo_sync(db: &DatabaseConnection, meta: Pendin
 }
 
 pub async fn commit_conversation_turn_todo(db: &DatabaseConnection, meta: &PendingTodoTurnMeta, assistant_text: Option<&str>) -> Result<Option<CommittedTodoTurn>, DbError> {
+    // A malformed or quoted control block is not an ordinary untagged first turn.
     let patch = assistant_text.and_then(todo_sync::extract_codeg_todo_block);
+    let allow_fallback = !assistant_text.is_some_and(todo_sync::has_todo_marker);
     let txn = begin_turn_write(db).await?;
-    let result = commit_turn_in(&txn, meta, patch, false).await?;
+    let result = commit_turn_in(&txn, meta, patch, false, allow_fallback).await?;
     txn.commit().await?;
     Ok(result)
 }
@@ -894,13 +934,12 @@ pub async fn resolve_suggestion(
 ) -> Result<TodoSuggestion, DbError> {
     let txn = db.begin().await?;
     txn.execute_unprepared("UPDATE todo_suggestion SET status = status WHERE 0").await?;
-    policy::require_enabled(&txn).await?;
     let row = suggestion::get(&txn, id).await?;
     let event = if adopt && row.status == "pending" {
         let (mut meta, patch) = suggestion::decode(&txn, &row).await?;
         meta.turn_key = format!("suggestion:{}", row.id);
         meta.web_data_dir = web_data_dir.or(meta.web_data_dir);
-        let applied = commit_turn_in(&txn, &meta, Some(patch), true).await?;
+        let applied = commit_turn_in(&txn, &meta, Some(patch), true, false).await?;
         if !matches!(&applied, Some(CommittedTodoTurn::Goal { event, .. }) if !event.ops.is_empty()) {
             return Err(DbError::TodoVersionConflict(row.goal_id.clone().unwrap_or(id.into())));
         }
@@ -920,6 +959,7 @@ async fn commit_turn_in(
     meta: &PendingTodoTurnMeta,
     patch: Option<todo_sync::AgentTodoPatch>,
     adopting: bool,
+    allow_fallback: bool,
 ) -> Result<Option<CommittedTodoTurn>, DbError> {
     if meta.reference_only {
         insert_turn_receipt(txn, meta, "skipped", Some("reference_only")).await?;
@@ -931,11 +971,7 @@ async fn commit_turn_in(
     if meta.frozen_policy.as_ref().is_some_and(|policy| policy.room_id != conv.group_room_id) {
         return Ok(None);
     }
-    let v2 = match &meta.frozen_policy {
-        Some(policy) => policy.v2,
-        None => policy::enabled(txn).await?,
-    };
-    let dispatch = if in_room && !adopting && v2
+    let dispatch = if in_room && !adopting
         && meta.frozen_policy.as_ref().is_none_or(|policy| policy.room_dispatch)
     {
         policy::room_dispatch_for_turn(txn, meta.conversation_id, &meta.turn_key).await?
@@ -966,8 +1002,8 @@ async fn commit_turn_in(
         return Ok(None);
     }
     let is_first_synced_turn = state_row.last_synced_turn_key.is_none();
-    let access = policy::resolve_conversation_for_release(txn, meta.conversation_id, Some(&state_row), v2).await?;
-    let owner_folder = if let Some((_, folder)) = &dispatch { *folder } else if v2 { access.owner_folder_id } else { Some(conv.folder_id) };
+    let access = policy::resolve_conversation(txn, meta.conversation_id, Some(&state_row)).await?;
+    let owner_folder = if let Some((_, folder)) = &dispatch { *folder } else { access.owner_folder_id };
     if !adopting && meta.frozen_policy.as_ref().is_some_and(|policy| policy.owner_folder_id != owner_folder) {
         if insert_turn_receipt(txn, meta, "skipped", Some("owner_folder_changed")).await? {
             return Ok(Some(record_turn_diagnostic(txn, meta, Some(&state_row), "owner_folder_changed").await?));
@@ -979,7 +1015,7 @@ async fn commit_turn_in(
         |policy| policy.effect,
     );
     if in_room {
-        if !v2 || !access.can_add_message
+        if !access.can_add_message
             || dispatch.is_none() && !adopting && !matches!(access.effect, TodoPolicyEffect::Sync | TodoPolicyEffect::Suggest)
             || !adopting && !policy::group_turn_can_use_todo(txn, meta.conversation_id, &meta.turn_key).await?
         {
@@ -998,7 +1034,7 @@ async fn commit_turn_in(
     } else if !access.can_track || adopting {
         return Ok(None);
     }
-    if !in_room && (meta.frozen_policy.is_some() || v2 && meta.subgoal_ref_map.is_some())
+    if !in_room && (meta.frozen_policy.is_some() || meta.subgoal_ref_map.is_some())
         && state_row.active_goal_id != meta.frozen_active_goal_id
     {
         if insert_turn_receipt(txn, meta, "skipped", Some("active_goal_changed")).await? {
@@ -1006,7 +1042,6 @@ async fn commit_turn_in(
         }
         return Ok(None);
     }
-    let explicit_none = patch.as_ref().is_some_and(|p| p.relation.eq_ignore_ascii_case("none") && p.ops.is_empty());
     let existing_event_count = event::Entity::find().filter(event::Column::ConversationId.eq(meta.conversation_id))
         .filter(event::Column::Source.ne("system")).count(txn).await?;
     let mut relation = patch.as_ref().map(|p| p.relation.clone()).unwrap_or_else(|| "none".into());
@@ -1129,7 +1164,7 @@ async fn commit_turn_in(
         }
     }
     let linked_count = link::Entity::find().filter(link::Column::ConversationId.eq(meta.conversation_id)).count(txn).await?;
-    if !adopting && active.is_none() && !explicit_none && ops.is_empty() && is_first_synced_turn && linked_count == 0 && existing_event_count == 0 {
+    if allow_fallback && active.is_none() && ops.is_empty() && is_first_synced_turn && linked_count == 0 && existing_event_count == 0 {
         let seed = meta.first_prompt_title.as_deref().or(meta.user_prompt_preview.as_deref()).unwrap_or("会话目标");
         let title = trim_title(seed);
         let title = if title.is_empty() { "会话目标".to_owned() } else { title };
@@ -1159,7 +1194,7 @@ async fn commit_turn_in(
     {
         let mut m: state::ActiveModel = state_row.into();
         m.active_goal_id = Set(active.clone());
-        if access.enabled && dispatch.is_none() {
+        if dispatch.is_none() {
             m.owner_folder_id = Set(access.owner_folder_id);
             m.owner_source = Set(Some(access.owner_source.as_str().into()));
         }
@@ -1451,7 +1486,6 @@ mod tests {
         let created = super::super::create_goal(&db, path, serde_json::from_value(serde_json::json!({
             "title": "Checklist", "descriptionMd": "界".repeat(401), "subgoalsMd": "- [ ] First\n- [ ] Second",
         })).unwrap()).await.unwrap();
-        policy::set_enabled(&db.conn, &EventEmitter::Noop, true).await.unwrap();
         link_conversation_goal(&db.conn, LinkConversationGoalRequest {
             conversation_id: cid, goal_id: created.id.clone(), set_active: Some(true),
         }, None).await.unwrap();
@@ -1704,9 +1738,17 @@ mod tests {
         assert_eq!(state::Entity::find_by_id(cid).one(&db.conn).await.unwrap().unwrap().last_synced_turn_key.as_deref(), Some("none"));
         assert!(apply_conversation_turn_todo_sync(&db.conn, meta(cid, "missing", HashMap::new()), Some("no block"), &EventEmitter::Noop).await.unwrap().is_none());
         assert!(linked_rows(&db.conn, cid).await.unwrap().is_empty());
-        let (db, cid) = setup().await;
-        let malformed = apply_conversation_turn_todo_sync(&db.conn, meta(cid, "malformed", HashMap::new()), Some("<codeg-todo>{bad json}</codeg-todo>"), &EventEmitter::Noop).await.unwrap().unwrap();
-        assert_eq!(malformed.source, "fallback");
+        for (n, input) in [
+            "<codeg-todo>{bad json}</codeg-todo>",
+            "Example\n~~~json\n<codeg-todo>{\"relation\":\"create_goal\",\"ops\":[{\"op\":\"create_goal\",\"title\":\"Example\"}]}</codeg-todo>\n~~~",
+            "<codeg-todo>{\"relation\":\"none\",\"ops\":[]}</codeg-todo>\nmore prose",
+            "<codeg-todo>",
+        ].iter().enumerate() {
+            let (db, cid) = setup().await;
+            let change = apply_conversation_turn_todo_sync(&db.conn, meta(cid, "malformed", HashMap::new()), Some(input), &EventEmitter::Noop).await.unwrap();
+            assert!(change.is_none(), "invalid candidate {n}");
+            assert!(linked_rows(&db.conn, cid).await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1725,17 +1767,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_first_turn_ops_create_fallback_goal() {
+    async fn invalid_first_turn_ops_do_not_create_fallback_goal() {
         let (db, cid) = setup().await;
         let result = apply_conversation_turn_todo_sync(
             &db.conn,
             meta(cid, "invalid", HashMap::new()),
             Some(r#"<codeg-todo>{"relation":"create_goal","ops":[{"op":"create_goal"}]}</codeg-todo>"#),
             &EventEmitter::Noop,
-        ).await.unwrap().unwrap();
-        assert_eq!(result.source, "fallback");
-        assert_eq!(result.relation, "fallback_create");
-        assert_eq!(linked_rows(&db.conn, cid).await.unwrap().len(), 1);
+        ).await.unwrap();
+        assert!(result.is_none());
+        assert!(linked_rows(&db.conn, cid).await.unwrap().is_empty());
     }
 
     #[tokio::test]

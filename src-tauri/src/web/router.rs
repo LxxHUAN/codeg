@@ -2315,8 +2315,6 @@ pub fn build_router_with_srn(
         .route("/todo_review_turn_events", post(handlers::todo::todo_review_turn_events))
         .route("/todo_get_goal_tombstone", post(handlers::todo::todo_get_goal_tombstone))
         .route("/todo_get_conversation_context", post(handlers::todo::todo_get_conversation_context))
-        .route("/todo_get_policy_v2", post(handlers::todo::todo_get_policy_v2))
-        .route("/todo_set_policy_v2", post(handlers::todo::todo_set_policy_v2))
         .route("/todo_get_room_policy", post(handlers::todo::todo_get_room_policy))
         .route("/todo_set_room_policy", post(handlers::todo::todo_set_room_policy))
         .route("/todo_list_suggestions", post(handlers::todo::todo_list_suggestions))

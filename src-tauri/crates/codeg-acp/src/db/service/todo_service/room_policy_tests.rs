@@ -18,9 +18,6 @@ async fn todo_policy_group_default_requires_real_project_and_explicit_opt_in() {
     let group = test_prompt_room(&data, Some(folder), Some(&project));
     let folderless = test_prompt_room(&data, None, None);
     authority::ensure(&db.conn, &data).await.unwrap();
-    set_enabled(&db.conn, &EventEmitter::Noop, true)
-        .await
-        .unwrap();
     let room = authority::room(&db.conn, &group.id).await.unwrap();
     let lead = authority::open_member(&db.conn, &data, &room, &room.lead)
         .await
@@ -73,9 +70,6 @@ async fn todo_suggestion_keeps_its_admitted_effect_and_adopts_once_public() {
     let folder = seed_folder(&db, project.to_str().unwrap()).await;
     let room = test_prompt_room(&data, Some(folder), Some(&project));
     authority::ensure(&db.conn, &data).await.unwrap();
-    set_enabled(&db.conn, &EventEmitter::Noop, true)
-        .await
-        .unwrap();
     let room = authority::room(&db.conn, &room.id).await.unwrap();
     let binding = authority::open_member(&db.conn, &data, &room, &room.members[0])
         .await
@@ -129,7 +123,8 @@ async fn todo_suggestion_keeps_its_admitted_effect_and_adopts_once_public() {
             .unwrap()
             .unwrap();
     let proposed = r#"<codeg-todo>{"relation":"continue","summary":"Rename","ops":[{"op":"update_goal","title":"Improved"}]}</codeg-todo>"#;
-    set_enabled(&db.conn, &EventEmitter::Noop, false)
+    // Old clients can have left a false release preference in this database.
+    crate::db::service::app_metadata_service::upsert_value(&db.conn, "todo_policy_v2", "false")
         .await
         .unwrap();
     assert!(
@@ -163,9 +158,6 @@ async fn todo_suggestion_keeps_its_admitted_effect_and_adopts_once_public() {
         .await
         .unwrap();
     assert_eq!(suggestions.len(), 1);
-    set_enabled(&db.conn, &EventEmitter::Noop, true)
-        .await
-        .unwrap();
     let id = &suggestions[0].id;
     assert_eq!(
         resolve_suggestion(&db.conn, &EventEmitter::Noop, id, true, None)

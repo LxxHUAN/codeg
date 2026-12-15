@@ -13,11 +13,15 @@ vi.mock("next-intl", () => {
 const getContext = vi.fn<() => Promise<TodoConversationContext>>()
 const updateState = vi.fn<() => Promise<TodoConversationContext>>()
 const undoTurn = vi.fn<() => Promise<TodoConversationContext>>()
+const linkGoal = vi.fn()
+const unlinkGoal = vi.fn()
 
 vi.mock("@/lib/api", () => ({
   todoGetConversationContext: () => getContext(),
   todoUpdateConversationState: () => updateState(),
   todoUndoConversationTurnEvent: () => undoTurn(),
+  todoLinkConversationGoal: (request: unknown) => linkGoal(request),
+  todoUnlinkConversationGoal: (request: unknown) => unlinkGoal(request),
 }))
 vi.mock("@/lib/platform", () => ({
   subscribe: async () => () => {},
@@ -70,6 +74,58 @@ describe("useConversationTodo", () => {
     expect(result.current.eligible).toBe(false)
     expect(result.current.context?.linkedGoals[0].title).toBe("Reference")
     expect(getContext).toHaveBeenCalledTimes(1)
+  })
+
+  it("only binds an assistant on explicit selection, without enabling tracking", async () => {
+    const idle: TodoConversationContext = {
+      ...context("History"),
+      eligible: false,
+      trackingEnabled: false,
+      activeGoalId: null,
+      policy: {
+        enabled: true,
+        mode: "off",
+        origin: "default",
+        ownerFolderId: null,
+        ownerSource: "unassigned_bucket",
+        effect: "off",
+        canTrack: false,
+        canAddMessage: true,
+      },
+    }
+    getContext.mockReset().mockResolvedValue(idle)
+    linkGoal.mockResolvedValueOnce({
+      ...idle,
+      activeGoalId: "goal",
+      policy: {
+        ...idle.policy,
+        effect: "reference",
+        origin: "assistant_selection",
+      },
+    })
+    unlinkGoal.mockResolvedValueOnce(idle)
+    const { result } = renderHook(() =>
+      useConversationTodo({ conversationId: 1, enabled: false })
+    )
+    await waitFor(() => expect(result.current.canAddMessage).toBe(true))
+    expect(linkGoal).not.toHaveBeenCalled()
+    act(() => result.current.linkGoal("goal"))
+    await waitFor(() =>
+      expect(result.current.context?.activeGoalId).toBe("goal")
+    )
+    expect(linkGoal).toHaveBeenCalledExactlyOnceWith({
+      conversationId: 1,
+      goalId: "goal",
+      setActive: true,
+    })
+    expect(result.current.trackingEnabled).toBe(false)
+    act(() => result.current.unlinkGoal("goal"))
+    await waitFor(() => expect(result.current.context?.activeGoalId).toBeNull())
+    expect(unlinkGoal).toHaveBeenCalledExactlyOnceWith({
+      conversationId: 1,
+      goalId: "goal",
+    })
+    expect(result.current.trackingEnabled).toBe(false)
   })
 
   it("keeps the live context and shows the localized undo conflict", async () => {

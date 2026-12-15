@@ -28,7 +28,6 @@ import type {
   TodoGoalTombstoneResult,
   TodoConversationContext,
   TodoConversationPolicy,
-  TodoPolicyRelease,
   TodoSuggestion,
   TodoSuggestionQuery,
   SetTodoRoomPolicyRequest,
@@ -67,10 +66,6 @@ export const todoGetConversationContext = (
   conversationId: number
 ): Promise<TodoConversationContext> =>
   getTransport().call("todo_get_conversation_context", { conversationId })
-export const todoGetPolicyV2 = (): Promise<TodoPolicyRelease> =>
-  getTransport().call("todo_get_policy_v2", {})
-export const todoSetPolicyV2 = (enabled: boolean): Promise<TodoPolicyRelease> =>
-  getTransport().call("todo_set_policy_v2", { enabled })
 export const todoGetRoomPolicy = (
   roomId: string
 ): Promise<TodoConversationPolicy> =>

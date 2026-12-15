@@ -75,7 +75,6 @@ export function TodoGoalDetail({
   onSelect,
   onRefresh,
   eventsVersion,
-  policyEnabled = false,
 }: {
   goal: TodoGoalDetail
   goals: TodoGoalDetail[]
@@ -85,7 +84,6 @@ export function TodoGoalDetail({
   onSelect: (id: string) => void
   onRefresh: () => Promise<void>
   eventsVersion: number
-  policyEnabled?: boolean
   folders: Pick<FolderDetail, "id" | "name">[]
   onChanged: (goal: TodoGoalDetail) => void
   onDeleted: (id: string) => void
@@ -321,7 +319,6 @@ export function TodoGoalDetail({
               goalId={goal.id}
               md={goal.subgoalsMd}
               identities={goal.subgoals}
-              dispatchRequiresIdentity={policyEnabled}
               onSave={(subgoalsMd, subgoalIdentities) =>
                 update({
                   subgoalsMd,
@@ -342,8 +339,8 @@ export function TodoGoalDetail({
               attachments={goal.attachments}
               onChanged={() => void refresh()}
             />
-            {policyEnabled && <TodoSuggestionList goalId={goal.id} />}
-            {policyEnabled && <TodoDispatchHistory goalId={goal.id} />}
+            <TodoSuggestionList goalId={goal.id} />
+            <TodoDispatchHistory goalId={goal.id} />
             <section>
               <h3 className="border-b pb-2 text-sm font-semibold">
                 {t("activity")}
@@ -551,31 +548,27 @@ export function TodoGoalDetail({
                 >
                   {t("syncNow")}
                 </Button>
-                {policyEnabled && (
-                  <>
-                    <input
-                      ref={markdownFile}
-                      type="file"
-                      hidden
-                      accept=".md,.markdown,text/markdown"
-                      onChange={(event) => {
-                        const file = event.currentTarget.files?.[0]
-                        event.currentTarget.value = ""
-                        if (file) void reimportMarkdown(file)
-                      }}
-                    />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={
-                        importing || !Number.isSafeInteger(goal.writeVersion)
-                      }
-                      onClick={() => markdownFile.current?.click()}
-                    >
-                      {t("reimportMarkdown")}
-                    </Button>
-                  </>
-                )}
+                <input
+                  ref={markdownFile}
+                  type="file"
+                  hidden
+                  accept=".md,.markdown,text/markdown"
+                  onChange={(event) => {
+                    const file = event.currentTarget.files?.[0]
+                    event.currentTarget.value = ""
+                    if (file) void reimportMarkdown(file)
+                  }}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={
+                    importing || !Number.isSafeInteger(goal.writeVersion)
+                  }
+                  onClick={() => markdownFile.current?.click()}
+                >
+                  {t("reimportMarkdown")}
+                </Button>
               </div>
               {goal.mdLastSyncedAt && (
                 <p className="text-xs text-muted-foreground">
@@ -620,7 +613,6 @@ export function TodoGoalDetail({
           goal={goal}
           subgoalIndex={dispatchIndex}
           subgoalId={dispatchSubgoalId}
-          policyEnabled={policyEnabled}
           open={dispatch}
           onOpenChange={setDispatch}
           onGoalChanged={(updated) => {

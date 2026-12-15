@@ -78,7 +78,6 @@
   "Todo": {
     "addMessage": "加入 TODO",
     "messageAdded": "已加入 TODO",
-    "policyRelease": "啟用新版 TODO 追蹤",
     "suggestions": "TODO 建議",
     "suggestionPending": "建議 · 未採納",
     "suggestionAdopted": "建議 · 已採納",
@@ -188,6 +187,7 @@
     "sessionShowFewerEvents": "收起記錄",
     "sessionSwitchGoal": "切換至 {title}",
     "sessionUnlinkGoal": "取消關聯",
+    "linkToAssistant": "關聯到助理",
     "sessionLinkGoal": "關聯現有目標",
     "sessionChooseGoal": "選擇目標",
     "sessionEditGoal": "在 TODO 面板編輯",

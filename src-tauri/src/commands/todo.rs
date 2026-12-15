@@ -66,18 +66,6 @@ pub async fn todo_get_conversation_context(db: tauri::State<'_, AppDatabase>, co
 
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
-pub async fn todo_get_policy_v2(db: tauri::State<'_, AppDatabase>) -> Result<TodoPolicyV2Settings, AppCommandError> {
-    Ok(TodoPolicyV2Settings { enabled: service::policy::enabled(&db.conn).await? })
-}
-
-#[cfg(feature = "tauri-runtime")]
-#[tauri::command]
-pub async fn todo_set_policy_v2(db: tauri::State<'_, AppDatabase>, app: tauri::AppHandle, enabled: bool) -> Result<TodoPolicyV2Settings, AppCommandError> {
-    Ok(service::policy::set_enabled(&db.conn, &EventEmitter::from_app(&app), enabled).await?)
-}
-
-#[cfg(feature = "tauri-runtime")]
-#[tauri::command]
 pub async fn todo_get_room_policy(db: tauri::State<'_, AppDatabase>, room_id: String) -> Result<TodoConversationPolicy, AppCommandError> {
     Ok(service::policy::get_room_policy(&db.conn, &room_id).await?)
 }

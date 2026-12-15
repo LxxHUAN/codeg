@@ -25,7 +25,6 @@ import {
   todoUpdateGoal,
   todoUndoConversationTurnEvent,
   todoRebindConversationTurnEvent,
-  todoGetPolicyV2,
   todoAssignGoals,
   todoReviewTurnEvents,
   todoGetGoalTombstone,
@@ -51,7 +50,6 @@ vi.mock("@/lib/api", () => ({
   todoUpdateGoal: vi.fn(),
   todoUndoConversationTurnEvent: vi.fn(),
   todoRebindConversationTurnEvent: vi.fn(),
-  todoGetPolicyV2: vi.fn(),
   todoListDispatches: vi.fn(async () => []),
   todoListSuggestions: vi.fn(async () => []),
   todoAssignGoals: vi.fn(),
@@ -126,7 +124,6 @@ beforeEach(() => {
   sessionStorage.clear()
   vi.mocked(todoListGoals).mockResolvedValue([first, second])
   vi.mocked(todoListTurnEvents).mockResolvedValue([])
-  vi.mocked(todoGetPolicyV2).mockResolvedValue({ enabled: false })
   vi.mocked(todoReviewTurnEvents).mockResolvedValue({
     updated: [],
     skipped: [],
@@ -142,6 +139,12 @@ function mount() {
   )
 }
 
+it("always exposes project assignment without a version selector", async () => {
+  mount()
+  expect(await screen.findByRole("button", { name: /^待归属/ })).toBeVisible()
+  expect(screen.queryByText("启用新版 TODO 追踪")).toBeNull()
+})
+
 it("reminds about older unassigned goals and assigns the selected batch to a regular project", async () => {
   const old = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString()
   const before = [
@@ -153,7 +156,6 @@ it("reminds about older unassigned goals and assigns the selected batch to a reg
     { id: 8, name: "Chat scratch", kind: "chat" }
   )
   vi.mocked(todoListGoals).mockResolvedValue(before)
-  vi.mocked(todoGetPolicyV2).mockResolvedValue({ enabled: true })
   vi.mocked(todoAssignGoals).mockResolvedValue(
     before.map((goal) => ({ ...goal, folderId: 7, folderName: "Engineering" }))
   )
@@ -539,7 +541,6 @@ it("filters by project, goal, risk, source and review state and submits visible 
 
 it("opens the exact source turn and dispatches edits through the versioned dialog", async () => {
   const source = { ...turn, sourceTurnKey: "exact-turn", roomId: "room-1" }
-  vi.mocked(todoGetPolicyV2).mockResolvedValue({ enabled: true })
   vi.mocked(todoListTurnEvents).mockImplementation(async (q) =>
     q?.goalId
       ? []
@@ -578,7 +579,6 @@ it("opens the exact source turn and dispatches edits through the versioned dialo
     expect.objectContaining({
       goal: first,
       open: true,
-      policyEnabled: true,
       subgoalIndex: null,
     })
   )

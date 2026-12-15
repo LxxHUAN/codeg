@@ -335,9 +335,6 @@ async fn authorize_turn_event(state: &AppState, id: &str) -> Result<(), AppComma
 }
 
 #[derive(Deserialize)]
-pub struct TodoEnabledParams { enabled: bool }
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoRoomParams { room_id: String }
 
@@ -347,19 +344,6 @@ pub struct TodoSuggestionsParams { room_id: Option<String>, goal_id: Option<Stri
 
 #[derive(Deserialize)]
 pub struct ResolveTodoSuggestionParams { id: String, adopt: bool }
-
-pub async fn todo_get_policy_v2(
-    Extension(state): Extension<Arc<AppState>>,
-) -> Result<Json<TodoPolicyV2Settings>, AppCommandError> {
-    Ok(Json(TodoPolicyV2Settings { enabled: service::policy::enabled(&state.db.conn).await? }))
-}
-
-pub async fn todo_set_policy_v2(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<TodoEnabledParams>,
-) -> Result<Json<TodoPolicyV2Settings>, AppCommandError> {
-    Ok(Json(service::policy::set_enabled(&state.db.conn, &state.emitter, params.enabled).await?))
-}
 
 pub async fn todo_get_room_policy(
     Extension(state): Extension<Arc<AppState>>,

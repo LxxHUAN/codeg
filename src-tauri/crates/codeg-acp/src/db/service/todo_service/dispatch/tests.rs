@@ -5,9 +5,6 @@ use std::path::Path;
 
 async fn fixture(db: &AppDatabase, dir: &Path) -> TodoDispatchRequest {
     let folder_id = seed_folder(db, dir.to_str().unwrap()).await;
-    crate::db::service::app_metadata_service::upsert_value(&db.conn, "todo_policy_v2", "true")
-        .await
-        .unwrap();
     let goal = super::super::create_goal(
         db,
         dir,

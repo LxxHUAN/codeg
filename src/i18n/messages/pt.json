@@ -78,7 +78,6 @@
   "Todo": {
     "addMessage": "Adicionar ao TODO",
     "messageAdded": "Adicionado ao TODO",
-    "policyRelease": "Usar o novo acompanhamento de TODO",
     "suggestions": "Sugestões de TODO",
     "suggestionPending": "Sugestão · Não adotada",
     "suggestionAdopted": "Sugestão · Adotada",
@@ -188,6 +187,7 @@
     "sessionShowFewerEvents": "Mostrar menos",
     "sessionSwitchGoal": "Mudar para {title}",
     "sessionUnlinkGoal": "Desvincular objetivo",
+    "linkToAssistant": "Vincular ao assistente",
     "sessionLinkGoal": "Vincular objetivo existente",
     "sessionChooseGoal": "Escolher um objetivo",
     "sessionEditGoal": "Editar no painel TODO",

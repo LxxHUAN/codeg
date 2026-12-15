@@ -450,11 +450,6 @@ impl Default for TodoConversationPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct TodoPolicyV2Settings {
-    pub enabled: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetTodoRoomPolicyRequest {

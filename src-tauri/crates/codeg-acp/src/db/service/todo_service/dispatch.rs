@@ -616,16 +616,6 @@ fn prompt_snapshot(
     Ok((strip_internal_todo_comments(&prompt), task_title))
 }
 
-async fn require_enabled(db: &impl ConnectionTrait) -> Result<(), AppCommandError> {
-    if !policy::enabled(db).await? {
-        return Err(AppCommandError::new(
-            AppErrorCode::PermissionDenied,
-            "TODO policy v2 is disabled",
-        ));
-    }
-    Ok(())
-}
-
 async fn reserve(
     db: &DatabaseConnection,
     req: &TodoDispatchRequest,
@@ -661,7 +651,6 @@ async fn reserve(
         });
     }
 
-    require_enabled(&tx).await?;
     let expected = version(&req.expected_write_version)?;
     validate_target(req)?;
     let mut row = require_goal(&tx, &req.goal_id).await?;
@@ -1137,7 +1126,6 @@ pub async fn reopen_goal(
     web_data_dir: Option<&Path>,
 ) -> Result<TodoGoalDetail, AppCommandError> {
     let tx = writer(&db.conn).await?;
-    require_enabled(&tx).await?;
     let mut row = require_goal(&tx, &req.goal_id).await?;
     require_version(
         &row.id,

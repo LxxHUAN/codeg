@@ -5809,10 +5809,6 @@ export interface TodoConversationPolicy {
   activeGoalId?: string | null
 }
 
-export interface TodoPolicyRelease {
-  enabled: boolean
-}
-
 export const TODO_POLICY_CHANGED_EVENT = "todo://policy-changed"
 
 export interface TodoSuggestion {

@@ -91,7 +91,6 @@ function showDialog(goal: TodoGoalDetail, selected = false) {
         goal={goal}
         subgoalId={selected ? "platforms" : null}
         subgoalIndex={selected ? 2 : null}
-        policyEnabled
         open
         onOpenChange={onClose}
         onGoalChanged={onGoalChanged}
@@ -129,6 +128,20 @@ it("keeps the frozen checklist parsed while the continuation text changes", () =
   } finally {
     parse.mockRestore()
   }
+})
+
+it("does not dispatch the whole goal when subgoal identity is missing", () => {
+  showDialog({ ...original, id: "missing-subgoal", subgoals: [] }, true)
+  fireEvent.change(
+    screen.getByRole("textbox", { name: messages.Todo.changeDescription }),
+    {
+      target: { value: "Review this item" },
+    }
+  )
+  expect(
+    screen.getByRole("button", { name: messages.Todo.reopenAndDispatch })
+  ).toBeDisabled()
+  expect(todoDispatch).not.toHaveBeenCalled()
 })
 
 it("retries the frozen original-conversation request with its stable subgoal ID and decimal version", async () => {

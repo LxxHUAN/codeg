@@ -191,11 +191,45 @@ pub struct GoalPatch {
     #[serde(default, alias = "children")] pub subgoals: Vec<NewSubgoal>,
     #[serde(default)] pub checked: Option<bool>,
 }
-pub fn extract_codeg_todo_block(text: &str) -> Option<AgentTodoPatch> {
+/// Distinguish missing control data from malformed, quoted or incomplete data.
+/// Only the former may trigger ordinary first-turn goal creation.
+pub(crate) fn has_todo_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let start = lower.rfind("<codeg-todo>")? + "<codeg-todo>".len();
-    let end = lower[start..].find("</codeg-todo>")? + start;
-    let mut raw = text[start..end].trim();
+    lower.contains("<codeg-to") || lower.contains("</codeg-to")
+}
+
+fn inside_markdown_fence(prefix: &str) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    for line in prefix.lines() {
+        let line = line.trim_start();
+        let Some(marker @ (b'~' | b'`')) = line.bytes().next() else { continue };
+        let n = line.bytes().take_while(|&b| b == marker).count();
+        match fence {
+            None if n >= 3 => fence = Some((marker, n)),
+            Some((kind, width)) if kind == marker && n >= width && line[n..].trim().is_empty() => fence = None,
+            _ => {}
+        }
+    }
+    fence.is_some()
+}
+
+pub fn extract_codeg_todo_block(text: &str) -> Option<AgentTodoPatch> {
+    const OPEN: &str = "<codeg-todo>";
+    const CLOSE: &str = "</codeg-todo>";
+    let text = text.trim_end();
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find(OPEN)?;
+    let (before, _) = text.split_at(start);
+    // No inline literals, quotes, examples or multiple competing instructions.
+    if (!before.is_empty() && !before.ends_with('\n'))
+        || inside_markdown_fence(before)
+        || lower.matches("<codeg-todo").count() != 1
+        || lower.matches("</codeg-todo").count() != 1
+        || !lower.ends_with(CLOSE)
+    {
+        return None;
+    }
+    let mut raw = text[start + OPEN.len()..text.len() - CLOSE.len()].trim();
     if let Some(fenced) = raw.strip_prefix("```") {
         let (header, body) = fenced.split_once('\n')?;
         if !header.trim().is_empty() && !header.trim().eq_ignore_ascii_case("json") { return None; }
@@ -255,7 +289,6 @@ pub struct FrozenSubgoalRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrozenTodoTurnPolicy {
-    pub v2: bool,
     pub effect: crate::models::todo::TodoPolicyEffect,
     pub owner_folder_id: Option<i32>,
     pub room_dispatch: bool,
@@ -286,65 +319,25 @@ pub struct PendingTodoTurnMeta {
 
 pub use codeg_history::todo_sync::*;
 
-pub fn build_todo_prompt_suffix(active: Option<&TodoGoalSummary>, linked: &[TodoGoalSummary], recent: &[TodoGoalSummary]) -> (String, TodoTurnPromptMeta) {
-    let mut meta = TodoTurnPromptMeta::default();
-    let mut lines = vec![PRIVATE_SYNC_HEADER.to_owned()];
-    let mut count = 0;
-    if let Some(goal) = active {
-        count += 1; meta.goal_ref_map.insert("G1".into(), goal.id.clone());
-        lines.push(strip_internal_todo_comments(&format!("[G1] {} ({}) locked={}", goal.title, goal.status, goal.locked_fields.join(","))));
-        let tasks = prompt_tasks(&goal.subgoals_md);
-        let overflow = tasks.len() > 30;
-        for (n,task) in tasks.into_iter().filter(|task| !overflow || !task.checked || task.level == 0).take(30).enumerate() {
-            let reference = format!("S{}", n+1);
-            meta.legacy_subgoal_ref_map.insert(reference.clone(), (goal.id.clone(), task.block_index));
-            meta.subgoal_title_map.insert(reference.clone(), (goal.id.clone(), task.original_title));
-            lines.push(format!("[{}] {}{} {}", reference, "  ".repeat(task.level), if task.checked { "[x]" } else { "[ ]" }, task.title));
-        }
-    }
-    let mut seen: HashSet<String> = meta.goal_ref_map.values().cloned().collect();
-    let mut extra_goals = Vec::new();
-    for goal in linked {
-        if extra_goals.len() >= 5 { break; }
-        if seen.insert(goal.id.clone()) { extra_goals.push(goal); }
-    }
-    let mut recent_added = 0;
-    for goal in recent {
-        if recent_added >= 5 { break; }
-        if seen.insert(goal.id.clone()) {
-            extra_goals.push(goal);
-            recent_added += 1;
-        }
-    }
-    for goal in extra_goals {
-        count += 1; let reference = format!("G{count}");
-        meta.goal_ref_map.insert(reference.clone(), goal.id.clone());
-        lines.push(format!("[{reference}] {}", strip_internal_todo_comments(&goal.title)));
-    }
-    lines.push(PRIVATE_SYNC_FOOTER.into());
-    (lines.join("\n"), meta)
-}
-
 struct PromptTask {
     ordinal: usize,
-    block_index: usize,
     level: usize,
     checked: bool,
     title: String,
-    original_title: String,
     description: String,
 }
 
 fn prompt_tasks(markdown: &str) -> Vec<PromptTask> {
-    let original = parse_subgoal_lines(markdown).into_iter().enumerate().filter_map(|(index, (line, block))| {
-        if let SubgoalBlock::Task { text, .. } = block { Some((line, (index, text))) }
-        else { None }
-    }).enumerate().map(|(ordinal, (line, (index, title)))| (line, (ordinal, index, title)))
-        .collect::<HashMap<_, _>>();
+    let original: HashMap<_, _> = parse_subgoal_lines(markdown)
+        .into_iter()
+        .filter_map(|(line, block)| matches!(block, SubgoalBlock::Task { .. }).then_some(line))
+        .enumerate()
+        .map(|(ordinal, line)| (line, ordinal))
+        .collect();
     parse_subgoal_lines(&strip_internal_todo_comments(markdown)).into_iter().filter_map(|(line, block)| {
-        let (ordinal, block_index, original_title) = original.get(&line)?;
+        let ordinal = *original.get(&line)?;
         let SubgoalBlock::Task { level, text: title, checked, description } = block else { return None; };
-        Some(PromptTask { ordinal: *ordinal, block_index: *block_index, level, checked, title, original_title: original_title.clone(), description })
+        Some(PromptTask { ordinal, level, checked, title, description })
     }).collect()
 }
 
@@ -409,6 +402,7 @@ impl BudgetedFrame {
 
 pub fn build_budgeted_todo_prompt_suffix(active: Option<&TodoGoalSummary>, linked: &[TodoGoalSummary], recent: &[TodoGoalSummary], ids: &[TodoSubgoalIdentity]) -> (String, TodoTurnPromptMeta) {
     let mut frame = BudgetedFrame::new(PRIVATE_SYNC_HEADER, PRIVATE_SYNC_FOOTER);
+    frame.line("", "Start the single TODO block on a new line, outside Markdown fences.", 96);
     let mut meta = TodoTurnPromptMeta::default();
     let mut subgoal_ref_map = BTreeMap::new();
     if let Some(goal) = active {
@@ -490,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_json_fences_last_block_and_aliases() {
+    fn extracts_one_terminal_block_and_supports_json_fences_and_aliases() {
         let plain = r#"<codeg-todo>{"relation":"continue","summary":"first","ops":[]}</codeg-todo>"#;
         assert_eq!(extract_codeg_todo_block(plain).unwrap().summary, "first");
         let fenced = r#"<codeg-todo>
@@ -498,7 +492,17 @@ mod tests {
 {"relation":"split","reason":"last","goal_ref":"G1","ops":[{"op":"add_subgoals","description":"detail","children":[{"title":"child"}]}]}
 ```
 </codeg-todo>"#;
-        let patch = extract_codeg_todo_block(&format!("{plain}\n{fenced}")).unwrap();
+        for input in [
+            format!("{plain}\n{fenced}"),
+            format!("Example: {plain}"),
+            format!("~~~\n{plain}"),
+            format!("    {plain}"),
+            format!("> {plain}"),
+            format!("{plain}\ntrailing text"),
+        ] {
+            assert!(extract_codeg_todo_block(&input).is_none(), "{input}");
+        }
+        let patch = extract_codeg_todo_block(&format!("Answer\n\n{fenced}\n")).unwrap();
         assert_eq!(patch.summary, "last");
         assert_eq!(patch.goal_ref.as_deref(), Some("G1"));
         assert_eq!(patch.ops[0].description_md.as_deref(), Some("detail"));
@@ -589,7 +593,8 @@ mod tests {
         let linked = goal("linked", "Linked");
         let recent = goal("recent", "Recent");
         let candidates = [linked, recent];
-        let (prompt, meta) = build_todo_prompt_suffix(Some(&active), &candidates[..1], &candidates);
+        let ids = [TodoSubgoalIdentity { id: "plan".into(), ordinal: 0 }, TodoSubgoalIdentity { id: "draft".into(), ordinal: 1 }];
+        let (prompt, meta) = build_budgeted_todo_prompt_suffix(Some(&active), &candidates[..1], &candidates, &ids);
         assert!(prompt.contains("[G1] Main (active) locked=title,description_md"));
         assert!(prompt.contains("[S1] [ ] Plan"));
         assert!(prompt.contains("[S2]   [x] Draft"));
@@ -598,7 +603,7 @@ mod tests {
         assert_eq!(meta.goal_ref_map["G1"], "active");
         assert_eq!(meta.goal_ref_map["G2"], "linked");
         assert_eq!(meta.goal_ref_map["G3"], "recent");
-        assert_eq!(meta.legacy_subgoal_ref_map["S2"], ("active".into(), 1));
+        assert_eq!(meta.subgoal_ref_map.as_ref().unwrap()["S2"].subgoal_id, "draft");
     }
 
     #[test]
@@ -643,10 +648,7 @@ mod tests {
 
     #[test]
     fn legacy_private_suffix_is_exact_and_leaves_the_assistant_sync_loop_intact() {
-        let mut active = goal("active", "Main");
-        active.subgoals_md = "- [ ] Plan\n  - [x] Draft".into();
-        let (suffix, meta) = build_todo_prompt_suffix(Some(&active), &[], &[]);
-        assert_eq!(meta.legacy_subgoal_ref_map["S2"], ("active".into(), 1));
+        let suffix = format!("{PRIVATE_SYNC_HEADER}\n[G1] Main (active) locked=\n[S1] [ ] Plan\n[S2]   [x] Draft\n{PRIVATE_SYNC_FOOTER}");
         for body in [suffix.clone(), suffix.replace('\n', "\r\n")] {
             assert_eq!(
                 before_legacy_private_sync(&format!("Review task\n\n{body}")),

@@ -78,7 +78,6 @@
   "Todo": {
     "addMessage": "Zu TODO hinzufügen",
     "messageAdded": "Zu TODO hinzugefügt",
-    "policyRelease": "Neue TODO-Verfolgung verwenden",
     "suggestions": "TODO-Vorschläge",
     "suggestionPending": "Vorschlag · Nicht übernommen",
     "suggestionAdopted": "Vorschlag · Übernommen",
@@ -188,6 +187,7 @@
     "sessionShowFewerEvents": "Weniger anzeigen",
     "sessionSwitchGoal": "Zu {title} wechseln",
     "sessionUnlinkGoal": "Verknüpfung aufheben",
+    "linkToAssistant": "Mit Assistent verknüpfen",
     "sessionLinkGoal": "Vorhandenes Ziel verknüpfen",
     "sessionChooseGoal": "Ziel auswählen",
     "sessionEditGoal": "Im TODO-Panel bearbeiten",

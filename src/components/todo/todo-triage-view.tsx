@@ -453,13 +453,11 @@ export function TodoTriageView({
   hasMoreEvents,
   loadingEvents,
   onLoadMore,
-  policyEnabled = false,
   ...actions
 }: EventActions & {
   hasMoreEvents: boolean
   loadingEvents: boolean
   onLoadMore: () => void
-  policyEnabled?: boolean
   events: TurnEvent[]
   onReviewEvents: (
     items: ReviewItems
@@ -643,7 +641,7 @@ export function TodoTriageView({
             event.createdAt
           )
         }
-        onRedispatch={policyEnabled ? setDispatchId : undefined}
+        onRedispatch={setDispatchId}
         onSnapshot={setSnapshotId}
         selection={
           reviewable && signature
@@ -671,7 +669,7 @@ export function TodoTriageView({
   }
   return (
     <div ref={list} className="min-h-0 min-w-0 flex-1 overflow-auto">
-      {policyEnabled && <TodoSuggestionList className="p-3" />}
+      <TodoSuggestionList className="p-3" />
       <div className="space-y-2 border-b bg-muted/30 p-3 text-xs">
         <div className="flex flex-wrap gap-2">
           {(Object.keys(labels) as (keyof typeof labels)[]).map((filter) => (
@@ -796,11 +794,10 @@ export function TodoTriageView({
           onClose={() => setSnapshotId(null)}
         />
       )}
-      {policyEnabled && dispatchGoal && (
+      {dispatchGoal && (
         <TodoDispatchDialog
           goal={dispatchGoal}
           subgoalIndex={null}
-          policyEnabled
           open
           onOpenChange={(open) => {
             if (!open) setDispatchId(null)

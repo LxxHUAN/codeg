@@ -68,7 +68,6 @@ import { rowsKeptNearEnd } from "@/components/message/virtualized-message-thread
 import { ScrollToLatestButton } from "@/components/ai-elements/message-thread"
 import { TodoGoalReference } from "@/components/todo/todo-goal-reference"
 import { useConversationTodo } from "@/components/todo/use-conversation-todo"
-import { useTodoPolicyRelease } from "@/components/todo/use-todo-policy-release"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
@@ -864,12 +863,8 @@ export function MessageList({
     conversationId: todoConversationId,
     enabled: false,
   })
-  const { release } = useTodoPolicyRelease()
   const canAddTodo =
-    !scope.readOnly &&
-    (todoConversationId != null
-      ? todo.canAddMessage
-      : release?.enabled === true)
+    !scope.readOnly && (todoConversationId == null || todo.canAddMessage)
   const todoMessageScope = useMemo(
     () => (canAddTodo ? { assistantId: botId } : null),
     [botId, canAddTodo]
@@ -1755,7 +1750,13 @@ export function MessageList({
 
   return (
     <>
-      <TodoGoalReference context={todo.context} />
+      <TodoGoalReference
+        key={botId}
+        context={todo.context}
+        mutating={todo.mutating}
+        onLinkGoal={scope.readOnly ? undefined : todo.linkGoal}
+        onUnlinkGoal={scope.readOnly ? undefined : todo.unlinkGoal}
+      />
       <LiveRunsWatch rows={rows} held={liveRuns.key} onChange={setLiveRuns} />
       <div ref={frameRef} className="relative flex min-h-0 flex-1 flex-col">
         <Pill

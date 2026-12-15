@@ -78,7 +78,6 @@
   "Todo": {
     "addMessage": "TODO에 추가",
     "messageAdded": "TODO에 추가됨",
-    "policyRelease": "새 TODO 추적 사용",
     "suggestions": "TODO 제안",
     "suggestionPending": "제안 · 미채택",
     "suggestionAdopted": "제안 · 채택됨",
@@ -188,6 +187,7 @@
     "sessionShowFewerEvents": "간략히 보기",
     "sessionSwitchGoal": "{title}(으)로 전환",
     "sessionUnlinkGoal": "연결 해제",
+    "linkToAssistant": "어시스턴트에 연결",
     "sessionLinkGoal": "기존 목표 연결",
     "sessionChooseGoal": "목표 선택",
     "sessionEditGoal": "TODO 패널에서 편집",

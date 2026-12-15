@@ -1,4 +1,4 @@
-import type { TodoGoalDetail, TodoSubgoalIdentity } from "@/lib/types"
+import type { TodoSubgoalIdentity } from "@/lib/types"
 
 export type SubgoalBlock =
   | {
@@ -174,63 +174,6 @@ export function collectSubgoalSubtree(
   return blocks
     .slice(idx, end)
     .filter((b, i, all) => b.kind !== "blank" || i < all.length - 1)
-}
-
-export interface DispatchPromptOptions {
-  scope: "incomplete" | "all" | "subtree"
-  subgoalIndex?: number
-  attachmentIds?: string[]
-}
-
-export function stripTodoPromptComments(text: string): string {
-  return text.replace(/<!--[\s\S]*?(?:-->|$)/g, (comment) =>
-    (comment.match(/\r?\n/g) ?? []).join("")
-  )
-}
-
-export function collectLegacyDispatchSubtree(markdown: string, index: number) {
-  const clean = stripTodoPromptComments(markdown)
-  const visibleLines: number[] = []
-  const blocks = parseSubgoalsMd(clean, visibleLines)
-  if (clean === markdown) return collectSubgoalSubtree(blocks, index)
-  const originalLines: number[] = []
-  const original = parseSubgoalsMd(markdown, originalLines)
-  if (original[index]?.kind !== "task") return []
-  const selection = visibleLines.indexOf(originalLines[index])
-  return blocks[selection]?.kind === "task"
-    ? collectSubgoalSubtree(blocks, selection)
-    : []
-}
-
-export function buildDispatchPrompt(
-  goal: Pick<
-    TodoGoalDetail,
-    "title" | "descriptionMd" | "subgoalsMd" | "attachments"
-  >,
-  options: DispatchPromptOptions
-): string {
-  const blocks = parseSubgoalsMd(stripTodoPromptComments(goal.subgoalsMd))
-  const selected =
-    options.scope === "subtree" && options.subgoalIndex != null
-      ? collectLegacyDispatchSubtree(goal.subgoalsMd, options.subgoalIndex)
-      : options.scope === "incomplete"
-        ? blocks.filter((b) => b.kind !== "task" || !b.checked)
-        : blocks
-  if (options.scope === "subtree" && selected.length === 0) return ""
-  const attachmentIds =
-    options.attachmentIds ??
-    goal.attachments.filter((a) => a.includeInDispatch).map((a) => a.id)
-  const files = goal.attachments.filter((a) => attachmentIds.includes(a.id))
-  const parts = [`# ${stripTodoPromptComments(goal.title)}`]
-  const description = stripTodoPromptComments(goal.descriptionMd).trim()
-  if (description) parts.push(`## 目标描述\n${description}`)
-  if (selected.length)
-    parts.push(`## 小目标\n${serializeSubgoalsMd(selected).trim()}`)
-  if (files.length)
-    parts.push(
-      `## 关联资料\n${files.map((a) => `- ${a.displayName}: ${a.storageMode === "copy" ? (a.storedPath ?? a.originalPath) : a.originalPath} (${a.storageMode})`).join("\n")}`
-    )
-  return stripTodoPromptComments(parts.join("\n\n"))
 }
 
 export function buildGoalExportFilename(title: string): string {

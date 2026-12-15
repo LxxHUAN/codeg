@@ -204,7 +204,6 @@ export function TodoSubgoalsSection({
   onDirtyChange,
   onDispatch,
   identities,
-  dispatchRequiresIdentity = false,
 }: {
   goalId: string
   md: string
@@ -215,7 +214,6 @@ export function TodoSubgoalsSection({
   onDirtyChange?: (dirty: boolean) => void
   onDispatch: (idx: number, id?: string) => void
   identities?: TodoSubgoalIdentity[]
-  dispatchRequiresIdentity?: boolean
 }) {
   const t = useTranslations("Todo")
   const editor = useTranslations("AcpAgentSettings.multiAgent")
@@ -421,7 +419,7 @@ export function TodoSubgoalsSection({
               save(blocks.filter((_, i) => i < idx || i >= end))
             }}
             onDispatch={
-              !dispatchRequiresIdentity || (canUseIds && idsByBlock.has(idx))
+              canUseIds && idsByBlock.has(idx)
                 ? () => onDispatch(idx, idsByBlock.get(idx))
                 : undefined
             }

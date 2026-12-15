@@ -1113,8 +1113,6 @@ mod fork_todo {
         crate::commands::todo::todo_review_turn_events,
         crate::commands::todo::todo_get_goal_tombstone,
         crate::commands::todo::todo_get_conversation_context,
-        crate::commands::todo::todo_get_policy_v2,
-        crate::commands::todo::todo_set_policy_v2,
         crate::commands::todo::todo_get_room_policy,
         crate::commands::todo::todo_set_room_policy,
         crate::commands::todo::todo_list_suggestions,

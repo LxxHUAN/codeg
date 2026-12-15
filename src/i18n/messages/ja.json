@@ -78,7 +78,6 @@
   "Todo": {
     "addMessage": "TODO に追加",
     "messageAdded": "TODO に追加しました",
-    "policyRelease": "新しい TODO 追跡を有効にする",
     "suggestions": "TODO の提案",
     "suggestionPending": "提案・未採用",
     "suggestionAdopted": "提案・採用済み",
@@ -188,6 +187,7 @@
     "sessionShowFewerEvents": "表示を減らす",
     "sessionSwitchGoal": "{title} に切り替え",
     "sessionUnlinkGoal": "リンクを解除",
+    "linkToAssistant": "アシスタントに関連付ける",
     "sessionLinkGoal": "既存の目標をリンク",
     "sessionChooseGoal": "目標を選択",
     "sessionEditGoal": "TODO パネルで編集",

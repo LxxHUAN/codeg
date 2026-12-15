@@ -78,7 +78,6 @@
   "Todo": {
     "addMessage": "إضافة إلى TODO",
     "messageAdded": "تمت الإضافة إلى TODO",
-    "policyRelease": "استخدام تتبّع TODO الجديد",
     "suggestions": "اقتراحات TODO",
     "suggestionPending": "اقتراح · غير معتمد",
     "suggestionAdopted": "اقتراح · معتمد",
@@ -188,6 +187,7 @@
     "sessionShowFewerEvents": "عرض أقل",
     "sessionSwitchGoal": "التبديل إلى {title}",
     "sessionUnlinkGoal": "إلغاء ربط الهدف",
+    "linkToAssistant": "ربط بالمساعد",
     "sessionLinkGoal": "ربط هدف موجود",
     "sessionChooseGoal": "اختر هدفاً",
     "sessionEditGoal": "فتح لوحة TODO للتعديل",

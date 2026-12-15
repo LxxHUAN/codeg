@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{
     entities::{
         automation, automation_run, conversation, group_chat_message as message,
-        group_chat_room_state as room_state, personal_agent, personal_agent_segment as segment,
+        group_chat_room_state as room_state, personal_agent,
         personal_agent_timeline as timeline, room_member_session as members,
         todo_conversation_state as state, todo_goal as goal, todo_goal_conversation as link,
         work_task,
@@ -28,33 +28,16 @@ use crate::db::{
 use crate::models::group_chat::GroupChatRoom;
 use crate::models::todo::{
     AddTodoMessageRequest, AssignTodoGoalsRequest, SetTodoRoomPolicyRequest,
-    TodoConversationPolicy, TodoGoalDetail, TodoPolicyEffect, TodoPolicyV2Settings,
+    TodoConversationPolicy, TodoGoalDetail, TodoPolicyEffect,
     TodoTrackingPolicy,
 };
 use crate::web::event_bridge::{emit_event, EventEmitter};
 
 use super::{require_goal, save_goal, sync};
 
-const FLAG: &str = "todo_policy_v2";
-
-pub async fn enabled(db: &impl ConnectionTrait) -> Result<bool, DbError> {
-    Ok(app_metadata_service::get_value_conn(db, FLAG)
-        .await?
-        .as_deref()
-        == Some("true"))
-}
-
-#[codeg_macros::boxed_async]
-pub async fn set_enabled(
-    db: &DatabaseConnection,
-    emitter: &EventEmitter,
-    value: bool,
-) -> Result<TodoPolicyV2Settings, DbError> {
-    app_metadata_service::upsert_value(db, FLAG, if value { "true" } else { "false" }).await?;
-    let settings = TodoPolicyV2Settings { enabled: value };
-    emit_event(emitter, "todo://policy-changed", settings);
-    Ok(settings)
-}
+// A conversation can have other goal links for provenance. Only a deliberate
+// selection in the assistant UI grants read-only prompt and header visibility.
+pub(super) const ASSISTANT_SELECTION: &str = "assistant_selection";
 
 pub(super) fn origin(row: Option<&state::Model>) -> &'static str {
     match row.and_then(|row| row.policy_origin.as_deref()) {
@@ -101,15 +84,6 @@ async fn internal_work(db: &impl ConnectionTrait, cid: i32) -> Result<bool, DbEr
             .one(db)
             .await?
             .is_some())
-}
-
-pub(super) async fn legacy_eligible(
-    db: &impl ConnectionTrait,
-    row: &conversation::Model,
-) -> Result<bool, DbError> {
-    Ok(ordinary_conversation(row)
-        && row.source.as_deref() != Some(conversation::SOURCE_PERSONAL_AGENT)
-        && !internal_work(db, row.id).await?)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -281,18 +255,8 @@ pub async fn resolve_conversation(
     cid: i32,
     old: Option<&state::Model>,
 ) -> Result<TodoConversationPolicy, DbError> {
-    let v2 = enabled(db).await?;
-    resolve_conversation_for_release(db, cid, old, v2).await
-}
-
-pub(super) async fn resolve_conversation_for_release(
-    db: &impl ConnectionTrait,
-    cid: i32,
-    old: Option<&state::Model>,
-    v2: bool,
-) -> Result<TodoConversationPolicy, DbError> {
     let mut policy = TodoConversationPolicy {
-        enabled: v2,
+        enabled: true,
         origin: origin(old).into(),
         active_goal_id: old.and_then(|row| row.active_goal_id.clone()),
         ..Default::default()
@@ -304,17 +268,6 @@ pub(super) async fn resolve_conversation_for_release(
     else {
         return Ok(policy);
     };
-    if !v2 {
-        policy.can_track = legacy_eligible(db, &row).await?;
-        let tracking = old.map_or(policy.can_track, |row| row.tracking_enabled);
-        policy.effect = if policy.can_track && tracking {
-            TodoPolicyEffect::Sync
-        } else {
-            TodoPolicyEffect::Off
-        };
-        policy.mode = TodoTrackingPolicy::from_tracking(tracking);
-        return Ok(policy);
-    }
     if let Some(room_id) = row.group_room_id.as_deref() {
         if let (Some((ids, room)), Some(member)) =
             (load_room(db, room_id).await?, room_member(db, cid).await?)
@@ -329,10 +282,10 @@ pub(super) async fn resolve_conversation_for_release(
     let dispatched = origin(old) == "dispatch"
         && old.is_some_and(|row| stored_mode(row) == TodoTrackingPolicy::Track);
     let personal = row.kind == conversation::ConversationKind::Personal;
-    if personal && !dispatched {
+    // An assistant-created worker is not a regular auto-tracked conversation.
+    // Explicitly dispatched work keeps its own policy; it cannot pin the assistant's header.
+    if personal || (!dispatched && row.source.as_deref() == Some(conversation::SOURCE_PERSONAL_AGENT)) {
         policy.can_add_message = true;
-        // The header and the model prompt share this reference. A saved
-        // selection may be stale, so only rank it among this segment's links.
         let active = sea_orm::sea_query::Query::select()
             .column(goal::Column::Id)
             .from(goal::Entity)
@@ -342,27 +295,23 @@ pub(super) async fn resolve_conversation_for_release(
             )
             .and_where(goal::Column::Status.eq("active"))
             .to_owned();
-        let mut links = link::Entity::find()
+        policy.active_goal_id = link::Entity::find()
             .filter(link::Column::ConversationId.eq(cid))
-            .filter(Expr::exists(active));
-        if let Some(id) = policy.active_goal_id.as_deref() {
-            links = links.order_by_desc(link::Column::GoalId.eq(id));
-        }
-        policy.active_goal_id = links
-            .order_by_asc(link::Column::CreatedAt)
-            .order_by_asc(link::Column::GoalId)
+            .filter(link::Column::Role.eq(ASSISTANT_SELECTION))
+            .filter(Expr::exists(active))
             .select_only()
             .column(link::Column::GoalId)
             .into_tuple::<String>()
             .one(db)
             .await?;
         if policy.active_goal_id.is_some() {
+            policy.origin = ASSISTANT_SELECTION.into();
             policy.effect = TodoPolicyEffect::Reference;
         }
         return Ok(policy);
     }
     let ordinary = ordinary_conversation(&row);
-    policy.can_add_message = ordinary || personal;
+    policy.can_add_message = ordinary;
     if !dispatched && (!ordinary || internal_work(db, cid).await?) {
         return Ok(policy);
     }
@@ -408,9 +357,6 @@ pub async fn get_room_policy(
     let (ids, room) = load_room(db, id)
         .await?
         .ok_or_else(|| DbError::NotFound("Group chat room".into()))?;
-    if !enabled(db).await? {
-        return Ok(TodoConversationPolicy::default());
-    }
     resolve_room(db, &ids, &room, true, None).await
 }
 
@@ -421,7 +367,6 @@ pub async fn set_room_policy(
     req: SetTodoRoomPolicyRequest,
 ) -> Result<TodoConversationPolicy, DbError> {
     let tx = db.begin().await?;
-    require_enabled(&tx).await?;
     let (ids, room) = load_room(&tx, &req.room_id)
         .await?
         .ok_or_else(|| DbError::NotFound("Group chat room".into()))?;
@@ -454,17 +399,9 @@ pub async fn set_room_policy(
     emit_event(
         emitter,
         "todo://policy-changed",
-        TodoPolicyV2Settings { enabled: true },
+        serde_json::json!({ "roomId": room.id }),
     );
     Ok(result)
-}
-
-pub(super) async fn require_enabled(db: &impl ConnectionTrait) -> Result<(), DbError> {
-    if enabled(db).await? {
-        Ok(())
-    } else {
-        Err(DbError::Validation("TODO policy v2 is disabled".into()))
-    }
 }
 
 /// Freeze the explicitly selected goal on the same transaction as dispatch linkage.
@@ -589,7 +526,6 @@ pub async fn assign_goals(
         return Err(DbError::Validation("Select 1 to 100 TODO goals".into()));
     }
     let tx = db.conn.begin().await?;
-    require_enabled(&tx).await?;
     let owner = todo_ownership::resolve(&tx, Some(req.folder_id), None, None).await?;
     let Some(folder_id) = owner.folder_id else {
         return Err(DbError::NotFound("Regular project".into()));
@@ -638,7 +574,6 @@ pub async fn add_message(
     req: AddTodoMessageRequest,
 ) -> Result<TodoGoalDetail, DbError> {
     let tx = db.conn.begin().await?;
-    require_enabled(&tx).await?;
     let (body, cid, room_folder) = match (
         req.room_id.as_deref(),
         req.message_id.as_deref(),
@@ -675,14 +610,8 @@ pub async fn add_message(
                 .await?
                 .filter(|row| !personal_agent_service::is_discarded(row))
                 .ok_or_else(|| DbError::NotFound("Assistant message".into()))?;
-            let cid = match row.segment_id {
-                Some(id) => segment::Entity::find_by_id(id)
-                    .one(&tx)
-                    .await?
-                    .and_then(|row| row.conversation_id),
-                None => None,
-            };
-            (row.body, cid, None)
+            // Saving a message creates a TODO, not a reference for the assistant.
+            (row.body, None, None)
         }
         (None, None, None) => {
             let cid = req
@@ -699,7 +628,8 @@ pub async fn add_message(
             {
                 return Err(DbError::Validation("Conversation cannot add a TODO".into()));
             }
-            (req.text.unwrap_or_default(), Some(cid), None)
+            let link_source = conversation.kind != conversation::ConversationKind::Personal;
+            (req.text.unwrap_or_default(), link_source.then_some(cid), None)
         }
         _ => return Err(DbError::Validation("Invalid TODO message source".into())),
     };
@@ -814,7 +744,8 @@ mod tests {
             .await
             .unwrap();
         }
-        set_enabled(&db.conn, &EventEmitter::Noop, true)
+        // A retired opt-out must not disable explicit binding or auto-bind history.
+        app_metadata_service::upsert_value(&db.conn, "todo_policy_v2", "false")
             .await
             .unwrap();
         let goal = super::super::create_goal(
@@ -844,14 +775,43 @@ mod tests {
                 .is_none());
         }
 
-        // A real link on the first assistant must not follow a switch to the second.
+        // Saving a message is not consent to sharing the new goal with this assistant.
+        let saved = add_message(
+            &db,
+            &EventEmitter::Noop,
+            AddTodoMessageRequest {
+                conversation_id: Some(first),
+                text: Some("Saved for later".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(saved.linked_conversation_ids.is_empty());
+
+        // An automatic/historical link must not be promoted to a reference.
         sync::ensure_link(&db.conn, first, &goal.id, false)
             .await
             .unwrap();
-        let ctx = sync::get_conversation_context(&db.conn, first)
-            .await
-            .unwrap();
+        let ctx = sync::get_conversation_context(&db.conn, first).await.unwrap();
+        assert_eq!(ctx.policy.effect, TodoPolicyEffect::Off);
+        assert!(ctx.active_goal_id.is_none());
+        assert!(sync::build_personal_todo_reference(&db.conn, first).await.unwrap().is_none());
+        let select = crate::models::todo::LinkConversationGoalRequest {
+            conversation_id: first,
+            goal_id: goal.id.clone(),
+            set_active: Some(true),
+        };
+        let mut implicit = select.clone();
+        implicit.set_active = None;
+        assert!(sync::link_conversation_goal(&db.conn, implicit, None).await.is_err());
+        let ctx = sync::link_conversation_goal(&db.conn, select.clone(), None).await.unwrap();
+        let version = require_goal(&db.conn, &goal.id).await.unwrap().write_version;
+        sync::link_conversation_goal(&db.conn, select.clone(), None).await.unwrap();
+        assert_eq!(require_goal(&db.conn, &goal.id).await.unwrap().write_version, version);
+        assert_eq!(ctx.policy.origin, "assistant_selection");
         assert_eq!(ctx.policy.effect, TodoPolicyEffect::Reference);
+        assert!(!ctx.tracking_enabled && !ctx.eligible);
         assert_eq!(ctx.active_goal_id.as_ref(), Some(&goal.id));
         assert!(sync::build_personal_todo_reference(&db.conn, first)
             .await
@@ -880,6 +840,19 @@ mod tests {
             .unwrap()
             .is_none());
 
+        // Unlinking must neither delete the goal nor pick another linked goal.
+        sync::ensure_link(&db.conn, first, &saved.id, false).await.unwrap();
+        let ctx = sync::unlink_conversation_goal(
+            &db.conn,
+            crate::models::todo::UnlinkConversationGoalRequest {
+                conversation_id: first,
+                goal_id: goal.id.clone(),
+            },
+            None,
+        ).await.unwrap();
+        assert!(ctx.active_goal_id.is_none());
+        assert!(sync::build_personal_todo_reference(&db.conn, first).await.unwrap().is_none());
+        sync::link_conversation_goal(&db.conn, select.clone(), None).await.unwrap();
         goal::ActiveModel {
             id: Set(goal.id),
             status: Set("done".into()),
@@ -893,15 +866,35 @@ mod tests {
             .unwrap();
         assert_eq!(ctx.policy.effect, TodoPolicyEffect::Off);
         assert!(ctx.active_goal_id.is_none());
-        assert_eq!(ctx.linked_goals.len(), 1);
+        assert_eq!(ctx.linked_goals.len(), 2);
+        assert!(sync::link_conversation_goal(&db.conn, select.clone(), None).await.is_err());
         assert!(sync::build_personal_todo_reference(&db.conn, first)
             .await
             .unwrap()
             .is_none());
+        // Replacing an inactive target leaves no fallback if the old one reopens.
+        let replacement = crate::models::todo::LinkConversationGoalRequest {
+            goal_id: saved.id.clone(),
+            ..select.clone()
+        };
+        let ctx = sync::link_conversation_goal(&db.conn, replacement, None).await.unwrap();
+        assert_eq!(ctx.active_goal_id.as_ref(), Some(&saved.id));
+        goal::ActiveModel {
+            id: Set(select.goal_id),
+            status: Set("active".into()),
+            ..Default::default()
+        }.update(&db.conn).await.unwrap();
+        let ctx = sync::unlink_conversation_goal(
+            &db.conn,
+            crate::models::todo::UnlinkConversationGoalRequest { conversation_id: first, goal_id: saved.id },
+            None,
+        ).await.unwrap();
+        assert!(ctx.active_goal_id.is_none());
+        assert!(sync::build_personal_todo_reference(&db.conn, first).await.unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn todo_policy_defaults_and_dual_reads() {
+    async fn todo_policy_ignores_retired_release_flag_and_preserves_user_choices() {
         let data = tempfile::tempdir().unwrap();
         let db = fresh_in_memory_db().await;
         let chat = conversation_service::create_chat(
@@ -913,12 +906,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let old = resolve_conversation(&db.conn, chat.id, None).await.unwrap();
-        assert!(!old.enabled);
-        assert_eq!(old.effect, TodoPolicyEffect::Sync);
-        set_enabled(&db.conn, &EventEmitter::Noop, true)
-            .await
-            .unwrap();
+        for saved in [None, Some("false"), Some("true")] {
+            if let Some(saved) = saved {
+                app_metadata_service::upsert_value(&db.conn, "todo_policy_v2", saved).await.unwrap();
+            }
+            let policy = resolve_conversation(&db.conn, chat.id, None).await.unwrap();
+            assert!(policy.enabled, "stale release setting {saved:?}");
+            assert_eq!(policy.effect, TodoPolicyEffect::Off);
+        }
         let new = resolve_conversation(&db.conn, chat.id, None).await.unwrap();
         assert_eq!(new.mode, TodoTrackingPolicy::Off);
         assert!(new.can_add_message);
