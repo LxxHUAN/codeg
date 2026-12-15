@@ -1153,6 +1153,58 @@ it("ignores a late read for the previous room and reads after reconnect", async 
   })
 })
 
+it("keeps one usable member bar while refreshing a bound room", async () => {
+  mock.listRooms.mockResolvedValue([
+    {
+      ...room,
+      conversationId: 30,
+      members: [
+        ...room.members,
+        { ...lead, id: "builder", name: "Builder", role: "build" },
+        { ...lead, id: "tester", name: "Tester", role: "test" },
+      ],
+    },
+  ])
+  mock.listMessages.mockResolvedValue(
+    page({ items: [firstMessage], nextAfterSeq: "1", lastPublicSeq: "1" })
+  )
+  renderPage()
+  await screen.findByText("Recorded response")
+
+  for (let i = 2; i <= 9; i += 1) {
+    const seq = String(i)
+    const bodyMd = `Response ${seq}`
+    mock.listMessages.mockResolvedValue(
+      page({
+        items: [
+          {
+            ...firstMessage,
+            messageId: `message-${seq}`,
+            sourceTurnKey: `turn-${seq}`,
+            seq,
+            bodyMd,
+          },
+        ],
+        nextAfterSeq: seq,
+        lastPublicSeq: seq,
+      })
+    )
+    pushTimeline()
+    await screen.findByText(bodyMd)
+  }
+
+  const bars = screen.getAllByRole("navigation", { name: "Members" })
+  expect(bars).toHaveLength(1)
+  expect(within(bars[0]).getAllByRole("button")).toHaveLength(4)
+  const reviewer = within(bars[0]).getByRole("button", { name: "Reviewer" })
+  fireEvent.click(reviewer)
+  expect(reviewer).toHaveAttribute("aria-pressed", "true")
+  expect(screen.getByText("Response 9").closest("article")).toHaveAttribute(
+    "data-member-highlighted",
+    "true"
+  )
+})
+
 it("highlights the selected member without changing the timeline and collapses consecutive progress", async () => {
   const progress = {
     ...firstMessage,

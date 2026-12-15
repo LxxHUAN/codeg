@@ -587,7 +587,7 @@ export function GroupChatWorkspace({
         </header>
         {groupTodo.policy?.enabled && groupTodo.policy.canTrack && (
           <GroupChatTodoControls
-            key={cacheKey}
+            key={`todo:${cacheKey}`}
             policy={groupTodo.policy}
             updatePolicy={groupTodo.updatePolicy}
             disabled={deleting || rebinding}
@@ -599,7 +599,7 @@ export function GroupChatWorkspace({
           </p>
         )}
         <MemberBar
-          key={cacheKey}
+          key={`members:${cacheKey}`}
           room={room}
           statuses={statuses}
           selected={selected}
@@ -763,7 +763,7 @@ export function GroupChatWorkspace({
           !deleting &&
           !rebinding && (
             <GroupChatDelegationReconnect
-              key={cacheKey}
+              key={`delegation-reconnect:${cacheKey}`}
               conversationId={room.conversationId}
               agentType={room.lead.agentType}
               busy={disabled}
