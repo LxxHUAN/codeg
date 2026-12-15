@@ -131,9 +131,11 @@ pub struct Sent {
     pub sender_row: timeline::Model,
     pub receiver_row: timeline::Model,
     pub item: Option<item::Model>,
-    /// The message it answered, and the receiver's waiting matter for it
+    /// The message it answered, whether this reply is what moved it to
+    /// `Replied` (the first answer), and the receiver's waiting matter for it
     /// that it closed.
     pub answered: Option<message::Model>,
+    pub answered_now: bool,
     pub closed_item: Option<i32>,
 }
 
@@ -377,15 +379,17 @@ pub async fn send_message(
     // An answer: what it answers is answered, and its sender — this
     // message's receiver — no longer waits for it.
     let mut answered = None;
+    let mut answered_now = false;
     let mut closed_item = None;
     if let Some(orig) = new.reply_to {
-        message::Entity::update_many()
+        let moved = message::Entity::update_many()
             .col_expr(message::Column::State, Expr::value(MessageState::Replied))
             .col_expr(message::Column::UpdatedAt, Expr::value(now))
             .filter(message::Column::Id.eq(orig))
             .filter(message::Column::State.is_in(LIVE_MESSAGE_STATES.to_vec()))
             .exec(&txn)
             .await?;
+        answered_now = moved.rows_affected == 1;
         answered = message::Entity::find_by_id(orig).one(&txn).await?;
         let line = timeline::Entity::find()
             .filter(timeline::Column::BotId.eq(new.to))
@@ -429,6 +433,7 @@ pub async fn send_message(
         receiver_row,
         item: made_item,
         answered,
+        answered_now,
         closed_item,
     }))
 }
@@ -723,7 +728,7 @@ pub async fn move_thread(
     Ok(res.rows_affected == 1)
 }
 
-/// Something moved on a thread: its counts start over.
+/// Something moved on an open thread: its counts start over.
 pub async fn thread_progress(conn: &DatabaseConnection, id: i32) -> Result<(), DbError> {
     let now = Utc::now();
     thread::Entity::update_many()
@@ -731,6 +736,7 @@ pub async fn thread_progress(conn: &DatabaseConnection, id: i32) -> Result<(), D
         .col_expr(thread::Column::LastProgressAt, Expr::value(now))
         .col_expr(thread::Column::UpdatedAt, Expr::value(now))
         .filter(thread::Column::Id.eq(id))
+        .filter(thread::Column::State.eq(ThreadState::Open))
         .exec(conn)
         .await?;
     Ok(())

@@ -21178,6 +21178,244 @@ async fn a_plan_hands_each_step_out_once_the_steps_it_waits_for_are_done_and_end
     assert_eq!(data["plan"]["done"], 3);
 }
 
+#[tokio::test]
+async fn plan_bot_steps_on_shared_thread_count_as_progress_for_sequential_and_parallel_work() {
+    let (host, w, _tmp) = hosted().await;
+    let primary = host.primary();
+    let worker = host.engine_for(Some(w)).await.unwrap();
+    let review_id = worker_row(&primary, "Review").await;
+    let review = host.engine_for(Some(review_id)).await.unwrap();
+    // Start a shared thread between primary and Review; plans created for
+    // Review's reply inherit this thread_id.
+    let first = sent_id(&say(&primary, json!({ "to": "Review", "text": "Review the corpus." })).await);
+    let verdict = sent_id(
+        &say(
+            &review,
+            json!({ "reply_to": format!("m{first}"), "text": "Run 4 blind passes." }),
+        )
+        .await,
+    );
+    let shared_thread = message(&primary, verdict).await.thread_id.unwrap();
+
+    // 4 sequential steps to the same worker (8 messages > default limit of 6),
+    // answered directly without any dispatch.
+    let out = call(
+        &primary,
+        "plan_create",
+        json!({
+            "title": "Four sequential passes",
+            "for": format!("m{verdict}"),
+            "steps": [
+                { "title": "Pass 1", "to": "Dev", "prompt": "Do pass 1." },
+                { "title": "Pass 2", "to": "Dev", "prompt": "Do pass 2.", "depends_on": [1] },
+                { "title": "Pass 3", "to": "Dev", "prompt": "Do pass 3.", "depends_on": [2] },
+                { "title": "Pass 4", "to": "Dev", "prompt": "Do pass 4.", "depends_on": [3] }
+            ]
+        }),
+    )
+    .await;
+    assert!(out.ok, "{}", out.text);
+    let plan1 = out.data["plan"]["id"].as_i64().unwrap() as i32;
+    assert_eq!(plan_row(&primary, plan1).await.thread_id, Some(shared_thread));
+
+    for seq in 1..=4 {
+        let step = until_step(&primary, plan1, seq, StepState::Running).await;
+        let mid = step.message_id.unwrap();
+        assert_eq!(message(&primary, mid).await.thread_id, Some(shared_thread));
+        let back = say(
+            &worker,
+            json!({ "reply_to": format!("m{mid}"), "text": format!("Pass {seq} done.") }),
+        )
+        .await;
+        assert!(back.ok, "step {seq} reply failed: {}", back.text);
+        until_step(&primary, plan1, seq, StepState::Done).await;
+    }
+    for _ in 0..200 {
+        if plan_row(&primary, plan1).await.state == PlanState::Done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(plan_row(&primary, plan1).await.state, PlanState::Done);
+
+    // 7 parallel steps to the same worker on the same inherited thread: both
+    // the burst of outgoing steps and back-to-back replies stay below the loop
+    // limit because each fresh step and each first answer counts as progress.
+    let parallel_steps: Vec<_> = (1..=7)
+        .map(|i| json!({ "title": format!("Shard {i}"), "to": "Dev", "prompt": format!("Read shard {i}.") }))
+        .collect();
+    let out2 = call(
+        &primary,
+        "plan_create",
+        json!({
+            "title": "Seven parallel shards",
+            "for": format!("m{verdict}"),
+            "steps": parallel_steps
+        }),
+    )
+    .await;
+    assert!(out2.ok, "{}", out2.text);
+    let plan2 = out2.data["plan"]["id"].as_i64().unwrap() as i32;
+    let steps2 = plan_steps(&primary, plan2).await;
+    assert_eq!(steps2.len(), 7);
+    assert!(
+        steps2.iter().all(|s| s.state == StepState::Running && s.message_id.is_some()),
+        "all 7 parallel steps should be handed out: {steps2:?}"
+    );
+    // Reply to all 7 back-to-back without waiting for async advance_plan.
+    for s in &steps2 {
+        let mid = s.message_id.unwrap();
+        let back = say(
+            &worker,
+            json!({ "reply_to": format!("m{mid}"), "text": format!("Shard {} done.", s.seq) }),
+        )
+        .await;
+        assert!(back.ok, "shard {} reply failed: {}", s.seq, back.text);
+    }
+    for _ in 0..200 {
+        if plan_row(&primary, plan2).await.state == PlanState::Done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(plan_row(&primary, plan2).await.state, PlanState::Done);
+    let thread = msvc::get_thread(&primary.db.conn, shared_thread)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(thread.state, ThreadState::Open);
+    assert!(
+        rows_of(&primary, primary.bot().await, TimelineKind::Notice)
+            .await
+            .iter()
+            .all(|c| data_of(c)["notice"] != "loop"),
+        "no loop notice should be raised during normal plan execution"
+    );
+}
+
+#[tokio::test]
+async fn loop_guard_still_catches_no_progress_chatter_and_duplicate_step_replies() {
+    let (host, w, _tmp) = hosted().await;
+    let primary = host.primary();
+    let worker = host.engine_for(Some(w)).await.unwrap();
+    let p = primary.bot().await;
+    let review_id = worker_row(&primary, "Review").await;
+    let review = host.engine_for(Some(review_id)).await.unwrap();
+
+    // Case 1: Chatter inside a running plan step (without answering it) still
+    // hits the loop limit at 6 messages, and thread_progress does not wipe the
+    // frozen counts of a Looped thread.
+    let seed1 = sent_id(&say(&primary, json!({ "to": "Review", "text": "Seed 1" })).await);
+    let reply1 = sent_id(&say(&review, json!({ "reply_to": format!("m{seed1}"), "text": "Go." })).await);
+    let t1 = message(&primary, reply1).await.thread_id.unwrap();
+    let out1 = call(
+        &primary,
+        "plan_create",
+        json!({
+            "title": "Stalled step",
+            "for": format!("m{reply1}"),
+            "steps": [{ "title": "Work", "to": "Dev", "prompt": "Do the work." }]
+        }),
+    )
+    .await;
+    assert!(out1.ok, "{}", out1.text);
+    let plan1 = out1.data["plan"]["id"].as_i64().unwrap() as i32;
+    let m_step = until_step(&primary, plan1, 1, StepState::Running)
+        .await
+        .message_id
+        .unwrap();
+    // 6 messages of back-and-forth chatter (not answering m_step).
+    let mut last = sent_id(
+        &say(
+            &worker,
+            json!({ "to": p.to_string(), "text": "Clarify 0?", "for": format!("m{m_step}"), "wants_reply": true }),
+        )
+        .await,
+    );
+    for i in 1..6 {
+        let from = if i % 2 == 1 { &primary } else { &worker };
+        last = sent_id(
+            &say(
+                from,
+                json!({ "reply_to": format!("m{last}"), "text": format!("Clarify {i}"), "wants_reply": true }),
+            )
+            .await,
+        );
+    }
+    let blocked = say(
+        &worker,
+        json!({ "reply_to": format!("m{last}"), "text": "Clarify 6" }),
+    )
+    .await;
+    assert!(!blocked.ok, "7th chatter message should be blocked");
+    assert!(blocked.text.contains("no progress"), "{}", blocked.text);
+    let th1 = msvc::get_thread(&primary.db.conn, t1).await.unwrap().unwrap();
+    assert_eq!(th1.state, ThreadState::Looped);
+    assert_eq!(msvc::thread_counts(&th1).get(&msvc::pair_key(p, w)), Some(&6));
+    // Progress calls must not erase a Looped thread's recorded counts.
+    primary.thread_progress(t1).await;
+    let th1_after = msvc::get_thread(&primary.db.conn, t1).await.unwrap().unwrap();
+    assert_eq!(th1_after.state, ThreadState::Looped);
+    assert_eq!(
+        msvc::thread_counts(&th1_after).get(&msvc::pair_key(p, w)),
+        Some(&6)
+    );
+
+    // Case 2: Spamming duplicate reply_to answers to the same plan step does
+    // not repeatedly reset progress.
+    let seed2 = sent_id(&say(&primary, json!({ "to": "Review", "text": "Seed 2" })).await);
+    let reply2 = sent_id(&say(&review, json!({ "reply_to": format!("m{seed2}"), "text": "Go 2." })).await);
+    let t2 = message(&primary, reply2).await.thread_id.unwrap();
+    let out2 = call(
+        &primary,
+        "plan_create",
+        json!({
+            "title": "Duplicate reply guard",
+            "for": format!("m{reply2}"),
+            "steps": [{ "title": "Single", "to": "Dev", "prompt": "Do once." }]
+        }),
+    )
+    .await;
+    assert!(out2.ok, "{}", out2.text);
+    let plan2 = out2.data["plan"]["id"].as_i64().unwrap() as i32;
+    let m_step2 = until_step(&primary, plan2, 1, StepState::Running)
+        .await
+        .message_id
+        .unwrap();
+    // First answer succeeds and resets counts; wait for the step to settle so
+    // the duplicate-reply count check below is deterministic.
+    assert!(
+        say(
+            &worker,
+            json!({ "reply_to": format!("m{m_step2}"), "text": "First real answer." })
+        )
+        .await
+        .ok
+    );
+    until_step(&primary, plan2, 1, StepState::Done).await;
+    // 6 duplicate replies increment counts to 6 without resetting.
+    for i in 1..=6 {
+        let dup = say(
+            &worker,
+            json!({ "reply_to": format!("m{m_step2}"), "text": format!("Duplicate {i}") }),
+        )
+        .await;
+        assert!(dup.ok, "dup {i} unexpectedly failed: {}", dup.text);
+    }
+    // 7th duplicate reply is caught as no_progress.
+    let spam = say(
+        &worker,
+        json!({ "reply_to": format!("m{m_step2}"), "text": "Duplicate 7" }),
+    )
+    .await;
+    assert!(!spam.ok, "duplicate reply spam should hit loop limit");
+    assert!(spam.text.contains("no progress"), "{}", spam.text);
+    assert_eq!(
+        msvc::get_thread(&primary.db.conn, t2).await.unwrap().unwrap().state,
+        ThreadState::Looped
+    );
+}
+
 /// [Ignore] on a card that waits on the owner: it waits on nobody while it
 /// stands so — not in what the face and the roster read — and is listed as
 /// ignored for the page; moved on (its payload written again), it waits

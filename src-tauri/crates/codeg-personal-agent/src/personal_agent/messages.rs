@@ -1299,7 +1299,7 @@ impl PersonalAgentEngine {
         if let Some(a) = &sent.answered {
             self.refresh_lines(a.id, "replied").await;
             // The answer to a plan's step is its conclusion (7.6).
-            self.plan_message_answered(a.id).await;
+            self.plan_message_answered(a.id, sent.answered_now).await;
         }
         self.emit(PersonalAgentChange::Status);
         self.emit_for(to.id, PersonalAgentChange::Status);

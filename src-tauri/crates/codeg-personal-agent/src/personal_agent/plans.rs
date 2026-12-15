@@ -1927,10 +1927,22 @@ impl PersonalAgentEngine {
 
     /// A work assistant answered a message: the step it carries out, if
     /// any, is done.
-    pub(super) async fn plan_message_answered(&self, message_id: i32) {
+    pub(super) async fn plan_message_answered(&self, message_id: i32, first_answer: bool) {
         let Ok(Some(s)) = psvc::step_of_message(&self.db.conn, message_id).await else {
             return;
         };
+        // Answering a running plan step is progress on the plan's thread
+        // (4.9): mark it synchronously before the async `advance_plan` runs so
+        // parallel steps answering back-to-back never trip the loop guard.
+        if first_answer && s.state == StepState::Running {
+            if let Ok(Some(p)) = psvc::get(&self.db.conn, s.plan_id).await {
+                if p.state.is_live() {
+                    if let Some(t) = p.thread_id {
+                        self.thread_progress(t).await;
+                    }
+                }
+            }
+        }
         self.kick_plan_of_step(&s).await;
     }
 
@@ -2148,22 +2160,32 @@ impl PersonalAgentEngine {
                 }
                 true
             }
-            Outcome::Done(result) => psvc::update_step(
-                &self.db.conn,
-                s.id,
-                Some(&[StepState::Running]),
-                StepWrite {
-                    state: Some(StepState::Done),
-                    result: Some(result),
-                    error: Some(None),
-                    ended_at: Some(Some(now)),
-                    ..Default::default()
-                },
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_some(),
+            Outcome::Done(result) => {
+                let moved = psvc::update_step(
+                    &self.db.conn,
+                    s.id,
+                    Some(&[StepState::Running]),
+                    StepWrite {
+                        state: Some(StepState::Done),
+                        result: Some(result),
+                        error: Some(None),
+                        ended_at: Some(Some(now)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+                // A finished plan step is progress on the thread it is for
+                // (4.9), including worker steps completed without a dispatch.
+                if moved {
+                    if let Some(t) = p.thread_id {
+                        self.thread_progress(t).await;
+                    }
+                }
+                moved
+            }
             Outcome::Failed(error) => {
                 let Some(s) = psvc::update_step(
                     &self.db.conn,
@@ -2308,10 +2330,21 @@ impl PersonalAgentEngine {
                         lineage,
                         sources: sources.clone(),
                     };
-                    self.send_resolved(m, MessageAuth::Op { op_id })
-                        .await
-                        .map(|sent| (None, Some(sent.message.id)))
-                        .map_err(|e| format!("its message could not be sent: {e}"))
+                    match self.send_resolved(m, MessageAuth::Op { op_id }).await {
+                        Ok(sent) => {
+                            // Handing out a fresh step is progress on the
+                            // plan's thread (4.9), mirroring a dispatched step;
+                            // retries (attempt > 1) and replays do not reset
+                            // the loop guard.
+                            if !sent.earlier && s.attempt == 1 {
+                                if let Some(t) = p.thread_id {
+                                    self.thread_progress(t).await;
+                                }
+                            }
+                            Ok((None, Some(sent.message.id)))
+                        }
+                        Err(e) => Err(format!("its message could not be sent: {e}")),
+                    }
                 }
                 Ok(Some(b)) => Err(format!(
                     "it could not be handed out: {} was deleted",
