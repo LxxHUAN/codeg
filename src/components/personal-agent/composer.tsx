@@ -42,9 +42,17 @@ import {
 } from "react"
 import { useTranslations } from "next-intl"
 import type { JSONContent } from "@tiptap/core"
-import { ArrowUp } from "lucide-react"
+import { ArrowUp, Monitor, Rocket, X } from "lucide-react"
 import { toast } from "sonner"
 
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { SyncedSpinner } from "@/components/ui/synced-spinner"
 import { ComposerAddMenu } from "@/components/chat/composer/composer-add-menu"
 import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
@@ -109,6 +117,26 @@ const PLUS_FILL =
 const AREAS_LINE = '"plus editor send"'
 const AREAS_OPEN =
   '"quote quote quote" "media media media" "editor editor editor" "plus . send"'
+
+/** One-shot auto-dev mode for the next sent message only. */
+export type AutoDevMode = "normal" | "dev" | "dev_ui"
+
+/** An explicit `/dev` or `/dev-ui` prefix the owner already typed. */
+const EXPLICIT_DEV_PREFIX = /^\/dev(?:-ui)?(?:\s|$)/
+
+/**
+ * Prepend `/dev ` or `/dev-ui ` for a one-shot auto-dev send:
+ * - `normal` leaves the text untouched (zero overhead for regular chat);
+ * - empty or whitespace-only text is untouched (e.g. image-only send);
+ * - text that already starts with `/dev` or `/dev-ui` is not duplicated.
+ */
+export function applyAutoDevPrefix(body: string, mode: AutoDevMode): string {
+  if (mode === "normal") return body
+  const trimmedStart = body.trimStart()
+  if (trimmedStart.length === 0) return body
+  if (EXPLICIT_DEV_PREFIX.test(trimmedStart)) return body
+  return `${mode === "dev_ui" ? "/dev-ui" : "/dev"} ${trimmedStart}`
+}
 
 /** Whether the editor's text takes more than one line. */
 function textWraps(dom: HTMLElement): boolean {
@@ -199,6 +227,20 @@ export function PersonalAgentComposer({
   const [text, setText] = useState("")
   const [sending, setSending] = useState(false)
   const draftKey = buildPersonalAgentDraftStorageKey(agent)
+  // One-shot auto-dev mode: local to this assistant's composer and never
+  // persisted with the draft, so switching assistants never carries it over.
+  const [devMode, setDevMode] = useState<AutoDevMode>("normal")
+  const [prevDraftKey, setPrevDraftKey] = useState(draftKey)
+  if (prevDraftKey !== draftKey) {
+    setPrevDraftKey(draftKey)
+    setDevMode("normal")
+  }
+  const answeringId = answering?.itemId ?? null
+  const [prevAnsweringId, setPrevAnsweringId] = useState(answeringId)
+  if (prevAnsweringId !== answeringId) {
+    setPrevAnsweringId(answeringId)
+    if (answeringId != null) setDevMode("normal")
+  }
   // A send from an earlier box for this assistant is still out.
   const [awaiting, setAwaiting] = useState(() => outgoing.has(draftKey))
   const busy = sending || awaiting
@@ -428,6 +470,8 @@ export function PersonalAgentComposer({
     // when it returns.
     const sentAnswer = answering
     const sentQuote = answering ? null : quoting
+    const sentDevMode: AutoDevMode = sentAnswer ? "normal" : devMode
+    const outboundBody = applyAutoDevPrefix(body, sentDevMode)
     const requestId = ++lastRequest
     const ui = usePersonalAgentUi.getState()
     if (sentAnswer) {
@@ -441,7 +485,7 @@ export function PersonalAgentComposer({
     let went = false
     try {
       await personalAgentSend(
-        body,
+        outboundBody,
         blocks,
         sentQuote,
         botId,
@@ -471,6 +515,7 @@ export function PersonalAgentComposer({
       attach.clearAttachments()
       setText("")
       setWrapped(false)
+      setDevMode("normal")
       if (sentQuote != null) onQuoteSent?.(sentQuote)
       onSent?.()
     } catch (e) {
@@ -510,7 +555,6 @@ export function PersonalAgentComposer({
   useEffect(() => {
     if (quoting != null) editorRef.current?.focus()
   }, [quoting])
-  const answeringId = answering?.itemId ?? null
   useEffect(() => {
     if (answeringId != null) editorRef.current?.focus()
   }, [answeringId])
@@ -629,6 +673,17 @@ export function PersonalAgentComposer({
   const buttonBase =
     "inline-flex size-7.5 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed"
 
+  const devModeDisabled = readOnly || busy || answering != null
+  const devModeActive = !answering && devMode !== "normal"
+  const devModeLabel =
+    devMode === "dev_ui" ? t("devMode.devUi") : t("devMode.dev")
+  const devModeTitle =
+    devMode === "dev_ui"
+      ? t("devMode.devUiHint")
+      : devMode === "dev"
+        ? t("devMode.devHint")
+        : t("devMode.ariaLabel")
+
   return (
     <div className="shrink-0 pt-1 pb-4">
       <div className="mx-auto w-full chat-content-w px-4">
@@ -673,7 +728,10 @@ export function PersonalAgentComposer({
               className="grid shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center p-2"
               style={{ gridTemplateAreas: open ? AREAS_OPEN : AREAS_LINE }}
             >
-              <div className="flex" style={{ gridArea: "plus" }}>
+              <div
+                className="flex items-center gap-1"
+                style={{ gridArea: "plus" }}
+              >
                 <ComposerAddMenu
                   attachOnly
                   disabled={readOnly || busy}
@@ -685,6 +743,124 @@ export function PersonalAgentComposer({
                     PLUS_FILL
                   )}
                 />
+                <div
+                  className={cn(
+                    "inline-flex shrink-0 items-center",
+                    devModeActive &&
+                      "h-7.5 rounded-full bg-primary/12 pe-1 dark:bg-primary/20"
+                  )}
+                >
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        disabled={devModeDisabled}
+                        data-pa-dev-mode={devModeActive ? devMode : "normal"}
+                        aria-label={
+                          devModeActive
+                            ? `${t("devMode.ariaLabel")}: ${devModeLabel}`
+                            : t("devMode.ariaLabel")
+                        }
+                        title={devModeTitle}
+                        className={cn(
+                          "inline-flex shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+                          devModeActive
+                            ? "h-7.5 max-w-[9rem] gap-1 ps-2.5 pe-1.5 text-xs font-medium text-primary hover:bg-primary/10 aria-expanded:bg-primary/10"
+                            : cn(
+                                "size-7.5 text-muted-foreground hover:text-foreground aria-expanded:text-foreground",
+                                PLUS_FILL
+                              )
+                        )}
+                      >
+                        {devModeActive && devMode === "dev_ui" ? (
+                          <Monitor className="size-3.5 shrink-0" aria-hidden />
+                        ) : (
+                          <Rocket className="size-3.5 shrink-0" aria-hidden />
+                        )}
+                        {devModeActive ? (
+                          <span className="truncate">{devModeLabel}</span>
+                        ) : null}
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent
+                      side="top"
+                      align="start"
+                      className="w-auto min-w-56"
+                    >
+                      <DropdownMenuLabel className="py-1.5 text-[0.6875rem] font-medium">
+                        {t("devMode.onceHint")}
+                      </DropdownMenuLabel>
+                      <DropdownMenuRadioGroup
+                        value={devMode}
+                        onValueChange={(value) => {
+                          if (
+                            value === "normal" ||
+                            value === "dev" ||
+                            value === "dev_ui"
+                          ) {
+                            setDevMode(value)
+                          }
+                        }}
+                      >
+                        <DropdownMenuRadioItem
+                          value="normal"
+                          data-pa-dev-mode-option="normal"
+                        >
+                          <span className="flex min-w-0 flex-col">
+                            <span className="text-sm leading-5">
+                              {t("devMode.normal")}
+                            </span>
+                            <span className="text-xs leading-4 text-muted-foreground">
+                              {t("devMode.normalHint")}
+                            </span>
+                          </span>
+                        </DropdownMenuRadioItem>
+                        <DropdownMenuRadioItem
+                          value="dev"
+                          data-pa-dev-mode-option="dev"
+                        >
+                          <span className="flex min-w-0 flex-col">
+                            <span className="text-sm leading-5">
+                              {t("devMode.dev")}
+                            </span>
+                            <span className="text-xs leading-4 text-muted-foreground">
+                              {t("devMode.devHint")}
+                            </span>
+                          </span>
+                        </DropdownMenuRadioItem>
+                        <DropdownMenuRadioItem
+                          value="dev_ui"
+                          data-pa-dev-mode-option="dev_ui"
+                        >
+                          <span className="flex min-w-0 flex-col">
+                            <span className="text-sm leading-5">
+                              {t("devMode.devUi")}
+                            </span>
+                            <span className="text-xs leading-4 text-muted-foreground">
+                              {t("devMode.devUiHint")}
+                            </span>
+                          </span>
+                        </DropdownMenuRadioItem>
+                      </DropdownMenuRadioGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                  {devModeActive ? (
+                    <button
+                      type="button"
+                      disabled={devModeDisabled}
+                      onClick={() => {
+                        setDevMode("normal")
+                        editorRef.current?.focus()
+                      }}
+                      aria-label={t("devMode.clear")}
+                      title={t("devMode.clear")}
+                      data-pa-dev-mode-clear
+                      className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-primary/75 transition-colors hover:bg-primary/15 hover:text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <X className="size-3" aria-hidden />
+                    </button>
+                  ) : null}
+                </div>
               </div>
               {answering ? (
                 <div className="pb-1.5" style={{ gridArea: "quote" }}>

@@ -1,0 +1,9 @@
+[
+  ["text", "[data-pa-dev-review-progress]", "通过 1/2"],
+  ["click", "[data-pa-dev-review-toggle]"],
+  ["count", "[data-pa-dev-review-item]", 2],
+  ["click", "[data-pa-dev-review-evidence-toggle='R2']"],
+  ["text", "[data-pa-dev-review-evidence='R2']", "缺少桌面回执"],
+  ["click", "[data-pa-dev-review-toggle]"],
+  ["count", "[data-pa-dev-review-list]", 0]
+]

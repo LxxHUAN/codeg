@@ -6,6 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import {
   forwardRef,
@@ -145,7 +146,7 @@ import {
 } from "@/lib/message-input-draft"
 import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
 
-import { PersonalAgentComposer } from "./composer"
+import { applyAutoDevPrefix, PersonalAgentComposer } from "./composer"
 
 const agent = { id: 7, workdir: "/tmp/pa" } as PersonalAgentInfo
 
@@ -633,5 +634,194 @@ describe("PersonalAgentComposer", () => {
       fireEvent.click(screen.getByRole("button", { name: "Send" }))
     })
     expect(onSent).not.toHaveBeenCalled()
+  })
+
+  it("formats one-shot auto-dev prefixes without duplicating explicit commands", () => {
+    expect(applyAutoDevPrefix("hello", "normal")).toBe("hello")
+    expect(applyAutoDevPrefix("build login", "dev")).toBe("/dev build login")
+    expect(applyAutoDevPrefix("  build login", "dev_ui")).toBe(
+      "/dev-ui build login"
+    )
+    expect(applyAutoDevPrefix("/dev build login", "dev")).toBe(
+      "/dev build login"
+    )
+    expect(applyAutoDevPrefix("/dev-ui build login", "dev")).toBe(
+      "/dev-ui build login"
+    )
+    expect(applyAutoDevPrefix("/dev build login", "dev_ui")).toBe(
+      "/dev build login"
+    )
+    expect(applyAutoDevPrefix("/developer notes", "dev")).toBe(
+      "/dev /developer notes"
+    )
+    expect(applyAutoDevPrefix("   ", "dev")).toBe("   ")
+  })
+
+  it("applies one-shot /dev and /dev-ui prefixes only to the next send", async () => {
+    const user = userEvent.setup()
+    draw(null)
+    const trigger = () =>
+      document.querySelector<HTMLButtonElement>("[data-pa-dev-mode]")!
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("normal")
+
+    await user.click(trigger())
+    const devOption = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-pa-dev-mode-option="dev"]'
+      )
+      expect(el).not.toBeNull()
+      return el!
+    })
+    await user.click(devOption)
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("dev")
+
+    fireEvent.change(box(), { target: { value: "Add settings panel" } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    })
+    expect(api.personalAgentSend).toHaveBeenLastCalledWith(
+      "/dev Add settings panel",
+      [],
+      null,
+      null,
+      null,
+      null
+    )
+    // Automatically resets to normal after sending once.
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("normal")
+
+    fireEvent.change(box(), { target: { value: "Plain follow-up" } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    })
+    expect(api.personalAgentSend).toHaveBeenLastCalledWith(
+      "Plain follow-up",
+      [],
+      null,
+      null,
+      null,
+      null
+    )
+
+    // Pick Auto-dev + UI for a single send.
+    await user.click(trigger())
+    const devUiOption = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-pa-dev-mode-option="dev_ui"]'
+      )
+      expect(el).not.toBeNull()
+      return el!
+    })
+    await user.click(devUiOption)
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("dev_ui")
+
+    fireEvent.change(box(), { target: { value: "Polish mobile card" } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    })
+    expect(api.personalAgentSend).toHaveBeenLastCalledWith(
+      "/dev-ui Polish mobile card",
+      [],
+      null,
+      null,
+      null,
+      null
+    )
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("normal")
+  })
+
+  it("does not duplicate an explicit /dev prefix already typed by the owner", async () => {
+    const user = userEvent.setup()
+    draw(null)
+    await user.click(
+      document.querySelector<HTMLButtonElement>("[data-pa-dev-mode]")!
+    )
+    const devUiOption = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-pa-dev-mode-option="dev_ui"]'
+      )
+      expect(el).not.toBeNull()
+      return el!
+    })
+    await user.click(devUiOption)
+
+    fireEvent.change(box(), { target: { value: "/dev keep explicit prefix" } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    })
+    expect(api.personalAgentSend).toHaveBeenLastCalledWith(
+      "/dev keep explicit prefix",
+      [],
+      null,
+      null,
+      null,
+      null
+    )
+  })
+
+  it("resets auto-dev mode when cleared or when switching assistants", async () => {
+    const user = userEvent.setup()
+    const props = { onClearQuote: vi.fn(), onSent: vi.fn() }
+    const { rerender } = render(<Page id={1} {...props} />)
+    const trigger = () =>
+      document.querySelector<HTMLButtonElement>("[data-pa-dev-mode]")!
+
+    // Cancel via the clear button before sending.
+    await user.click(trigger())
+    const devOption = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-pa-dev-mode-option="dev"]'
+      )
+      expect(el).not.toBeNull()
+      return el!
+    })
+    await user.click(devOption)
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("dev")
+    await user.click(
+      document.querySelector<HTMLButtonElement>("[data-pa-dev-mode-clear]")!
+    )
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("normal")
+    fireEvent.change(box(), { target: { value: "Normal chat" } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    })
+    expect(api.personalAgentSend).toHaveBeenLastCalledWith(
+      "Normal chat",
+      [],
+      null,
+      null,
+      null,
+      null
+    )
+
+    // Pick dev_ui on assistant 1, then switch to assistant 2 and back: never leaks.
+    await user.click(trigger())
+    const devUiOption = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-pa-dev-mode-option="dev_ui"]'
+      )
+      expect(el).not.toBeNull()
+      return el!
+    })
+    await user.click(devUiOption)
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("dev_ui")
+
+    rerender(<Page id={2} {...props} />)
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("normal")
+    fireEvent.change(box(), { target: { value: "For second assistant" } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    })
+    expect(api.personalAgentSend).toHaveBeenLastCalledWith(
+      "For second assistant",
+      [],
+      null,
+      null,
+      null,
+      null
+    )
+
+    rerender(<Page id={1} {...props} />)
+    expect(trigger().getAttribute("data-pa-dev-mode")).toBe("normal")
   })
 })

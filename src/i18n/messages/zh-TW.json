@@ -10781,7 +10781,18 @@
       "send": "傳送",
       "queue": "加入佇列",
       "waitForUpload": "請等圖片上傳完成。",
-      "draftWhileSending": "正在傳送，傳完再放進輸入框。"
+      "draftWhileSending": "正在傳送，傳完再放進輸入框。",
+      "devMode": {
+        "ariaLabel": "自動研發模式",
+        "onceHint": "僅本次傳送生效",
+        "clear": "取消自動研發模式",
+        "normal": "一般",
+        "normalHint": "依一般訊息傳送",
+        "dev": "自動研發",
+        "devHint": "本次傳送啟動自動研發（/dev）",
+        "devUi": "含介面驗收",
+        "devUiHint": "本次傳送啟動自動研發並含介面驗收（/dev-ui）"
+      }
     },
     "aux": {
       "rename": "點擊修改名稱",
@@ -12979,7 +12990,24 @@
       "historyOpen": "第 {round} 輪：進行中",
       "acceptedUnverified": "未驗證即接受",
       "staleHandoff": "已失效：需求已更新",
-      "recheckPending": "主人的更新正在送達，送達後會自動重新檢查。"
+      "recheckPending": "主人的更新正在送達，送達後會自動重新檢查。",
+      "devReview": {
+        "title": "需求驗收",
+        "version": "v{version}",
+        "ui": "介面驗收",
+        "progress": "通過 {passed}/{total}",
+        "expand": "展開需求進度",
+        "collapse": "收合需求進度",
+        "evidence": "查看證據",
+        "hideEvidence": "收合證據",
+        "empty": "尚無需求驗收項目。",
+        "status": {
+          "pass": "通過",
+          "fail": "未通過",
+          "unverified": "未驗證",
+          "pending": "待驗證"
+        }
+      }
     },
     "forge": {
       "heading": {

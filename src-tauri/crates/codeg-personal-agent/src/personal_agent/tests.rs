@@ -14106,6 +14106,68 @@ async fn the_check_runs_on_what_the_works_assistant_works_with_now() {
 }
 
 #[tokio::test]
+async fn dev_flow_binds_criteria_to_the_typed_source_and_board_replay() {
+    let (engine, tmp) = ready().await;
+    role_assistant(&engine, "Coder", true).await;
+    let project = crate::db::test_helpers::seed_folder(&engine.db, &tmp.path().join("repo").to_string_lossy()).await;
+    let user = engine.send_owner_message("/dev-ui Filter the list".into(), vec![], None).await.unwrap();
+    let mut args = json!({
+        "mode": "task", "deliverable": "change", "project_id": project,
+        "title": "Filter", "for": format!("#{}", user.id), "sources": [format!("#{}", user.id)]
+    });
+    for invalid in ["normal", "[codeg-dev:v1]\nR1 Downgraded", "[codeg-dev:v1:ui]\nR2 Gap"] {
+        args["notes"] = json!(invalid);
+        assert!(!call(&engine, "dispatch", args.clone()).await.ok, "{invalid}");
+    }
+    let notes = "[codeg-dev:v1:ui]\nR1 Filter appears\nR2 Reset restores all";
+    args["notes"] = json!(notes);
+    let made = call(&engine, "dispatch", args).await;
+    assert!(made.ok, "{}", made.text);
+    let d = dispatch_state(&engine, made.data["dispatch_id"].as_i64().unwrap() as i32).await;
+    assert_eq!(d.notes.as_deref(), Some(notes));
+    assert!(d.prompt.contains("Filter the list") && d.prompt.contains("predev-risk-analysis"));
+    assert_eq!(engine.work_prompt(&d).await.0, d.prompt);
+
+    let ordinary = engine.send_owner_message("Explain only".into(), vec![], None).await.unwrap();
+    let mut background = request(DispatchMode::Chat, None);
+    background.sources = vec![format!("#{}", user.id), format!("#{}", ordinary.id)];
+    let mut valid = engine.validate_dispatch(&background).await.unwrap();
+    valid.sources = engine.handoff_sources(&background.sources, None, None).await.unwrap();
+    super::dev_flow::check_dispatch(&valid, Some(&format!("#{}", ordinary.id))).unwrap();
+
+    let adaptive = engine.send_owner_message("/dev Change screen".into(), vec![], None).await.unwrap();
+    let mut picked = request(DispatchMode::Task, Some(project));
+    picked.sources = vec![format!("#{}", adaptive.id)];
+    for route in ["[codeg-dev:v1]\nR1 Stored\nFocus: persistence",
+        "[codeg-dev:v1:ui]\nR1 Screen visible\nFocus: restore\nCases: reload"] {
+        picked.notes = Some(route.into());
+        let mut selected = engine.validate_dispatch(&picked).await.unwrap();
+        selected.sources = engine.handoff_sources(&picked.sources, None, selected.notes.as_deref()).await.unwrap();
+        super::dev_flow::check_dispatch(&selected, Some(&picked.sources[0])).unwrap();
+    }
+
+    let mut unsolicited = request(DispatchMode::Task, Some(project));
+    unsolicited.notes = Some(notes.into());
+    assert!(engine.dispatch(unsolicited).await.is_err());
+
+    let extra = crate::db::service::personal_agent_handoff_service::NewSource {
+        kind: crate::db::entities::personal_agent_handoff_source::SourceKind::Owner,
+        author: "owner".into(),
+        input_ref: "#100".into(),
+        body: "Keep old sorting.\nR9 remains text.".into(),
+        blocks: None,
+        at: chrono::Utc::now(),
+    };
+    let service = crate::db::service::personal_agent_handoff_service::append_sources;
+    for _ in 0..2 {
+        service(&engine.db.conn, d.id, std::slice::from_ref(&extra)).await.unwrap();
+    }
+    let updated = dispatch_state(&engine, d.id).await;
+    assert_eq!(updated.bundle_version, Some(2));
+    assert_eq!(updated.notes.unwrap(), format!("{notes}\nR3 [v2 #100] Keep old sorting. R9 remains text."));
+}
+
+#[tokio::test]
 async fn acceptance_off_leaves_review_to_the_owner_and_criteria_are_kept() {
     let (engine, tmp) = configured().await;
     let w = work_in_review(&engine, &tmp).await;
@@ -26755,3 +26817,213 @@ fn an_id_is_read_with_its_own_mark_only() {
 /// Guidance for work under way (`guide`).
 #[path = "tests_guide.rs"]
 mod guide_tests;
+
+async fn development_work_in_review(
+    engine: &Arc<PersonalAgentEngine>,
+    tmp: &tempfile::TempDir,
+    notes: &str,
+) -> Work {
+    let work = work_in_review(engine, tmp).await;
+    crate::db::service::personal_agent_handoff_service::set_notes(
+        &engine.db.conn,
+        work.d.id,
+        Some(notes),
+    )
+    .await
+    .unwrap();
+    std::fs::write(work.wt.join(".git/info/exclude"), "logs/\n").unwrap();
+    work
+}
+
+fn development_browser_receipt(work: &Work, candidate: &str, requirement: &str, status: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let folder = work.wt.join("logs/dev-qa");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(format!("{id}.json")),
+        json!({
+            "kind": "browser", "status": status, "candidate": candidate, "version": 1, "requirement": requirement,
+            "evidence": "clicked the entry point and asserted the result", "receipt": id,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn development_prompt_preserves_owner_contract_and_only_its_role_material() {
+    use crate::db::entities::personal_agent_handoff_source::{HolderKind, SourceKind};
+    use crate::db::service::personal_agent_handoff_service::{create_bundle, NewSource};
+    use crate::db::service::personal_agent_verification_service::development::ReviewEvidence;
+
+    for size in [0, 10_000] {
+        let (engine, tmp) = configured().await;
+        let notes = "[codeg-dev:v1:ui]\nR1 切换后只显示当前成员\nFocus: restore-check\nCases: room-click";
+        let work = development_work_in_review(&engine, &tmp, notes).await;
+        let mut generated = super::handoff::note_source(1, notes);
+        generated.input_ref = super::handoff::NOTES_REF.into();
+        let sources = [
+            generated,
+            super::handoff::contract_source("contract".into(), "No change to previous data".into()),
+            NewSource {
+                kind: SourceKind::Assistant, author: "bot:1".into(), input_ref: "#5".into(),
+                body: format!("context-start{}context-end", "中".repeat(size)),
+                blocks: None, at: chrono::Utc::now() + chrono::Duration::seconds(1),
+            },
+        ];
+        create_bundle(&engine.db.conn, (HolderKind::Dispatch, work.d.id), &sources).await.unwrap();
+        let original = engine.render_dispatch(&work.d, 1).await.0;
+        assert!(original.contains(notes));
+        engine.acceptance_tick().await;
+        let first = rounds_of(&engine, work.d.id).await.remove(0);
+        let id = first.check_dispatch_id.unwrap();
+        let code = dispatch_state(&engine, id).await.prompt;
+        finish_check(&engine, id, "R1 PASS | source=a.txt:1 | observed=correct").await;
+        let current = rounds_of(&engine, work.d.id).await.remove(0);
+        let qa_id = ReviewEvidence::read(&current).unwrap().qa_check_id.unwrap();
+        let qa = dispatch_state(&engine, qa_id).await.prompt;
+        for prompt in [&code, &qa] {
+            assert_eq!(prompt.matches("R1 切换后只显示当前成员").count(), 1);
+            for kept in ["1. no blank screen on a cold start\n2. the tests pass",
+                "No change to previous data", "context-start", "context-end", &first.fingerprint] {
+                assert!(prompt.contains(kept), "missing {kept}");
+            }
+            assert_eq!(prompt.contains("[truncated]"), size != 0);
+            assert!(!prompt.contains("[codeg-dev:v1:ui]"));
+        }
+        assert!(code.contains("restore-check") && !code.contains("room-click"));
+        assert!(qa.contains("room-click") && !qa.contains("restore-check"));
+        assert!(code.contains("What changed") && !qa.contains("What changed"));
+        assert!(code.chars().count() < 5_000 && qa.chars().count() < 4_000);
+        let changes = code.rsplit_once("\n\nWhat changed").unwrap().1;
+        eprintln!("review-size context={size} bundle={} changes={} code={} qa={}",
+            original.chars().count(), "What changed".len() + changes.chars().count(),
+            code.chars().count(), qa.chars().count());
+    }
+}
+
+#[tokio::test]
+async fn development_qa_runs_serially_and_recovers_its_saved_result_after_restart() {
+    use crate::db::entities::personal_agent_verification::VerificationState;
+    use crate::db::service::personal_agent_verification_service::{self as vsvc, development::ReviewEvidence};
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (engine, tmp) = configured().await;
+    let work = development_work_in_review(&engine, &tmp, "[codeg-dev:v1:ui]\nR1 No blank screen").await;
+    use crate::db::service::work_task_service as board;
+    use crate::work_task::git::{count_worktree_fingerprints as counted, worktree_fingerprint};
+    use crate::models::{WorkTaskFolderSettings, WorkTaskPreflight};
+    use sha2::{Digest, Sha256};
+    let task = &work.task;
+    board::settings_set(&engine.db.conn, task.folder_id, &WorkTaskFolderSettings {
+        preflight_command: Some("exit 0".into()), ..Default::default()
+    }).await.unwrap();
+    let fp = worktree_fingerprint(&work.wt.to_string_lossy()).await.unwrap();
+    let run = format!("development-v1:{}:{fp}:{:x}:{}", task.run_seq, Sha256::digest(b"exit 0"), uuid::Uuid::new_v4());
+    assert!(board::set_preflight(&engine.db.conn, task.id, task.run_seq, &WorkTaskPreflight {
+        command: "exit 0".into(), status: "passed".into(), exit_code: Some(0),
+        run_id: Some(run), output_tail: None,
+    }).await.unwrap());
+    set_pref(&engine, "auto_accept", json!("off")).await;
+    assert_eq!(counted(engine.acceptance_tick()).await.1, 1, "open");
+    let round = rounds_of(&engine, work.d.id).await.remove(0);
+    let code = round.check_dispatch_id.unwrap();
+    let code_check = dispatch_state(&engine, code).await;
+    assert!(ReviewEvidence::read(&round).is_none());
+    assert!(!code_check.prompt.contains("Fixed the blank screen."));
+    assert!(super::acceptance::merge_gate(&engine.db, &work.task, &work.wt.to_string_lossy()).await.is_err());
+    assert_eq!(counted(finish_check(&engine, code,
+        "R1 PASS | source=a.txt:1 | observed=the intended cold-start surface is present")).await.1, 1, "settle code");
+    let round = rounds_of(&engine, work.d.id).await.remove(0);
+    let evidence = ReviewEvidence::read(&round).unwrap();
+    let qa = evidence.qa_check_id.unwrap();
+    assert_ne!(qa, code);
+    assert!(evidence.code.is_some() && evidence.qa.is_none());
+    let qa_check = dispatch_state(&engine, qa).await;
+    assert_ne!(qa_check.prompt, code_check.prompt);
+    assert!(qa_check.prompt.contains(&round.fingerprint));
+    assert!(!qa_check.prompt.contains("the intended cold-start surface is present"));
+    let checks = vsvc::of_checks(&engine.db.conn, &[code, qa]).await.unwrap();
+    assert_eq!((checks[&code].id, checks[&qa].id), (round.id, round.id));
+    // A delayed repeat of the code review cannot overwrite it or start QA again.
+    finish_check(&engine, code, "R1 FAIL | source=a.txt:1 | observed=late duplicate").await;
+    let latest = rounds_of(&engine, work.d.id).await.remove(0);
+    assert_eq!(latest.check_evidence, round.check_evidence);
+    assert!(super::acceptance::delivery_gate(&engine.db, &work.task, &work.wt.to_string_lossy()).await.is_err());
+
+    // Model the process stopping after dispatch completion and before the QA result callback.
+    let receipt = development_browser_receipt(&work, &round.fingerprint, "R1", "pass");
+    let saved = svc::update_dispatch(
+        &engine.db.conn, qa, None, DispatchWrite {
+            state: Some(DispatchState::Completed),
+            result_excerpt: Some(Some(format!("R1 PASS | operation=opened cold-start route | observed=no blank screen | receipt=browser:{receipt}"))),
+            ..Default::default()
+        },
+    ).await.unwrap().unwrap();
+    let mut saved: crate::db::entities::personal_agent_dispatch::ActiveModel = saved.into();
+    saved.finished_at = Set(Some(chrono::Utc::now() - chrono::Duration::seconds(31)));
+    saved.update(&engine.db.conn).await.unwrap();
+    let again = restarted(&engine, &tmp).await;
+    assert_eq!(counted(again.acceptance_tick()).await.1, 1, "settle QA");
+    assert_eq!(counted(again.acceptance_tick()).await.1, 1, "decide");
+    let accepted = rounds_of(&again, work.d.id).await.remove(0);
+    assert_eq!((accepted.id, accepted.state), (round.id, VerificationState::Accepted));
+    assert_eq!(ReviewEvidence::read(&accepted).unwrap().qa_check_id, Some(qa));
+    let card = notice_rows(&again).await.into_iter().rfind(|card| data_of(card)["round_id"] == accepted.id).unwrap();
+    assert_eq!(data_of(&card)["dev_review"]["items"][0]["status"], "pass");
+    let wt = work.wt.to_string_lossy();
+    let (delivery, reads) = counted(super::acceptance::delivery_gate(&again.db, &work.task, &wt)).await;
+    assert_eq!(delivery.unwrap(), Some(round.id));
+    assert_eq!(reads, 1, "delivery reads its own candidate");
+    let (merge, reads) = counted(super::acceptance::merge_gate(&again.db, &work.task, &wt)).await;
+    merge.unwrap();
+    assert_eq!(reads, 1, "merge reads its own candidate");
+
+    let original = std::fs::read(work.wt.join("a.txt")).unwrap();
+    std::fs::write(work.wt.join("a.txt"), "changed after acceptance").unwrap();
+    assert!(super::acceptance::delivery_gate(&again.db, &work.task, &work.wt.to_string_lossy()).await.is_err());
+    let changed = rounds_of(&again, work.d.id).await.remove(0);
+    assert_eq!(changed.state, VerificationState::Changed);
+    again.round_changed(&changed).await;
+    std::fs::write(work.wt.join("a.txt"), original).unwrap();
+    let (result, reads) = counted(again.act_on_notice(changed.notice_id.unwrap(), "recheck")).await;
+    result.unwrap();
+    assert_eq!(reads, 1, "explicit recheck opens a new round with a single fresh read");
+    assert_eq!(rounds_of(&again, work.d.id).await.last().unwrap().state, VerificationState::Checking);
+}
+
+#[tokio::test]
+async fn development_failed_roles_attempt_one_native_rework_with_both_findings() {
+    use crate::db::entities::personal_agent_verification::VerificationState;
+    use crate::db::service::personal_agent_verification_service::development::ReviewEvidence;
+
+    let (engine, tmp) = configured().await;
+    set_pref(&engine, "accept_revise", json!("auto")).await;
+    set_pref(&engine, "accept_rounds", json!(3)).await;
+    let work = development_work_in_review(&engine, &tmp, "[codeg-dev:v1:ui]\nR1 No blank screen\nR2 Preserve focus").await;
+    engine.acceptance_tick().await;
+    let code = rounds_of(&engine, work.d.id).await[0].check_dispatch_id.unwrap();
+    finish_check(&engine, code,
+        "R1 FAIL | source=a.txt:1 | observed=cold start remains blank\nR2 UNVERIFIED | needs live UI").await;
+    let round = rounds_of(&engine, work.d.id).await.remove(0);
+    let qa = ReviewEvidence::read(&round).unwrap().qa_check_id.unwrap();
+    let receipt = development_browser_receipt(&work, &round.fingerprint, "R2", "fail");
+    let result = format!("R1 UNVERIFIED | startup fixture unavailable\nR2 FAIL | operation=clicked the route | observed=focus lost | receipt=browser:{receipt}");
+    finish_check(&engine, qa, &result).await;
+    engine.acceptance_tick().await;
+    // This isolated engine has no execution board. The actual follow-up reaches
+    // its native operation ledger and then defers to the owner on that failure.
+    let settled = &rounds_of(&engine, work.d.id).await[0];
+    assert_eq!(settled.state, VerificationState::Asked);
+    let op_id = format!("pa-accept-{}", settled.id);
+    let first = op(&engine, &op_id).await;
+    let payload: serde_json::Value = serde_json::from_str(first.payload.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["intent"], "revise");
+    let message = payload["message"].as_str().unwrap();
+    assert!(message.contains("R1 FAIL [Code review]") && message.contains("R2 FAIL [Product QA]"));
+    finish_check(&engine, qa, &result).await;
+    engine.acceptance_tick().await;
+    assert_eq!(op(&engine, &op_id).await.id, first.id);
+    assert_eq!(rounds_of(&engine, work.d.id).await.len(), 1);
+}

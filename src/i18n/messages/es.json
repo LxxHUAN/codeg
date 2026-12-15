@@ -10781,7 +10781,18 @@
       "send": "Enviar",
       "queue": "Poner en cola",
       "waitForUpload": "Espera a que termine de subirse la imagen.",
-      "draftWhileSending": "Enviando: ponlo en el cuadro cuando termine."
+      "draftWhileSending": "Enviando: ponlo en el cuadro cuando termine.",
+      "devMode": {
+        "ariaLabel": "Modo de autodesarrollo",
+        "onceHint": "Solo para este mensaje",
+        "clear": "Volver al modo normal",
+        "normal": "Normal",
+        "normalHint": "Enviar como mensaje normal",
+        "dev": "Autodesarrollo",
+        "devHint": "Iniciar autodesarrollo para este mensaje (/dev)",
+        "devUi": "Autodesarrollo + UI",
+        "devUiHint": "Autodesarrollo con verificación de interfaz (/dev-ui)"
+      }
     },
     "aux": {
       "rename": "Haz clic para cambiar el nombre",
@@ -12979,7 +12990,24 @@
       "historyOpen": "Ronda {round}: abierta",
       "acceptedUnverified": "Aceptado sin verificar",
       "staleHandoff": "Ya no aplica: el requisito se actualizó",
-      "recheckPending": "La actualización del propietario va de camino al trabajo; se revisará de nuevo sola cuando llegue."
+      "recheckPending": "La actualización del propietario va de camino al trabajo; se revisará de nuevo sola cuando llegue.",
+      "devReview": {
+        "title": "Requisitos",
+        "version": "v{version}",
+        "ui": "Verificación UI",
+        "progress": "{passed}/{total} aprobados",
+        "expand": "Ver requisitos",
+        "collapse": "Ocultar requisitos",
+        "evidence": "Evidencia",
+        "hideEvidence": "Ocultar evidencia",
+        "empty": "Aún no hay requisitos.",
+        "status": {
+          "pass": "Aprobado",
+          "fail": "No aprobado",
+          "unverified": "Sin verificar",
+          "pending": "Pendiente"
+        }
+      }
     },
     "forge": {
       "heading": {

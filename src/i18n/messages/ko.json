@@ -10781,7 +10781,18 @@
       "send": "보내기",
       "queue": "대기열에 추가",
       "waitForUpload": "이미지 업로드가 끝날 때까지 기다려 주세요.",
-      "draftWhileSending": "보내는 중입니다. 다 보낸 뒤에 입력창에 넣어 주세요."
+      "draftWhileSending": "보내는 중입니다. 다 보낸 뒤에 입력창에 넣어 주세요.",
+      "devMode": {
+        "ariaLabel": "자동 개발 모드",
+        "onceHint": "이번 전송에만 적용",
+        "clear": "일반 모드로 초기화",
+        "normal": "일반",
+        "normalHint": "일반 메시지로 전송",
+        "dev": "자동 개발",
+        "devHint": "이번 전송에서 자동 개발 시작 (/dev)",
+        "devUi": "UI 검증 포함",
+        "devUiHint": "이번 전송에서 UI 검증 포함 자동 개발 시작 (/dev-ui)"
+      }
     },
     "aux": {
       "rename": "클릭하여 이름 변경",
@@ -12979,7 +12990,24 @@
       "historyOpen": "{round}차: 진행 중",
       "acceptedUnverified": "검증 없이 수락됨",
       "staleHandoff": "더 이상 유효하지 않음 — 요구사항이 업데이트됨",
-      "recheckPending": "소유자의 업데이트가 작업에 전달되는 중입니다. 전달되면 자동으로 다시 검사합니다."
+      "recheckPending": "소유자의 업데이트가 작업에 전달되는 중입니다. 전달되면 자동으로 다시 검사합니다.",
+      "devReview": {
+        "title": "요구사항 검수",
+        "version": "v{version}",
+        "ui": "UI 검증",
+        "progress": "{passed}/{total} 통과",
+        "expand": "요구사항 진행 보기",
+        "collapse": "요구사항 진행 접기",
+        "evidence": "근거 보기",
+        "hideEvidence": "근거 숨기기",
+        "empty": "요구사항 항목이 아직 없습니다.",
+        "status": {
+          "pass": "통과",
+          "fail": "실패",
+          "unverified": "미검증",
+          "pending": "대기 중"
+        }
+      }
     },
     "forge": {
       "heading": {

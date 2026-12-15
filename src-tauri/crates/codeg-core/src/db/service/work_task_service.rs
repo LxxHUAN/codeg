@@ -3468,6 +3468,9 @@ pub async fn begin_merge(
     if let Some(expected) = expect_pending_merge {
         update = update.filter(work_task::Column::PendingMerge.eq(expected));
     }
+    if let Some(round) = state.acceptance_round_id {
+        update = update.filter(current_acceptance(round));
+    }
     let res = update.exec(&txn).await?;
     if res.rows_affected != 1 {
         txn.rollback().await?;
@@ -3676,6 +3679,9 @@ pub async fn begin_delivery_recording(
             Some(read) => update.filter(work_task::Column::SourceMeta.eq(read)),
             None => update.filter(work_task::Column::SourceMeta.is_null()),
         };
+    }
+    if let Some(round) = state.acceptance_round_id {
+        update = update.filter(current_acceptance(round));
     }
     let res = update
         .col_expr(
@@ -3952,9 +3958,19 @@ pub async fn complete_without_merge(
     id: i32,
     reason: &str,
 ) -> Result<bool, DbError> {
+    complete_without_merge_checked(conn, id, reason, None).await
+}
+
+/// Complete an accepted development candidate only while its round is current.
+pub async fn complete_without_merge_checked(
+    conn: &DatabaseConnection,
+    id: i32,
+    reason: &str,
+    acceptance_round_id: Option<i32>,
+) -> Result<bool, DbError> {
     let now = Utc::now();
     let txn = conn.begin().await?;
-    let res = work_task::Entity::update_many()
+    let mut update = work_task::Entity::update_many()
         .col_expr(
             work_task::Column::Status,
             Expr::value(status_str(WorkTaskStatus::Done)),
@@ -3976,9 +3992,11 @@ pub async fn complete_without_merge(
         .col_expr(work_task::Column::UpdatedAt, Expr::value(now))
         .filter(work_task::Column::Id.eq(id))
         .filter(work_task::Column::Status.eq(WorkTaskStatus::Review))
-        .filter(work_task::Column::DeletedAt.is_null())
-        .exec(&txn)
-        .await?;
+        .filter(work_task::Column::DeletedAt.is_null());
+    if let Some(round) = acceptance_round_id {
+        update = update.filter(current_acceptance(round));
+    }
+    let res = update.exec(&txn).await?;
     if res.rows_affected != 1 {
         txn.rollback().await?;
         return Ok(false);
@@ -3994,6 +4012,22 @@ pub async fn complete_without_merge(
     .await?;
     txn.commit().await?;
     Ok(true)
+}
+
+/// Serialize the landing claim against updates to the owner's requirements.
+/// An update that wins first stales the selected round. A landing that wins
+/// first moves the task out of review, so the update refuses the old task.
+fn current_acceptance(round: i32) -> sea_orm::sea_query::SimpleExpr {
+    Expr::cust_with_values(
+        "EXISTS (SELECT 1 FROM personal_agent_verification AS accepted \
+         JOIN personal_agent_dispatch AS dispatch ON dispatch.id = accepted.dispatch_id \
+         WHERE accepted.id = ? AND dispatch.id = work_task.personal_agent_dispatch_id \
+           AND dispatch.work_task_id = work_task.id AND accepted.run_seq = work_task.run_seq \
+           AND accepted.state = 'accepted' AND accepted.bundle_version IS dispatch.bundle_version \
+           AND NOT EXISTS (SELECT 1 FROM personal_agent_verification AS newer \
+             WHERE newer.dispatch_id = accepted.dispatch_id AND newer.id > accepted.id))",
+        [round],
+    )
 }
 
 /// Leave an error banner on a task still in review — an auto-merge dispatch
@@ -4752,6 +4786,80 @@ mod tests {
                 "display_text": "do the thing",
                 "prompt_blocks": [{ "type": "text", "text": "do the thing" }],
             }),
+        }
+    }
+
+    #[tokio::test]
+    async fn development_landing_claim_rechecks_acceptance_after_a_requirement_update() {
+        use crate::db::entities::personal_agent_dispatch::DispatchMode;
+        use crate::db::entities::personal_agent_handoff_source::SourceKind;
+        use crate::db::entities::personal_agent_verification::VerificationState;
+        use crate::db::service::{
+            personal_agent_handoff_service as handoff, personal_agent_service as dispatch,
+            personal_agent_verification_service as verify,
+        };
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/wt-development-claim").await;
+        for operation in ["merge", "deliver", "complete"] {
+            for changed in [false, true] {
+                let d = dispatch::create_dispatch(
+                    &db.conn,
+                    dispatch::NewDispatch {
+                        bot_id: 1,
+                        mode: DispatchMode::Task,
+                        work_snapshot_json: "{}".into(),
+                        folder_id: Some(folder),
+                        deliverable: Some("change".into()),
+                        title: operation.into(),
+                        prompt: "Develop".into(),
+                        origin_batch_id: None,
+                        on_done: None,
+                        lineage: Default::default(),
+                        notes: Some("[codeg-dev:v1]\nR1 Preserve the result".into()),
+                        sources: Vec::new(),
+                        pr_fix: None,
+                        is_check: false,
+                    },
+                ).await.unwrap();
+                let CreateForDispatch::Created(task) = create_for_personal_agent(
+                    &db.conn, draft(folder, operation), d.id,
+                ).await.unwrap() else { panic!("task was not created"); };
+                let (id, run_seq) = (
+                    task.id,
+                    claim_for_run(&db.conn, task.id, WorkTaskStatus::Todo, "user")
+                        .await.unwrap().unwrap(),
+                );
+                assert!(start_running(&db.conn, id, run_seq, 1, "conn").await.unwrap());
+                assert!(settle_review(&db.conn, id, run_seq, None, None).await.unwrap());
+                let round = verify::create(&db.conn, verify::NewRound {
+                    bot_id: Some(1), dispatch_id: d.id, round: 1, run_seq,
+                    fingerprint: "candidate".into(), state: VerificationState::Accepted,
+                    unchecked: false, bundle_version: d.bundle_version,
+                }).await.unwrap();
+                let state = WorkTaskMergeState {
+                    op: if operation == "deliver" { WorkTaskMergeOp::DeliverPr } else { WorkTaskMergeOp::Land },
+                    acceptance_round_id: Some(round.id),
+                    ..Default::default()
+                };
+                if changed {
+                    let out = handoff::append_sources(&db.conn, d.id, &[handoff::NewSource {
+                        kind: SourceKind::Owner, author: "owner".into(), input_ref: "#2".into(),
+                        body: "Preserve the previous behavior too".into(), blocks: None, at: Utc::now(),
+                    }]).await.unwrap();
+                    assert!(matches!(out, handoff::AppendOutcome::Appended { version: 2, .. }));
+                }
+                let claimed = match operation {
+                    "merge" => begin_merge(&db.conn, id, &state, run_seq, true, None).await.unwrap().is_some(),
+                    "deliver" => begin_delivery(&db.conn, id, &state, run_seq).await.unwrap().is_some(),
+                    _ => complete_without_merge_checked(&db.conn, id, "no changes", Some(round.id)).await.unwrap(),
+                };
+                assert_eq!(claimed, !changed, "{operation}, requirement changed: {changed}");
+                if changed {
+                    let current = get_model(&db.conn, id).await.unwrap();
+                    assert_eq!((current.status, current.run_seq), (WorkTaskStatus::Review, run_seq));
+                }
+            }
         }
     }
 

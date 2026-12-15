@@ -10,13 +10,22 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder,
 };
 
 use crate::db::entities::personal_agent_verification::{
     self as round, AcceptDecision, CheckVerdict, DecidedBy, VerificationState,
 };
 use crate::db::error::DbError;
+
+pub mod development;
+
+// A UI check is also an ordinary read-only check dispatch. Its link lives
+// alongside the first check's evidence on the same round.
+const QA_CHECK_ID: &str = "(CASE WHEN json_valid(check_evidence) THEN \
+    CASE WHEN json_extract(check_evidence, '$.format') = 1 THEN \
+    json_extract(check_evidence, '$.qa_check_id') END END)";
 
 /// A round as it is opened.
 #[derive(Debug, Clone)]
@@ -39,6 +48,20 @@ pub async fn create(conn: &DatabaseConnection, new: NewRound) -> Result<round::M
 /// [`create`] on any connection: the transaction that sends the round's
 /// check out with it (M0-5).
 pub async fn create_on<C: ConnectionTrait>(conn: &C, new: NewRound) -> Result<round::Model, DbError> {
+    insert_round(conn, new, None).await
+}
+
+/// Record a development round that could not start its independent check.
+pub async fn create_unchecked_development(
+    conn: &DatabaseConnection,
+    new: NewRound,
+    evidence: &development::ReviewEvidence,
+) -> Result<round::Model, DbError> {
+    let evidence = serde_json::to_string(evidence).map_err(|e| DbError::Validation(e.to_string()))?;
+    insert_round(conn, new, Some(evidence)).await
+}
+
+async fn insert_round<C: ConnectionTrait>(conn: &C, new: NewRound, unavailable: Option<String>) -> Result<round::Model, DbError> {
     let now = Utc::now();
     Ok(round::ActiveModel {
         id: NotSet,
@@ -49,8 +72,8 @@ pub async fn create_on<C: ConnectionTrait>(conn: &C, new: NewRound) -> Result<ro
         run_seq: Set(new.run_seq),
         fingerprint: Set(new.fingerprint),
         state: Set(new.state),
-        check_verdict: Set(None),
-        check_evidence: Set(None),
+        check_verdict: Set(unavailable.as_ref().map(|_| CheckVerdict::Unverified)),
+        check_evidence: Set(unavailable),
         decision: Set(None),
         reason: Set(None),
         message: Set(None),
@@ -104,8 +127,15 @@ pub async fn of_check(
     conn: &DatabaseConnection,
     check_dispatch_id: i32,
 ) -> Result<Option<round::Model>, DbError> {
-    Ok(round::Entity::find()
+    let code = round::Entity::find()
         .filter(round::Column::CheckDispatchId.eq(check_dispatch_id))
+        .one(conn)
+        .await?;
+    if code.is_some() {
+        return Ok(code);
+    }
+    Ok(round::Entity::find()
+        .filter(Expr::cust_with_values(format!("{QA_CHECK_ID} = ?"), [check_dispatch_id]))
         .one(conn)
         .await?)
 }
@@ -118,13 +148,21 @@ pub async fn of_checks(
     if check_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    Ok(round::Entity::find()
-        .filter(round::Column::CheckDispatchId.is_in(check_ids.to_vec()))
+    let placeholders = vec!["?"; check_ids.len()].join(", ");
+    let rows = round::Entity::find()
+        .filter(Condition::any()
+            .add(round::Column::CheckDispatchId.is_in(check_ids.to_vec()))
+            .add(Expr::cust_with_values(format!("{QA_CHECK_ID} IN ({placeholders})"), check_ids.iter().copied())))
         .all(conn)
-        .await?
-        .into_iter()
-        .filter_map(|r| r.check_dispatch_id.map(|c| (c, r)))
-        .collect())
+        .await?;
+    let mut out = HashMap::new();
+    for r in rows {
+        let qa_id = development::ReviewEvidence::read(&r).and_then(|e| e.qa_check_id);
+        for id in [r.check_dispatch_id, qa_id].into_iter().flatten() {
+            if check_ids.contains(&id) { out.insert(id, r.clone()); }
+        }
+    }
+    Ok(out)
 }
 
 /// Every round of one piece of work, oldest first.
@@ -194,6 +232,10 @@ pub struct RoundWrite {
     pub version_guaranteed: Option<Option<bool>>,
     /// Whether nobody checked it independently (the card says so).
     pub unchecked: Option<bool>,
+    /// An explicit owner exception is recorded in the same write as acceptance.
+    pub accepted_unverified: Option<bool>,
+    /// Further condition a task-bound write on the frozen handoff version.
+    pub require_bundle: bool,
     /// Stamp `decided_at` now.
     pub decided: bool,
 }
@@ -251,6 +293,28 @@ pub async fn link_check_on<C: ConnectionTrait>(
     Ok(res.rows_affected == 1)
 }
 
+/// Publish QA's dispatch link and the preceding code result together. The
+/// caller creates its dispatch and timeline row in the same transaction.
+pub async fn link_development_qa_on<C: ConnectionTrait>(
+    conn: &C,
+    round: &round::Model,
+    task_id: i32,
+    evidence: String,
+) -> Result<bool, DbError> {
+    let Some(check_id) = round.check_dispatch_id else { return Ok(false); };
+    let res = round::Entity::update_many()
+        .col_expr(round::Column::CheckEvidence, Expr::value(evidence))
+        .col_expr(round::Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(round::Column::Id.eq(round.id))
+        .filter(round::Column::State.eq(VerificationState::Checking))
+        .filter(round::Column::CheckDispatchId.eq(check_id))
+        .filter(round::Column::CheckEvidence.is_null())
+        .filter(still_at(TaskAt { task_id, run_seq: round.run_seq }, true))
+        .exec(conn)
+        .await?;
+    Ok(res.rows_affected == 1)
+}
+
 /// A checking round with no check named, and none to be found: the
 /// assistant decides on what there is, and the card says it was not
 /// checked (M0-5) — while the round is still so, in one statement. Returns
@@ -301,11 +365,7 @@ async fn apply(
             .filter(round::Column::State.is_in(from.to_vec()));
     }
     if let Some(t) = task {
-        update = update.filter(Expr::cust_with_values(
-            "EXISTS (SELECT 1 FROM work_task WHERE work_task.id = ? AND work_task.status = 'review' \
-             AND work_task.run_seq = ? AND work_task.deleted_at IS NULL)",
-            [t.task_id, t.run_seq],
-        ));
+        update = update.filter(still_at(t, write.require_bundle));
     }
     if let Some(v) = write.check_dispatch_id {
         update = update.col_expr(round::Column::CheckDispatchId, Expr::value(v));
@@ -349,6 +409,9 @@ async fn apply(
     if let Some(v) = write.unchecked {
         update = update.col_expr(round::Column::Unchecked, Expr::value(v));
     }
+    if let Some(v) = write.accepted_unverified {
+        update = update.col_expr(round::Column::AcceptedUnverified, Expr::value(v));
+    }
     if write.decided {
         update = update.col_expr(round::Column::DecidedAt, Expr::value(Some(now)));
     }
@@ -357,4 +420,20 @@ async fn apply(
         return Ok(None);
     }
     get(conn, id).await
+}
+
+fn still_at(t: TaskAt, require_bundle: bool) -> sea_orm::sea_query::SimpleExpr {
+    let task = "EXISTS (SELECT 1 FROM work_task WHERE work_task.id = ? AND work_task.status = 'review' \
+                AND work_task.run_seq = ? AND work_task.deleted_at IS NULL";
+    let condition = if require_bundle {
+        format!("{task} AND work_task.deferred_at IS NULL AND EXISTS (\
+            SELECT 1 FROM personal_agent_dispatch AS dispatch \
+            WHERE dispatch.id = personal_agent_verification.dispatch_id \
+            AND dispatch.id = work_task.personal_agent_dispatch_id \
+            AND dispatch.work_task_id = work_task.id \
+            AND dispatch.bundle_version IS personal_agent_verification.bundle_version))")
+    } else {
+        format!("{task})")
+    };
+    Expr::cust_with_values(condition, [t.task_id, t.run_seq])
 }

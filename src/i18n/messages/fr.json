@@ -10781,7 +10781,18 @@
       "send": "Envoyer",
       "queue": "Mettre en file",
       "waitForUpload": "Attendez la fin de l'envoi de l'image.",
-      "draftWhileSending": "Envoi en cours : mettez-le dans la zone une fois terminé."
+      "draftWhileSending": "Envoi en cours : mettez-le dans la zone une fois terminé.",
+      "devMode": {
+        "ariaLabel": "Mode auto-développement",
+        "onceHint": "Pour ce message uniquement",
+        "clear": "Revenir au mode normal",
+        "normal": "Normal",
+        "normalHint": "Envoyer comme un message ordinaire",
+        "dev": "Auto-dév",
+        "devHint": "Lancer l'auto-développement pour ce message (/dev)",
+        "devUi": "Auto-dév + UI",
+        "devUiHint": "Auto-développement avec vérification UI (/dev-ui)"
+      }
     },
     "aux": {
       "rename": "Cliquer pour renommer",
@@ -12979,7 +12990,24 @@
       "historyOpen": "Tour {round} : en cours",
       "acceptedUnverified": "Accepté sans vérification",
       "staleHandoff": "Ne s'applique plus — l'exigence a été mise à jour",
-      "recheckPending": "La mise à jour du propriétaire est en route vers le travail ; elle sera revérifiée automatiquement à son arrivée."
+      "recheckPending": "La mise à jour du propriétaire est en route vers le travail ; elle sera revérifiée automatiquement à son arrivée.",
+      "devReview": {
+        "title": "Exigences",
+        "version": "v{version}",
+        "ui": "Vérif. UI",
+        "progress": "{passed}/{total} validées",
+        "expand": "Afficher les exigences",
+        "collapse": "Masquer les exigences",
+        "evidence": "Preuve",
+        "hideEvidence": "Masquer la preuve",
+        "empty": "Aucune exigence pour le moment.",
+        "status": {
+          "pass": "Validé",
+          "fail": "Échoué",
+          "unverified": "Non vérifié",
+          "pending": "En attente"
+        }
+      }
     },
     "forge": {
       "heading": {

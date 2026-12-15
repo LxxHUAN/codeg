@@ -35,6 +35,7 @@ import type {
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
+import { asDevReview, DevReviewSection } from "./dev-review-section"
 import { asVerdict, VerdictChip } from "./acceptance-bits"
 import { splitLine } from "./list-row"
 import { CollapsedText } from "./event-card"
@@ -183,6 +184,7 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
   const mergeCommit = str(data, "merge_commit")
   const deliveredHead = str(data, "delivered_head")
   const history = Array.isArray(data.history) ? data.history : []
+  const devReview = asDevReview(data.dev_review)
 
   const dispatchId = num(data, "dispatch_id")
   const info = dispatchId != null ? dispatchById.get(dispatchId) : undefined
@@ -264,7 +266,11 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
         : null
   const againstCheck = against(decision, verdict)
   const asked = phase === "asked" && !superseded
-  const recheck = (phase === "void" || phase === "changed") && !superseded
+  const recheck =
+    !superseded &&
+    (phase === "void" ||
+      phase === "changed" ||
+      (asked && !!devReview && (unchecked || verdict === "unverified")))
   const canOpen = canOpenWork(target)
 
   return (
@@ -409,6 +415,11 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
             ) : null}
           </SheetFields>
         </SheetPart>
+        {devReview ? (
+          <SheetPart>
+            <DevReviewSection key={String(data.round_id)} review={devReview} />
+          </SheetPart>
+        ) : null}
         {/* What the check found. */}
         {evidence ? (
           <SheetPart className="text-xs" data-pa-evidence>

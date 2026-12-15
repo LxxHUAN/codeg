@@ -3895,7 +3895,7 @@ impl PersonalAgentEngine {
                 },
                 clicked: super::card_acts::clicked_of(o),
                 text: super::messages::owner_text_for_brain(&o.body, &team),
-                notes: owner_notes(data.as_ref(), me, o.id, &linked),
+                notes: owner_notes(data.as_ref(), me, o.id, &o.body, &linked),
             });
         }
         // Events that gave way to the owner's message follow it: the message
@@ -5727,7 +5727,7 @@ impl PersonalAgentEngine {
             quote,
             clicked: row.data.as_ref().and_then(super::card_acts::clicked_in),
             text: super::messages::owner_text_for_brain(&row.body, &team),
-            notes: owner_notes(row.data.as_ref(), me, row.id, &linked),
+            notes: owner_notes(row.data.as_ref(), me, row.id, &row.body, &linked),
         };
         // Its own time, as a delivery's: the turn may have begun before
         // midnight (6.1).
@@ -7013,6 +7013,7 @@ fn owner_notes(
     data: Option<&serde_json::Value>,
     me: i32,
     row_id: i32,
+    body: &str,
     linked: &std::collections::HashSet<(i32, i32)>,
 ) -> Vec<String> {
     let mut notes: Vec<String> = super::mentions::hits_in(data)
@@ -7037,6 +7038,9 @@ fn owner_notes(
                 )
             });
         }
+    }
+    if let Some(sop) = super::dev_flow::owner_sop_note(row_id, body, data) {
+        notes.push(sop);
     }
     notes
 }

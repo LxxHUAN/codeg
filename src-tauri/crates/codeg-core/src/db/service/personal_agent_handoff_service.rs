@@ -182,6 +182,31 @@ pub async fn append_sources(
             version: version - 1,
         });
     }
+    // Keep the original handoff immutable. Extend the live acceptance list
+    // with newly inserted owner rows only, in the same transaction as staling
+    // the prior verdict. Never turn an assistant's suggestions into criteria.
+    if let Some(policy) = super::personal_agent_verification_service::development::Policy::from_notes(d.notes.as_deref()) {
+        let additions = source::Entity::find()
+            .filter(source::Column::HolderKind.eq(HolderKind::Dispatch))
+            .filter(source::Column::HolderId.eq(id))
+            .filter(source::Column::Version.eq(version))
+            .filter(source::Column::Kind.eq(SourceKind::Owner))
+            .order_by_asc(source::Column::Seq)
+            .all(&txn).await?;
+        if !additions.is_empty() {
+            let mut notes = d.notes.unwrap_or_default();
+            for (index, row) in additions.iter().enumerate() {
+                let n = policy.requirements.len() + index + 1;
+                let excerpt = row.body.split_whitespace().collect::<Vec<_>>().join(" ");
+                let excerpt = excerpt.chars().take(180).collect::<String>();
+                notes.push_str(&format!("\nR{n} [v{version} {}] {excerpt}", row.input_ref));
+            }
+            dispatch::Entity::update_many()
+                .col_expr(dispatch::Column::Notes, Expr::value(notes))
+                .filter(dispatch::Column::Id.eq(id))
+                .exec(&txn).await?;
+        }
+    }
     let staled = stale_for_update(&txn, id).await?;
     txn.commit().await?;
     Ok(AppendOutcome::Appended { version, staled })

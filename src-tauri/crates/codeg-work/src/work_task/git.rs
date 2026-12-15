@@ -1019,6 +1019,8 @@ pub async fn remove_worktree_and_branch(
 /// worktree are equal and any edit — a commit, a staged or unstaged change,
 /// a new file — makes them differ.
 pub async fn worktree_fingerprint(path: &str) -> Result<String, AppCommandError> {
+    #[cfg(any(test, feature = "test-utils"))]
+    let _ = FINGERPRINT_CALLS.try_with(|calls| calls.set(calls.get() + 1));
     use sha2::{Digest, Sha256};
     let head = rev_parse(path, "HEAD").await?;
     let diff = run_git(
@@ -1098,6 +1100,18 @@ pub async fn worktree_fingerprint(path: &str) -> Result<String, AppCommandError>
     h.update(b"\0untracked\0");
     h.update(untracked);
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+tokio::task_local! { static FINGERPRINT_CALLS: std::cell::Cell<usize>; }
+
+/// Count real fingerprint calls in this test's future, excluding other tasks.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn count_worktree_fingerprints<F: std::future::Future>(work: F) -> (F::Output, usize) {
+    FINGERPRINT_CALLS.scope(std::cell::Cell::new(0), async {
+        let result = work.await;
+        (result, FINGERPRINT_CALLS.with(std::cell::Cell::get))
+    }).await
 }
 
 #[cfg(unix)]

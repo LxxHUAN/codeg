@@ -623,6 +623,7 @@ impl PersonalAgentEngine {
                 .handoff_sources(&req.sources, None, valid.notes.as_deref())
                 .await?;
         }
+        super::dev_flow::check_dispatch(&valid, None)?;
         Ok(self.record_dispatch(valid, DispatchAuth::Direct).await?.dispatch)
     }
 
@@ -1965,7 +1966,10 @@ impl PersonalAgentEngine {
             if let Some(r) = self.check_round_of(d.id).await {
                 if let Ok(Some(work)) = svc::get_dispatch(&self.db.conn, r.dispatch_id).await {
                     let version = r.bundle_version.unwrap_or(1);
-                    blocks.extend(self.render_dispatch(&work, version).await.1);
+                    // The review text is already in d.prompt. Only attach the
+                    // version's files; avoid rendering the whole handoff again.
+                    let sources = self.bundle_of(&work).await;
+                    blocks.extend(super::handoff::attachments(&sources, None, version));
                 }
             }
             return blocks;

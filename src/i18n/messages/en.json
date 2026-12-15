@@ -10781,7 +10781,18 @@
       "send": "Send",
       "queue": "Queue",
       "waitForUpload": "Wait for the image to finish uploading.",
-      "draftWhileSending": "Sending — put it in the box once that's done."
+      "draftWhileSending": "Sending — put it in the box once that's done.",
+      "devMode": {
+        "ariaLabel": "Auto-dev mode",
+        "onceHint": "This message only",
+        "clear": "Reset to normal mode",
+        "normal": "Normal",
+        "normalHint": "Send as a regular message",
+        "dev": "Auto-dev",
+        "devHint": "Start auto-dev for this message (/dev)",
+        "devUi": "Auto-dev + UI",
+        "devUiHint": "Auto-dev with UI verification (/dev-ui)"
+      }
     },
     "aux": {
       "rename": "Click to rename",
@@ -12979,7 +12990,24 @@
       "historyOpen": "Round {round}: open",
       "acceptedUnverified": "Accepted unverified",
       "staleHandoff": "No longer applies — the requirement was updated",
-      "recheckPending": "The owner's update is on its way to the work; it is checked again by itself once the work has it."
+      "recheckPending": "The owner's update is on its way to the work; it is checked again by itself once the work has it.",
+      "devReview": {
+        "title": "Requirements",
+        "version": "v{version}",
+        "ui": "UI check",
+        "progress": "{passed}/{total} passed",
+        "expand": "Show requirements",
+        "collapse": "Hide requirements",
+        "evidence": "Evidence",
+        "hideEvidence": "Hide evidence",
+        "empty": "No requirement items yet.",
+        "status": {
+          "pass": "Passed",
+          "fail": "Not passed",
+          "unverified": "Unverified",
+          "pending": "Pending"
+        }
+      }
     },
     "forge": {
       "heading": {

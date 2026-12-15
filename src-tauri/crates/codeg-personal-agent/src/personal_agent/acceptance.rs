@@ -44,12 +44,20 @@ use crate::db::entities::work_task::{self as work_task, WorkTaskStatus};
 use crate::db::service::personal_agent_service as svc;
 use crate::db::service::personal_agent_service::{NewDispatch, NewEvent, NewNotice, NewRow};
 use crate::db::service::personal_agent_verification_service as vsvc;
+use crate::db::service::personal_agent_verification_service::development::{
+    Policy, ReviewEvidence, ReviewRole, StageResults,
+};
 use crate::db::service::personal_agent_verification_service::{NewRound, RoundWrite, TaskAt};
 use crate::db::AppDatabase;
 use crate::models::personal_agent::{DispatchWorkSnapshot, PersonalAgentChange};
 use crate::models::personal_agent_overview::Ladder;
 use crate::models::personal_agent_prefs::AskFirst;
-use crate::work_task::acceptance_gates::account_of;
+use crate::work_task::acceptance_gates::{
+    account_of, development_preflight, retry_failed_development_preflight, view_for_dispatch,
+    DevelopmentPreflight,
+};
+
+mod development;
 
 pub use crate::work_task::acceptance_gates::{
     delivered, delivery_gate, merge_gate, merge_holds, view_of, wants_acceptance, AcceptView,
@@ -194,7 +202,7 @@ pub async fn views_of(
         let Some(task) = d.work_task_id.and_then(|t| tasks.get(&t)) else {
             continue;
         };
-        out.insert(d.id, view_of(latest.get(&d.id), task));
+        out.insert(d.id, view_for_dispatch(latest.get(&d.id), task, d));
     }
     out
 }
@@ -233,7 +241,7 @@ pub async fn being_accepted(
         if !wants_acceptance(&d, t, &prefs) {
             continue;
         }
-        let view = view_of(latest.get(&id), t);
+        let view = view_for_dispatch(latest.get(&id), t, &d);
         if view != AcceptView::Accepted {
             out.insert(t.id, view);
         }
@@ -271,6 +279,14 @@ pub struct Conclusion {
 pub struct Concluded {
     pub state: VerificationState,
     pub text: String,
+}
+
+enum CheckRegistration {
+    Start(NewRound),
+    Qa {
+        round: round_entity::Model,
+        evidence: ReviewEvidence,
+    },
 }
 
 impl PersonalAgentEngine {
@@ -331,7 +347,8 @@ impl PersonalAgentEngine {
     /// before the round was told of it, when there is one).
     async fn heal_round(&self, r: &round_entity::Model) {
         if r.state == VerificationState::Checking {
-            let Some(check_id) = r.check_dispatch_id else {
+            let qa_id = ReviewEvidence::read(r).and_then(|evidence| evidence.qa_check_id);
+            let Some(check_id) = qa_id.or(r.check_dispatch_id) else {
                 self.heal_unlinked_check(r).await;
                 return;
             };
@@ -536,11 +553,14 @@ impl PersonalAgentEngine {
             return Some(false);
         };
         // The owner's words it is judged against were added to since.
-        if r.bundle_version.is_some() && r.bundle_version != d.bundle_version {
+        let development = Policy::from_notes(d.notes.as_deref()).is_some();
+        if (development || r.bundle_version.is_some()) && r.bundle_version != d.bundle_version {
             return Some(false);
         }
         match crate::db::service::work_task_service::get_model(&self.db.conn, tid).await {
-            Ok(t) => Some(t.status == WorkTaskStatus::Review && t.run_seq == r.run_seq),
+            Ok(t) => Some(t.status == WorkTaskStatus::Review && t.run_seq == r.run_seq
+                && (!development || (t.deferred_at.is_none() && t.personal_agent_dispatch_id == Some(d.id)
+                    && !super::handoff::additions_on_the_way(&d)))),
             Err(crate::db::error::DbError::NotFound(_)) => Some(false),
             Err(_) => None,
         }
@@ -576,15 +596,18 @@ impl PersonalAgentEngine {
     /// accepted last keeps that acceptance.
     async fn ensure_round(self: &Arc<Self>, d: &dispatch_entity::Model, task: &work_task::Model) {
         let _one = self.accept_lock.lock().await;
-        let rounds = vsvc::rounds_of(&self.db.conn, d.id)
-            .await
-            .unwrap_or_default();
+        let Ok(rounds) = vsvc::rounds_of(&self.db.conn, d.id).await else { return; };
         // This generation has its round (an interrupted check's stale one
         // is opened again).
-        if rounds
-            .iter()
-            .any(|r| r.run_seq == task.run_seq && r.state != VerificationState::Stale)
-        {
+        let development = Policy::from_notes(d.notes.as_deref()).is_some();
+        let mut current = rounds.iter().rev().filter(|r| r.run_seq == task.run_seq);
+        let active = |r: &round_entity::Model| r.state != VerificationState::Stale;
+        let has_round = if development {
+            current.next().is_some_and(active)
+        } else {
+            current.any(active)
+        };
+        if has_round {
             return;
         }
         // What the owner added is still on its way to the work: it is
@@ -606,7 +629,7 @@ impl PersonalAgentEngine {
             }
         };
         // The very version accepted last: its acceptance stands.
-        if let Some(last) = rounds.last() {
+        if let Some(last) = rounds.last().filter(|_| Policy::from_notes(d.notes.as_deref()).is_none()) {
             if last.state == VerificationState::Accepted
                 && last.fingerprint == fp
                 && last.bundle_version == d.bundle_version
@@ -662,6 +685,10 @@ impl PersonalAgentEngine {
         rounds: &[round_entity::Model],
     ) {
         let n = rounds.iter().filter(|r| r.state.counts()).count() as i32 + 1;
+        if let Some(policy) = Policy::from_notes(d.notes.as_deref()) {
+            self.open_development_round(d, task, wt, fingerprint, n, &policy).await;
+            return;
+        }
         let checker = self.pick_checker(d, task).await;
         let new = NewRound {
             bot_id: d.bot_id,
@@ -681,7 +708,7 @@ impl PersonalAgentEngine {
         };
         // The round opens with its check sent out, one step (M0-5).
         let not_sent = match checker {
-            Some(checker) => match self.dispatch_check(d, task, wt, new.clone(), checker).await {
+            Some(checker) => match self.dispatch_check(d, task, wt, CheckRegistration::Start(new.clone()), checker, None).await {
                 Ok(_) => return,
                 Err(e) => Some(e),
             },
@@ -750,17 +777,24 @@ impl PersonalAgentEngine {
     /// assistant that dispatched the work — a plain dispatch card on its
     /// timeline, no matter of its own.
     async fn dispatch_check(
-        self: &Arc<Self>,
+        &self,
         d: &dispatch_entity::Model,
         task: &work_task::Model,
         wt: &crate::models::FolderDetail,
-        new: NewRound,
+        registration: CheckRegistration,
         checker: DispatchWorkSnapshot,
+        policy: Option<&Policy>,
     ) -> Result<round_entity::Model, String> {
         use sea_orm::TransactionTrait;
-        let prompt = self
-            .check_prompt(d, task, wt, new.round, new.bundle_version.unwrap_or(1))
-            .await;
+        let (number, version, fingerprint, role) = match &registration {
+            CheckRegistration::Start(new) => (new.round, new.bundle_version.unwrap_or(1), &new.fingerprint, ReviewRole::Code),
+            CheckRegistration::Qa { round, .. } => (round.round, round.bundle_version.unwrap_or(1), &round.fingerprint, ReviewRole::Qa),
+        };
+        let prompt = if let Some(policy) = policy {
+            self.development_check_prompt(d, task, wt, policy, number, version, fingerprint, role).await?
+        } else {
+            self.check_prompt(d, task, wt, number, version).await
+        };
         let snapshot = DispatchWorkSnapshot {
             dispatcher: Some(self.dispatcher_brief().await),
             ..checker
@@ -775,7 +809,10 @@ impl PersonalAgentEngine {
         // round checking with no check (M0-5).
         let txn = self.db.conn.begin().await.map_err(|e| e.to_string())?;
         // Nothing in it reads through another connection.
-        let round = vsvc::create_on(&txn, new).await.map_err(|e| e.to_string())?;
+        let (round, previous) = match registration {
+            CheckRegistration::Start(new) => (vsvc::create_on(&txn, new).await.map_err(|e| e.to_string())?, None),
+            CheckRegistration::Qa { round, evidence } => (round, Some(evidence)),
+        };
         let row = svc::create_dispatch_on(
             &txn,
             NewDispatch {
@@ -803,10 +840,14 @@ impl PersonalAgentEngine {
         )
         .await
         .map_err(|e| e.to_string())?;
-        if !vsvc::link_check_on(&txn, round.id, row.id)
-            .await
-            .map_err(|e| e.to_string())?
-        {
+        let linked = if let Some(mut evidence) = previous {
+            evidence.qa_check_id = Some(row.id);
+            let evidence = serde_json::to_string(&evidence).map_err(|e| e.to_string())?;
+            vsvc::link_development_qa_on(&txn, &round, task.id, evidence).await
+        } else {
+            vsvc::link_check_on(&txn, round.id, row.id).await
+        }.map_err(|e| e.to_string())?;
+        if !linked {
             return Err("the round did not take its check".into());
         }
         let round = vsvc::get_on(&txn, round.id)
@@ -816,7 +857,7 @@ impl PersonalAgentEngine {
         let mut card = NewRow::new(TimelineKind::Dispatch, d.title.clone());
         card.dispatch_id = Some(row.id);
         card.segment_id = segment;
-        card.data = Some(json!({
+        let mut data = json!({
             "mode": row.mode,
             "agent_type": snapshot.agent_type,
             "folder_id": d.folder_id,
@@ -828,7 +869,11 @@ impl PersonalAgentEngine {
             "check_round": round.round,
             "check_round_id": round.id,
             "work_task_id": task.id,
-        }));
+        });
+        if policy.is_some() {
+            data["check_role"] = json!(role.label());
+        }
+        card.data = Some(data);
         card.turn_at = turn_at;
         let card = svc::insert_row_on(&txn, bot, card)
             .await
@@ -837,7 +882,9 @@ impl PersonalAgentEngine {
         self.emit_rows(vec![svc::to_row(card)]);
         self.emit(PersonalAgentChange::Dispatch { id: row.id });
         self.emit(PersonalAgentChange::Dispatch { id: d.id });
-        self.kick_queue();
+        if let Some(engine) = self.arc() {
+            engine.kick_queue();
+        }
         Ok(round)
     }
 
@@ -1004,6 +1051,15 @@ impl PersonalAgentEngine {
         note: Option<String>,
         cause: &str,
     ) {
+        if let Ok(Some(d)) = svc::get_dispatch(&self.db.conn, round.dispatch_id).await {
+            if let Some(policy) = Policy::from_notes(d.notes.as_deref()) {
+                self.development_check_settled(check, &round, note, cause, &policy).await;
+                return;
+            }
+        } else {
+            // A failed read says nothing about which acceptance rules apply.
+            return;
+        }
         let text = self.state.lock().await.check_texts.remove(&check.id);
         let report = match check.state {
             DispatchState::Completed => parse_verdict(
@@ -1509,6 +1565,12 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
             if r.state != VerificationState::Deciding {
                 continue;
             }
+            if svc::get_dispatch(&self.db.conn, r.dispatch_id).await.ok().flatten()
+                .is_some_and(|d| Policy::from_notes(d.notes.as_deref()).is_some())
+            {
+                self.conclude_by_verdict(&r).await;
+                continue;
+            }
             let Ok(key) =
                 svc::scoped_source_key(&self.db.conn, bot, &format!("acceptance:{}", r.id)).await
             else {
@@ -1550,7 +1612,12 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
     /// back with the check's words (as the owner's setting says), anything
     /// else is the owner's call.
     async fn conclude_by_verdict(self: &Arc<Self>, r: &round_entity::Model) {
-        let evidence = r.check_evidence.clone().filter(|s| !s.trim().is_empty());
+        let dispatch = svc::get_dispatch(&self.db.conn, r.dispatch_id).await.ok().flatten();
+        let development = dispatch.as_ref().and_then(|d| Policy::from_notes(d.notes.as_deref()));
+        let evidence = match &development {
+            Some(policy) => ReviewEvidence::read(r).map(|e| e.summary(policy)),
+            None => r.check_evidence.clone(),
+        }.filter(|s| !s.trim().is_empty());
         let conclusion =
             match (r.unchecked, r.check_verdict) {
                 (false, Some(CheckVerdict::Pass)) => Conclusion {
@@ -1590,7 +1657,7 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
     pub(super) async fn conclude(
         self: &Arc<Self>,
         round_id: i32,
-        c: Conclusion,
+        mut c: Conclusion,
     ) -> Result<Concluded, String> {
         let _one = self.accept_lock.lock().await;
         let r = vsvc::get(&self.db.conn, round_id)
@@ -1608,7 +1675,12 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
             return Err(stale_words(&r));
         }
         let (d, task) = self.round_task(&r).await.ok_or("the task is gone")?;
-        if task.status != WorkTaskStatus::Review || task.run_seq != r.run_seq {
+        let development = Policy::from_notes(d.notes.as_deref());
+        if task.status != WorkTaskStatus::Review || task.run_seq != r.run_seq
+            || (development.is_some() && (d.bundle_version != r.bundle_version
+                || super::handoff::additions_on_the_way(&d) || task.deferred_at.is_some()
+                || task.personal_agent_dispatch_id != Some(d.id)))
+        {
             self.go_stale(&r).await;
             return Err(
                 "this round no longer applies: the task moved on (sent back, retried or merged) \
@@ -1622,7 +1694,7 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                 .ok(),
             None => None,
         };
-        if now.as_deref() != Some(r.fingerprint.as_str()) {
+        let Some(fingerprint) = now.as_deref().filter(|fp| *fp == r.fingerprint.as_str()) else {
             if let Ok(Some(moved)) = vsvc::move_round(
                 &self.db.conn,
                 r.id,
@@ -1640,15 +1712,55 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                  nothing was done; its card offers to check it again"
                     .into(),
             );
-        }
+        };
         let at = TaskAt {
             task_id: task.id,
             run_seq: r.run_seq,
         };
+        let mut owner_exception = false;
+        if let Some(policy) = &development {
+            let preflight = development_preflight(&self.db, &task, fingerprint).await;
+            let verified = policy.verifies(&r) && matches!(&preflight, DevelopmentPreflight::Ready);
+            let evidence = ReviewEvidence::read(&r);
+            let summary = evidence.as_ref().map(|e| e.summary(policy)).filter(|s| !s.is_empty());
+            match c.decision {
+                AcceptDecision::Accept if !verified && c.by == DecidedBy::Owner => {
+                    // The existing explicit owner action may settle a local exception.
+                    owner_exception = true;
+                    c.reason.get_or_insert_with(|| "The owner accepted with incomplete or failed verification.".into());
+                }
+                AcceptDecision::Accept if !verified => {
+                    if c.by == DecidedBy::Assistant {
+                        return Err("All development acceptance requirements must pass with evidence on this candidate.".into());
+                    }
+                    c.decision = AcceptDecision::AskOwner;
+                }
+                AcceptDecision::Revise if c.by != DecidedBy::Owner => {
+                    if r.check_verdict == Some(CheckVerdict::Fail)
+                        && evidence.is_some_and(|e| e.verdict(policy) == CheckVerdict::Fail)
+                        && matches!(&preflight, DevelopmentPreflight::Ready)
+                    {
+                        c.message = summary.clone();
+                    } else if c.by == DecidedBy::Assistant {
+                        return Err("Automatic rework needs an independently demonstrated failure.".into());
+                    } else {
+                        c.decision = AcceptDecision::AskOwner;
+                    }
+                }
+                _ => {}
+            }
+            if c.decision == AcceptDecision::AskOwner && c.message.is_none() {
+                c.message = summary.or_else(|| Some(match preflight {
+                    DevelopmentPreflight::Blocked(reason) => reason,
+                    DevelopmentPreflight::Pending => "The candidate preflight is still pending.".into(),
+                    DevelopmentPreflight::Ready => "The current candidate lacks complete independent evidence.".into(),
+                }));
+            }
+        }
         let prefs = self.prefs().await;
         let counted = vsvc::rounds_of(&self.db.conn, d.id)
             .await
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())?
             .iter()
             .filter(|x| x.state.counts())
             .count() as u32;
@@ -1665,6 +1777,8 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
             message: Some(c.message.clone()),
             question: Some(c.question.clone()),
             decided_by: Some(Some(c.by)),
+            accepted_unverified: development.as_ref().map(|_| owner_exception),
+            require_bundle: development.is_some(),
             decided: true,
             ..Default::default()
         };
@@ -1685,7 +1799,7 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                     .await;
                 // A round codeg runs on a watched pull request is pushed
                 // there now (7.4): the pull request's card tells the rest.
-                let pr_round = super::pr_auto::pr_fix_of(&d).is_some_and(|f| !f.delivered);
+                let pr_round = !owner_exception && super::pr_auto::pr_fix_of(&d).is_some_and(|f| !f.delivered);
                 if pr_round {
                     // Off the acceptance lock: a push takes its time.
                     if let Some(me) = self.arc() {
@@ -1937,7 +2051,7 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         }
         // Accepting what no check could confirm takes a reason too; it is
         // marked so on its card.
-        let unverified = decision == AcceptDecision::Accept
+        let unverified = Policy::from_notes(d.notes.as_deref()).is_none() && decision == AcceptDecision::Accept
             && (round.unchecked
                 || matches!(round.check_verdict, None | Some(CheckVerdict::Unverified)));
         if unverified && reason.is_none() {
@@ -2137,11 +2251,17 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                 .into());
         }
         let _one = self.accept_lock.lock().await;
-        let rounds = vsvc::rounds_of(&self.db.conn, d.id)
-            .await
-            .unwrap_or_default();
-        if rounds.iter().any(|x| x.state.is_open()) {
+        let rounds = vsvc::rounds_of(&self.db.conn, d.id).await.map_err(|e| e.to_string())?;
+        let development = Policy::from_notes(d.notes.as_deref()).is_some();
+        if rounds.iter().any(|x| x.state.is_open()
+            && !(development && x.id == r.id && x.state == VerificationState::Asked))
+        {
             return Err("it is being checked already".into());
+        }
+        if development
+            && (rounds.last().map(|last| last.id) != Some(r.id) || r.run_seq != task.run_seq)
+        {
+            return Err("A newer candidate or acceptance round is active.".into());
         }
         let wt = self
             .worktree_of(&task)
@@ -2150,6 +2270,24 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         let fp = crate::work_task::git::worktree_fingerprint(&wt.path)
             .await
             .map_err(|e| e.to_string())?;
+        if development
+            && matches!(
+                retry_failed_development_preflight(&self.db, &task, &fp).await,
+                DevelopmentPreflight::Pending
+            )
+        {
+            // Persist the request with the native stale state. The normal
+            // acceptance tick opens the next round when preflight settles.
+            vsvc::move_round(
+                &self.db.conn,
+                r.id,
+                &[VerificationState::Void, VerificationState::Changed, VerificationState::Asked],
+                VerificationState::Stale,
+                Some(TaskAt { task_id: task.id, run_seq: task.run_seq }),
+                RoundWrite { require_bundle: true, ..Default::default() },
+            ).await.map_err(|e| e.to_string())?.ok_or("This round has already changed.")?;
+            return Ok(());
+        }
         // The card's own round is done with: it was of another version.
         if let Some(n) = r.notice_id {
             let _ =
@@ -2157,6 +2295,9 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         }
         self.open_acceptance_round(&d, &task, &wt, fp, &rounds)
             .await;
+        if development && r.state == VerificationState::Asked {
+            self.go_stale(r).await;
+        }
         Ok(())
     }
 
@@ -2319,7 +2460,15 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
             })
             .collect();
         let max = self.prefs().await.accept_rounds;
-        json!({
+        let development = Policy::from_notes(d.notes.as_deref());
+        let development_evidence = development.as_ref().map(|policy| {
+            ReviewEvidence::read(r).unwrap_or_else(|| ReviewEvidence::new(policy))
+        });
+        let evidence = match (&development, &development_evidence) {
+            (Some(policy), Some(evidence)) => Some(evidence.summary(policy)),
+            _ => r.check_evidence.clone(),
+        };
+        let mut payload = json!({
             "notice": "acceptance",
             "state": state,
             "superseded": superseded,
@@ -2335,7 +2484,7 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
             "checker_agent": check.as_ref().map(|c| work_of(c).agent_type),
             "check_dispatch_id": r.check_dispatch_id,
             "verdict": r.check_verdict,
-            "evidence": r.check_evidence,
+            "evidence": evidence,
             "unchecked": r.unchecked,
             "decision": r.decision,
             "decided_by": r.decided_by,
@@ -2355,7 +2504,25 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                 && r.bundle_version != d.bundle_version,
             // The owner's update not yet with the work: checked once it is.
             "handoff_pending": super::handoff::additions_on_the_way(d),
-        })
+        });
+        if let (Some(policy), Some(evidence)) = (development, development_evidence) {
+            let inactive = if superseded || matches!(r.state, VerificationState::Void | VerificationState::Changed | VerificationState::Stale)
+                || r.bundle_version != d.bundle_version
+                || task.as_ref().is_some_and(|t| t.status == WorkTaskStatus::Review && t.run_seq != r.run_seq)
+            {
+                Some("This check no longer applies to the current candidate.")
+            } else if r.state != VerificationState::Checking && ReviewEvidence::read(r).is_none() {
+                Some("No independent evidence was recorded.")
+            } else {
+                policy.issue.as_deref()
+            };
+            payload["dev_review"] = json!({
+                "version": r.bundle_version.unwrap_or(1),
+                "ui": policy.ui,
+                "items": evidence.items(&policy, inactive),
+            });
+        }
+        payload
     }
 
     /// Raise round `r`'s card (once: a round has one card; later changes
@@ -2476,7 +2643,7 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         let text = super::reach::glimpse(&d.title);
         let (kind, what) = match news {
             // The board lands it at once: the owner hears when it merged.
-            AcceptNews::Accepted if self.lands_on_its_own(d).await => return,
+            AcceptNews::Accepted if !r.accepted_unverified && self.lands_on_its_own(d).await => return,
             AcceptNews::Accepted => {
                 let pr = d.work_task_id.is_some()
                     && match d.work_task_id {

@@ -10781,7 +10781,18 @@
       "send": "Senden",
       "queue": "Einreihen",
       "waitForUpload": "Warte, bis das Bild hochgeladen ist.",
-      "draftWhileSending": "Wird gesendet – füge es danach ins Eingabefeld ein."
+      "draftWhileSending": "Wird gesendet – füge es danach ins Eingabefeld ein.",
+      "devMode": {
+        "ariaLabel": "Auto-Entwicklungsmodus",
+        "onceHint": "Nur für diese Nachricht",
+        "clear": "Auf normalen Modus zurücksetzen",
+        "normal": "Normal",
+        "normalHint": "Als normale Nachricht senden",
+        "dev": "Auto-Entwicklung",
+        "devHint": "Auto-Entwicklung für diese Nachricht starten (/dev)",
+        "devUi": "Mit UI-Prüfung",
+        "devUiHint": "Auto-Entwicklung mit UI-Prüfung starten (/dev-ui)"
+      }
     },
     "aux": {
       "rename": "Zum Umbenennen klicken",
@@ -12979,7 +12990,24 @@
       "historyOpen": "Runde {round}: offen",
       "acceptedUnverified": "Ungeprüft angenommen",
       "staleHandoff": "Nicht mehr gültig – die Anforderung wurde aktualisiert",
-      "recheckPending": "Die Aktualisierung des Besitzers ist auf dem Weg zur Arbeit; sie wird danach automatisch erneut geprüft."
+      "recheckPending": "Die Aktualisierung des Besitzers ist auf dem Weg zur Arbeit; sie wird danach automatisch erneut geprüft.",
+      "devReview": {
+        "title": "Anforderungen",
+        "version": "v{version}",
+        "ui": "UI-Prüfung",
+        "progress": "{passed}/{total} bestanden",
+        "expand": "Anforderungen anzeigen",
+        "collapse": "Anforderungen ausblenden",
+        "evidence": "Nachweis",
+        "hideEvidence": "Nachweis ausblenden",
+        "empty": "Noch keine Anforderungen.",
+        "status": {
+          "pass": "Bestanden",
+          "fail": "Nicht bestanden",
+          "unverified": "Ungeprüft",
+          "pending": "Ausstehend"
+        }
+      }
     },
     "forge": {
       "heading": {

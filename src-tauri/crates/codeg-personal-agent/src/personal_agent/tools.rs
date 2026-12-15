@@ -265,6 +265,9 @@ async fn answer_inner(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value
                 Ok(s) => s,
                 Err(e) => return ToolOutcome::refused(e),
             };
+            if let Err(e) = super::dev_flow::check_dispatch(&valid, input.as_ref().map(|i| i.reference.as_str())) {
+                return ToolOutcome::refused(e);
+            }
             // Only the assistant's idea: a card, run if the owner accepts.
             if let Some(reason) = suggestion(&args) {
                 return match reason {

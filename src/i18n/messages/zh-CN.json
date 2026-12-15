@@ -10781,7 +10781,18 @@
       "send": "发送",
       "queue": "加入队列",
       "waitForUpload": "请等图片上传完成。",
-      "draftWhileSending": "正在发送，发完再放进输入框。"
+      "draftWhileSending": "正在发送，发完再放进输入框。",
+      "devMode": {
+        "ariaLabel": "自动研发模式",
+        "onceHint": "仅本次发送生效",
+        "clear": "取消自动研发模式",
+        "normal": "普通",
+        "normalHint": "按普通消息发送",
+        "dev": "自动研发",
+        "devHint": "本次发送启动自动研发（/dev）",
+        "devUi": "含界面验收",
+        "devUiHint": "本次发送启动自动研发并含界面验收（/dev-ui）"
+      }
     },
     "aux": {
       "rename": "点击修改名称",
@@ -12979,7 +12990,24 @@
       "historyOpen": "第 {round} 轮：进行中",
       "acceptedUnverified": "未验证即接受",
       "staleHandoff": "已失效：需求已更新",
-      "recheckPending": "主人的更新正在送达，送达后会自动重新检查。"
+      "recheckPending": "主人的更新正在送达，送达后会自动重新检查。",
+      "devReview": {
+        "title": "需求验收",
+        "version": "v{version}",
+        "ui": "界面验收",
+        "progress": "通过 {passed}/{total}",
+        "expand": "展开需求进度",
+        "collapse": "收起需求进度",
+        "evidence": "查看证据",
+        "hideEvidence": "收起证据",
+        "empty": "暂无需求验收项。",
+        "status": {
+          "pass": "通过",
+          "fail": "未通过",
+          "unverified": "未验证",
+          "pending": "待验证"
+        }
+      }
     },
     "forge": {
       "heading": {

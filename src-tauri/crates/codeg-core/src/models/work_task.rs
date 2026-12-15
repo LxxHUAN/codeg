@@ -569,6 +569,9 @@ pub enum WorkTaskMergeOp {
 /// forge's answer, anchored on `expected_head`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkTaskMergeState {
+    /// The accepted development round selected before this operation's CAS.
+    #[serde(skip)]
+    pub acceptance_round_id: Option<i32>,
     /// Which operation is in flight. Absent in every row written before
     /// delivery existed — those are all lands, which is what the default says.
     #[serde(default)]

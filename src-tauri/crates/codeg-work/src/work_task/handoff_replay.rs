@@ -317,6 +317,45 @@ pub async fn render_dispatch(
     )
 }
 
+/// Only the generated checklist is replaced by the live review policy.
+/// Preserve the original owner text, contracts, labels and attachment hints.
+pub async fn review_text(
+    conn: &DatabaseConnection,
+    d: &dispatch_entity::Model,
+    version: i32,
+    context_chars: Option<usize>,
+) -> Result<String, String> {
+    let mut sources = hsvc::bundle_at(conn, (HolderKind::Dispatch, d.id), Some(version))
+        .await.map_err(|e| e.to_string())?;
+    sources.retain(|s| {
+        let own = matches!(s.kind, SourceKind::RelayNote | SourceKind::Initiative)
+            && s.input_ref == "notes" && s.version == 1;
+        !own || !d.notes.as_deref().is_some_and(|notes| notes.starts_with(s.body.as_str()))
+    });
+    if let Some(budget) = context_chars {
+        compact_supporting_replies(&mut sources, budget);
+    }
+    let names = author_names(conn, &sources).await;
+    let header = Header::dispatch(d.id, primary_ref(d, &sources));
+    Ok(render(&header, &sources, version, &names))
+}
+
+fn compact_supporting_replies(sources: &mut [Source], budget: usize) {
+    // "Do point three above" can adopt an earlier reply. Keep the original
+    // handoff budget for any material that predates the last owner message.
+    let Some(last) = sources.iter().filter(|s| s.kind == SourceKind::Owner)
+        .map(|s| s.created_at).max() else { return; };
+    let replies = sources.iter_mut().filter(|s| {
+        s.kind == SourceKind::Assistant && s.created_at > last
+    }).collect::<Vec<_>>();
+    let limit = budget / replies.len().max(1);
+    for s in replies {
+        if s.body.len() > limit {
+            s.body = cut_middle(&s.body, limit);
+        }
+    }
+}
+
 /// What dispatch `d`'s work starts with — and every new session of it: its
 /// bundle as far as the work has it, the owner's answers since, codeg's
 /// word on how to work; and the bundle's attachments.
@@ -332,6 +371,14 @@ pub async fn work_prompt(
     }
     text.push('\n');
     text.push_str(&contract_block(d.mode, d.deliverable.as_deref() == Some("report")));
+    // Shared by the initial dispatch and a fresh board session after a handoff.
+    if d.mode == DispatchMode::Task && d.deliverable.as_deref() != Some("report")
+        && crate::db::service::personal_agent_verification_service::development::Policy::from_notes(
+            d.notes.as_deref(),
+        ).is_some()
+    {
+        text.push_str(include_str!("skills/predev-risk-analysis/SKILL.md"));
+    }
     (text, blocks)
 }
 
@@ -603,6 +650,22 @@ mod tests {
         assert!(text.contains("- [handoff v1 · m4] from 阿星: 主人想要首页改版"));
         assert!(text.contains("----[forge-data-end]----"));
         assert!(!text.contains("later"), "version 2 is not in version 1");
+    }
+
+    #[test]
+    fn development_review_keeps_replies_the_owner_could_have_referenced() {
+        let text = format!("{}重点条款{}", "A".repeat(600), "B".repeat(600));
+        let mut rows = [
+            src(1, 0, SourceKind::Assistant, "#1", "bot:2", &text),
+            src(1, 1, SourceKind::Owner, "#2", "owner", "按上面第 3 条实施"),
+            src(1, 2, SourceKind::Assistant, "#3", "bot:3", &text),
+        ];
+        rows[0].created_at = rows[1].created_at;
+        rows[2].created_at = rows[1].created_at + chrono::Duration::seconds(1);
+        compact_supporting_replies(&mut rows, 200);
+        assert_eq!(rows[0].body, text);
+        assert_eq!(rows[1].body, "按上面第 3 条实施");
+        assert!(rows[2].body.contains("[truncated]"));
     }
 
     /// Assistant replies share one budget, the oldest cut first, start and

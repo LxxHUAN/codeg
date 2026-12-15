@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::Duration;
 
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
@@ -46,7 +46,7 @@ use crate::commands::folders::{
 };
 use crate::db::entities::conversation::{self, ConversationStatus};
 use crate::db::entities::work_task::WorkTaskStatus;
-use crate::db::entities::{folder, folder_command};
+use crate::db::entities::folder;
 use crate::db::service::work_task_service::DeliveryRecord;
 use crate::db::service::{conversation_service, work_task_service};
 use crate::db::AppDatabase;
@@ -67,6 +67,9 @@ use crate::models::{
 };
 use crate::web::event_bridge::{
     emit_event, EventEmitter, WorkTaskChange, WORK_TASK_CHANGED_EVENT,
+};
+use crate::work_task::acceptance_gates::{
+    is_development_task, matches_preflight, preflight_prefix, resolve_preflight, PreflightCommand,
 };
 use crate::work_task::compact;
 use crate::work_task::git as task_git;
@@ -315,6 +318,47 @@ struct TurnEndHold {
 /// Hands out [`TurnEndHold::id`]s.
 static NEXT_HOLD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+struct DevelopmentPreflightClaim {
+    task_id: i32,
+    active: DevelopmentPreflights,
+    owns_slot: bool,
+}
+
+type DevelopmentPreflights = Arc<SyncMutex<HashMap<i32, DevelopmentPreflightRun>>>;
+
+struct DevelopmentPreflightRun {
+    run_seq: i32,
+    pending: Option<i32>,
+}
+
+impl DevelopmentPreflightClaim {
+    fn next_run(&mut self) -> Option<i32> {
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(run) = active.get_mut(&self.task_id) {
+            if let Some(next) = run.pending.take() {
+                run.run_seq = next;
+                return Some(next);
+            }
+        }
+        // Release under the same lock as request coalescing. A new request
+        // either got picked up above or can reserve the now-empty slot itself.
+        active.remove(&self.task_id);
+        self.owns_slot = false;
+        None
+    }
+}
+
+impl Drop for DevelopmentPreflightClaim {
+    fn drop(&mut self) {
+        if self.owns_slot {
+            self.active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.task_id);
+        }
+    }
+}
+
 pub struct TaskEngine {
     db: AppDatabase,
     manager: ConnectionManager,
@@ -417,6 +461,8 @@ pub struct TaskEngine {
     /// Per-folder pump lock so concurrent pumps can't over-launch past
     /// max_concurrent.
     pump_locks: Arc<Mutex<HashMap<i32, Arc<Mutex<()>>>>>,
+    /// Development preflights scheduled or running in this process.
+    development_preflights: DevelopmentPreflights,
     /// Held for the engine's lifetime: exclusive advisory lock on
     /// `<db>.tasks.lock`. Its existence proves this process is the sole task
     /// engine on the DB — the precondition for the destructive boot reconcile.
@@ -475,6 +521,7 @@ pub fn build_task_engine(
         task_locks: Arc::new(Mutex::new(HashMap::new())),
         folder_locks: Arc::new(Mutex::new(HashMap::new())),
         pump_locks: Arc::new(Mutex::new(HashMap::new())),
+        development_preflights: Arc::new(SyncMutex::new(HashMap::new())),
         _engine_lock: engine_lock,
     });
     let _ = ENGINE.set(engine.clone());
@@ -546,6 +593,7 @@ fn test_engine_full(
         task_locks: Arc::new(Mutex::new(HashMap::new())),
         folder_locks: Arc::new(Mutex::new(HashMap::new())),
         pump_locks: Arc::new(Mutex::new(HashMap::new())),
+        development_preflights: Arc::new(SyncMutex::new(HashMap::new())),
     })
 }
 
@@ -4471,40 +4519,52 @@ impl TaskEngine {
         let Ok(task) = work_task_service::get_model(&self.db.conn, task_id).await else {
             return;
         };
+        if !is_development_task(&self.db, &task).await {
+            self.run_preflight_once(task, run_seq, false).await;
+        } else if let Some(claim) = self.claim_development_preflight(task_id, run_seq) {
+            self.run_development_preflights(claim, run_seq).await;
+        }
+    }
+
+    async fn run_development_preflights(
+        &self,
+        mut claim: DevelopmentPreflightClaim,
+        mut run_seq: i32,
+    ) {
+        let mut only_if_cleared = false;
+        loop {
+            // Read the task again after claiming. The previous run may have
+            // written a terminal receipt while this request was waiting.
+            if let Ok(task) = work_task_service::get_model(&self.db.conn, claim.task_id).await {
+                if task.status == WorkTaskStatus::Review && task.run_seq == run_seq
+                    && (!only_if_cleared || task.preflight.is_none())
+                    && is_development_task(&self.db, &task).await
+                {
+                    self.run_preflight_once(task, run_seq, true).await;
+                }
+            }
+            let Some(next) = claim.next_run() else { return; };
+            // Polls can repeat the active request. Only a cleared receipt
+            // justifies another candidate scan for the same generation.
+            only_if_cleared = next == run_seq;
+            run_seq = next;
+        }
+    }
+
+    async fn run_preflight_once(
+        &self,
+        task: crate::db::entities::work_task::Model,
+        run_seq: i32,
+        development: bool,
+    ) {
+        let task_id = task.id;
         let settings = work_task_service::settings_get_effective(&self.db.conn, task.folder_id)
             .await
             .unwrap_or_default();
-        // A free-form command wins over a folder-command reference; the
-        // reference must still exist and belong to this project folder.
-        let custom = settings
-            .preflight_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty());
-        let (display_name, command_line) = match custom {
-            Some(cmd) => (cmd.to_string(), Ok(cmd.to_string())),
-            None => {
-                let Some(command_id) = settings.preflight_command_id else {
-                    return;
-                };
-                let Ok(Some(command)) = folder_command::Entity::find_by_id(command_id)
-                    .one(&self.db.conn)
-                    .await
-                else {
-                    return;
-                };
-                if command.folder_id != task.folder_id {
-                    return;
-                }
-                // One the desktop app runs on its own machine is never run
-                // here, on the folder's host: its light goes red saying so.
-                let line = if command.run_local {
-                    Err("it is set to run on the desktop's own computer".to_string())
-                } else {
-                    Ok(command.command)
-                };
-                (command.name, line)
-            }
+        let PreflightCommand { name, mut line } = match resolve_preflight(&self.db.conn, task.folder_id, &settings).await {
+            Ok(Some(command)) => command,
+            Err(why) if development => PreflightCommand { name: "Configured preflight".into(), line: Err(why) },
+            _ => return,
         };
         let Some(wt_id) = task.worktree_folder_id else {
             return;
@@ -4515,6 +4575,24 @@ impl TaskEngine {
         if !Path::new(&wt.path).exists() {
             return;
         }
+        let mut candidate = None;
+        let mut run_id = uuid::Uuid::new_v4().to_string();
+        if development && line.is_ok() {
+            match task_git::worktree_fingerprint(&wt.path).await {
+                Ok(fingerprint) => {
+                    let prefix = preflight_prefix(run_seq, &fingerprint, line.as_deref().unwrap_or_default());
+                    if task.preflight.as_deref()
+                        .and_then(|raw| serde_json::from_str::<WorkTaskPreflight>(raw).ok())
+                        .is_some_and(|light| matches!(light.status.as_str(), "passed" | "failed") && matches_preflight(&light, &prefix))
+                    {
+                        return;
+                    }
+                    run_id = format!("{prefix}{run_id}");
+                    candidate = Some(fingerprint);
+                }
+                Err(e) => line = Err(format!("could not fingerprint the candidate: {e}")),
+            }
+        }
 
         // The run's own id rides on its `running` light, and the verdict below
         // is written only while the row still holds exactly that light: a
@@ -4522,10 +4600,10 @@ impl TaskEngine {
         // cases this run's verdict is about content the row no longer shows.
         let mut light = WorkTaskPreflight {
             status: "running".to_string(),
-            command: display_name,
+            command: name,
             exit_code: None,
             output_tail: None,
-            run_id: Some(uuid::Uuid::new_v4().to_string()),
+            run_id: Some(run_id),
         };
         let Ok(running_json) = serde_json::to_string(&light) else {
             return;
@@ -4535,9 +4613,9 @@ impl TaskEngine {
             _ => return, // task already moved on
         }
 
-        let outcome = match command_line {
-            Ok(line) => run_shell_capture(&line, &wt.path).await,
-            Err(why) => Err(why),
+        let outcome = match line.as_deref() {
+            Ok(command) => run_shell_capture(command, &wt.path).await,
+            Err(why) => Err(why.to_string()),
         };
         match outcome {
             Ok((code, tail)) => {
@@ -4552,6 +4630,25 @@ impl TaskEngine {
                 light.output_tail = Some(format!("could not run the command: {e}"));
             }
         }
+        if let (Some(before), Ok(command)) = (candidate, line.as_deref()) {
+            match task_git::worktree_fingerprint(&wt.path).await {
+                Ok(after) if after != before => {
+                    // The execution did not test a single stable candidate.
+                    // Record the block on the resulting candidate to avoid a loop.
+                    let prefix = preflight_prefix(run_seq, &after, command);
+                    light.run_id = Some(format!("{prefix}{}", uuid::Uuid::new_v4()));
+                    light.status = "failed".into();
+                    light.exit_code = None;
+                    light.output_tail = Some("The worktree changed during preflight.".into());
+                }
+                Err(e) => {
+                    light.status = "failed".into();
+                    light.exit_code = None;
+                    light.output_tail = Some(format!("Could not verify the worktree after preflight: {e}"));
+                }
+                _ => {}
+            }
+        }
         if work_task_service::finish_preflight(
             &self.db.conn,
             task_id,
@@ -4564,6 +4661,42 @@ impl TaskEngine {
         {
             self.emit_upsert(task_id);
         }
+    }
+
+    fn claim_development_preflight(&self, task_id: i32, run_seq: i32) -> Option<DevelopmentPreflightClaim> {
+        use std::collections::hash_map::Entry;
+        let mut active = self.development_preflights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match active.entry(task_id) {
+            Entry::Occupied(mut slot) => {
+                let run = slot.get_mut();
+                if run_seq >= run.run_seq {
+                    run.pending = Some(run.pending.map_or(run_seq, |pending| pending.max(run_seq)));
+                }
+                None
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(DevelopmentPreflightRun { run_seq, pending: None });
+                Some(DevelopmentPreflightClaim {
+                    task_id,
+                    active: Arc::clone(&self.development_preflights),
+                    owns_slot: true,
+                })
+            }
+        }
+    }
+
+    pub(super) fn request_development_preflight(self: &Arc<Self>, task_id: i32, run_seq: i32) {
+        // A matching running row can survive a restart, so the persisted flag
+        // never substitutes for ownership of the current process's command.
+        let Some(claim) = self.claim_development_preflight(task_id, run_seq) else {
+            return;
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.run_development_preflights(claim, run_seq).await;
+        });
     }
 
     /// Best-effort diff-stat snapshot of what THIS TASK produced — measured
@@ -4680,8 +4813,21 @@ impl TaskEngine {
         let settings = work_task_service::settings_get_effective(&self.db.conn, task.folder_id)
             .await
             .unwrap_or_default();
-        let clear_light =
-            preflight_configured(&settings) && (stats_changed || content_may_have_changed);
+        let configured = preflight_configured(&settings);
+        let clear_light = if (configured || task.preflight.is_some()) && is_development_task(&self.db, &task).await {
+            let light = task.preflight.as_deref().and_then(|raw| serde_json::from_str::<WorkTaskPreflight>(raw).ok());
+            let command = resolve_preflight(&self.db.conn, task.folder_id, &settings).await;
+            match command {
+                Ok(Some(PreflightCommand { line: Ok(line), .. })) => {
+                    let Ok(candidate) = task_git::worktree_fingerprint(&wt.path).await else { return none; };
+                    let prefix = preflight_prefix(task.run_seq, &candidate, &line);
+                    light.is_none_or(|light| !matches_preflight(&light, &prefix))
+                }
+                _ => light.is_some_and(|light| matches!(light.status.as_str(), "passed" | "running")),
+            }
+        } else {
+            configured && (stats_changed || content_may_have_changed)
+        };
         if !stats_changed && !clear_light {
             return none;
         }
@@ -4827,6 +4973,12 @@ impl TaskEngine {
         let _guard = lock.lock().await;
 
         let live_wt = self.live_worktree(&task).await;
+        let acceptance_round_id = crate::work_task::acceptance_gates::manual_landing_gate(
+            &self.db,
+            &task,
+            live_wt.as_ref().map(|wt| wt.path.as_str()),
+        )
+        .await?;
         // Which of the two acceptances this is. The second one's branch may
         // still hold commits nobody landed, so the comment must not say
         // "nothing to land" about it.
@@ -4849,7 +5001,7 @@ impl TaskEngine {
             }
             None => "completed without merging: the worktree is gone",
         };
-        if !work_task_service::complete_without_merge(&self.db.conn, task_id, reason)
+        if !work_task_service::complete_without_merge_checked(&self.db.conn, task_id, reason, acceptance_round_id)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -5229,12 +5381,16 @@ impl TaskEngine {
         // lands the version accepted, read again here under the folder lock
         // (personal agent 7.5): the generation is the one `begin_merge` binds
         // to below, the worktree's fingerprint must still be the one checked.
-        if auto {
-            crate::work_task::acceptance_gates::merge_gate(&self.db, &task, &_wt.path).await?;
-        }
+        let acceptance_round_id = if auto {
+            crate::work_task::acceptance_gates::merge_gate_checked(&self.db, &task, &_wt.path).await?
+        } else {
+            crate::work_task::acceptance_gates::manual_landing_gate(&self.db, &task, Some(&_wt.path))
+                .await?
+        };
 
         let state = WorkTaskMergeState {
             op: WorkTaskMergeOp::Land,
+            acceptance_round_id,
             pre_merge_head,
             message: message.clone().unwrap_or_default(),
             strategy: strategy.clone(),
@@ -5845,7 +6001,7 @@ impl TaskEngine {
         // accepted is the worktree as it stood, uncommitted changes included,
         // and committing them changes nothing of that.
         let accepted_round =
-            match crate::work_task::acceptance_gates::delivery_gate(&self.db, &task, &wt.path)
+            match crate::work_task::acceptance_gates::delivery_gate_checked(&self.db, &task, &wt.path)
                 .await
             {
                 Ok(round) => round,
@@ -5877,6 +6033,7 @@ impl TaskEngine {
 
         let state = WorkTaskMergeState {
             op: WorkTaskMergeOp::DeliverPr,
+            acceptance_round_id: accepted_round.as_ref().filter(|round| round.bind_to_round).map(|round| round.id),
             remote_branch: Some(remote_branch.clone()),
             expected_head: Some(expected_head.clone()),
             pr_title: Some(title.clone()),
@@ -5919,7 +6076,7 @@ impl TaskEngine {
                 .await;
         }
         if let (true, Some(round)) = (outcome.is_ok(), accepted_round) {
-            crate::work_task::acceptance_gates::delivered(&self.db, round, &expected_head).await;
+            crate::work_task::acceptance_gates::delivered(&self.db, round.id, &expected_head).await;
         }
         self.release_in_flight(task_id, token).await;
         self.emit_upsert(task_id);
@@ -15819,6 +15976,199 @@ mod tests {
         let mut active = row(&f.engine, f.task_id).await.into_active_model();
         active.preflight = Set(Some(serde_json::to_string(&light).expect("light")));
         active.update(&f.engine.db.conn).await.expect("light");
+    }
+
+    async fn mark_development(f: &Delivery) {
+        use crate::db::entities::personal_agent_dispatch::DispatchMode;
+        use crate::db::service::personal_agent_service::{self as dispatch, NewDispatch};
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+        let task = row(&f.engine, f.task_id).await;
+        let dispatch = dispatch::create_dispatch(&f.engine.db.conn, NewDispatch {
+            bot_id: 1,
+            mode: DispatchMode::Task,
+            work_snapshot_json: "{}".into(),
+            folder_id: Some(task.folder_id),
+            deliverable: Some("change".into()),
+            title: "Development review".into(),
+            prompt: "Change the content".into(),
+            origin_batch_id: None,
+            on_done: None,
+            lineage: Default::default(),
+            notes: Some("[codeg-dev:v1:ui]\nR1 Preserve the user-visible result".into()),
+            sources: Vec::new(),
+            pr_fix: None,
+            is_check: false,
+        }).await.unwrap();
+        let mut active = task.into_active_model();
+        active.personal_agent_dispatch_id = Set(Some(dispatch.id));
+        active.update(&f.engine.db.conn).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn development_preflight_survives_a_read_only_turn_and_rejects_a_changed_candidate() {
+        use crate::work_task::acceptance_gates::{development_preflight, DevelopmentPreflight};
+        use crate::work_task::git::count_worktree_fingerprints;
+
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        mark_development(&f).await;
+        with_preflight(&f, "exit 0").await;
+        f.engine.refresh_review_task(f.task_id, false).await;
+        let task = row(&f.engine, f.task_id).await;
+        let run_seq = task.run_seq;
+        let (_, execution_reads) = count_worktree_fingerprints(f.engine.run_preflight(f.task_id, run_seq)).await;
+        assert_eq!(execution_reads, 2, "read before and after running the command");
+        let first = row(&f.engine, f.task_id).await;
+        let path = f.worktree.to_str().unwrap();
+        let (separate, separate_reads) = count_worktree_fingerprints(async {
+            // The old stage read the candidate first, then preflight re-read it.
+            let candidate = task_git::worktree_fingerprint(path).await.unwrap();
+            let checked = task_git::worktree_fingerprint(path).await.unwrap();
+            assert_eq!(candidate, checked);
+            development_preflight(&f.engine.db, &first, &checked).await
+        }).await;
+        assert!(matches!(separate, DevelopmentPreflight::Ready));
+        let (shared, shared_reads) = count_worktree_fingerprints(async {
+            let candidate = task_git::worktree_fingerprint(path).await.unwrap();
+            development_preflight(&f.engine.db, &first, &candidate).await
+        }).await;
+        assert!(matches!(shared, DevelopmentPreflight::Ready));
+        assert_eq!((separate_reads, shared_reads), (2, 1));
+
+        // Same-generation polls with an intact receipt add no candidate scan.
+        let claim = f.engine.claim_development_preflight(f.task_id, run_seq).unwrap();
+        f.engine.request_development_preflight(f.task_id, run_seq);
+        f.engine.request_development_preflight(f.task_id, run_seq);
+        let (_, reads) = count_worktree_fingerprints(f.engine.run_development_preflights(claim, run_seq)).await;
+        assert_eq!(reads, 1, "only the initial check of the current receipt");
+        assert_eq!(row(&f.engine, f.task_id).await.preflight, first.preflight);
+
+        // Same path invoked on completion of a separate reviewer or QA session.
+        f.engine.refresh_after_foreign_turn(None, task.worktree_folder_id).await;
+        assert_eq!(row(&f.engine, f.task_id).await.preflight, first.preflight);
+
+        // Editing a line outside any Codeg session can leave the diff counts unchanged.
+        std::fs::write(f.worktree.join("a.txt"), "one\nnew content\n").unwrap();
+        let edited = task_git::worktree_fingerprint(path).await.unwrap();
+        assert!(matches!(development_preflight(&f.engine.db, &first, &edited).await, DevelopmentPreflight::Pending));
+        f.engine.run_preflight(f.task_id, run_seq).await;
+        let second = row(&f.engine, f.task_id).await;
+        assert_eq!(second.run_seq, run_seq);
+        assert_ne!(second.preflight, first.preflight);
+        assert!(matches!(development_preflight(&f.engine.db, &second, &edited).await, DevelopmentPreflight::Ready));
+    }
+
+    #[tokio::test]
+    async fn development_preflight_reports_a_missing_command_instead_of_waiting() {
+        use crate::work_task::acceptance_gates::{development_preflight, DevelopmentPreflight};
+
+        let f = delivery_fixture(FakeForge::default()).await;
+        mark_development(&f).await;
+        let task = row(&f.engine, f.task_id).await;
+        work_task_service::settings_set(&f.engine.db.conn, task.folder_id, &WorkTaskFolderSettings {
+            preflight_command_id: Some(9999),
+            ..WorkTaskFolderSettings::default()
+        }).await.unwrap();
+        let fingerprint = task_git::worktree_fingerprint(f.worktree.to_str().unwrap()).await.unwrap();
+        assert!(matches!(development_preflight(&f.engine.db, &task, &fingerprint).await, DevelopmentPreflight::Blocked(reason)
+            if reason.contains("missing or belongs to a different project")));
+        f.engine.run_preflight(task.id, task.run_seq).await;
+        let result = row(&f.engine, f.task_id).await.preflight.unwrap();
+        let result: WorkTaskPreflight = serde_json::from_str(&result).unwrap();
+        assert_eq!(result.status, "failed");
+        assert!(result.output_tail.unwrap().contains("missing or belongs to a different project"));
+        assert!(f.engine.development_preflights.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_development_preflight_claim_exists_before_spawn_and_clears_on_abort_or_early_return() {
+        let engine = test_engine(crate::db::test_helpers::fresh_in_memory_db().await);
+        let claim = engine.claim_development_preflight(1, 1).unwrap();
+        assert!(engine.claim_development_preflight(1, 1).is_none());
+        assert!(engine.claim_development_preflight(2, 1).is_some());
+        let job = tokio::spawn(async move {
+            let _claim = claim;
+            std::future::pending::<()>().await;
+        });
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        assert!(engine.development_preflights.lock().unwrap().is_empty());
+
+        // No task row exists. The first request still owns the ID synchronously
+        // and both concurrent requests leave no entry after that early error.
+        engine.request_development_preflight(1, 1);
+        engine.request_development_preflight(1, 1);
+        assert!(engine.claim_development_preflight(1, 1).is_none());
+        wait_for("the preflight reservation to clear", || async {
+            engine.development_preflights.lock().unwrap().is_empty()
+        }).await;
+        assert!(engine.claim_development_preflight(1, 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn development_preflight_replays_a_cleared_receipt_and_the_newest_generation() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+        for newer_generation in [false, true] {
+            let f = delivery_fixture(FakeForge::default()).await;
+            stale_empty_review_row(&f, None).await;
+            mark_development(&f).await;
+            with_preflight(&f, "exit 0").await;
+            let task = row(&f.engine, f.task_id).await;
+            let mut claim = f.engine.claim_development_preflight(task.id, task.run_seq).unwrap();
+            let fingerprint = task_git::worktree_fingerprint(f.worktree.to_str().unwrap()).await.unwrap();
+            let prefix = preflight_prefix(task.run_seq, &fingerprint, "exit 0");
+            let mut light = WorkTaskPreflight {
+                status: "running".into(), command: "exit 0".into(), exit_code: None,
+                output_tail: None, run_id: Some(format!("{prefix}{}", uuid::Uuid::new_v4())),
+            };
+            assert!(work_task_service::set_preflight(&f.engine.db.conn, task.id, task.run_seq, &light).await.unwrap());
+            let running = serde_json::to_string(&light).unwrap();
+            let expected = if newer_generation {
+                let mut active = row(&f.engine, task.id).await.into_active_model();
+                active.run_seq = Set(task.run_seq + 2);
+                active.preflight = Set(None);
+                active.update(&f.engine.db.conn).await.unwrap();
+                task.run_seq + 2
+            } else {
+                std::fs::write(f.worktree.join("a.txt"), "one\nnew revision\n").unwrap();
+                assert!(f.engine.refresh_review_task(task.id, true).await.light_cleared);
+                task.run_seq
+            };
+            f.engine.run_preflight(task.id, expected).await;
+            f.engine.request_development_preflight(task.id, task.run_seq);
+            light.status = "passed".into();
+            light.exit_code = Some(0);
+            assert!(!work_task_service::finish_preflight(&f.engine.db.conn, task.id, task.run_seq, &running, &light).await.unwrap());
+
+            let next = claim.next_run().expect("coalesced request should survive");
+            assert_eq!(next, expected);
+            f.engine.run_development_preflights(claim, next).await;
+            let task = row(&f.engine, task.id).await;
+            let completed: WorkTaskPreflight = serde_json::from_str(task.preflight.as_deref().unwrap()).unwrap();
+            let candidate = task_git::worktree_fingerprint(f.worktree.to_str().unwrap()).await.unwrap();
+            assert_eq!(completed.status, "passed");
+            assert!(matches_preflight(&completed, &preflight_prefix(expected, &candidate, "exit 0")));
+            assert!(f.engine.development_preflights.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn development_refresh_clears_a_green_receipt_once_when_the_command_disappears() {
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        mark_development(&f).await;
+        with_preflight(&f, "exit 0").await;
+        let task = row(&f.engine, f.task_id).await;
+        f.engine.run_preflight(task.id, task.run_seq).await;
+        assert!(row(&f.engine, task.id).await.preflight.is_some());
+
+        let unavailable = WorkTaskFolderSettings { preflight_command_id: Some(9999), ..Default::default() };
+        work_task_service::settings_set(&f.engine.db.conn, task.folder_id, &unavailable).await.unwrap();
+        assert!(f.engine.refresh_review_task(task.id, true).await.light_cleared);
+        assert!(row(&f.engine, task.id).await.preflight.is_none());
+        assert!(!f.engine.refresh_review_task(task.id, true).await.wrote);
     }
 
     /// A connection that is not a task run, bound to `conversation_id` /

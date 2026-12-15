@@ -482,5 +482,159 @@ describe("an acceptance card", () => {
     ])
     expect(parts[1].hasAttribute("data-pa-evidence")).toBe(true)
     expect(parts[3].textContent).toContain("之前几轮")
+    expect(document.querySelector("[data-pa-dev-review]")).toBeNull()
+  })
+
+  it("shows expandable requirement progress, version, UI mark and per-item evidence for dev_review", () => {
+    const { container } = draw(
+      card({
+        dev_review: {
+          version: 2,
+          ui: true,
+          items: [
+            {
+              id: "R1",
+              label: "Login succeeds",
+              status: "pass",
+              evidence: "vitest login.test.ts passed",
+            },
+            {
+              id: "R2",
+              label: "Narrow viewport layout does not overflow",
+              status: "fail",
+              evidence: "Horizontal scroll detected at 360px",
+            },
+            {
+              id: "R3",
+              label: "Error toast appears",
+              status: "unverified",
+              evidence: "",
+            },
+            {
+              id: "R4",
+              label: "Audit log entry",
+              status: "pending",
+              evidence: "",
+            },
+          ],
+        },
+      }),
+      { zh: true }
+    )
+
+    const section = container.querySelector("[data-pa-dev-review]")!
+    expect(section).not.toBeNull()
+    expect(
+      section.querySelector('[data-pa-dev-review-version="2"]')?.textContent
+    ).toBe("v2")
+    expect(section.querySelector("[data-pa-dev-review-ui]")?.textContent).toBe(
+      "界面验收"
+    )
+    expect(
+      section.querySelector("[data-pa-dev-review-progress]")?.textContent
+    ).toBe("通过 1/4")
+
+    // Collapsed by default to keep the card compact on narrow screens.
+    const toggle = section.querySelector("[data-pa-dev-review-toggle]")!
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+    expect(section.querySelector("[data-pa-dev-review-list]")).toBeNull()
+
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute("aria-expanded")).toBe("true")
+    expect(section.querySelector("[data-pa-dev-review-list]")).not.toBeNull()
+    expect(
+      section.querySelector(
+        '[data-pa-dev-review-item="R1"] [data-pa-dev-review-item-status]'
+      )?.textContent
+    ).toBe("通过")
+    expect(
+      section.querySelector(
+        '[data-pa-dev-review-item="R2"] [data-pa-dev-review-item-status]'
+      )?.textContent
+    ).toBe("未通过")
+    expect(
+      section.querySelector(
+        '[data-pa-dev-review-item="R3"] [data-pa-dev-review-item-status]'
+      )?.textContent
+    ).toBe("未验证")
+    expect(
+      section.querySelector(
+        '[data-pa-dev-review-item="R4"] [data-pa-dev-review-item-status]'
+      )?.textContent
+    ).toBe("待验证")
+
+    // Per-item evidence expands and collapses independently; empty evidence has no toggle.
+    expect(
+      section.querySelector('[data-pa-dev-review-evidence-toggle="R3"]')
+    ).toBeNull()
+    expect(
+      section.querySelector('[data-pa-dev-review-evidence="R2"]')
+    ).toBeNull()
+    const r2Toggle = section.querySelector(
+      '[data-pa-dev-review-evidence-toggle="R2"]'
+    )!
+    fireEvent.click(r2Toggle)
+    expect(
+      section.querySelector('[data-pa-dev-review-evidence="R2"]')?.textContent
+    ).toBe("Horizontal scroll detected at 360px")
+    fireEvent.click(r2Toggle)
+    expect(
+      section.querySelector('[data-pa-dev-review-evidence="R2"]')
+    ).toBeNull()
+
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+    expect(section.querySelector("[data-pa-dev-review-list]")).toBeNull()
+  })
+
+  it("can check an unverified development task again after evidence arrives", () => {
+    draw(
+      card({
+        verdict: "unverified",
+        dev_review: { version: 1, ui: true, items: [] },
+      })
+    )
+    expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled()
+  })
+
+  it("hides the UI badge when dev_review.ui is false and reuses round and recheck controls", async () => {
+    api.personalAgentNoticeAct.mockResolvedValue(card({}))
+    const { container } = draw(
+      card({
+        state: "changed",
+        phase: "void",
+        round: 2,
+        max_rounds: 3,
+        decision: null,
+        dev_review: {
+          version: 1,
+          ui: false,
+          items: [
+            {
+              id: "R1",
+              label: "API returns 200",
+              status: "pass",
+              evidence: "curl ok",
+            },
+          ],
+        },
+      })
+    )
+
+    expect(container.querySelector("[data-pa-sheet-head]")?.textContent).toBe(
+      "Acceptance · round 2 of at most 3"
+    )
+    expect(container.querySelector("[data-pa-dev-review-ui]")).toBeNull()
+    expect(
+      container.querySelector('[data-pa-dev-review-version="1"]')?.textContent
+    ).toBe("v1")
+    expect(
+      container.querySelector("[data-pa-dev-review-progress]")?.textContent
+    ).toBe("1/1 passed")
+
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }))
+    await waitFor(() =>
+      expect(api.personalAgentNoticeAct).toHaveBeenCalledWith(12, "recheck", 7)
+    )
   })
 })

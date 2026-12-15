@@ -10781,7 +10781,18 @@
       "send": "送信",
       "queue": "キューに追加",
       "waitForUpload": "画像のアップロードが終わるまでお待ちください。",
-      "draftWhileSending": "送信中です。送信が終わってから入力欄に入れてください。"
+      "draftWhileSending": "送信中です。送信が終わってから入力欄に入れてください。",
+      "devMode": {
+        "ariaLabel": "自動開発モード",
+        "onceHint": "今回の送信のみ有効",
+        "clear": "通常モードに戻す",
+        "normal": "通常",
+        "normalHint": "通常のメッセージとして送信",
+        "dev": "自動開発",
+        "devHint": "今回の送信で自動開発を開始（/dev）",
+        "devUi": "UI 検証付き",
+        "devUiHint": "今回の送信で UI 検証付きの自動開発を開始（/dev-ui）"
+      }
     },
     "aux": {
       "rename": "クリックして名前を変更",
@@ -12979,7 +12990,24 @@
       "historyOpen": "{round} 回目：進行中",
       "acceptedUnverified": "未検証のまま承認",
       "staleHandoff": "無効：要件が更新されました",
-      "recheckPending": "オーナーの更新を作業に送信中です。届いたら自動で再チェックします。"
+      "recheckPending": "オーナーの更新を作業に送信中です。届いたら自動で再チェックします。",
+      "devReview": {
+        "title": "要件チェック",
+        "version": "v{version}",
+        "ui": "UI 検証",
+        "progress": "{passed}/{total} 合格",
+        "expand": "要件の進捗を表示",
+        "collapse": "要件の進捗を隠す",
+        "evidence": "根拠を見る",
+        "hideEvidence": "根拠を隠す",
+        "empty": "要件項目はまだありません。",
+        "status": {
+          "pass": "合格",
+          "fail": "不合格",
+          "unverified": "未検証",
+          "pending": "未確認"
+        }
+      }
     },
     "forge": {
       "heading": {
