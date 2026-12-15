@@ -9,6 +9,13 @@ use crate::db::service::personal_agent_verification_service::development::QaRefe
 const CODE_REVIEW: &str = include_str!("skills/code-review/SKILL.md");
 const PRODUCT_QA: &str = include_str!("skills/product-qa/SKILL.md");
 
+pub(super) struct DevelopmentCheckContext<'a> {
+    pub round: i32,
+    pub version: i32,
+    pub fingerprint: &'a str,
+    pub role: ReviewRole,
+}
+
 fn retest(mut evidence: ReviewEvidence, policy: &Policy, role: ReviewRole) -> String {
     // An owner can click "send back" on the combined report. The click
     // doesn't turn the other reviewer's observations into owner instructions.
@@ -99,11 +106,14 @@ impl PersonalAgentEngine {
         task: &work_task::Model,
         wt: &crate::models::FolderDetail,
         policy: &Policy,
-        round: i32,
-        version: i32,
-        fingerprint: &str,
-        role: ReviewRole,
+        ctx: DevelopmentCheckContext<'_>,
     ) -> Result<String, String> {
+        let DevelopmentCheckContext {
+            round,
+            version,
+            fingerprint,
+            role,
+        } = ctx;
         let (rules, hint, context_chars) = match role {
             ReviewRole::Code => (CODE_REVIEW, "Focus: ", 2_000),
             ReviewRole::Qa => (PRODUCT_QA, "Cases: ", 1_000),
@@ -299,8 +309,8 @@ impl PersonalAgentEngine {
                 if let (Some(wt), Some(checker)) = (wt.as_ref(), self.pick_checker(&d, &task).await)
                 {
                     let registration = CheckRegistration::Qa {
-                        round: round.clone(),
-                        evidence: evidence.clone(),
+                        round: Box::new(round.clone()),
+                        evidence: Box::new(evidence.clone()),
                     };
                     match self
                         .dispatch_check(&d, &task, wt, registration, checker, Some(policy))

@@ -284,8 +284,8 @@ pub struct Concluded {
 enum CheckRegistration {
     Start(NewRound),
     Qa {
-        round: round_entity::Model,
-        evidence: ReviewEvidence,
+        round: Box<round_entity::Model>,
+        evidence: Box<ReviewEvidence>,
     },
 }
 
@@ -791,7 +791,19 @@ impl PersonalAgentEngine {
             CheckRegistration::Qa { round, .. } => (round.round, round.bundle_version.unwrap_or(1), &round.fingerprint, ReviewRole::Qa),
         };
         let prompt = if let Some(policy) = policy {
-            self.development_check_prompt(d, task, wt, policy, number, version, fingerprint, role).await?
+            self.development_check_prompt(
+                d,
+                task,
+                wt,
+                policy,
+                development::DevelopmentCheckContext {
+                    round: number,
+                    version,
+                    fingerprint,
+                    role,
+                },
+            )
+            .await?
         } else {
             self.check_prompt(d, task, wt, number, version).await
         };
@@ -811,7 +823,7 @@ impl PersonalAgentEngine {
         // Nothing in it reads through another connection.
         let (round, previous) = match registration {
             CheckRegistration::Start(new) => (vsvc::create_on(&txn, new).await.map_err(|e| e.to_string())?, None),
-            CheckRegistration::Qa { round, evidence } => (round, Some(evidence)),
+            CheckRegistration::Qa { round, evidence } => (*round, Some(*evidence)),
         };
         let row = svc::create_dispatch_on(
             &txn,
